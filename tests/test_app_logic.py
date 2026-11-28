@@ -234,6 +234,7 @@ app2 = make_app()
 app2.cfg = types.SimpleNamespace(port=9440)
 app2.running = False
 app2._dl_btn = FakeBtn()
+app2._post_restore_probe = lambda: None   # probe is worker-threaded; not under test here
 discarded.clear()
 restored.clear()
 with mock.patch.object(appmod.winproxy, "read_current", lambda: dict(stale_vals)), \
@@ -408,6 +409,7 @@ with mock.patch.object(appmod.winproxy, "read_current", lambda: dict(stale_vals)
      mock.patch.object(appmod.winproxy, "clear_runonce",
                        lambda: cleared.append(1)), \
      mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
+    app_mr._post_restore_probe = lambda: None
     appmod.App._manual_restore(app_mr)
 check("manual restore: cmd fallback runs and RunOnce is cleared",
       cmd_calls == [1] and cleared == [1], f"{cmd_calls} {cleared}")
@@ -419,6 +421,7 @@ check("manual restore: user is told about the fallback honestly",
 app_pac = make_app()
 app_pac.cfg = types.SimpleNamespace(port=9440)     # session's port differs
 app_pac.running = False
+app_pac._post_restore_probe = lambda: None
 removed = []
 pac_vals = {"ProxyEnable": 0, "ProxyServer": None, "ProxyOverride": None,
             "AutoConfigURL": "http://127.0.0.1:8931/hookip-oldtok.pac"}
@@ -457,6 +460,7 @@ app_sp.watchdog = types.SimpleNamespace(stop=lambda: None)
 app_sp._set_running_ui = lambda running: None
 app_sp.stats = types.SimpleNamespace()
 app_sp._live_port = 8931
+app_sp._post_restore_probe = lambda: None
 toasts = []
 with mock.patch.object(appmod.winproxy, "restore_from_file", lambda: False), \
      mock.patch.object(appmod.winproxy, "has_backup", lambda: False), \
@@ -730,6 +734,7 @@ app_rc.watchdog = types.SimpleNamespace(stop=lambda: None)
 app_rc._set_running_ui = lambda running: None
 app_rc.stats = types.SimpleNamespace()
 app_rc._live_port = 8931
+app_rc._post_restore_probe = lambda: None
 with mock.patch.object(appmod.winproxy, "restore_from_file",
                        lambda: _order.append("file") and False), \
      mock.patch.object(appmod.winproxy, "has_backup",

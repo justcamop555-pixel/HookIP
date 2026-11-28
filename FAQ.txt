@@ -107,6 +107,19 @@ SOMETHING DOESN'T WORK - WHAT SHOULD I CHECK FIRST?
   5. If updates fail: retry later - GitHub rate limits and transient
      blocks are the usual cause, and the error message says so.
 
+SOME APPS ONLY WORK WHILE HookIP RUNS (refuse to connect when I stop it)
+  That is the network, not a leftover setting. When HookIP is stopped,
+  Windows goes back to a DIRECT connection, and on restricted networks
+  that direct path is what refuses your apps. "Restore internet" only
+  puts Windows' proxy settings back to your originals - it cannot make
+  a restricted network accept direct traffic. HookIP keeps verifying
+  this after every restore: if direct access fails, it tells you
+  instead of implying everything is fine. If an app needs the bypass,
+  keep HookIP running (Start). If the app does not follow Windows'
+  proxy settings at all (some CLI tools need HTTP_PROXY/HTTPS_PROXY
+  environment variables), set those to 127.0.0.1:8890 yourself while
+  HookIP runs and clear them when you stop HookIP.
+
 WHY IS THE LOG FULL OF LINES I DIDN'T EXPECT?
   Browsers open and abandon connections constantly (preconnects), and
   blocked/dead domains are resolvers doing their job, not errors. The

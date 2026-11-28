@@ -412,6 +412,8 @@ class App:
                     self._handle_dl_done(bool(args and args[0]))
                 elif kind == "auto_install":
                     self._install_downloaded(auto=True)
+                elif kind == "restore_probe":
+                    self._apply_restore_probe(args[0] if args else None)
 
         except queue.Empty:
             pass
@@ -2182,6 +2184,78 @@ class App:
                               + winproxy.describe(cur, self.pac_token))
         except OSError as exc:
             self.log.error(f"Restore failed: {exc}")
+        # VERIFY what the user actually cares about: the registry can be
+        # perfectly restored while the network itself refuses direct
+        # access (restricted Wi-Fi/Ethernet). The old message read as a
+        # success while apps still failed — probe direct access and say
+        # which world the user is in (runs on a worker thread).
+        threading.Thread(target=self._post_restore_probe, daemon=True).start()
+
+    def _post_restore_probe(self):
+        """Direct-connectivity check after any 'Restore internet' press —
+        the honest verdict on whether the user's internet actually works
+        without HookIP. Reuses the NCSI probe path; never raises."""
+        probe_ok = None
+        detail = ""
+        try:
+            s = socket.create_connection(("www.msftconnecttest.com", 80),
+                                         timeout=6)
+            try:
+                s.sendall(b"GET /connecttest.txt HTTP/1.1\r\nHost: "
+                          b"www.msftconnecttest.com\r\nConnection: close\r\n\r\n")
+                resp = b""
+                s.settimeout(6)
+                while b"\r\n\r\n" not in resp and len(resp) < 16384:
+                    try:
+                        part = s.recv(4096)
+                    except socket.timeout:
+                        break
+                    if not part:
+                        break
+                    resp += part
+            finally:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            head, _, body = resp.partition(b"\r\n\r\n")
+            first = head.split(b"\r\n", 1)[0].decode(errors="replace").strip()
+            detail = first or "no answer"
+            probe_ok = b"Microsoft Connect Test" in body
+        except OSError as exc:
+            detail = str(exc)
+            probe_ok = False
+        except Exception as exc:    # noqa: BLE001 — a probe must never kill the thread
+            detail = f"{type(exc).__name__}: {exc}"
+            probe_ok = None
+        self._ui_queue.put(("restore_probe", (probe_ok, detail)))
+
+    def _apply_restore_probe(self, result):
+        """Main thread: report the honest post-restore state — restored
+        registry is only half the story; apps also need DIRECT access to
+        actually work."""
+        probe_ok, detail = (result or (None, ""))[:2]
+        if probe_ok:
+            self.log.ok("Direct internet verified — apps reach the network "
+                        "without HookIP.")
+            return
+        if probe_ok is False:
+            self.log.warn(
+                "Direct internet check FAILED (" + detail + ") — your "
+                "Windows proxy settings are at your originals, but this "
+                "network itself refuses direct access to some sites "
+                "right now. HookIP's bypass only works while HookIP runs: "
+                "press ▶ Start to route apps through HookIP again.")
+            # once per restore-press: actionable, not spam
+            notify.notify(
+                "HookIP — direct internet limited",
+                "Windows is back on your originals, but this network "
+                "blocks direct access to some sites. HookIP's bypass "
+                "works only while it runs — press Start to use it.",
+                timeout_s=15, expiration_min=60)
+        else:
+            self.log.debug("Post-restore direct probe could not run (" +
+                           detail + ").")
 
     def toggle(self):
         if self.running:
@@ -2808,6 +2882,9 @@ class App:
                           "Proxy stopped — Windows is set to a direct "
                           "connection (your previous proxy settings could "
                           "not be restored this session).", expiration_min=15)
+        # same honesty check as the 'Restore internet' button: the registry
+        # restore can succeed while the network itself refuses direct access
+        threading.Thread(target=self._post_restore_probe, daemon=True).start()
 
     def _set_running_ui(self, running):
         self.start_btn.configure(
