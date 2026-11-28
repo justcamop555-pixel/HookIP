@@ -1041,7 +1041,15 @@ class ProxyServer:
             except OSError as exc:
                 if isinstance(exc, UpstreamDied):
                     count_first = False    # its first flight was counted
-                if isinstance(exc, DpiReset):
+                    # an upstream death mid-connection CAN be a DPI kill
+                    # through the tunnel (strategies still retry), but it
+                    # is NOT evidence about THIS host's DPI behaviour:
+                    # no cross-connection DPI memory, no saw_dpi, no raw
+                    # last resort (the old isinstance chain hit the
+                    # DpiReset branch too — UpstreamDied subclasses it —
+                    # and poisoned the host's DPI memory)
+                    need_backoff = True
+                elif isinstance(exc, DpiReset):
                     saw_dpi = True
                     dpi_kills += 1
                     self._note_dpi(host)
@@ -1093,9 +1101,22 @@ class ProxyServer:
             except OSError as exc:
                 if isinstance(exc, UpstreamDied):
                     # the relay RAN: its stats.add already included the
-                    # first flight — a retry must not re-add len(first)
+                    # first flight — a retry must not re-add len(first).
+                    # Escalate fragments + pace the retry (the death CAN
+                    # be a DPI kill through the tunnel), but record NO
+                    # cross-connection DPI memory and NO saw_dpi — the
+                    # old `if isinstance(exc, DpiReset)` fell through for
+                    # UpstreamDied (it SUBCLASSES DpiReset) and the host
+                    # was remembered as DPI-killed even when the LAN
+                    # upstream had simply died.
                     count_first = False
-                if isinstance(exc, DpiReset):
+                    need_backoff = True
+                    if frag_now != stealth:
+                        frag_now = stealth
+                        self.log.debug(
+                            f"{host}: upstream died mid-connection — "
+                            f"retrying with {stealth}-byte fragments")
+                elif isinstance(exc, DpiReset):
                     saw_dpi = True
                     dpi_kills += 1
                     self._note_dpi(host)

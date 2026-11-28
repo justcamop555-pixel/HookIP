@@ -190,6 +190,78 @@ check("parse rejects reclen 0", tf.parse_client_hello(b"\x16\x03\x01\x00\x00") i
 check("parse rejects oversized", tf.parse_client_hello(
     b"\x16\x03\x01\xff\xff" + b"\x00" * 20) is None)
 
+# ---- 5: SNI entry-type + duplicate-extension FALSE POSITIVES ----------
+# helper mirroring build_hello's tail but taking raw extension tuples
+
+def hello_from_exts(exts):
+    ext_blob = b"".join(struct.pack(">HH", t, len(v)) + v for t, v in exts)
+    hs_body = (b"\x03\x03" + b"\x11" * 32 + b"\x00"
+               + b"\x00\x02\x13\x01" + b"\x01\x00"
+               + struct.pack(">H", len(ext_blob)) + ext_blob)
+    hs = b"\x01" + struct.pack(">I", len(hs_body))[1:] + hs_body
+    return b"\x16\x03\x01" + struct.pack(">H", len(hs)) + hs
+
+
+def sni_ext(name):
+    b = name.encode("ascii")
+    return struct.pack(">H", len(b) + 3) + b"\x00" + struct.pack(">H", len(b)) + b
+
+
+# a server_name extension whose FIRST list entry is NOT host_name (type
+# 0) must not yield a 'host' — the old parser read the length bytes of
+# ANY first entry as if it were the hostname (false positive: the
+# fragmenter would then split garbage offsets)
+rec_wrong_type = hello_from_exts(
+    [(0, struct.pack(">H", 3 + 4) + b"\x01" + struct.pack(">H", 4) + b"abcd")])
+info = tf.parse_client_hello(rec_wrong_type)
+check("non-host_name SNI entry -> no host, no offsets",
+      info is not None and info["host"] is None
+      and info["sni_start"] is None, str(info))
+
+# a SECOND server_name extension must not clobber one already parsed
+# (the old loop overwrote sni offsets on every etype==0 hit)
+rec_two_sni = hello_from_exts([(0, sni_ext("first.example")),
+                               (0, sni_ext("second.example"))])
+info = tf.parse_client_hello(rec_two_sni)
+check("first SNI extension wins, second does not clobber",
+      info is not None and info["host"] == "first.example", str(info))
+
+# ---- 6: >17 KB ClientHello records are still fragmented ----------------
+# hello_needed stops waiting past 17 KB (truncated-stream guard), but
+# parse used to ALSO reject such records — a legitimately PADDED hello
+# (some privacy clients pad by design) fell back to an UNFRAGMENTED
+# 4096-byte send that exposed the SNI to DPI.
+base = build_hello("example.com")
+reclen = len(base) - 5
+pad = 17020 - reclen                       # total becomes 17025 > 17000
+rec_big = base + b"\x00" * pad
+rec_big = rec_big[:3] + struct.pack(">H", reclen + pad) + rec_big[5:]
+info = tf.parse_client_hello(rec_big)
+check("padded >17 KB hello parses with its SNI",
+      info is not None and info["host"] == "example.com", str(info))
+check("hello_needed still stops waiting past 17 KB",
+      tf.hello_needed(rec_big) == 0)
+parts = tf.fragment(rec_big, "smart", 2)
+check("padded >17 KB hello still gets its SNI fragmented",
+      b"".join(parts) == rec_big and len(parts) > 1, str(len(parts)))
+
+# ---- 7: 'random' honours a 1-byte user config (never coarser) ----------
+hello = build_hello("example.com", sni_last=True)
+info = tf.parse_client_hello(hello)
+assert info is not None and info["sni_end"] is not None
+e = info["sni_end"]
+parts = tf.fragment(hello, "random", 1)
+cum = 0
+viol = []
+for p in parts:
+    if cum >= e:
+        break
+    if len(p) > 1:
+        viol.append(len(p))
+    cum += len(p)
+check("random with chunk_size=1 splits 0..SNI-end into 1-byte pieces",
+      not viol and cum >= e, f"viol={viol} cum={cum} e={e}")
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

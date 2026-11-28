@@ -14,11 +14,16 @@ def parse_client_hello(data):
             return None
         reclen = int.from_bytes(data[3:5], "big")
         total = 5 + reclen
-        # degenerate or oversized records are not real client hellos —
-        # reject so fragment() falls back to the 4096-byte split instead
-        # of slicing nonsense offsets (hello_needed already stops waiting
-        # past 17000, so a record claiming more is garbage/truncated)
-        if reclen == 0 or total > 17000:
+        # degenerate records are not real client hellos — reject so
+        # fragment() falls back to the 4096-byte split instead of slicing
+        # nonsense offsets. 65540 is the STRUCTURAL maximum (a 2-byte
+        # record length cannot exceed 65535); the old 17000 cap here made
+        # legitimately padded ClientHellos (>17 KB — some privacy clients
+        # pad by design) fall back to an UNFRAGMENTED send, exposing
+        # their SNI to DPI. An incomplete record is still rejected by the
+        # len(data) < total check below (hello_needed stops waiting at
+        # 17 KB, so a truncated stream never reaches a full parse).
+        if reclen == 0 or total > 5 + 65535:
             return None
         if len(data) < total:
             return None
@@ -50,19 +55,24 @@ def parse_client_hello(data):
         while p + 4 <= ext_end:
             etype, elen = struct.unpack(">HH", body[p:p + 4])
             p += 4
-            if etype == 0 and elen >= 5 and p + elen <= len(body):
+            # only a server_name (etype 0) extension whose first list
+            # entry is the host_name type (0) yields an SNI — a non-host
+            # entry (e.g. other name types) must not become the 'host'
+            # (FALSE POSITIVE: the old code read the length bytes of ANY
+            # first entry as if it were the hostname); a second SNI
+            # extension never clobbers one we already parsed
+            if (etype == 0 and sni_start is None and elen >= 5
+                    and p + elen <= len(body)):
                 # server_name_list: listlen(2) entrytype(1) namelen(2) name
-                nlen = int.from_bytes(body[p + 3:p + 5], "big")
-                if p + 5 + nlen <= len(body):
-                    sni_start = 5 + p + 5
-                    sni_end = sni_start + nlen
-                    host = body[p + 5:p + 5 + nlen].decode("ascii", "replace").lower()
-                else:
-                    # malformed name length (would read past the record):
-                    # treat as no SNI rather than producing a short host
-                    # with an out-of-range sni_end; keep parsing
-                    sni_start = sni_end = None
-                    host = None
+                if body[p + 2] == 0:
+                    nlen = int.from_bytes(body[p + 3:p + 5], "big")
+                    if p + 5 + nlen <= len(body):
+                        sni_start = 5 + p + 5
+                        sni_end = sni_start + nlen
+                        host = body[p + 5:p + 5 + nlen].decode(
+                            "ascii", "replace").lower()
+                # malformed name length (would read past the record):
+                # treated as no SNI from THIS extension; parsing continues
             p += elen
         return {"total": total, "sni_start": sni_start, "sni_end": sni_end, "host": host}
     except (IndexError, ValueError, struct.error):
@@ -124,8 +134,11 @@ def fragment(data, strategy="smart", chunk_size=2):
         parts = []
         s, e = info["sni_start"], info["sni_end"]
         i = 0
+        # max(1, n) not max(2, n): a user on 1-byte fragments must not
+        # get COARSER 1–2-byte pieces here (same contract as the
+        # adaptive escalation: never coarser than the configured size)
         while i < e:
-            size = min(random.randint(1, max(2, n)), e - i)
+            size = min(random.randint(1, max(1, n)), e - i)
             parts.append(head[i:i + size])
             i += size
         while i < len(head):

@@ -1593,6 +1593,42 @@ def test_adaptive_escalates_frag_after_kill():
     client.close(); peer.close()
 
 
+def test_upstream_died_is_not_dpi():
+    """REGRESSION: UpstreamDied SUBCLASSES DpiReset, so the old
+    `isinstance(exc, DpiReset)` chain treated an upstream death as a DPI
+    kill — it poisoned the host's cross-connection DPI memory, logged
+    'DPI reset', fired the raw last resort and skipped the fail cap. An
+    upstream that died mid-connection escalates fragments and paces the
+    retry, but records NO DPI memory and caps infrastructurally."""
+    ps = make_server(fragment_size=8)
+    calls = []
+
+    def fake(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        calls.append((strategy, force_no_frag, count_first, frag_size))
+        raise UpstreamDied(f"{host} upstream died mid-connection")
+
+    ps._tunnel_once = fake
+    client, peer = socketpair()
+    res = {}
+    th = run_tunnel_async(ps, client, peer, "updead.test", 443, res)
+    th.join(10)
+    check("upstream-died: strategies retried, no raw last resort",
+          [c[0] for c in calls] == ["smart", "chunk", "random"], str(calls))
+    check("upstream-died: count_first=False from the second attempt on",
+          calls[0][2] is True and calls[1][2] is False, str(calls))
+    check("upstream-died: still escalates fragments for the remaining "
+          "attempts (the death CAN be a DPI kill through the tunnel)",
+          calls[1][3] == 2 and calls[2][3] == 2, str(calls))
+    check("upstream-died: NO cross-connection DPI memory",
+          "updead.test" not in ps._dpi_hist, str(ps._dpi_hist))
+    with ps._fails_lock:
+        entry = ps._fails.get("updead.test")
+    check("upstream-died: infrastructural failure capped immediately",
+          entry is not None and entry[2] is True, str(entry))
+    client.close(); peer.close()
+
+
 def test_adaptive_hot_start():
     """A host with >= 2 recent DPI kills starts its NEXT connection on
     2-byte fragments immediately."""
@@ -2032,6 +2068,7 @@ if __name__ == "__main__":
     test_pac_wildcards_and_safety()
     test_connect_parallel_closes_late_winner()
     test_retry_stats_count_first_once()
+    test_upstream_died_is_not_dpi()
     test_adaptive_escalates_frag_after_kill()
     test_adaptive_hot_start()
     test_adaptive_backoff_sleeps()
