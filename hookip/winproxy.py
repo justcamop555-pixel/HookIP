@@ -17,7 +17,6 @@ import threading
 import time
 import winreg
 
-from . import APP_NAME
 
 # One properly-configured kernel32 for ALL handle work in the app.
 # ctypes.windll's GetLastError() is clobbered by ctypes internals, so we

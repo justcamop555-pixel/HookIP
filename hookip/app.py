@@ -1219,8 +1219,11 @@ class App:
                     pass
             self.log.error(f"Update download failed: {exc} — use 'click to "
                            "update' to get it from the Releases page.")
+            # same spam guard as the refusal/mismatch toasts: a retry loop
+            # against a flaky network produced the identical toast each time
             notify.notify("HookIP — update download failed",
-                          str(exc)[:140], timeout_s=12)
+                          str(exc)[:140], timeout_s=12, cooldown_s=600.0,
+                          expiration_min=60)
             self._ui_queue.put(("dl_done", (False,)))
         except Exception as exc:  # noqa: BLE001 — a download must never
                                   # die silently (the button stayed on
@@ -2573,10 +2576,12 @@ class App:
         adaptive state when it is running, and always clear the persisted
         strategy memory — remembering site strategies from another
         location is exactly what caused location-dependent refusals."""
-        try:
-            self.cfg.strat_memory = {}
-        except Exception:
-            pass                        # config copy semantics — never fatal
+        # the PROXY reset comes FIRST: its maps are emptied under their
+        # locks, so any in-flight persist_strat_memory snapshot from the
+        # ticker can no longer re-write the old strategies into cfg after
+        # our clear below (the old order — clear cfg, then reset — left a
+        # microsecond window where the ticker's pre-reset snapshot
+        # clobbered the clear; self-healing within 5 min, but avoidable)
         proxy = self.proxy
         if proxy is not None and self.running:
             try:
@@ -2585,7 +2590,11 @@ class App:
             except Exception as exc:    # noqa: BLE001 — a reset must never kill the watcher
                 self.log.debug(f"network-change reset failed: "
                                f"{type(exc).__name__}: {exc}")
-        else:
+        try:
+            self.cfg.strat_memory = {}
+        except Exception:
+            pass                        # config copy semantics — never fatal
+        if not (proxy is not None and self.running):
             self.log.ok("Network changed — per-site strategy memory from "
                         "the previous network cleared.")
 
