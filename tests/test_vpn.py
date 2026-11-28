@@ -7,6 +7,7 @@ the real machine's state never matters; the verified output wordings
 from the installed CLI.
 """
 import os
+import re
 import sys
 import threading
 import types
@@ -256,6 +257,7 @@ with mock.patch.object(notify.subprocess, "Popen",
 # ---- 5. tooltip policy: DISABLED widgets still get their tip ------------
 try:
     import tkinter as tk
+    from tkinter import ttk
     assert tk is not None
     from hookip.tooltips import Tooltip
     root = tk.Tk()
@@ -279,9 +281,51 @@ try:
     tip3._show()
     check("enabled widget unchanged", tip3._tip is not None)
     tip3._hide()
-    root.destroy()
+    # empty tooltip text must NOT open an empty hover box (the stat
+    # cards use tips.get(key, "") — a missing entry used to render a
+    # blank rectangle on hover)
+    tip4 = Tooltip(tk.Button(root, text="z"), "")
+    tip4._show()
+    check("empty tooltip text renders nothing", tip4._tip is None)
+    tip5 = Tooltip(tk.Button(root, text="z"), "   ")
+    tip5._show()
+    check("whitespace-only tooltip renders nothing", tip5._tip is None)
+    # NotebookTips._show must never raise — even after the notebook is
+    # destroyed between the schedule and the callback (its docstring
+    # promises this; the unguarded version took the app down on teardown)
+    from hookip.tooltips import NotebookTips
+    nb = ttk.Notebook(root)
+    nbtips = NotebookTips(nb, ["tab one", "tab two"])
+    root.destroy()          # notebook gone; the scheduled callback may still fire
+    try:
+        nbtips._show(0)     # must be swallowed, not raised
+        check("NotebookTips._show after destroy raises nothing", True)
+    except Exception as exc:
+        check("NotebookTips._show after destroy raises nothing", False, repr(exc))
 except Exception as exc:        # headless CI (ImportError or TclError): skip, never fail
     print("SKIP tkinter tooltip checks:", exc)
+
+# ---- 6. 'tooltips everywhere': dynamic status controls keep their tips --
+# A previous build promised tooltips on every control but missed five
+# dynamic widgets (update_label, port_hint, port_avail, frag_hint,
+# vpn_pill). This scan re-checks each creation site in app.py for a
+# Tooltip(self.<attr>, ...) call in the block that follows it — a
+# regression (tip deleted in a refactor) fails here.
+_app_src = open(os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), "hookip", "app.py"),
+    encoding="utf-8").read()
+for _attr in ("update_label", "port_hint", "port_avail", "frag_hint",
+              "vpn_pill"):
+    _m = re.search(rf"self\.{_attr}\s*=\s*(?:tk|ttk)\.\w+\([^;]*?\)\n",
+                   _app_src, re.S)
+    _has_tip = False
+    if _m:
+        _tail = _app_src[_m.end():_m.end() + 900]
+        _has_tip = re.search(rf"Tooltip\(\s*self\.{_attr}[,)]", _tail) is not None
+    check(f"tooltip present on self.{_attr}", _has_tip)
+# diag buttons must not KeyError when a button is added without a tip
+check("diag button tips use .get (no KeyError on a missing entry)",
+      "Tooltip(b, tips.get(text, text))" in _app_src)
 
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")

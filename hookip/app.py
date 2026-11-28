@@ -1427,7 +1427,17 @@ class App:
         # fragmentation/DoH are redundant — the user should know that.
         self.vpn_pill = tk.Label(head, text="", font=("Segoe UI", 10),
                                  bg="#202634", fg=MUTED, padx=8, pady=3)
-        self.vpn_tip = None
+        # base tooltip exists from the first paint; a detected VPN only
+        # set_text()es it (the old build-time omission meant the pill —
+        # whenever detection said 'off' or had not run yet — had NO tip,
+        # breaking the 'tooltips everywhere' promise)
+        self.vpn_tip = Tooltip(
+            self.vpn_pill,
+            "VPN pill: appears when a VPN is detected — with a "
+            "full-tunnel VPN up, HookIP's fragmentation and secure DNS "
+            "are redundant and its direct DoH queries are hidden by the "
+            "VPN. Hidden when no VPN (or a switched-off one) is found.")
+        self._vpn_refresh_scheduled = False
         self._vpn_refresh_scheduled = False
         # after the window paints — on a WORKER thread: detect() spawns
         # subprocesses (tasklist, warp-cli) and must never run on the UI
@@ -1626,9 +1636,20 @@ class App:
         self.port_hint = tk.Label(port_row, text="", bg=PANEL, fg=WARN,
                                   font=("Segoe UI", 8))
         self.port_hint.pack(side="left", padx=6)
+        Tooltip(self.port_hint,
+                "Shows the valid range (1–65535) whenever the port field "
+                "holds a value outside it — Start stays blocked until the "
+                "number is valid again.")
         self.port_avail = tk.Label(port_row, text="", bg=PANEL, fg=MUTED,
                                    font=("Segoe UI", 8))
         self.port_avail.pack(side="left", padx=(2, 0))
+        Tooltip(self.port_avail,
+                "Live port probe — the SAME exclusive bind Start uses: "
+                "'free', 'in use — Start may fail', 'blocked by Windows "
+                "(reserved range)', 'well-known port — may clash', or "
+                "'in use by HookIP (running)' when the field matches the "
+                "running listener. Changing it while running needs "
+                "Stop, then Start.")
         fp_btn = tk.Button(port_row, text="Find free", command=self._find_free_port,
                            bg="#202634", fg=FG, bd=0, padx=6, pady=1,
                            activebackground="#2a3244", activeforeground=FG,
@@ -1654,6 +1675,10 @@ class App:
         self.frag_hint = tk.Label(frag_row, text="", bg=PANEL, fg=WARN,
                                   font=("Segoe UI", 8))
         self.frag_hint.pack(side="left", padx=6)
+        Tooltip(self.frag_hint,
+                "Shows the valid range (1–255) whenever the fragment field "
+                "holds a value outside it — Start stays blocked until the "
+                "number is valid again.")
         add_row("Fragment size (bytes)", frag_row, 1)
         self.set_widgets.append(frag_e)
         Tooltip(frag_e,
@@ -1759,6 +1784,13 @@ class App:
         self.update_label = tk.Label(upd, text="", bg=PANEL, fg=MUTED,
                                      font=("Segoe UI", 9))
         self.update_label.pack(side="left", padx=10)
+        Tooltip(self.update_label,
+                "Live result of the last update check: 'up to date', "
+                "'update available: vX', 'checking…', 'offline — will "
+                "re-check later', 'update check failed (HTTP …) — will "
+                "retry', 'private repo — works once public', or 'build "
+                "ahead of GitHub' for a local build newer than any "
+                "published release.")
         self._dl_btn = tk.Button(upd, text="⬇ Download", state="disabled",
                                  command=self._download_update,
                                  bg="#202634", fg=FG, bd=0, padx=10, pady=4,
@@ -1835,7 +1867,7 @@ class App:
                           activebackground="#2a3244", activeforeground=FG,
                           cursor="hand2")
             b.pack(side="left")
-            Tooltip(b, tips[text])
+            Tooltip(b, tips.get(text, text))   # no KeyError if a button is added without a tip
             self._diag_buttons.append(b)
         cc_btn = tk.Button(btns, text="Clear DNS cache", command=self._clear_cache,
                            bg="#202634", fg=FG, bd=0, padx=12, pady=6,

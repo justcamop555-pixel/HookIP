@@ -63,6 +63,11 @@ class Tooltip:
         if self._tip:
             return
         text = self.text
+        # an EMPTY tooltip must not open an empty box (the stat cards use
+        # tips.get(key, "") — a missing entry used to hover as a blank
+        # rectangle instead of 'no tooltip at all')
+        if not text or not text.strip():
+            return
         try:
             disabled = (str(self.widget.cget("state")) == "disabled")
         except (tk.TclError, AttributeError):
@@ -160,21 +165,27 @@ class NotebookTips:
 
     def _show(self, idx):
         self._after = None
-        self._tip = tk.Toplevel(master=self.nb.winfo_toplevel())
-        self._tip.wm_overrideredirect(True)
-        self._tip.attributes("-topmost", True)
-        x = self.nb.winfo_rootx() + 12
-        y = self.nb.winfo_rooty() + 40
-        self._tip.wm_geometry(f"+{x}+{y}")
-        lbl = tk.Label(
-            self._tip, text=self.texts[idx], bg="#12161f", fg="#e6e9f0",
-            relief="solid", borderwidth=1, font=("Segoe UI", 9),
-            justify="left", padx=8, pady=5, wraplength=380)
-        lbl.pack()
-        self._tip.update_idletasks()
-        if x + self._tip.winfo_reqwidth() > self._tip.winfo_screenwidth() - 8:
-            x = max(8, self._tip.winfo_screenwidth()
-                    - self._tip.winfo_reqwidth() - 8)
+        # the docstring promises 'never raises': teardown races (widget
+        # destroyed between the schedule and this callback, display
+        # changes mid-hover) must not take the app down
+        try:
+            self._tip = tk.Toplevel(master=self.nb.winfo_toplevel())
+            self._tip.wm_overrideredirect(True)
+            self._tip.attributes("-topmost", True)
+            x = self.nb.winfo_rootx() + 12
+            y = self.nb.winfo_rooty() + 40
             self._tip.wm_geometry(f"+{x}+{y}")
-        self._tip.bind("<Leave>", self._hide, add="+")
-        self._tip.bind("<Enter>", self._hide, add="+")
+            lbl = tk.Label(
+                self._tip, text=self.texts[idx], bg="#12161f", fg="#e6e9f0",
+                relief="solid", borderwidth=1, font=("Segoe UI", 9),
+                justify="left", padx=8, pady=5, wraplength=380)
+            lbl.pack()
+            self._tip.update_idletasks()
+            if x + self._tip.winfo_reqwidth() > self._tip.winfo_screenwidth() - 8:
+                x = max(8, self._tip.winfo_screenwidth()
+                        - self._tip.winfo_reqwidth() - 8)
+                self._tip.wm_geometry(f"+{x}+{y}")
+            self._tip.bind("<Leave>", self._hide, add="+")
+            self._tip.bind("<Enter>", self._hide, add="+")
+        except Exception:
+            self._tip = None
