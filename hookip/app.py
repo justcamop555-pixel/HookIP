@@ -279,9 +279,12 @@ class App:
         # the window, which is why there is no <Unmap> binding)
         self.tray = TrayIcon(f"{APP_NAME} — stopped")
         self.tray.start()
-        if self.tray.available:
-            self.root.after(120, self._pump_tray)
-        else:
+        # the pump is scheduled UNCONDITIONALLY: a first add failure used
+        # to leave available=False with no pump running — the TaskbarCreated
+        # recovery then re-added the icon whose clicks queued events nobody
+        # drained (a working icon that did nothing)
+        self.root.after(120, self._pump_tray)
+        if not self.tray.available:
             self.log.debug("System tray unavailable — window-only mode.")
         # update check (quiet at startup; manual button in Settings)
         self.root.after(15000, self.check_updates)
@@ -469,6 +472,8 @@ class App:
                     # kept so a hot-swapped tray module never strands an
                     # unhandled event
                     self._show_self()
+                elif kind == "update":
+                    self.check_updates(manual=True)
                 elif kind == "exit":
                     self.on_close()
                     return
@@ -2826,7 +2831,11 @@ class App:
         except Exception:
             pass
         if self.tray.available:
-            self.tray.set_tip(f"{APP_NAME} — {'running' if running else 'stopped'}")
+            # the tooltip carries the LIVE port while running (the tray is
+            # the surface users see when the window is hidden)
+            tip = (f"{APP_NAME} — running on 127.0.0.1:{self._live_port}"
+                   if running else f"{APP_NAME} — stopped")
+            self.tray.set_tip(tip[:127])
         try:
             self.root.title(f"{APP_NAME} v{__version__} — "
                             f"{'running' if running else 'stopped'}")

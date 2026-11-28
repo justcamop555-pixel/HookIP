@@ -33,11 +33,13 @@ TPM_RIGHTBUTTON = 0x0002
 TPM_BOTTOMALIGN = 0x0020
 TPM_RETURNCMD = 0x0100
 MENU_SHOW, MENU_TOGGLE, MENU_EXIT = 1, 2, 3
+MENU_UPDATE = 4                       # 'Check for updates' from the tray
 
 
 def _menu_event(cmd_id):
     """TrackPopupMenuEx (TPM_RETURNCMD) id -> event name for the pump."""
-    return {MENU_SHOW: "show", MENU_TOGGLE: "toggle", MENU_EXIT: "exit"}.get(cmd_id)
+    return {MENU_SHOW: "show", MENU_TOGGLE: "toggle", MENU_EXIT: "exit",
+            MENU_UPDATE: "update"}.get(cmd_id)
 
 _user32.CreatePopupMenu.restype = wintypes.HMENU
 _user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT,
@@ -169,6 +171,12 @@ class TrayIcon:
     def stop(self):
         try:
             if self._hwnd:
+                # break an OPEN TRACK POPUP first: TrackPopupMenuEx runs a
+                # MODAL loop inside the wndproc, so with the menu on
+                # screen GetMessageW never runs, WM_APP_SHUTDOWN waits,
+                # and stop() used to time out — leaving a ghost icon + a
+                # killed thread. WM_CANCELMODE ends the menu tracking.
+                _user32.PostMessageW(self._hwnd, 0x001F, 0, 0)  # WM_CANCELMODE
                 # a proper shutdown request: the wndproc calls
                 # DestroyWindow, which DELIVERS WM_DESTROY through the
                 # message loop (posting WM_DESTROY directly would skip
@@ -303,6 +311,8 @@ class TrayIcon:
             _user32.AppendMenuW(menu, MF_STRING, MENU_TOGGLE,
                                 "⏹ Stop proxy" if self._menu_running
                                 else "▶ Start proxy")
+            _user32.AppendMenuW(menu, MF_STRING, MENU_UPDATE,
+                                "Check for updates")
             _user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             _user32.AppendMenuW(menu, MF_STRING, MENU_EXIT, "Exit")
             pt = POINT()

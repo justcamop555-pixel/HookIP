@@ -486,7 +486,49 @@ check("tray menu ids map to pump events",
       _traymod._menu_event(_traymod.MENU_SHOW) == "show" and
       _traymod._menu_event(_traymod.MENU_TOGGLE) == "toggle" and
       _traymod._menu_event(_traymod.MENU_EXIT) == "exit" and
+      _traymod._menu_event(_traymod.MENU_UPDATE) == "update" and
       _traymod._menu_event(0) is None)          # dismissed by keyboard -> no event
+
+# stop() breaks an OPEN TRACK POPUP before the shutdown post: the menu's
+# modal loop blocks GetMessageW, so without WM_CANCELMODE stop() timed out
+# (ghost icon + killed thread) whenever the user had the menu open
+_posted = []
+_t3 = _traymod.TrayIcon("HookIP test tray")
+_t3._hwnd = 0x1234                       # pretend the window exists
+_t3._thread = types.SimpleNamespace(join=lambda *a, **k: None)
+with mock.patch.object(_traymod._user32, "PostMessageW",
+                       lambda *a, **k: _posted.append(a) or 1):
+    _t3.stop()
+msgs = [a[1] for a in _posted]
+check("stop() cancels an open tray menu before shutdown",
+      msgs and msgs[0] == 0x001F and _traymod.WM_APP_SHUTDOWN in msgs,
+      str(msgs))
+
+# the tray pump is scheduled UNCONDITIONALLY: a first add failure used to
+# leave available=False with NO pump — the TaskbarCreated recovery then
+# re-added a working icon whose clicks queued events nobody drained
+_tapp_src = open(os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), "hookip", "app.py"),
+    encoding="utf-8").read()
+check("tray pump scheduled without an availability gate",
+      "self.root.after(120, self._pump_tray)" in _tapp_src and
+      "if self.tray.available:\n            self.root.after(120, self._pump_tray)"
+      not in _tapp_src)
+
+# the pump routes the tray menu's new 'Check for updates' item
+import queue as _qmod
+_upd = []
+_papp = make_app()
+_papp.check_updates = lambda manual=False: _upd.append(manual)
+_events = _qmod.Queue()
+_events.put(("update",))
+_papp.tray = types.SimpleNamespace(events=_events)
+_papp._closing = None
+_papp._pump_tray = lambda *a, **k: None     # reschedule arg must resolve
+_papp.root.after = lambda *a, **k: None     # reschedule stub
+types.MethodType(appmod.App._pump_tray, _papp)()
+check("tray 'Check for updates' runs a manual update check",
+      _upd == [True], str(_upd))
 
 _t = _traymod.TrayIcon("HookIP test tray")
 _t.start()
