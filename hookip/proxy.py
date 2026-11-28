@@ -1,6 +1,7 @@
 """HookIP local proxy: CONNECT tunnelling with fragmented TLS ClientHello,
 plain-HTTP forwarding, PAC serving and live statistics."""
 import fnmatch
+import functools
 import select
 import socket
 import threading
@@ -119,12 +120,19 @@ class Stats:
             self._t = time.time()
 
 
+@functools.lru_cache(maxsize=2048)
 def _norm_domain(s):
     """Comparable domain form: trimmed, lowercased, no trailing dot,
     no trailing :port (a pasted 'https://host:8080/x' pattern used to
     keep the port and never match), IDN labels in punycode (the wire
     form) so 'bücher.com' can match the punycode hostname that arrives
-    in CONNECT targets."""
+    in CONNECT targets.
+
+    lru_cached: is_excluded() runs PER CONNECTION and re-normalized the
+    whole pattern list on every call — on a weak machine with a large
+    exclusion list that was thousands of IDN-encode attempts per second
+    for patterns that never change. Pure function of the string; the
+    cache is bounded."""
     s = (s or "").strip().lower().rstrip(".")
     if s.startswith("[") and "]" in s:
         s = s[1:].split("]")[0]
@@ -335,7 +343,31 @@ class ProxyServer:
         self._state_lock = threading.Lock()
         self._conns_lock = threading.Lock()
         self._conn_limit = threading.BoundedSemaphore(_MAX_CONNECTIONS)
+        # resolved IPs of the network's own proxy, (host -> (expiry, ips)):
+        # _via_upstream used to run a full getaddrinfo for the LAN proxy
+        # on EVERY chained connection — the same DNS cost it was saving
+        # by not resolving the target
+        self._up_addr_cache = {}
         self.running = False
+
+    def _upstream_ips(self, phost, ttl=60):
+        """Addresses of the network's own proxy, cached ttl seconds
+        (LAN proxies rarely move; a wrong cached answer self-heals on
+        expiry). Resolution happens OUTSIDE the lock."""
+        now = time.time()
+        with self._state_lock:
+            hit = self._up_addr_cache.get(phost)
+        if hit and hit[0] > now:
+            return list(hit[1])
+        try:
+            infos = socket.getaddrinfo(phost, None, socket.AF_INET,
+                                       socket.SOCK_STREAM)
+            ips = list(dict.fromkeys(i[4][0] for i in infos))[:4]
+        except OSError:
+            ips = [phost]
+        with self._state_lock:
+            self._up_addr_cache[phost] = (now + ttl, ips)
+        return list(ips)
 
     # ------------------------------------------------------------------
     def start(self):
@@ -1233,11 +1265,7 @@ class ProxyServer:
         up = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
         _warn_upstream_credentials(self.log, up)
         phost, pport_i = _upstream_target(up)
-        try:
-            infos = socket.getaddrinfo(phost, None, socket.AF_INET, socket.SOCK_STREAM)
-            ips = list(dict.fromkeys(i[4][0] for i in infos))[:4]
-        except OSError:
-            ips = [phost]
+        ips = self._upstream_ips(phost)
         server = self._connect_parallel(ips, pport_i, timeout=5.0)
         self.log.debug(f"plain HTTP through network proxy {up}")
         return server
@@ -1251,11 +1279,7 @@ class ProxyServer:
         up = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
         _warn_upstream_credentials(self.log, up)
         phost, pport_i = _upstream_target(up)
-        try:
-            infos = socket.getaddrinfo(phost, None, socket.AF_INET, socket.SOCK_STREAM)
-            ips = list(dict.fromkeys(i[4][0] for i in infos))[:4]
-        except OSError:
-            ips = [phost]
+        ips = self._upstream_ips(phost)
         server = self._connect_parallel(ips, pport_i, timeout=timeout)
         try:
             server.settimeout(timeout)

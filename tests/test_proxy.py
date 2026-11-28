@@ -1905,6 +1905,48 @@ def test_relay_initial_down_delivered_and_counted():
     c1.close(); c2.close(); s1.close()
 
 
+# ---- performance profile: hot-path caches -------------------------------
+def test_norm_domain_cached():
+    """_norm_domain runs per connection over the whole pattern list; it
+    must be lru_cached (pure function of the string) and stay correct."""
+    f = proxymod._norm_domain
+    before = f.cache_info().hits
+    f("Example.COM")
+    f("Example.COM")
+    check("_norm_domain is lru_cached", f.cache_info().hits > before,
+          str(f.cache_info()))
+    check("_norm_domain correctness unchanged",
+          f("Bücher.COM") == "xn--bcher-kva.com" and
+          f("Host.COM:8443") == "host.com" and
+          f("*.Bücher.COM.") == "*.xn--bcher-kva.com" and
+          f("[::1]:8080") == "::1",
+          str((f("Bücher.COM"), f("Host.COM:8443"))))
+
+
+def test_upstream_ip_cache():
+    """The LAN proxy's addresses are resolved once per ttl — the old code
+    ran a full getaddrinfo for the LAN proxy on EVERY chained connection
+    (the same DNS cost the upstream mode exists to save)."""
+    ps = make_server(upstream_proxy="up-cache.test:8080")
+    calls = []
+
+    def fake_gai(host, port, family, socktype):
+        calls.append(host)
+        return [(socket.AF_INET, None, 6, "127.0.0.1", ("127.0.0.1", 0))]
+
+    with mock.patch.object(proxymod.socket, "getaddrinfo", fake_gai):
+        ps._upstream_ips("up-cache.test")
+        ps._upstream_ips("up-cache.test")
+    check("upstream addresses resolved once per ttl", len(calls) == 1,
+          str(calls))
+    with ps._state_lock:
+        ps._up_addr_cache["up-cache.test"] = (time.time() - 1, ["127.0.0.1"])
+    with mock.patch.object(proxymod.socket, "getaddrinfo", fake_gai):
+        ps._upstream_ips("up-cache.test")
+    check("expired upstream cache: resolved again", len(calls) == 2,
+          str(calls))
+
+
 # ---- CONNECT/authority host:port parsing --------------------------------
 def test_parse_hostport_shapes():
     from hookip.proxy import _parse_hostport
@@ -1977,6 +2019,8 @@ if __name__ == "__main__":
     test_flap_retry_skips_never_worked()
     test_flap_retry_time_budget()
     test_bind_error_messages()
+    test_norm_domain_cached()
+    test_upstream_ip_cache()
     test_recent_fail_cleared_on_success()
     test_exclusion_matching()
     test_exclusion_port_and_injection()
