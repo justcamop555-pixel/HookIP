@@ -51,7 +51,12 @@ SYNCHRONIZE = 0x00100000
 
 
 def _app_dir():
-    return os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), APP_NAME)
+    # ONE source of truth: config.APP_DIR — the old duplicate recomputed
+    # LOCALAPPDATA here, which would have diverged under portable mode
+    # (HookIP.portable marker next to the exe) and split the backup,
+    # restore.cmd and settings across two folders
+    from .config import APP_DIR
+    return APP_DIR
 
 
 KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"

@@ -214,6 +214,32 @@ except Exception as exc:  # noqa: BLE001
 
 cleanup()
 
+# ---- portable mode: HookIP.portable next to the exe ---------------------
+_pdir = tempfile.mkdtemp()
+try:
+    with open(os.path.join(_pdir, "HookIP.portable"), "w") as fh:
+        fh.write("")
+    with mock.patch.object(cfgmod.sys, "argv", [os.path.join(_pdir, "HookIP.exe")]):
+        d1 = cfgmod._detect_app_dir()
+    check("portable marker -> data folder is the exe's own directory",
+          d1 == _pdir, d1)
+    # no marker -> default LOCALAPPDATA (or ~ fallback)
+    os.remove(os.path.join(_pdir, "HookIP.portable"))
+    with mock.patch.object(cfgmod.sys, "argv",
+                           [os.path.join(_pdir, "HookIP.exe")]), \
+         mock.patch.dict(os.environ, {"LOCALAPPDATA": _pdir + os.sep + "env"}):
+        d2 = cfgmod._detect_app_dir()
+    check("no portable marker -> %LOCALAPPDATA%\\HookIP",
+          d2 == os.path.join(_pdir + os.sep + "env", "HookIP"), d2)
+    # the unified source of truth: winproxy._app_dir() must agree — the
+    # old duplicate recomputation would split portable data across two
+    # folders (backup/restore.cmd in one, settings in the other)
+    from hookip import winproxy as wpx
+    check("winproxy._app_dir() matches config.APP_DIR",
+          wpx._app_dir() == cfgmod.APP_DIR, wpx._app_dir())
+finally:
+    _sh.rmtree(_pdir, ignore_errors=True)
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

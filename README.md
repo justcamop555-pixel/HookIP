@@ -130,6 +130,14 @@ python run_hookip.py
 
 > Requires Python 3.9+ with tkinter (bundled with python.org installers). No other packages.
 
+### Portable mode
+
+Create an empty file named `HookIP.portable` next to `HookIP.exe` and all data
+(settings, encrypted logs, the crash backup, `restore.cmd`) lives next to the exe
+instead of `%LOCALAPPDATA%\HookIP` — USB-stick use where the data travels with the
+stick. Opt-in via the marker so existing installs never silently move their data.
+See `FAQ.txt` for the caveats (removal while running, machine-bound encryption key).
+
 ### Rebuild the exe yourself
 
 Run `packaging\build_exe.bat` — PyInstaller bundles everything into a single portable

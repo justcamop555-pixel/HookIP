@@ -47,6 +47,15 @@ WHERE ARE MY SETTINGS AND LOGS?
     proxy_backup.json  your original proxy settings, encrypted (crash safety)
     restore.cmd        plaintext last-resort recovery script (see below)
     logs\              per-session logs, encrypted (.hlog)
+  PORTABLE MODE: create an empty file named "HookIP.portable" next to
+  HookIP.exe and every data file above lives next to the exe instead —
+  handy for USB-stick use (settings, logs and the crash backup travel
+  with the stick; nothing touches the user profile). Note: if the stick
+  is removed while HookIP runs, Windows proxy settings are restored on
+  the next HookIP start or via Windows' own proxy dialog — the watchdog
+  cannot help from a drive that is gone. Also note the per-install
+  encryption key is machine-specific: logs written on one PC do not
+  decrypt on another.
   Note on restore.cmd: the encrypted backup protects your original
   settings, but the last-resort recovery script must stay plaintext so
   reg.exe can read it after a crash with no decryption key available.

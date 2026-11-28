@@ -633,14 +633,19 @@ def settings_needs_entropy_upgrade(path):
         return False
 
 
-def upgrade_entropy(log_dir):
+def upgrade_entropy(log_dir, exclude=None):
     """Re-encrypt legacy-entropy lines inside .hlog files, in place.
 
     Runs once per file: the first encrypted line is probed — a file with
     no legacy blob costs one DPAPI attempt and is skipped (cheap repeat
     runs). Upgraded files are rewritten atomically (tmp + os.replace);
     a crash leaves the original intact and the rerun redoes it.
-    Never raises; locked files are skipped. Returns (files, lines)."""
+    Never raises; locked files are skipped. Returns (files, lines).
+
+    exclude: basename to SKIP (the CURRENT session's .hlog) — the
+    rewrite is read-modify-write, and the logger appends to that file
+    concurrently; the rest of the run is safe on a background thread
+    (each file is atomic, locked files are skipped, rerun completes)."""
     if not os.path.isdir(log_dir):
         return (0, 0)
     files_done = lines_done = 0
@@ -649,6 +654,8 @@ def upgrade_entropy(log_dir):
     except OSError:
         return (0, 0)
     for name in names:
+        if exclude and name == exclude:
+            continue
         path = os.path.join(log_dir, name)
         tmp = path + ".upg"
         try:

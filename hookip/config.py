@@ -2,12 +2,35 @@
 import json
 import os
 import threading
+import os
+import sys
 import time
 
 from . import APP_NAME
 from . import dataguard
 
-APP_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), APP_NAME)
+
+def _detect_app_dir():
+    r"""Data folder. Default: %LOCALAPPDATA%\HookIP.
+
+    PORTABLE MODE: a file named HookIP.portable sitting NEXT TO THE EXE
+    switches the data folder to the exe's own directory — USB-stick
+    usage where settings, logs and the crash backup travel with the
+    stick and nothing touches the user profile. Opt-in via the marker
+    (auto-detecting a writable exe dir would silently move EXISTING
+    users' settings and break their backups)."""
+    try:
+        exe = os.path.abspath(sys.argv[0] or "")
+        exe_dir = os.path.dirname(exe) if exe else ""
+        if exe_dir and os.path.isfile(os.path.join(exe_dir, "HookIP.portable")):
+            return exe_dir
+    except OSError:
+        pass
+    return os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+                        APP_NAME)
+
+
+APP_DIR = _detect_app_dir()
 SETTINGS_PATH = os.path.join(APP_DIR, "settings.json")
 
 DEFAULTS = {

@@ -418,6 +418,24 @@ check("upgrade: idempotent (second run skips the file)",
       (files2, lines2) == (0, 0), f"{files2}/{lines2}")
 check("upgrade: no temp files left",
       not [n for n in os.listdir(d_upg) if n.endswith(".upg")])
+
+# exclude: the CURRENT session file is appended by the logger while a
+# background upgrade runs — the read-modify-write must skip it entirely
+d_ex = tempfile.mkdtemp()
+h_cur = os.path.join(d_ex, "hookip_current.hlog")
+h_old = os.path.join(d_ex, "hookip_old.hlog")
+for path, content in ((h_cur, legacy_line + "\n"),
+                      (h_old, legacy_line + "\n")):
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(content)
+f_ex, l_ex = dg.upgrade_entropy(d_ex, exclude="hookip_current.hlog")
+check("upgrade exclude: other file upgraded, current session skipped",
+      (f_ex, l_ex) == (1, 1), f"{f_ex}/{l_ex}")
+with open(h_cur, encoding="utf-8") as fh:
+    cur_raw = fh.read()
+check("upgrade exclude: current session file byte-identical",
+      cur_raw == legacy_line + "\n", repr(cur_raw[:40]))
+shutil.rmtree(d_ex, ignore_errors=True)
 shutil.rmtree(d_upg, ignore_errors=True)
 shutil.rmtree(d_cfg, ignore_errors=True)
 

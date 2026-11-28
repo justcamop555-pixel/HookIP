@@ -16,7 +16,7 @@ from tkinter import ttk, messagebox, filedialog
 from . import __version__, __build_id__, APP_NAME
 from . import dnsmsg
 from . import logutil
-from .config import Config, SETTINGS_PATH, DEFAULTS
+from .config import Config, SETTINGS_PATH, DEFAULTS, APP_DIR as _APP_DIR
 from .logutil import Log
 from .perf import profile
 from .proxy import ProxyServer, Stats
@@ -116,19 +116,10 @@ class App:
                             f"log file(s) — browsing history is now stored "
                             f"encrypted.")
             del _conv, _tot
-            # one-time: re-encrypt lines still written with the legacy
-            # static entropy (public in the old source) under the
-            # per-install key — must also finish before the logger opens
-            _u_files, _u_lines = _dg.upgrade_entropy(self._log_dir)
-            if _u_files:
-                self.log.ok(f"Data guard: re-encrypted {_u_lines} log line(s) "
-                            f"in {_u_files} file(s) with the per-install key "
-                            "— old generically-decryptable data is gone.")
-            del _u_files, _u_lines
             # settings still on the legacy static entropy? one save fixes it.
-            # SYNCHRONOUS here (beside the log upgrade, before any other
-            # thread can save) instead of from the background bootstrap —
-            # a settings save collides with the main thread's own saves.
+            # SYNCHRONOUS here (before any other thread can save) instead of
+            # from the background bootstrap — a settings save collides with
+            # the main thread's own saves.
             try:
                 if (self.cfg.remember
                         and _dg.settings_needs_entropy_upgrade(SETTINGS_PATH)):
@@ -137,6 +128,14 @@ class App:
                                     "the per-install key.")
             except OSError:
                 pass
+            # one-time: re-encrypt lines still written with the legacy
+            # static entropy (public in the old source) under the
+            # per-install key. NOT synchronous: it re-encrypts EVERY
+            # legacy line with one DPAPI call each, which blocked the
+            # window for up to MINUTES on a first run with months of old
+            # logs. It runs on the background guard thread instead,
+            # EXCLUDING this session's .hlog (the logger appends to it —
+            # the per-file atomic rewrite must not race those appends).
         except Exception:
             pass
         self._log_file = os.path.join(self._log_dir, time.strftime("hookip_%Y%m%d_%H%M%S.hlog"))
@@ -153,7 +152,7 @@ class App:
         if getattr(self.log, "file_error", None):
             self.log.warn("Session log file could NOT be created — this "
                           "session is memory-only. Check disk space and "
-                          "permissions for %LOCALAPPDATA%\\HookIP\\logs.")
+                          f"permissions for {self._log_dir}.")
         self.log.ok(f"HookIP v{__version__} started — session log: "
                     f"{os.path.basename(self._log_file)}")
         try:
@@ -305,6 +304,17 @@ class App:
                 if gone:
                     self.log.ok(f"Log retention: removed {len(gone)} session "
                                 f"log(s) older than {days} days")
+            # legacy-entropy re-encryption: moved HERE off the startup path
+            # (it re-encrypts every legacy line with one DPAPI call each —
+            # minutes of first-load blocking). The CURRENT session file is
+            # excluded: the logger appends to it while this thread runs.
+            from . import dataguard as _dg2
+            _u_files, _u_lines = _dg2.upgrade_entropy(
+                self._log_dir, exclude=os.path.basename(self._log_file))
+            if _u_files:
+                self.log.ok(f"Data guard: re-encrypted {_u_lines} log line(s) "
+                            f"in {_u_files} file(s) with the per-install key "
+                            "— old generically-decryptable data is gone.")
         except Exception as exc:  # noqa: BLE001 — the guard must never block startup
             self.log.debug(f"Data guard bootstrap skipped: {type(exc).__name__}: {exc}")
 
@@ -1523,7 +1533,7 @@ class App:
                 "— this is a DECRYPTED copy of your browsing history, so "
                 "share it only intentionally (e.g. a bug report). The log "
                 "is also always written to disk encrypted: "
-                "%LOCALAPPDATA%\\HookIP\\logs.")
+                f"{self._log_dir}.")
         copy_btn = tk.Button(bar, text="Copy all", command=self._copy_log,
                              bg="#202634", fg=FG, bd=0, padx=10, pady=3,
                              activebackground="#2a3244", activeforeground=FG,
@@ -1537,7 +1547,7 @@ class App:
         folder_btn.pack(side="right", padx=(0, 6))
         Tooltip(folder_btn,
                 "Open the folder with the encrypted session logs "
-                "(%LOCALAPPDATA%\\HookIP\\logs) in Explorer.")
+                f"({self._log_dir}) in Explorer.")
         # 'jump to latest' appears only when the reader scrolled up while
         # new lines kept arriving (the view no longer follows silently)
         self.jump_latest = tk.Button(bar, text="↓ latest", fg="#8ab4f8",
@@ -1559,7 +1569,7 @@ class App:
                 f"This session's encrypted log file (.hlog): {self._log_file}\n\n"
                 "Each line is DPAPI-encrypted with a per-install key "
                 "before it touches disk — a copied file shows no browsing "
-                "history. Logs are kept in %LOCALAPPDATA%\\HookIP\\logs "
+                f"history. Logs are kept in {self._log_dir} "
                 "and pruned by age (default: 14 days).")
         logwrap = tk.Frame(logf, bg=PANEL)
         logwrap.pack(fill="both", expand=True)
@@ -1722,7 +1732,7 @@ class App:
         add_row("Persistence", rem_c, 7)
         Tooltip(rem_c,
                 "Save port, fragment size, strategy, mode and the excluded\n"
-                "list to %LOCALAPPDATA%\\HookIP\\settings.json.\n"
+                f"list to {SETTINGS_PATH}.\n"
                 "Off = forget everything when HookIP closes.")
 
         self.tray_var = tk.BooleanVar(value=self.cfg.minimize_to_tray)
@@ -3551,6 +3561,13 @@ class App:
             self.root.destroy()
 
 
+def _crash_log_dir_hint():
+    """Where the newest session log lives — portable-mode aware (under
+    HookIP.portable the data folder is the exe's own directory, not
+    %LOCALAPPDATA%, which the old hardcoded hint got wrong)."""
+    return os.path.join(_APP_DIR, "logs")
+
+
 def run():
     # update leftover cleanup: a completed same-name update leaves the
     # previous version as HookIP.exe.old — once WE are the new exe and
@@ -3619,8 +3636,8 @@ def run():
                 APP_NAME,
                 "HookIP failed to start:" + chr(10) * 2 + err[:600] +
                 "Your internet settings were left untouched." + chr(10) +
-                "Details are in the newest log file under "
-                "%LOCALAPPDATA%" + chr(92) + "HookIP" + chr(92) + "logs.")
+                "Details are in the newest log file under " +
+                _crash_log_dir_hint())
         except Exception:
             pass
     try:
