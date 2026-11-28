@@ -435,6 +435,69 @@ finally:
     import shutil
     shutil.rmtree(d, ignore_errors=True)
 
+# ---- network signature (location detection) ----------------------------
+# the REAL registry is only ever READ (HKLM DNS servers); these tests mock
+# winreg entirely — the canary above still guarantees nothing was written
+_INTERFACES = {
+    "GUID-A": {"DhcpNameServer": "1.1.1.1 8.8.8.8"},
+    "GUID-B": {"NameServer": "8.8.8.8, 9.9.9.9"},   # dup skipped, comma split
+    "GUID-C": {},                                    # no values → skipped
+}
+
+
+class _FakeKey:
+    def __init__(self, name):
+        self.name = name or ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _fake_open(key, path=None, *a, **k):
+    return _FakeKey(getattr(path, "name", path))
+
+
+def _fake_enum(key, i):
+    guids = list(_INTERFACES)
+    if i >= len(guids):
+        raise OSError(22, "no more data")
+    return guids[i]
+
+
+def _fake_query(key, name):
+    vals = _INTERFACES.get(key.name, {})
+    if name not in vals:
+        raise OSError(2, "missing")
+    return (vals[name], 1)
+
+
+with mock.patch("winreg.OpenKey", _fake_open),          mock.patch("winreg.EnumKey", _fake_enum),          mock.patch("winreg.QueryValueEx", _fake_query):
+    sig = wpx.network_signature()
+check("network signature collects all adapters' DNS servers",
+      sig == "dns:1.1.1.1,8.8.8.8,9.9.9.9", sig)
+check("network signature is sorted+deduped", sig.split(":", 1)[1]
+      == ",".join(sorted(set(sig.split(":", 1)[1].split(",")))))
+
+# every different network changes the signature (the location trigger)
+_INTERFACES["GUID-B"]["NameServer"] = "10.0.0.1"
+with mock.patch("winreg.OpenKey", _fake_open),          mock.patch("winreg.EnumKey", _fake_enum),          mock.patch("winreg.QueryValueEx", _fake_query):
+    sig2 = wpx.network_signature()
+check("a network change changes the signature", sig2 != sig, sig2)
+
+# no DNS values at all → no reliable signal
+_INTERFACES.clear()
+with mock.patch("winreg.OpenKey", _fake_open),          mock.patch("winreg.EnumKey", _fake_enum),          mock.patch("winreg.QueryValueEx", _fake_query):
+    check("no DNS servers → empty signature", wpx.network_signature() == "")
+
+# registry unavailable → empty, never raises
+with mock.patch("winreg.OpenKey",
+                lambda *a, **k: (_ for _ in ()).throw(OSError(5, "denied"))):
+    check("unreadable registry → empty signature",
+          wpx.network_signature() == "")
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

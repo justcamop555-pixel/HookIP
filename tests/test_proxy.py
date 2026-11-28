@@ -1593,6 +1593,47 @@ def test_adaptive_escalates_frag_after_kill():
     client.close(); peer.close()
 
 
+def test_reset_adaptive_state_on_network_change():
+    """Moving the laptop to another network must forget EVERYTHING learned
+    there: strategy memory (a remembered 'raw' disables fragmentation
+    exactly on the filtered network where it matters), DPI-kill memory,
+    fail caps, note dedupes AND the resolver's DNS caches (cached CDN
+    IPs from another region refuse connections or fail TLS)."""
+    ps = make_server()
+    ps._remember_strat("a.test", "raw")
+    with ps._fails_lock:
+        ps._dpi_hist["a.test"] = [time.time()]
+        ps._fails["a.test"] = (time.time() + 60, 1, True)
+    with ps._state_lock:
+        ps._failnote_seen["a.test"] = time.time()
+        ps._cut_seen["a.test"] = time.time()
+    r = ps.resolver
+    with r._lock:
+        r._cache[("a.test", 1)] = (time.time() + 60, ["1.2.3.4"])
+        r._neg_cache[("b.test", 1)] = (time.time() + 60, "NXDOMAIN")
+        r._doh_bypass["b.test"] = (time.time() + 60, "test")
+        r._cb_fail["Cloudflare"] = 5
+        r._cb_open["Cloudflare"] = time.time() + 300
+    ps.reset_adaptive_state()
+    with ps._state_lock:
+        check("network change: strategy memory cleared",
+              ps._strat_pref == {} and ps._strat_ts == {})
+        check("network change: note/cut dedupes cleared",
+              not ps._failnote_seen and not ps._cut_seen)
+    with ps._fails_lock:
+        check("network change: DPI memory + fail caps cleared",
+              ps._dpi_hist == {} and ps._fails == {})
+    with r._lock:
+        check("network change: DNS answer/negative/bypass caches cleared",
+              r._cache == {} and r._neg_cache == {} and r._doh_bypass == {})
+        check("network change: DoH circuit breaker reset",
+              r._cb_fail == {} and r._cb_open == {})
+    check("network change: persisted history marked dirty",
+          ps._strat_dirty is True)
+    client, peer = socketpair()
+    client.close(); peer.close()
+
+
 def test_upstream_died_is_not_dpi():
     """REGRESSION: UpstreamDied SUBCLASSES DpiReset, so the old
     `isinstance(exc, DpiReset)` chain treated an upstream death as a DPI
@@ -2069,6 +2110,7 @@ if __name__ == "__main__":
     test_connect_parallel_closes_late_winner()
     test_retry_stats_count_first_once()
     test_upstream_died_is_not_dpi()
+    test_reset_adaptive_state_on_network_change()
     test_adaptive_escalates_frag_after_kill()
     test_adaptive_hot_start()
     test_adaptive_backoff_sleeps()

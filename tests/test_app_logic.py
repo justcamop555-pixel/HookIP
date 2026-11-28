@@ -773,5 +773,41 @@ check("failed icon add -> available False (no silent window-into-void)",
 _t2._after_add(True)
 check("successful add -> available True", _t2.available is True)
 
+# ---- location change: adaptive state reset on network identity change ---
+class _FakeProxy:
+    def __init__(self):
+        self.resets = 0
+
+    def reset_adaptive_state(self):
+        self.resets += 1
+
+
+# proxy RUNNING: the full reset fires (proxy + persisted strategy memory)
+_fp = _FakeProxy()
+_a1 = make_app()
+_a1.proxy = _fp
+_a1.running = True
+_a1.cfg = types.SimpleNamespace(strat_memory={"site.com": "raw"})
+_a1_fn = types.MethodType(appmod.App._apply_network_change, _a1)
+_a1_fn()
+check("network change (running): proxy adaptive state reset",
+      _fp.resets == 1, str(_fp.resets))
+check("network change (running): persisted strategy memory cleared",
+      _a1.cfg.strat_memory == {}, str(_a1.cfg.strat_memory))
+check("network change (running): logged",
+      any("adaptive state reset" in m for _lvl, m in _a1.log.lines),
+      str(_a1.log.lines[-2:]))
+
+# proxy STOPPED: only the persisted memory is cleared, no proxy reset
+_fp2 = _FakeProxy()
+_a2 = make_app()
+_a2.proxy = _fp2
+_a2.running = False
+_a2.cfg = types.SimpleNamespace(strat_memory={"site.com": "chunk"})
+types.MethodType(appmod.App._apply_network_change, _a2)()
+check("network change (stopped): no proxy reset", _fp2.resets == 0)
+check("network change (stopped): strategy memory still cleared",
+      _a2.cfg.strat_memory == {})
+
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

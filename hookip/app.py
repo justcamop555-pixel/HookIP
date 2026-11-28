@@ -265,6 +265,15 @@ class App:
         self.root.after(150, self._pump_ui)
         # user-facing protocol so clicking a toast brings HookIP up
         notify.ensure_protocol()
+        # location watch: moving between Wi-Fi/Ethernet/hotspots resets
+        # the per-host strategy/DPI/DNS state (started AFTER the first
+        # signature read; the thread's first comparison uses it)
+        self._net_sig = ""
+        try:
+            self._start_network_watch()
+        except Exception as exc:        # noqa: BLE001 — never blocks startup
+            self.log.debug(f"network watch not started: "
+                           f"{type(exc).__name__}: {exc}")
         # system tray (X button hides to tray; minimize stays a normal
         # minimize — hiding on minimize made double taskbar clicks "lose"
         # the window, which is why there is no <Unmap> binding)
@@ -2524,6 +2533,61 @@ class App:
         except (RuntimeError, tk.TclError):
             return
         threading.Thread(target=self._refresh_vpn_pill, daemon=True).start()
+
+    # ---- location change: restricted networks differ per site -------------
+    _NETCHECK_INTERVAL = 60.0          # seconds between signature polls
+
+    def _start_network_watch(self):
+        """Watch for the computer MOVING between networks (Wi-Fi ↔ Ethernet
+        ↔ hotspot). The per-host adaptivity state — remembered strategies,
+        DPI-kill memory, fail caps, DNS/CDN caches — is learned on ONE
+        network; carrying it to the next one causes refusals that depend
+        on the previous location: a remembered 'raw' strategy disables
+        fragmentation exactly on the filtered network where it matters,
+        and cached CDN IPs from another region refuse connections or
+        fail TLS. A changed network signature resets all of it."""
+        self._net_sig = winproxy.network_signature()
+        self._net_thread = threading.Thread(target=self._network_watch_loop,
+                                            name="hookip-netwatch", daemon=True)
+        self._net_thread.start()
+
+    def _network_watch_loop(self):
+        # worker thread: a 60 s cadence HKLM read is microseconds; the
+        # reset itself touches proxy/resolver locks only (no Tk)
+        last = self._net_sig
+        while not self._closing.is_set():
+            if self._closing.wait(self._NETCHECK_INTERVAL):
+                return
+            try:
+                sig = winproxy.network_signature()
+            except Exception:
+                continue                # unreadable registry — no signal
+            if not sig or sig == last:
+                continue
+            last = sig
+            self._net_sig = sig
+            self._apply_network_change()
+
+    def _apply_network_change(self):
+        """Worker-thread: the network identity changed. Reset the proxy's
+        adaptive state when it is running, and always clear the persisted
+        strategy memory — remembering site strategies from another
+        location is exactly what caused location-dependent refusals."""
+        try:
+            self.cfg.strat_memory = {}
+        except Exception:
+            pass                        # config copy semantics — never fatal
+        proxy = self.proxy
+        if proxy is not None and self.running:
+            try:
+                proxy.reset_adaptive_state()   # logs its own 'Network changed' ok
+                self.log.debug("network change: proxy adaptive state reset.")
+            except Exception as exc:    # noqa: BLE001 — a reset must never kill the watcher
+                self.log.debug(f"network-change reset failed: "
+                               f"{type(exc).__name__}: {exc}")
+        else:
+            self.log.ok("Network changed — per-site strategy memory from "
+                        "the previous network cleared.")
 
     def _apply_vpn_state(self, state):
         """Main-thread: show/hide the VPN pill with the honest WHY.

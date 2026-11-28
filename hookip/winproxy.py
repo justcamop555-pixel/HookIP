@@ -69,6 +69,51 @@ RESTORE_CMD = os.path.join(_app_dir(), "restore.cmd")
 
 
 # ----------------------------------------------------------------------
+def network_signature():
+    """A cheap identity of the CURRENT network: the DNS servers Windows
+    has configured per interface (HKLM read, no admin needed), sorted and
+    deduplicated. A laptop moving between Wi-Fi, Ethernet and hotspots —
+    or one docked/undocked — changes this value, which is the trigger for
+    HookIP's per-location cache reset (strategy/DPI memory and DNS caches
+    from one location are meaningless — and actively harmful — at the
+    next: a remembered 'raw' strategy disables fragmentation exactly on
+    the filtered network where it matters, and cached CDN IPs from
+    another region refuse connections or fail TLS).
+    Returns '' when nothing could be read (no reliable signal)."""
+    servers = []
+    try:
+        import winreg
+        base = (r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters"
+                r"\Interfaces")
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as root:
+            i = 0
+            while True:
+                try:
+                    guid = winreg.EnumKey(root, i)
+                except OSError:
+                    break
+                i += 1
+                try:
+                    with winreg.OpenKey(root, guid) as k:
+                        for vname, kind in (("DhcpNameServer", winreg.REG_SZ),
+                                            ("NameServer", winreg.REG_SZ)):
+                            try:
+                                val, _t = winreg.QueryValueEx(k, vname)
+                            except OSError:
+                                continue
+                            if not isinstance(val, str):
+                                continue
+                            for tok in val.replace(",", " ").split():
+                                tok = tok.strip().lower()
+                                if tok and tok not in servers:
+                                    servers.append(tok)
+                except OSError:
+                    continue
+    except OSError:
+        return ""
+    return "dns:" + ",".join(sorted(servers)) if servers else ""
+
+
 def read_current():
     vals = {}
     try:

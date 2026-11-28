@@ -560,6 +560,47 @@ class ProxyServer:
     # compatibility alias (older callers/tests use the private name)
     _persist_strat_memory = persist_strat_memory
 
+    def reset_adaptive_state(self):
+        """Forget EVERYTHING learned about the previous network: the
+        per-host strategy memory, DPI-kill memory, fail caps and the
+        resolver's DNS caches (answers, negatives, DoH bypasses, circuit
+        breaker). Called by the app when the network identity changes —
+        a laptop moving between Wi-Fi/Ethernet/hotspots otherwise carries
+        state that is wrong at the new location: a remembered 'raw'
+        strategy disables fragmentation exactly on the filtered network
+        where it matters, DPI-kill memory starts new connections on
+        2-byte fragments for no reason, and cached CDN IPs from another
+        region refuse connections or fail TLS.
+
+        All maps are simply replaced under their own locks (single
+        rebind, no per-key iteration): readers take the lock and get
+        either the old or the new dict."""
+        with self._state_lock:
+            self._strat_pref = {}
+            self._strat_ts = {}
+            # these two are MUTATED IN PLACE under _state_lock elsewhere
+            # (clear-on-overflow) — clear them the same way instead of
+            # rebinding, so a writer holding a reference stays coherent
+            self._failnote_seen.clear()
+            self._cut_seen.clear()
+        with self._fails_lock:
+            self._fails = {}
+            self._dpi_hist = {}
+        self._strat_dirty = True            # persisted history forgets too
+        r = self.resolver
+        with r._lock:
+            r._cache = {}
+            r._neg_cache = {}
+            r._doh_bypass = {}
+            r._cb_fail = {}
+            r._cb_open = {}
+        with r._inflight_lock:
+            # in-flight lookups keep THEIR events (the waiters follow them
+            # to completion); the next lookup per host starts fresh
+            pass
+        self.log.ok("Network changed — per-site strategy/DPI memory and "
+                    "DNS caches from the previous network cleared.")
+
     def _remember_strat(self, host, strategy):
         """Record the winning strategy for a host — preference AND age —
         under _state_lock, bounded. Every put updates _strat_ts so the
