@@ -216,12 +216,12 @@ def _restore_and_notify(backup_path, mem_backup, parent_pid=0, reason=None,
                     "HookIP — internet restored",
                     "HookIP stopped responding (the app froze — not a "
                     "network problem). Your normal internet settings are "
-                    "back.", timeout_s=12)
+                    "back.", timeout_s=12, expiration_min=15)
             else:
                 notify.notify(
                     "HookIP — internet restored",
                     "HookIP stopped unexpectedly. Your normal internet "
-                    "settings are back.", timeout_s=12)
+                    "settings are back.", timeout_s=12, expiration_min=15)
         else:
             notify.notify(
                 "HookIP — action needed",

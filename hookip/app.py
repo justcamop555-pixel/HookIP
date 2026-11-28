@@ -1168,7 +1168,8 @@ class App:
                     "HookIP — update download failed",
                     "No checksum could be obtained for this release, so "
                     "the download was refused. Install manually from the "
-                    "Releases page.", timeout_s=12, cooldown_s=600.0)
+                    "Releases page.", timeout_s=12, cooldown_s=600.0,
+                    expiration_min=60)
                 self._ui_queue.put(("dl_done", (False,)))
                 return
             if expected:
@@ -1181,7 +1182,8 @@ class App:
                     notify.notify("HookIP — update download failed",
                                   "The downloaded file did not match its "
                                   "checksum and was deleted. Try again.",
-                                  timeout_s=12, cooldown_s=600.0)
+                                  timeout_s=12, cooldown_s=600.0,
+                                  expiration_min=60)
                     # re-enable the button too — the mismatch path used to
                     # leave it stuck on 'downloading…' forever
                     self._ui_queue.put(("dl_done", (False,)))
@@ -1343,7 +1345,7 @@ class App:
         notify.notify("HookIP — updating",
                       "Closing and restarting with the new version "
                       "(same name, same place). Your internet settings "
-                      "are restored first.", timeout_s=10)
+                      "are restored first.", timeout_s=10, expiration_min=5)
         try:
             self.root.after(300, self.on_close)
         except (tk.TclError, RuntimeError):
@@ -2071,7 +2073,7 @@ class App:
                 notify.notify("HookIP — internet restored",
                               "The app crashed earlier and Windows was still "
                               "pointed at it. Your original connection is back.",
-                              timeout_s=12)
+                              timeout_s=12, expiration_min=15)
                 return
         # no (usable) backup, but the registry still points at our own port —
         # exact match for this session, or the SELF-IDENTIFYING PAC URL of a
@@ -2129,7 +2131,7 @@ class App:
                                     "to your previous settings.")
                         notify.notify("HookIP — internet restored",
                                       "Windows points at your original "
-                                      "connection again.")
+                                      "connection again.", expiration_min=15)
                     else:
                         self.log.error(
                             "Restore failed — neither the encrypted backup "
@@ -2157,7 +2159,7 @@ class App:
                 winproxy.clear_runonce()
                 notify.notify("HookIP — internet restored",
                               "Stale HookIP proxy settings cleared — direct "
-                              "connection is back.")
+                              "connection is back.", expiration_min=15)
             else:
                 self.log.info("Nothing to restore — system proxy is already "
                               + winproxy.describe(cur, self.pac_token))
@@ -2376,7 +2378,8 @@ class App:
             self._ui_queue.put(("vpn", (vpn_state,)))
             protect_msg += ("\nVPN active: "
                             + vpndetect.why_text(vpn_state).split(". ")[0] + ".")
-        notify.notify("HookIP is protecting you", protect_msg)
+        notify.notify("HookIP is protecting you", protect_msg,
+                      expiration_min=15)
         # restricted-network probe (captive portals, proxy-only Wi-Fi):
         # direct, unproxied NCSI test — this is exactly the path app
         # installers and Windows services use, so its failure predicts
@@ -2419,9 +2422,15 @@ class App:
                     "refuse to connect. Stopping HookIP also removes any "
                     "interference from our side.")
                 if location:
-                    notify.notify("HookIP — captive portal detected",
-                                  "This Wi-Fi wants you to log in first. "
-                                  "Open: " + location[:120], timeout_s=15)
+                    # once per session: every Start re-probed and re-toasted
+                    # the SAME portal (the 30 s dedupe only gates rapid
+                    # retries); the log still records every detection
+                    if not getattr(self, "_portal_toasted", False):
+                        self._portal_toasted = True
+                        notify.notify("HookIP — captive portal detected",
+                                      "This Wi-Fi wants you to log in first. "
+                                      "Open: " + location[:120], timeout_s=15,
+                                      expiration_min=60)
         except OSError as exc:
             self.log.warn(
                 "Direct unproxied internet probe failed (" + str(exc) + "). "
@@ -2643,7 +2652,8 @@ class App:
         notify.notify("HookIP — restricted network detected",
                       f"Your Wi-Fi only allows traffic through its own "
                       f"proxy ({shown}). HookIP now chains through "
-                      "it, so sites keep working.", timeout_s=12)
+                      "it, so sites keep working.", timeout_s=12,
+                      expiration_min=60)
         # deliberately NOT reflected into the Settings field: a detected
         # value written there (and persisted by cfg.save) would come back
         # on the next launch at home as if the user had typed it
@@ -2719,7 +2729,7 @@ class App:
                           if restored else
                           "Proxy stopped — Windows is set to a direct "
                           "connection (your previous proxy settings could "
-                          "not be restored this session).")
+                          "not be restored this session).", expiration_min=15)
 
     def _set_running_ui(self, running):
         self.start_btn.configure(

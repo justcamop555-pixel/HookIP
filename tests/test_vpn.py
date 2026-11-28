@@ -8,7 +8,9 @@ from the installed CLI.
 """
 import os
 import re
+import shutil as _shutil
 import sys
+import tempfile
 import threading
 import types
 import unittest.mock as mock
@@ -253,6 +255,71 @@ with mock.patch.object(notify.subprocess, "Popen",
     ok6 = notify.notify("T", "same message")
     check("reset_cooldown allows again", ok6 is True)
 
+# ---- 4b. notify script content: expiration, control chars, dedupe timing
+_tmpd = tempfile.mkdtemp()
+try:
+    with mock.patch.object(notify.tempfile, "gettempdir", lambda: _tmpd),          mock.patch.object(notify.subprocess, "Popen",
+                             lambda *a, **k: None),          mock.patch.object(notify.os, "remove", lambda p: None),          mock.patch.object(notify.threading, "Thread",
+                             lambda **k: types.SimpleNamespace(
+                                 start=lambda: None)):
+        def script(n_expected):
+            files = sorted(os.listdir(_tmpd))
+            assert len(files) == n_expected, (len(files), n_expected)
+            with open(os.path.join(_tmpd, files[-1]),
+                      encoding="utf-8-sig") as fh:
+                return fh.read()
+        notify.reset_cooldown()
+        check("toast with expiration fires",
+              notify.notify("E", "b", expiration_min=15) is True)
+        txt = script(1)
+        check("expiration line written as verified PowerShell",
+              "$toast.ExpirationTime = [System.DateTimeOffset]::Now."
+              "AddMinutes(15.0)" in txt, txt[-300:])
+        check("no-expiration toast omits the line",
+              notify.notify("E2", "b") is True
+              and "ExpirationTime" not in script(2))
+        check("control chars stripped from message",
+              notify.notify("E3 \x00\x07bad", "m \x01") is True
+              and "\x00" not in script(3) and "\x07" not in script(3)
+              and "\x01" not in script(3))
+        # legal whitespace survives the strip: tab kept in the script
+        # (a literal CR is normalized to LF by the XML parser per spec,
+        # so the binary check targets tab + no C0 controls)
+        check("tab kept, C0 controls gone",
+              notify.notify("E4", "a\tb\nc") is True
+              and b"a\tb" in open(os.path.join(_tmpd, sorted(
+                  os.listdir(_tmpd))[-1]), "rb").read())
+        # a FAILED spawn must not burn the cooldown (the dedupe record is
+        # written only after the toast actually went out)
+        notify.reset_cooldown()
+        def _failing(*a, **k):
+            raise OSError("no powershell")
+        with mock.patch.object(notify.subprocess, "Popen", _failing):
+            check("failed spawn reports False",
+                  notify.notify("F", "m") is False)
+        check("retry after failed spawn still fires",
+              notify.notify("F", "m") is True)
+finally:
+    _shutil.rmtree(_tmpd, ignore_errors=True)
+
+# ensure_protocol: a missing exe must be skipped, not registered (a toast
+# click then popped Windows' 'How do you want to open this?' error)
+try:
+    import winreg
+    opened = []
+    class _K:
+        def __enter__(self): opened.append(1); return self
+        def __exit__(self, *a): return False
+    with mock.patch("winreg.CreateKey", lambda *a, **k: _K()),          mock.patch("winreg.SetValueEx", lambda *a, **k: None):
+        r_missing = notify.ensure_protocol(
+            os.path.join(_tmpd, "does_not_exist.exe"))
+        check("ensure_protocol skips a missing exe", r_missing is False
+              and not opened, str(opened))
+        r_ok = notify.ensure_protocol(__file__)
+    check("ensure_protocol registers an existing exe",
+          r_ok is True and opened == [1, 1], str(opened))
+except ImportError:
+    print("SKIP ensure_protocol checks (no winreg)")
 
 # ---- 5. tooltip policy: DISABLED widgets still get their tip ------------
 try:
