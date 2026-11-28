@@ -1,0 +1,115 @@
+================================================================================
+ HookIP - Frequently Asked Questions (FAQ)
+================================================================================
+
+WHAT IS HookIP?
+  HookIP is a small Windows program that keeps websites working on networks
+  that interfere with encrypted connections (DPI / SNI filtering).
+  It does two things:
+    1. It splits the TLS ClientHello (the first packet of an HTTPS
+       connection) into small fragments, so filters that read the
+       server name inside that packet cannot see it.
+    2. It resolves domain names over DNS-over-HTTPS (DoH, "Secure DNS"),
+       so the network cannot read or forge your lookups.
+  It works as a local system proxy on 127.0.0.1 - no drivers, no admin
+  rights, standard Python/Windows libraries only.
+
+DO I NEED ADMINISTRATOR RIGHTS?
+  No. HookIP runs entirely in your user account. It changes only YOUR
+  proxy settings (HKCU\...\Internet Settings) and stores its data in
+  %LOCALAPPDATA%\HookIP.
+
+IS HookIP A VPN?
+  No. A VPN encrypts and reroutes all your traffic. HookIP only makes the
+  connection setup (the TLS handshake and DNS) resistant to filtering,
+  and only while HookIP is running. Your traffic still goes to the normal
+  internet directly (or through the network's own proxy, on restricted
+  networks).
+
+DOES IT WORK TOGETHER WITH A VPN?
+  - Full-tunnel VPN (normal mode): yes, but it adds nothing - the VPN
+    already encrypts everything. HookIP says so honestly instead of
+    implying double protection.
+  - WARP proxy mode (SOCKS5): HookIP cannot chain through SOCKS. Use the
+    VPN's full-tunnel mode, or run HookIP on its own.
+
+WHAT HAPPENS IF HookIP CRASHES OR FREEZES?
+  Two identical watchdog child processes watch HookIP. The moment it dies,
+  they restore your original internet settings automatically (well under
+  a second). If the app freezes without dying, the watchdog detects the
+  missing heartbeat after ~40 s and restores too. A RunOnce entry covers
+  the case "app deleted, PC rebooted". There is also a "Restore internet"
+  button in the app.
+
+WHERE ARE MY SETTINGS AND LOGS?
+  Everything lives in %LOCALAPPDATA%\HookIP:
+    settings.json      your settings (encrypted at rest, per-install key)
+    proxy_backup.json  your original proxy settings, encrypted (crash safety)
+    restore.cmd        plaintext last-resort recovery script (see below)
+    logs\              per-session logs, encrypted (.hlog)
+  Note on restore.cmd: the encrypted backup protects your original
+  settings, but the last-resort recovery script must stay plaintext so
+  reg.exe can read it after a crash with no decryption key available.
+  It holds no passwords (those are stripped); it is deleted as soon as
+  any restore succeeds.
+
+WHAT DOES "Secure DNS (DoH)" DO, AND WHAT IF A SITE DOESN'T RESOLVE?
+  HookIP asks four well-known DoH resolvers (Cloudflare, Google, AdGuard,
+  Control D) instead of your network's plain DNS. If secure DNS cannot
+  answer for a domain, HookIP falls back to encrypted TCP DNS, then plain
+  DNS - and logs a warning when it had to. Domains where secure DNS
+  repeatedly has no answer are force-ignored for 15 minutes (listed in
+  Diagnostics -> "DoH bypassed domains") so they resolve fast through the
+  fallback instead of re-trying DoH on every connection.
+
+WHAT ARE "EXCLUDED DOMAINS"?
+  Domains HookIP leaves alone completely - the browser goes to them
+  directly, HookIP never touches them. Useful for sites that break behind
+  any proxy, or for services on your own LAN. Enter one domain per line;
+  "example.com" covers the domain and all its subdomains; "*.example.com"
+  covers only the subdomains.
+
+WHY DOES DIAGNOSTICS MENTION AN "UPSTREAM PROXY"?
+  Some networks (offices, hotels, campuses) block direct internet and
+  only allow traffic through the network's own proxy. HookIP detects that
+  automatically at Start and tunnels through it. You can also enter one
+  manually (host:port only - no credentials, no SOCKS). When you leave
+  that network, HookIP notices the proxy is gone and stops chaining.
+
+HOW DO UPDATES WORK?
+  HookIP checks GitHub Releases (the same place you downloaded it). It
+  downloads the new exe, verifies it against the published SHA-256
+  checksum (from the release asset, a pre-check fetch, or the release
+  notes - and refuses to install when no checksum can be obtained), then
+  restarts itself under the same file name. Nothing is installed system-
+  wide; the exe replaces itself in its own folder (if that folder is not
+  writable, the download lands in Downloads instead).
+
+THE APP SAYS "SYSTEM PROXY NO LONGER POINTS AT HookIP"
+  Something else (another proxy tool, or crash protection) changed your
+  Windows proxy settings while HookIP was running, so traffic is flowing
+  around HookIP. Stop and start HookIP again to re-apply.
+
+SOMETHING DOESN'T WORK - WHAT SHOULD I CHECK FIRST?
+  1. Diagnostics -> "Run full check" (copy the report if you ask for help).
+  2. Try Stop, then Start.
+  3. "Restore internet" puts your original settings back at any time.
+  4. If a specific site fails: add it to Excluded domains.
+  5. If updates fail: retry later - GitHub rate limits and transient
+     blocks are the usual cause, and the error message says so.
+
+WHY IS THE LOG FULL OF LINES I DIDN'T EXPECT?
+  Browsers open and abandon connections constantly (preconnects), and
+  blocked/dead domains are resolvers doing their job, not errors. The
+  importance filter (and the 'Everything' level) shows the detail; the
+  summary counters in the dashboard show what actually failed.
+
+IS MY BROWSING HISTORY STORED ANYWHERE?
+  Only in the encrypted session log, only while the log feature is on,
+  and only readable on the same Windows account that created it. Old
+  session logs are purged by age (default 14 days; 0 = keep forever).
+  Nothing is ever sent anywhere by HookIP itself.
+
+WHERE DO I GET HookIP?
+  https://github.com/justcamop555-pixel/HookIP - Releases page. The exe
+  and its SHA-256 checksum live there; no other distribution exists.
