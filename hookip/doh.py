@@ -617,16 +617,24 @@ class Resolver:
             ips, ttl = self._via_system(host, qtype)
             if ips:
                 source = "system"
-        if not ips and verified_neg:
-            # SPLIT-HORIZON LAST CHANCE: the PUBLIC resolvers (DoH + TCP
-            # second opinion) agree the name does not exist — but the
-            # network's OWN resolver may still know it (company LAN names,
-            # campus DNS). The chain used to declare the domain dead
-            # without ever asking the local authority, and the negative
-            # cache then locked the site out for the full ttl. The system
-            # resolver is the local network's word: an answer here wins,
-            # and secure DNS is force-ignored for this domain (public DoH
-            # will keep saying NXDOMAIN for a name it cannot know).
+        if not ips and verified_neg and \
+                not _public_hostname(host, getattr(self.cfg, "excluded", ()) or ()):
+            # SPLIT-HORIZON LAST CHANCE — LAN-PLAUSIBLE NAMES ONLY: the
+            # public resolvers (DoH + TCP second opinion) agree the name
+            # does not exist, but the network's OWN resolver may still
+            # know it (company/campus DNS). The chain used to declare the
+            # domain dead without ever asking the local authority, and
+            # the negative cache then locked the site out for the full
+            # ttl. The system resolver is the local network's word: an
+            # answer here wins, and secure DNS is force-ignored for this
+            # domain (public DoH will keep saying NXDOMAIN for a name it
+            # cannot know).
+            # GATED on _public_hostname being FALSE: a single-label or
+            # private-suffix name is exactly the split-horizon case. A
+            # PUBLIC-looking name (a typo, or one two filtering DoH
+            # resolvers deliberately refused) must NOT leak to the ISP's
+            # plaintext resolver — that would both defeat the secure-DNS
+            # refusal and make the dashboard's 'Blocked' count lie.
             sys_ips, sys_ttl = [], 120
             try:
                 sys_ips, sys_ttl = self._via_system(host, qtype)
@@ -840,9 +848,14 @@ class Resolver:
                 # marathon sessions: drop expired entries first, then the
                 # oldest — the cache must never grow without bound
                 now2 = time.time()
-                alive = {h: e for h, e in self._cache.items() if e[0] > now2}
+                alive = {(h, q): e for (h, q), e in self._cache.items()
+                         if e[0] > now2}
                 if len(alive) > cap:
-                    alive = dict(sorted(alive.items(), key=lambda kv: kv[1][0])[:cap // 2])
+                    # keep the FRESHEST half (sorted by expiry descending):
+                    # the old ascending sort kept the soonest-to-expire
+                    # entries and threw away exactly the ones still useful
+                    alive = dict(sorted(alive.items(), key=lambda kv: kv[1][0],
+                                        reverse=True)[:cap // 2])
                 self._cache = alive
             if len(self._neg_cache) > neg_cap:
                 now2 = time.time()
@@ -864,7 +877,8 @@ class Resolver:
                          if e[0] > now2}
                 if len(alive) > self._BYPASS_CAP:
                     alive = dict(sorted(alive.items(),
-                                        key=lambda kv: kv[1][0])
+                                        key=lambda kv: kv[1][0],
+                                        reverse=True)
                                  [:self._BYPASS_CAP // 2])
                 self._doh_bypass = alive
             self._doh_bypass[host] = (time.time() + self._BYPASS_TTL,
@@ -1166,13 +1180,17 @@ class Resolver:
                             # resolver can NX a legit name. Count it like the
                             # direct-query vote instead of raising a
                             # single-resolver VerifiedNegative.
-                            self._release_doh(conn)
+                            # NO explicit _release_doh here: the finally
+                            # below releases — an explicit release made it
+                            # a DOUBLE release whose RuntimeError replaced
+                            # the return value, killed the worker thread
+                            # and lost the vote ('no result').
                             return ("nx", name, None)
                         if _rc != 0:
                             # SERVFAIL/REFUSED on the follow-up is NOT NODATA
                             # (the old code fell through and treated it as an
-                            # authoritative empty answer)
-                            self._release_doh(conn)
+                            # authoritative empty answer) — released by the
+                            # finally, like every other exit path.
                             return ("err", f"{name}: rcode {_rc} on CNAME follow-up", None)
                         ips = dnsmsg.extract_ips(ans2, qtype)
                         ttl = _min_ttl(ans2) or ttl
@@ -1305,8 +1323,11 @@ class Resolver:
         return pos, neg
 
     def cache_hosts(self):
+        """Distinct HOST names currently cached. The cache keys are
+        (host, qtype) tuples — returning them raw made the 'Clear DNS
+        cache' log line crash on ", ".join()."""
         with self._lock:
-            return list(self._cache.keys())
+            return sorted({h for (h, _q) in self._cache})
 
     def clear_cache(self):
         with self._lock:

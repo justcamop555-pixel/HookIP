@@ -403,6 +403,38 @@ if now_real != _REAL_PROXY:
 else:
     check("REAL REGISTRY untouched by this test run", True)
 
+# ---- is_stale_hookip: no backup must NOT fall into the 127.0.0.1 ------
+# ---- heuristic (a local Clash/Fiddler is not HookIP's) ----------------
+d = tempfile.mkdtemp()
+try:
+    clash = {"ProxyEnable": 1, "ProxyServer": "127.0.0.1:7890",
+             "ProxyOverride": None, "AutoConfigURL": None}
+    with mock.patch.object(wpx, "BACKUP_PATH",
+                           os.path.join(d, "proxy_backup.json")):
+        # no backup file at all -> backup_meta() is (None, "")
+        check("is_stale_hookip: missing backup, local Clash = NOT ours",
+              wpx.is_stale_hookip(clash, 8931, "tokX") is False)
+        # legacy/undecryptable backup also yields (None, "")
+        with open(os.path.join(d, "proxy_backup.json"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("not-a-hookip-backup")
+        check("is_stale_hookip: unusable backup, local Clash = NOT ours",
+              wpx.is_stale_hookip(clash, 8931, "tokX") is False)
+        # with a REAL backup naming a DIFFERENT HookIP session, the
+        # stale-session match still works
+        with mock.patch.object(wpx, "_parse_backup_text",
+                               lambda raw: {"_hookip": {"port": 9400,
+                                                        "token": "tokOld"}}):
+            ours_stale = {"ProxyEnable": 1,
+                          "ProxyServer": "127.0.0.1:9400",
+                          "ProxyOverride": None,
+                          "AutoConfigURL": None}
+            check("is_stale_hookip: stale session match still works",
+                  wpx.is_stale_hookip(ours_stale, 8931, "tokX") is True)
+finally:
+    import shutil
+    shutil.rmtree(d, ignore_errors=True)
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

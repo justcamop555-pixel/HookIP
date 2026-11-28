@@ -676,5 +676,102 @@ with mock.patch.object(appmod.winproxy, "apply_manual",
 check("reapply does nothing when the proxy was stopped meanwhile",
       _rec == [], str(_rec))
 
+# ---- stop_proxy: restore_from_cmd runs BEFORE clear_runonce -------------
+# clear_runonce DELETES restore.cmd — calling it first made the recovery-
+# script fallback dead (the script was always already gone).
+_order = []
+app_rc = make_app()
+app_rc.cfg = types.SimpleNamespace(port=8931)
+app_rc.running = True
+app_rc.proxy = FakeProxy()
+app_rc.watchdog = types.SimpleNamespace(stop=lambda: None)
+app_rc._set_running_ui = lambda running: None
+app_rc.stats = types.SimpleNamespace()
+app_rc._live_port = 8931
+with mock.patch.object(appmod.winproxy, "restore_from_file",
+                       lambda: _order.append("file") and False), \
+     mock.patch.object(appmod.winproxy, "has_backup",
+                       lambda: _order.append("has") or True), \
+     mock.patch.object(appmod.winproxy, "restore_from_cmd",
+                       lambda: _order.append("cmd") or True), \
+     mock.patch.object(appmod.winproxy, "clear_runonce",
+                       lambda: _order.append("runonce")), \
+     mock.patch.object(appmod.winproxy, "read_current",
+                       lambda: {}), \
+     mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
+    appmod.App.stop_proxy(app_rc)
+check("restore_from_cmd runs (script still present at restore time)",
+      "cmd" in _order, str(_order))
+check("clear_runonce comes AFTER the successful restore",
+      _order.index("cmd") < _order.index("runonce"), str(_order))
+
+# ---- VPN pill: mode 'off' is NOT a VPN ----------------------------------
+class FakePill:
+    def __init__(self):
+        self.packed = False
+        self.text = ""
+    def configure(self, **kw):
+        self.text = kw.get("text", self.text)
+    def winfo_manager(self):
+        return "pack" if self.packed else ""
+    def pack(self, **kw):
+        self.packed = True
+    def pack_forget(self):
+        self.packed = False
+    def bind(self, *a, **k):
+        pass
+
+
+_vpnapp = make_app()
+_vpnapp.vpn_pill = FakePill()
+_vpnapp.vpn_tip = None
+_off = {"kind": "cloudflare-warp", "mode": "off",
+        "detail": "installed, not connected"}
+appmod.App._apply_vpn_state(_vpnapp, _off)
+check("VPN mode 'off': pill NOT shown (an off VPN is not a VPN)",
+      _vpnapp.vpn_pill.packed is False, str(_vpnapp.vpn_pill.packed))
+_full = {"kind": "cloudflare-warp", "mode": "full", "detail": "full tunnel"}
+appmod.App._apply_vpn_state(_vpnapp, _full)
+check("VPN mode 'full': pill shown",
+      _vpnapp.vpn_pill.packed is True and "VPN" in _vpnapp.vpn_pill.text,
+      str(_vpnapp.vpn_pill))
+
+# ---- _cfg_save: a DETECTED upstream is never persisted ------------------
+_saved_vals = []
+_sapp = make_app()
+_sapp.cfg = types.SimpleNamespace(
+    port=9440, upstream_proxy="lan-proxy.corp:8080",
+    save=lambda: _saved_vals.append(_sapp.cfg.upstream_proxy) or True)
+_sapp._detected_upstream = "lan-proxy.corp:8080"
+_sapp._user_upstream = ""
+_sapp._save_failed_warned = False
+appmod.App._cfg_save(_sapp, "test")
+check("detected upstream swapped OUT while the file is written",
+      _saved_vals == [""], str(_saved_vals))
+check("runtime detected upstream restored after the save",
+      _sapp.cfg.upstream_proxy == "lan-proxy.corp:8080",
+      str(_sapp.cfg.upstream_proxy))
+
+_userapp = make_app()
+_user_vals = []
+_userapp.cfg = types.SimpleNamespace(
+    port=9440, upstream_proxy="my-own.example:3128",
+    save=lambda: _user_vals.append(_userapp.cfg.upstream_proxy) or True)
+_userapp._detected_upstream = None
+_userapp._user_upstream = "my-own.example:3128"
+_userapp._save_failed_warned = False
+appmod.App._cfg_save(_userapp, "test")
+check("user-typed upstream IS persisted", _user_vals == ["my-own.example:3128"],
+      str(_user_vals))
+
+# ---- tray: a failed icon add must mark the tray unavailable -------------
+_t2 = _traymod.TrayIcon("HookIP test tray")
+_t2._ready.set()
+_t2._after_add(False)
+check("failed icon add -> available False (no silent window-into-void)",
+      _t2.available is False)
+_t2._after_add(True)
+check("successful add -> available True", _t2.available is True)
+
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

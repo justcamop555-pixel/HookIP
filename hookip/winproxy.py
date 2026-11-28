@@ -293,7 +293,13 @@ def is_stale_hookip(vals, port, token):
     _is_ours(cur, port, token) missed the stale entry — and the caller
     then discarded the only backup. Matching EITHER session fixes that;
     an unrelated third-party proxy still returns False."""
-    return _is_ours(vals, port, token) or _is_ours(vals, *backup_meta())
+    mp, mt = backup_meta()
+    # backup_meta() returns (None, "") when the backup is missing or
+    # legacy — passing port=None into _is_ours would fall through to the
+    # 127.0.0.1 HEURISTIC and mistake a local Clash/Fiddler/V2Ray proxy
+    # for HookIP's own stale entry, letting 'Restore internet' wipe it.
+    # Only run the backup-session check with a real port.
+    return _is_ours(vals, port, token) or (mp is not None and _is_ours(vals, mp, mt))
 
 
 def looks_like_ours(vals):

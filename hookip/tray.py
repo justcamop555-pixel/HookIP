@@ -176,6 +176,27 @@ class TrayIcon:
                 _user32.PostMessageW(self._hwnd, WM_APP_SHUTDOWN, 0, 0)
         except Exception:
             pass
+        # WAIT for the tray thread: a process that exits before the
+        # thread processed WM_DESTROY never runs NIM_DELETE — a GHOST
+        # icon stays in the tray until the next hover
+        th = self._thread
+        if th is not None and hasattr(th, "join"):
+            try:
+                th.join(1.0)
+            except RuntimeError:
+                pass                    # join from the thread itself
+
+    def _after_add(self, ok):
+        """Record an add attempt: _visible only on success, and a FAILED
+        add marks the tray unavailable — the old code left _failed False,
+        so 'hide to tray on X' withdrew the window while NO icon existed
+        to bring it back. A LATER successful add (the TaskbarCreated
+        recovery) clears the failed mark again."""
+        self._visible = bool(ok)
+        if not ok:
+            self._failed = True
+        elif self._failed:
+            self._failed = False       # TaskbarCreated recovery
 
     def set_menu_state(self, running):
         """Reflect the proxy state in the next popup's Start/Stop label.
@@ -210,6 +231,11 @@ class TrayIcon:
                     elif lparam == WM_RBUTTONUP:
                         self._show_menu(hwnd)
                     return 0
+                if msg == taskbar_created:
+                    # taskbar came back — re-add the icon (an add failure
+                    # here must also mark the tray failed, same rule)
+                    self._after_add(self._add())
+                    return 0
                 if msg == WM_APP_SHUTDOWN:
                     _user32.DestroyWindow(hwnd)
                     return 0
@@ -222,6 +248,21 @@ class TrayIcon:
 
 
             self._proc_ref = WNDPROC(wnd_proc)          # keep callback alive
+            # declared handles: without restype, 64-bit Python truncates
+            # HMODULE/HWND to c_int (32-bit) — usually harmless, not always
+            _kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+            _kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            _user32.CreateWindowExW.restype = wintypes.HWND
+            _user32.CreateWindowExW.argtypes = [
+                wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+            _user32.RegisterWindowMessageW.restype = wintypes.UINT
+            _user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+            # explorer.exe restarts remove every tray icon; the shell
+            # broadcasts this message after restarting — re-add on it or
+            # the icon never comes back
+            taskbar_created = _user32.RegisterWindowMessageW("TaskbarCreated")
             hinst = _kernel32.GetModuleHandleW(None)
             wc = WNDCLASSW()
             wc.lpfnWndProc = self._proc_ref
@@ -237,8 +278,7 @@ class TrayIcon:
                 self._failed = True
                 self._ready.set()
                 return
-            if self._add():
-                self._visible = True
+            self._after_add(self._add())
             self._ready.set()
             msg = wintypes.MSG()
             while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:

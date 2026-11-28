@@ -227,6 +227,25 @@ def _parse_hostport(s, default_port):
     return s, default_port
 
 
+_CRED_WARNED = False      # module-level: warn ONCE per session
+
+
+def _warn_upstream_credentials(log, up):
+    """The configured upstream carries user:pass@ — _upstream_target
+    strips it and no Proxy-Authorization is ever sent, so an
+    authenticating proxy answers 407 and every connection fails as
+    ConnectDead. Say so ONCE instead of failing silently."""
+    global _CRED_WARNED
+    if _CRED_WARNED or "@" not in str(up or ""):
+        return
+    _CRED_WARNED = True
+    log.warn(
+        "The upstream proxy contains credentials (user:pass@host:port) — "
+        "HookIP sends plain HTTP CONNECT and cannot authenticate, so the "
+        "password part is ignored. If this proxy requires a password, "
+        "connections through it will fail with 407.")
+
+
 class ProxyServer:
     """Threaded proxy on 127.0.0.1:<port>."""
 
@@ -482,7 +501,13 @@ class ProxyServer:
                 items = [(h, s, self._strat_ts.get(h, now))
                          for h, s in self._strat_pref.items()]
             items = [(h, s, t) for (h, s, t) in items
-                     if max_age is None or now - t <= max_age][-256:]
+                     if max_age is None or now - t <= max_age]
+            # 'newest 256' by TIMESTAMP: the old [-256:] sliced in dict
+            # insertion order — re-learning an existing host never moved
+            # it, so long-lived entries could be evicted while fresh
+            # ones were kept only by luck of insertion order
+            items.sort(key=lambda it: it[2])
+            items = items[-256:]
             snap = {h: {"s": s, "t": int(t)} for (h, s, t) in items}
             self.cfg.strat_memory = snap
             ok = True
@@ -994,6 +1019,12 @@ class ProxyServer:
                 self.log.debug(f"{host}: raw attempt failed: {exc}")
                 if excl:
                     raise OSError(f"{host}:{port} failed (raw): {exc}")
+                if isinstance(exc, ConnectDead):
+                    # the TCP connect itself died — fragmentation cannot
+                    # fix a dead route, so skip the strategies loop (the
+                    # old flow still burned one more connect attempt on
+                    # a host that had just refused)
+                    strategies = []
 
         for attempt, strategy in enumerate(strategies):
             if need_backoff:
@@ -1200,6 +1231,7 @@ class ProxyServer:
         """Open a connection to the network's own proxy for a plain-HTTP
         request (the request itself carries the absolute-URI target)."""
         up = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
+        _warn_upstream_credentials(self.log, up)
         phost, pport_i = _upstream_target(up)
         try:
             infos = socket.getaddrinfo(phost, None, socket.AF_INET, socket.SOCK_STREAM)
@@ -1217,6 +1249,7 @@ class ProxyServer:
         ClientHello INSIDE that tunnel — the LAN proxy sees only a TLS
         handshake to the target, its filtering cannot read the SNI either."""
         up = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
+        _warn_upstream_credentials(self.log, up)
         phost, pport_i = _upstream_target(up)
         try:
             infos = socket.getaddrinfo(phost, None, socket.AF_INET, socket.SOCK_STREAM)
@@ -1483,7 +1516,11 @@ class ProxyServer:
         hostport = rest[1].split("/", 1)[0]
         host, port = _parse_hostport(hostport, 80)
         if not 1 <= port <= 65535:
-            # before conn_open: stats must stay balanced on the reject path
+            # count it like the malformed-URI path above: _handle has
+            # already set opened=True, so conn_close would otherwise
+            # decrement a connection that was never counted (the comment
+            # claimed balance; the counter actually went negative)
+            self.stats.conn_open("(invalid port)")
             raise ValueError("invalid port")
         host = host.strip("[]").lower()
         self.stats.conn_open(host)

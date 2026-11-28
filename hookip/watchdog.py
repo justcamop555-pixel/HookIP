@@ -33,7 +33,8 @@ import os
 import time
 
 from . import notify
-from .winproxy import _k32, restore_from_file, set_runonce, _write as _write_proxy
+from .winproxy import _k32, restore_from_file, set_runonce, _write as _write_proxy, \
+    clear_runonce
 
 WAIT_OBJECT_0 = 0
 WAIT_TIMEOUT = 0x00000102          # 258
@@ -102,6 +103,19 @@ def _do_restore(backup_path, mem_backup, mem_vals=None):
     if isinstance(mem_vals, dict):
         try:
             _write_proxy(mem_vals)
+            # the direct-write path must clean up like restore_from_file
+            # does: a stale backup left behind lets a later 'Restore
+            # internet' re-apply CRASH-TIME settings over whatever the
+            # user changed since, and the app's RunOnce entry would
+            # re-apply them again at the next logon
+            try:
+                os.remove(backup_path)
+            except OSError:
+                pass
+            try:
+                clear_runonce()
+            except Exception:
+                pass
             return True
         except OSError:
             pass
@@ -184,6 +198,15 @@ def _restore_and_notify(backup_path, mem_backup, parent_pid=0, reason=None,
         # last resort: next logon gets the settings back via RunOnce
         try:
             set_runonce()
+        except Exception:
+            pass
+    elif restored:
+        # a SUCCESSFUL restore must clear the app's RunOnce entry: it was
+        # written at Start for sign-in crash protection, but after the
+        # crash-restore ran, re-running it at the next logon would
+        # overwrite whatever the user changed in between
+        try:
+            clear_runonce()
         except Exception:
             pass
     try:

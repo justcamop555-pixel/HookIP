@@ -1427,6 +1427,31 @@ def test_invalid_port_rejected():
     tot, act, up, down, failed, blocked = ps.stats.totals()
     check("host:99999 -> stats stay balanced (nothing opened)",
           tot == 0 and act == 0 and failed == 0, str((tot, act, failed)))
+
+    # plain-HTTP invalid port: the ValueError fires AFTER _handle set
+    # opened=True — without the compensating conn_open, conn_close
+    # decremented a connection that was never counted (active went
+    # negative)
+    ps2 = make_server()
+    client2, peer2 = socketpair()
+    result2 = {}
+
+    def run2():
+        try:
+            ps2._handle(client2)
+            result2["done"] = True
+        except Exception as e:
+            result2["err"] = e
+
+    th2 = threading.Thread(target=run2, daemon=True)
+    th2.start()
+    time.sleep(0.15)
+    peer2.sendall(b"GET http://badhost:99999/ HTTP/1.1\r\nHost: badhost\r\n\r\n")
+    th2.join(15)
+    tot2, act2, up2, down2, failed2, blocked2 = ps2.stats.totals()
+    check("plain-HTTP invalid port: counted once, balanced",
+          tot2 == 1 and act2 == 0 and failed2 == 1,
+          str((tot2, act2, failed2)))
     client.close(); peer.close()
 
 

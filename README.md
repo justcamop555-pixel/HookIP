@@ -216,6 +216,11 @@ else. Status is shown in **Diagnostics → System → Data protection**.
   recorded in the next session's log. An unresponsive-but-recoverable app is *not*
   reported as crashed.
 - A `RunOnce` entry restores them at next sign-in after a power loss, even if HookIP was deleted.
+- **Honest trade-off:** the encrypted proxy backup hides your original settings (internal hostnames,
+  credentials), but the last-resort recovery script (`restore.cmd`) must be **plaintext** — `reg.exe`
+  has to read it after a crash with no DPAPI key available. It therefore sits on disk with your
+  original `ProxyOverride`/PAC URL visible (credentials are stripped; it names internal hosts only
+  if your original settings did). It is deleted as soon as any restore succeeds.
 - **Stop / exit** restores immediately; the next launch also self-heals leftovers; the
   rescue button recognizes stale entries from **previous sessions** (port/token changed
   after a crash) and clears them.

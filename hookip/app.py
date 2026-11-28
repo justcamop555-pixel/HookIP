@@ -201,20 +201,22 @@ class App:
         if getattr(self.cfg, "quarantined", False):
             # the encrypted settings could not be decrypted (corrupt blob,
             # another Windows account, or a lost per-install key): defaults
-            # are active and the ORIGINALS are safe at settings.json.bad —
-            # say so instead of silently showing an empty site list
+            # are active and the ORIGINALS are safe at the quarantine path
+            # — say so instead of silently showing an empty site list
+            qpath = getattr(self.cfg, "quarantine_path", None) or                 (SETTINGS_PATH + ".bad")
+            qname = os.path.basename(qpath)
             self.log.warn(
                 "Settings file could not be decrypted — starting with "
                 "defaults. Your previous settings are kept untouched at "
-                f"{SETTINGS_PATH}.bad and can be recovered after fixing "
+                f"{qpath} and can be recovered after fixing "
                 "the cause (e.g. restore the file from the same Windows "
                 "account that created it).")
             try:
                 notify.notify(
                     "HookIP — settings need attention",
                     "settings.json could not be decrypted; defaults are "
-                    "active. The original file was kept as "
-                    "settings.json.bad.", timeout_s=30)
+                    f"active. The original file was kept as {qname}.",
+                    timeout_s=30)
             except Exception:
                 pass
         self.proxy = None
@@ -993,8 +995,23 @@ class App:
         # no manual run of a differently named file. (Downloading into
         # %TEMP%-style dirs or Downloads left a second HookIP install.)
         frozen = bool(getattr(sys, "frozen", False))
-        dest_dir = (os.path.dirname(os.path.abspath(sys.executable))
-                    if frozen else os.path.join(os.path.expanduser("~"), "Downloads"))
+        dest_dir = None
+        if frozen:
+            # the exe's own folder keeps the same-file update story, but
+            # Program Files is NOT writable for a standard user — probe
+            # writability once and fall back to Downloads instead of
+            # failing the whole download with no alternative
+            cand = os.path.dirname(os.path.abspath(sys.executable))
+            try:
+                probe = os.path.join(cand, ".hookip_write_probe")
+                with open(probe, "w") as pf:
+                    pf.write("x")
+                os.remove(probe)
+                dest_dir = cand
+            except OSError:
+                pass
+        if dest_dir is None:
+            dest_dir = os.path.join(os.path.expanduser("~"), "Downloads")
         dest_name = ("HookIP.exe.new" if frozen else
                      f"HookIP_{getattr(self, '_pending_ver', 'update').lstrip('v')}.exe")
         tmp = dest = None
@@ -1004,7 +1021,8 @@ class App:
             # UNIQUE per download: two concurrent downloads used to write
             # the SAME .part file and corrupt each other
             tmp = dest + f".part{threading.get_ident()}"
-            data = b""
+            data = bytearray()   # += on bytes copies the whole buffer
+                                 # each chunk (quadratic on big downloads)
             deadline = time.monotonic() + 15 * 60   # overall download budget
             last_progress = 0.0
             with fetch(url, timeout=30, deadline=deadline) as r:
@@ -1028,6 +1046,7 @@ class App:
                         break
                     data += chunk
                     last_data = time.monotonic()
+                    # (bytearray += bytes appends in place — no copy)
                     if len(data) - last_progress >= 1_000_000:
                         last_progress = len(data)
                         self._dl_progress(len(data) / 1_000_000)
@@ -1218,19 +1237,24 @@ class App:
                 else:
                     messagebox.showerror(APP_NAME, msg)
                 return
+            exe_path = exe            # the REAL running exe (any name)
             exe_dir = os.path.dirname(exe)
         else:
+            exe_path = dest
             exe_dir = os.path.dirname(dest)
 
         # detached waiter: waits for THIS process to fully exit (not a
         # fixed timeout that raced the single-instance mutex), then starts
-        # HookIP.exe from its own directory
+        # the SAME exe under its real name — the old code assumed
+        # 'HookIP.exe', which breaks any renamed/alternate exe name
+        # PowerShell single-quoted strings escape a quote by DOUBLING it:
+        # a path like C:\Users\O'Neil used to break the script and close
+        # the app with NOTHING relaunched
+        q = lambda s: str(s).replace("'", "''")
         ps = ("Wait-Process -Id %d -ErrorAction SilentlyContinue; "
               "Start-Sleep -Milliseconds 500; "
               "Start-Process -FilePath '%s' -WorkingDirectory '%s'"
-              % (os.getpid(),
-                 (os.path.join(exe_dir, "HookIP.exe") if frozen else dest),
-                 exe_dir))
+              % (os.getpid(), q(exe_path), q(exe_dir)))
         try:
             subprocess.Popen(
                 ["powershell", "-NoProfile", "-STA", "-WindowStyle", "Hidden",
@@ -1400,6 +1424,10 @@ class App:
         # thread, where a hung probe could freeze the window
         self.root.after(1500, lambda: threading.Thread(
             target=self._refresh_vpn_pill, daemon=True).start())
+        # the recurring re-arm lives ENTIRELY on the main thread: after
+        # schedules the loop, the loop (main thread) re-schedules itself
+        # and spawns each detection worker
+        self.root.after(5 * 60 * 1000, self._vpn_refresh_loop)
         # flat-button hover feedback (header buttons)
         for btn, hot, cold in ((self.restore_btn, "#2a3244", "#202634"),):
             btn.bind("<Enter>", lambda e, b=btn, c=hot: b.configure(bg=c), add="+")
@@ -1659,14 +1687,16 @@ class App:
         self.upstream_e = up_e
         add_row("Upstream proxy", up_row, 4)   # row 4; later rows shift down
         Tooltip(up_e,
-                "Chain HookIP through another proxy before the internet "
-                "(empty = direct). Accepts host:port or "
-                "http://user:pass@host:port.\n"
-                "Typical use: a VPN running in PROXY mode — e.g. Cloudflare "
-                "WARP proxy mode listens on 127.0.0.1:40000 — or the "
-                "network's own mandatory proxy on restricted Wi-Fi.\n"
-                "With a full-tunnel VPN (normal WARP mode) leave this EMPTY: "
-                "HookIP's traffic already rides through the tunnel.")
+                "Chain HookIP through another HTTP proxy before the "
+                "internet (empty = direct). Accepts host:port only — "
+                "e.g. 192.168.1.1:8080.\n"
+                "NO credentials and NO SOCKS: HookIP sends plain HTTP "
+                "CONNECT, so a user:pass@ part is ignored (and warned "
+                "about), and WARP's proxy mode is SOCKS5 which HookIP "
+                "cannot chain through — use the VPN's full-tunnel mode "
+                "instead.\n"
+                "Typical use: the network's own mandatory proxy on "
+                "restricted Wi-Fi (also detected automatically).")
         self.doh_var = tk.BooleanVar(value=self.cfg.doh_enabled)
         doh_c = ttk.Checkbutton(grid, text="Use DNS-over-HTTPS (recommended)",
                                 variable=self.doh_var)
@@ -2066,21 +2096,31 @@ class App:
                            f"(you typed \"{self.frag_var.get()}\").")
             self.log.info("Check the red-highlighted field in Settings.")
             return
-            cfg.strategy = self.strategy_var.get()
-            if cfg.strategy not in ("smart", "chunk", "random"):
-                cfg.strategy = "smart"
-            # upstream proxy: empty = direct; strip spaces and a possible
-            # scheme-less 'http://' is allowed by proxy._via_upstream —
-            # store the user's string verbatim minus surrounding blanks
-            cfg.upstream_proxy = self.upstream_var.get().strip()
-            cfg.proxy_mode = self.mode_var.get()
-            cfg.doh_enabled = self.doh_var.get()
-            cfg.verbose = self.verbose_var.get()
-            cfg.remember = self.remember_var.get()
-            cfg.minimize_to_tray = self.tray_var.get()
-            cfg.excluded = self._parse_excluded()
-            self.log.verbose = cfg.verbose
-            self._report_exclusions(cfg.excluded)
+        # these reads sat INDENTED INSIDE the except above (after its
+        # return) — unreachable dead code, so strategy, proxy mode, DoH,
+        # verbose, 'Remember', the tray setting, the excluded list and
+        # the upstream field were NEVER read from the UI: the user edited
+        # them and nothing changed
+        cfg.strategy = self.strategy_var.get()
+        if cfg.strategy not in ("smart", "chunk", "random"):
+            cfg.strategy = "smart"
+        # upstream proxy: the USER'S FIELD WINS. Detection only fills in
+        # when the field is empty, and detected values are never written
+        # back to the field or persisted (they would come back on the
+        # next launch at HOME as if the user had typed them — chaining
+        # through a dead LAN proxy, exactly what _upstream_gone exists
+        # to prevent).
+        field = self.upstream_var.get().strip()
+        cfg.upstream_proxy = winproxy._clean_upstream(field) if field else ""
+        self._user_upstream = cfg.upstream_proxy
+        cfg.proxy_mode = self.mode_var.get()
+        cfg.doh_enabled = self.doh_var.get()
+        cfg.verbose = self.verbose_var.get()
+        cfg.remember = self.remember_var.get()
+        cfg.minimize_to_tray = self.tray_var.get()
+        cfg.excluded = self._parse_excluded()
+        self.log.verbose = cfg.verbose
+        self._report_exclusions(cfg.excluded)
         prev_port = getattr(self, "_live_port", None)
         self.log.info(f"Starting proxy on 127.0.0.1:{cfg.port} …")
         if prev_port and prev_port != cfg.port:
@@ -2106,12 +2146,21 @@ class App:
         except Exception as exc:  # noqa: BLE001 — never abort Start
             self.log.debug(f"network-proxy detection failed: "
                            f"{type(exc).__name__}: {exc}")
-        cfg.upstream_proxy = net_proxy
+        # the FIELD wins: detection fills in only when the user typed
+        # nothing (runtime value — never persisted, see _cfg_save)
+        if net_proxy and not cfg.upstream_proxy:
+            cfg.upstream_proxy = net_proxy
         # remember what DETECTION set, so a stale detected value can be
         # cleared later without touching a proxy the USER typed
-        self._detected_upstream = net_proxy or None
-        if net_proxy:
+        self._detected_upstream = net_proxy if (net_proxy and
+                                                not self._user_upstream) else None
+        if net_proxy and not self._user_upstream:
             self._announce_upstream(net_proxy)
+        elif self._user_upstream:
+            self.log.info(
+                "Using the upstream proxy you entered "
+                f"({winproxy.mask_proxy(self._user_upstream)}) — network "
+                "detection skipped for chaining.")
 
         def _late_detect(prev_vals=prev):
             """Runs in the background after every Start — both to catch a
@@ -2217,7 +2266,9 @@ class App:
         protect_msg = (f"Proxy running on 127.0.0.1:{cfg.port}.\n"
                        "Close (X) hides to the tray; Stop restores your "
                        "internet.")
-        if vpn_state:
+        # mode == 'off' (installed, disconnected) is NOT a VPN: no pill,
+        # no 'VPN active' claim, no toast — HookIP is doing the work
+        if vpn_state and vpn_state.get("mode") != "off":
             self.log.info(
                 f"VPN detected: {vpn_state.get('kind')} ({vpn_state.get('detail')}) — "
                 + vpndetect.why_text(vpn_state))
@@ -2314,13 +2365,27 @@ class App:
             self.proxy = None
             try:
                 self.watchdog.stop()
-                winproxy.clear_runonce()
             except Exception:
                 pass
-            if winproxy.has_backup():
-                winproxy.restore_from_file()
-            else:
-                winproxy.remove_proxy()
+            # clear_runonce AFTER a successful restore: it deletes
+            # restore.cmd, so running it first killed every later
+            # recovery path that needs the script
+            restored = False
+            try:
+                if winproxy.has_backup():
+                    restored = winproxy.restore_from_file()
+                    if not restored and winproxy.restore_from_cmd():
+                        restored = True
+                else:
+                    winproxy.remove_proxy()
+                    restored = True
+            except Exception:
+                pass
+            if restored:
+                try:
+                    winproxy.clear_runonce()
+                except Exception:
+                    pass
             self.log.ok("Emergency restore done — internet is back.")
         except Exception as exc:
             self.log.error(f"Emergency restore failed: {exc}")
@@ -2330,7 +2395,10 @@ class App:
     def _refresh_vpn_pill(self):
         """Best-effort VPN detection for the header pill. Runs on a worker
         thread (tasklist + optional warp-cli are subprocesses); the UI is
-        updated via the pump queue. Re-arms itself every 5 minutes."""
+        updated via the pump queue. Re-arming happens ONLY on the main
+        thread (_vpn_refresh_loop) — the old version called
+        self.root.after(...) from this WORKER, a cross-thread Tcl call
+        (undefined behaviour, can crash the interpreter)."""
         if self._closing.is_set():
             return
         try:
@@ -2338,12 +2406,6 @@ class App:
         except Exception:
             state = None
         self._ui_queue.put(("vpn", (state,)))
-        if not self._vpn_refresh_scheduled:
-            self._vpn_refresh_scheduled = True
-            try:
-                self.root.after(5 * 60 * 1000, self._vpn_refresh_loop)
-            except (RuntimeError, tk.TclError):
-                self._vpn_refresh_scheduled = False
 
     def _vpn_refresh_loop(self):
         # periodic re-check: WARP can connect/disconnect while HookIP runs
@@ -2354,9 +2416,12 @@ class App:
         threading.Thread(target=self._refresh_vpn_pill, daemon=True).start()
 
     def _apply_vpn_state(self, state):
-        """Main-thread: show/hide the VPN pill with the honest WHY."""
+        """Main-thread: show/hide the VPN pill with the honest WHY.
+        mode == 'off' (WARP installed but disconnected) hides the pill:
+        an OFF VPN is not a VPN — showing '⛓ VPN' for it made the header
+        lie while HookIP was doing all the actual work."""
         try:
-            if state:
+            if state and state.get("mode") != "off":
                 self.vpn_pill.configure(
                     text=f"⛓ VPN ({state.get('detail', 'active')})",
                     fg=MUTED)
@@ -2441,14 +2506,28 @@ class App:
     def _cfg_save(self, where=""):
         """cfg.save() with the once-per-session failure warning.
         save() returns True/False and never raises; repeated failures
-        must not spam the log."""
+        must not spam the log. A DETECTED upstream is runtime-only: it
+        is swapped out for the user's own value while the file is
+        written, then put back (persisting it would chain HookIP
+        through a dead LAN proxy on the next launch at home)."""
         ok = True
+        runtime_up = str(getattr(self.cfg, "upstream_proxy", "") or "")
+        detected = getattr(self, "_detected_upstream", None)
+        user_up = getattr(self, "_user_upstream", None)
+        swap_out = (runtime_up and detected and runtime_up == detected
+                    and runtime_up != user_up)
+        if swap_out:
+            self.cfg.upstream_proxy = user_up or ""
         try:
-            ok = self.cfg.save()
-        except Exception as exc:  # noqa: BLE001 — defensive
-            ok = False
-            if not getattr(self.cfg, "last_save_error", None):
-                self.cfg.last_save_error = f"{type(exc).__name__}: {exc}"
+            try:
+                ok = self.cfg.save()
+            except Exception as exc:  # noqa: BLE001 — defensive
+                ok = False
+                if not getattr(self.cfg, "last_save_error", None):
+                    self.cfg.last_save_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            if swap_out:
+                self.cfg.upstream_proxy = runtime_up
         if ok is False and not getattr(self, "_save_failed_warned", False):
             self._save_failed_warned = True
             reason = getattr(self.cfg, "last_save_error", "") or "unknown error"
@@ -2464,9 +2543,9 @@ class App:
                       f"Your Wi-Fi only allows traffic through its own "
                       f"proxy ({shown}). HookIP now chains through "
                       "it, so sites keep working.", timeout_s=12)
-        # reflect the detected upstream in the Settings field (worker
-        # thread must not touch Tk — route through the pump)
-        self._ui_queue.put(("upstream_ui", (net_proxy,)))
+        # deliberately NOT reflected into the Settings field: a detected
+        # value written there (and persisted by cfg.save) would come back
+        # on the next launch at home as if the user had typed it
 
     def stop_proxy(self, tell_user=True):
         if not self.running:
@@ -2480,7 +2559,9 @@ class App:
             # _live_port is deliberately KEPT across Stop: the next Start
             # can then log 'port switched: a → b' for the diagnostics
             self.watchdog.stop()
-            winproxy.clear_runonce()
+            # clear_runonce comes AFTER the restore attempts: it deletes
+            # restore.cmd, so calling it first made the restore_from_cmd
+            # fallback below DEAD — the script was always already gone
             restored = winproxy.restore_from_file()
             if not restored and winproxy.has_backup():
                 # the backup EXISTS but could not be applied (degraded key
@@ -2493,6 +2574,10 @@ class App:
                                 "decrypted this session. If your upstream "
                                 "proxy needed a password, enter it again.")
             if restored:
+                # only NOW is the crash-cleanup entry safe to drop (and
+                # with it restore.cmd): a restore succeeded, nothing needs
+                # the script anymore
+                winproxy.clear_runonce()
                 self.log.ok("System proxy restored to previous settings.")
             else:
                 # no (usable) backup (e.g. wiped while running) — clear our
@@ -3055,17 +3140,24 @@ class App:
             vstate = vpndetect.detect()
         except Exception:
             vstate = None
-        if vstate:
+        if vstate and vstate.get("mode") != "off":
             self._diag_result(
                 "VPN", "info",
                 f"{vstate.get('kind')} ({vstate.get('detail')}) — "
                 + vpndetect.why_text(vstate))
+        elif vstate:
+            # installed but switched OFF — deliberately neutral: an OFF
+            # VPN is not a VPN, and the old 'no VPN … doing real work'
+            # line was FALSE whenever HookIP itself was stopped
+            self._diag_result(
+                "VPN", "info",
+                f"{vstate.get('kind')} installed but not connected — "
+                "HookIP's SNI fragmentation and DoH apply as usual.")
         else:
             self._diag_result(
                 "VPN", "info",
-                "no VPN detected — HookIP's SNI fragmentation and DoH are "
-                "doing real work right now (with a VPN up they would be "
-                "redundant, not broken)")
+                "no VPN detected (None also covers a failed probe) — "
+                "HookIP's SNI fragmentation and DoH apply as usual")
         import platform
         self._diag_result("Environment", "info",
                           f"HookIP {__version__}"
@@ -3152,15 +3244,20 @@ class App:
                            "heartbeat monitored") if self.watchdog.alive() else "",
                           "info")
         # runtime memory health: the bounded caches should show sane sizes
-        if self.proxy:
-            pos, neg = self.proxy.resolver.cache_stats()
+        # SNAPSHOT self.proxy ONCE: a Stop during the diagnostic cleared it
+        # on the main thread and the second read could hit None (the same
+        # race _diag_tunnel already guards against)
+        proxy = self.proxy
+        if proxy:
+            pos, neg = proxy.resolver.cache_stats()
             self._diag_result("Runtime state", "info",
                               f"DNS cache {pos}+{neg} entries · strategy memory "
-                              f"{len(self.proxy._strat_pref)} hosts · "
+                              f"{len(proxy._strat_pref)} hosts · "
                               f"{self.stats.totals()[1]} connections open")
         net_up = str(getattr(self.cfg, "upstream_proxy", "") or "")
         self._diag_result("Network proxy", "info",
-                          f"tunneling through the network's own proxy ({net_up})"
+                          f"tunneling through the network's own proxy "
+                          f"({winproxy.mask_proxy(net_up)})"
                           if net_up else "none — direct connections allowed")
         # antivirus (helps interpret Defender false positives)
         try:
@@ -3508,8 +3605,12 @@ def run():
         try:
             if winproxy.has_backup():
                 winproxy.restore_from_file()
-            elif winproxy._is_ours(winproxy.read_current()):
-                # no app instance exists here — heuristic fallback
+            elif winproxy.looks_like_ours(winproxy.read_current()):
+                # no app instance exists here (no session port/token), so
+                # the one-arg _is_ours heuristic used to fall through to
+                # startswith('127.0.0.1') — which wiped a local Clash or
+                # Fiddler proxy on a startup crash. The self-identifying
+                # PAC URL ('/hookip-…pac') is the only safe marker.
                 winproxy.remove_proxy()
         except Exception:
             pass

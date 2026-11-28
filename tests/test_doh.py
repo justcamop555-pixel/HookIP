@@ -1319,6 +1319,95 @@ def test_split_horizon_system_rescue():
           str(snap))
 
 
+def test_cname_followup_double_release():
+    """Regression: the CNAME follow-up rcode-3 / rcode!=0 paths released
+    the pooled connection EXPLICITLY and then the finally released the
+    SAME lock again — RuntimeError('release unlocked lock') from a
+    finally REPLACES the return value, kills the hedge worker thread and
+    loses the vote ('no result'). Both explicit releases are gone; the
+    finally alone releases."""
+    for label, followup, want in (
+            ("rcode 3", {"rcode": 3, "answers": []}, "nx"),
+            ("rcode 2", {"rcode": 2, "answers": []}, "err")):
+        r = make_resolver()
+        releases = []
+
+        def counting_release(conn):
+            try:
+                conn._reqlock.release()
+                releases.append("ok")
+            except RuntimeError as e:
+                releases.append(f"ERR:{e}")
+
+        r._release_doh = counting_release
+
+        def session(name, dns_host, ip, _d=followup):
+            c = FakeConn(ip, name)
+            # request 1 (direct query) pops the scripted CNAME answer;
+            # request 2 (the follow-up) answers from default
+            c.default = _d
+            c.script = [{"rcode": 0,
+                         "answers": [("chain.test", 5, 300, "target.test")]}]
+            assert c._reqlock.acquire(blocking=False)
+            return c
+
+        r._doh_session = session
+        resolvers = [dohmod.RESOLVERS[0]]
+        with mock.patch.object(dohmod, "dnsmsg", StubDns):
+            out = r._doh_attempt(resolvers[0][0], resolvers[0][1],
+                                 resolvers[0][2], "chain.test", 1, b"q")
+        check(f"CNAME follow-up {label}: no double release",
+              releases == ["ok"], str(releases))
+        check(f"CNAME follow-up {label}: verdict survives the finally",
+              out[0] == want, repr(out))
+
+
+def test_cache_hosts_returns_names():
+    """cache_hosts() must return host NAME strings (the cache keys are
+    (host, qtype) tuples — returning them raw crashed the 'Clear DNS
+    cache' log line on ', '.join())."""
+    r = make_resolver()
+    with r._lock:
+        r._cache[("b.test", 1)] = (time.time() + 60, ["1.1.1.1"])
+        r._cache[("a.test", 28)] = (time.time() + 60, ["::1"])
+        r._cache[("a.test", 1)] = (time.time() + 60, ["2.2.2.2"])
+    hosts = r.cache_hosts()
+    check("cache_hosts: sorted distinct names",
+          hosts == ["a.test", "b.test"], repr(hosts))
+    check("cache_hosts: joins cleanly (the Clear-cache log path)",
+          ", ".join(hosts[:5]) == "a.test, b.test", repr(hosts))
+
+
+def test_cache_trim_keeps_freshest():
+    """Above the cap the trim kept the SOONEST-to-expire half (ascending
+    sort) and threw away the freshest entries — exactly backwards."""
+    now = time.time()
+    r = make_resolver()
+    r._via_doh = lambda host, qtype: (["9.9.9.9"], 300, None)
+    r._via_tcp_dns = lambda *a, **k: ([], 0)
+    r._via_udp_dns = lambda *a, **k: ([], 0)
+    r._via_system = lambda *a, **k: ([], 0)
+    with r._lock:
+        r._cache[("oldest.test", 1)] = (now + 10, ["1.1.1.1"])
+        r._cache[("mid.test", 1)] = (now + 100, ["3.3.3.3"])
+        r._cache[("fresh.test", 1)] = (now + 280, ["2.2.2.2"])
+
+    class TinyProfile:
+        cache_cap = 2
+        neg_cache_cap = 4096
+
+    # the lookup checks the cap BEFORE writing: with 3 alive entries the
+    # trim fires, keeps the freshest half, then the new entry is written
+    with mock.patch.object(dohmod, "profile", lambda: TinyProfile()):
+        r.resolve("new.test")
+    with r._lock:
+        keys = sorted(r._cache)
+    check("cache trim evicts the OLDEST entries, not the freshest",
+          ("fresh.test", 1) in r._cache and
+          ("oldest.test", 1) not in r._cache and
+          ("mid.test", 1) not in r._cache, str(keys))
+
+
 def test_cache_keys_include_qtype():
     """Regression: the cache used to key by HOST only — an AAAA lookup of
     a name whose A answer was cached got the A records back (and an AAAA
@@ -1375,6 +1464,9 @@ if __name__ == "__main__":
     test_doh_bypass_dropped_when_plaintext_dies()
     test_split_horizon_system_rescue()
     test_cache_keys_include_qtype()
+    test_cname_followup_double_release()
+    test_cache_hosts_returns_names()
+    test_cache_trim_keeps_freshest()
 
     print()
     print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")

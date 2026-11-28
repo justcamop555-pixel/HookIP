@@ -22,6 +22,8 @@ OpenVPN, …) are NOT detected; the module would rather be silent than
 wrong. All probes are best effort: ANY failure (timeout, missing CLI,
 undecodable output) yields None and the app behaves exactly as before.
 """
+from __future__ import annotations
+
 import re
 import subprocess
 import threading
@@ -66,10 +68,12 @@ def _tasklist_images():
 def _warp_status():
     """'connected' | 'disconnected' | None (CLI missing / unknown output).
 
-    Verified against the installed CLI: `warp-cli status` prints
-    'Status update: Connected' / 'Status update: Disconnected' (older
-    builds: 'Status: Connected'). Both wordings are accepted; anything
-    unrecognized returns None so we never claim a state we have not seen."""
+    Recognized wordings OBSERVED from the installed CLI: `warp-cli status`
+    prints 'Status update: Connected' / 'Status update: Disconnected'
+    (older builds: 'Status: Connected'). Both wordings are accepted;
+    anything unrecognized returns None so we never claim a state we have
+    not seen. 'disconnected' is matched before 'connected' so a status
+    line mentioning both resolves to the actual state word."""
     try:
         out = subprocess.run(
             ["warp-cli", "status"], capture_output=True, text=True,
@@ -88,11 +92,13 @@ def _warp_status():
 def _warp_mode():
     """'full' | 'proxy' | None. Best effort read of `warp-cli settings`.
 
-    'Mode: WarpWithDnsOverHttps' is VERIFIED output of the installed CLI;
-    a proxy mode is detected by the 'WarpProxy' marker (UNVERIFIED —
-    verified only in the tests of this module via stubs). None means we
-    could not tell, and the caller gets a neutral explanation instead of
-    a guess stated as fact."""
+    'Mode: WarpWithDnsOverHttps' is output OBSERVED from the installed
+    CLI (full tunnel). The 'WarpProxy' marker for proxy mode is BELIEVED
+    but not confirmed against a live proxy-mode session — an unrecognized
+    output returns None and the caller gets the neutral 'mode could not
+    be determined' explanation, never a guess stated as fact. The
+    why_text for proxy mode says SOCKS5 — verify against Cloudflare's
+    current documentation before relying on that detail."""
     try:
         out = subprocess.run(
             ["warp-cli", "settings"], capture_output=True, text=True,
@@ -112,9 +118,10 @@ def _warp_mode():
 
 def _probe():
     """One detection round. Returns (state, confident):
-    confident=True means the process table was actually read (an empty
-    table is a CONFIDENT 'no VPN'); confident=False means detection ran
-    into trouble and the answer must expire quickly."""
+    confident=True means detection produced a REAL answer; an EMPTY or
+    unreadable process table is treated as a FAILURE (confident=False,
+    20 s cache) — the code deliberately errs on the side of probing
+    again soon rather than trusting a table it could not really read."""
     names = _tasklist_images()
     if not names:
         return None, False            # tasklist failed — not confident
@@ -141,10 +148,16 @@ def detect(force=False):
     """Best-effort VPN detection.
 
     Returns None (nothing detected / detection failed / state unknown) or
-    a dict: kind, mode ("full" | "proxy" | "off" | None), detail.
-    A confident answer is cached 5 minutes; a failed probe only 20 s so a
-    VPN started moments later is noticed. Concurrent callers share ONE
-    in-flight probe instead of each spawning their own tasklist."""
+    a dict: kind, mode ("full" | "proxy" | "off" | None), detail. NOTE:
+    a dict does NOT mean a VPN is ACTIVE — mode "off" is WARP installed
+    but disconnected; callers must gate on mode (the app's pill, toast
+    and diagnostics all do).
+    Caching: a confident 'WARP not running' answer is stable and trusted
+    for 5 minutes; a connected/off answer only 60 s (connecting and
+    disconnecting are quick user actions the UI must notice); a failed
+    probe 20 s. Concurrent callers share ONE in-flight probe instead of
+    each spawning their own tasklist. The returned dict is a COPY —
+    callers may not mutate the shared cache entry."""
     global _cache, _last
     if force:
         with _cache_lock:
@@ -153,25 +166,32 @@ def detect(force=False):
         if _cache is not None:
             state, at, ttl = _cache
             if time.monotonic() - at < ttl:
-                return state
+                return dict(state) if state else None
     with _probe_lock:                 # first caller probes, others wait
         with _cache_lock:             # the waiter may now find it fresh
             if _cache is not None:
                 state, at, ttl = _cache
                 if time.monotonic() - at < ttl:
-                    return state
+                    return dict(state) if state else None
         state, confident = _probe()
-        ttl = _CACHE_OK if confident else _CACHE_FAIL
+        if confident and state is None:
+            ttl = _CACHE_OK           # WARP not running: stable for 5 min
+        elif confident:
+            ttl = 60.0                # connected/off: user can flip it fast
+        else:
+            ttl = _CACHE_FAIL
         with _cache_lock:
             _cache = (state, time.monotonic(), ttl)
             _last = state
-    return state
+    return dict(state) if state else None
 
 
 def peek():
     """The most recent detection result WITHOUT probing (never blocks,
     never spawns a process). None when nothing has been detected yet.
-    Used where a synchronous probe would be unacceptable (UI thread)."""
+    Used where a synchronous probe would be unacceptable (UI thread).
+    CAUTION: the result can be arbitrarily OLD (no expiry is applied) —
+    treat it as a hint, never as the current state."""
     return _last
 
 
