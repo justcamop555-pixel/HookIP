@@ -10,6 +10,8 @@ import sys
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
@@ -60,6 +62,26 @@ def _parse_sha_file(txt):
     tok = parts[0].strip().lower() if parts else None
     if tok and re.fullmatch(r"[0-9a-f]{64}", tok):
         return tok
+    return None
+
+
+def _tag_checksum(repo, tag, fetch):
+    """Fetch the .sha256 release asset for `tag` DIRECTLY from github.com
+    (NOT API-rate-limited): a ~70-byte download that works even when the
+    API returns 403. `fetch` is a caller-supplied (url, timeout) ->
+    response callable so both the check-time (proxy→direct retry) and
+    the download-time fetch policies apply unchanged.
+    Returns (sha_hex, sha_url, exe_url) or None."""
+    base = f"https://github.com/{repo}/releases/download/{tag}"
+    for sha_name in ("HookIP.exe.sha256", "HookIP_x64.exe.sha256"):
+        try:
+            with fetch(f"{base}/{sha_name}", 10) as r3:
+                got = _parse_sha_file(r3.read(512).decode("utf-8", "replace"))
+            if got:
+                exe_url = f"{base}/{sha_name[:-len('.sha256')]}"
+                return (got, f"{base}/{sha_name}", exe_url)
+        except (OSError, urllib.error.URLError, ValueError):
+            continue
     return None
 
 
@@ -680,6 +702,9 @@ class App:
             # The system proxy may point at HookIP itself; if the request
             # fails mid-transition, retry DIRECT (no system proxy) so a
             # starting/stopping tunnel never fakes an 'offline' verdict.
+            if isinstance(req, str):
+                req = urllib.request.Request(
+                    req, headers={"User-Agent": "HookIP-updater"})
             try:
                 return urllib.request.urlopen(req, timeout=timeout)
             except OSError:
@@ -691,20 +716,7 @@ class App:
             """github.com is NOT API-rate-limited: the tag's .sha256 release
             asset is a ~70-byte download that works even when the API
             returns 403. Returns (sha_hex, sha_url, exe_url) or None."""
-            base = f"https://github.com/{self.UPDATE_REPO}/releases/download/{tag}"
-            for sha_name in ("HookIP.exe.sha256", "HookIP_x64.exe.sha256"):
-                try:
-                    req3 = urllib.request.Request(
-                        f"{base}/{sha_name}",
-                        headers={"User-Agent": "HookIP-updater"})
-                    with fetch(req3, timeout=10) as r3:
-                        got = _parse_sha_file(r3.read(512).decode("utf-8", "replace"))
-                    if got:
-                        exe_url = f"{base}/{sha_name[:-len('.sha256')]}"
-                        return (got, f"{base}/{sha_name}", exe_url)
-                except (OSError, urllib.error.URLError, ValueError):
-                    continue
-            return None
+            return _tag_checksum(self.UPDATE_REPO, tag, fetch)
 
         def redirect_fallback():
             """Some users cannot reach api.github.com at all (DNS/TLS
@@ -768,6 +780,22 @@ class App:
                             # exe URL is derived from the .sha256 name, so
                             # it always matches the checksum we fetched
                             asset = probed_exe
+                if sha_asset and not sha_pre:
+                    # CACHE THE CHECKSUM AT CHECK TIME on the normal path
+                    # too. The old code only filled sha_pre on the
+                    # rate-limited/offline fallback paths — when the API
+                    # worked, the download-time checksum had exactly ONE
+                    # live source (the .sha256 asset fetch), and one
+                    # transient objects.githubusercontent.com failure
+                    # refused the whole download. This is a ~70-byte GET
+                    # via the same proxy→direct fetch; a failed or
+                    # non-hex answer leaves sha_pre None (strict parse).
+                    try:
+                        with fetch(sha_asset, timeout=10) as sr:
+                            sha_pre = _parse_sha_file(
+                                sr.read(512).decode("utf-8", "replace"))
+                    except (OSError, urllib.error.URLError, ValueError):
+                        sha_pre = None
         except urllib.error.HTTPError as exc:
             offline = exc.code in (403, 429, 500, 502, 503)
             http_error = exc.code   # NOT 'offline': the network answered
@@ -911,10 +939,17 @@ class App:
                 self.update_label.configure(text=f"update available: {latest}", fg=WARN)
                 self.update_pill.configure(text=f"⬆ {latest} — click to update", fg=WARN)
                 self.log.ok(f"Update available: {latest} — you are on v{__version__}.")
-                notify.notify("HookIP update available",
-                              f"{latest} is out (you have v{__version__}). "
-                              "Click the banner in the app to get it.",
-                              timeout_s=12)
+                # toast ONCE per version per session: an exe left in the
+                # tray for days re-checked every 12 h and re-toasted the
+                # SAME 'update available' — dozens of identical
+                # notifications while the user is asleep. The pill and
+                # label still show the state on every check.
+                if latest not in getattr(self, "_update_toasted", set()):
+                    self._update_toasted = {latest}
+                    notify.notify("HookIP update available",
+                                  f"{latest} is out (you have v{__version__}). "
+                                  "Click the banner in the app to get it.",
+                                  timeout_s=12)
                 # one-click download straight from the release (public repo)
                 if asset:
                     self._update_asset_url = asset
@@ -1099,17 +1134,41 @@ class App:
                     self.log.info("Update checksum taken from the release "
                                   "notes (asset CDN unreachable).")
             if expected is None:
+                # LAST source: re-probe the .sha256 asset for this tag
+                # straight from github.com at DOWNLOAD time. The check-time
+                # fetch and the notes may both predate a transient CDN
+                # failure that has already healed — one more cheap GET
+                # before refusing a 14 MB download.
+                dl_tag = (getattr(self, "_pending_ver", None)
+                          or (url.rsplit("/tag/", 1)[-1].split("/")[0]
+                              if "/tag/" in url else ""))
+                if dl_tag:
+                    try:
+                        found = _tag_checksum(self.UPDATE_REPO, dl_tag, fetch)
+                    except Exception:   # noqa: BLE001 — refusal, not crash
+                        found = None
+                    if found:
+                        expected = found[0]
+                        sha_src = ("the release's .sha256 asset (re-probed "
+                                   "at download time)")
+                        self.log.info("Update checksum taken from a "
+                                      "download-time re-probe of the "
+                                      "release's .sha256 asset.")
+            if expected is None:
                 self.log.error(
                     "Update download REFUSED: no checksum could be "
                     "obtained for this release (the .sha256 asset, the "
-                    "check-time fetch and the release notes all failed) "
-                    "— often transient: retry, or install manually from "
-                    "the Releases page.")
+                    "check-time fetch, the release notes and the "
+                    "download-time re-probe all failed) — often "
+                    "transient: retry, or install manually from the "
+                    "Releases page.")
+                # a 10-minute cooldown: a user (or a retry loop) hammering
+                # Download used to stack dozens of identical toasts
                 notify.notify(
                     "HookIP — update download failed",
                     "No checksum could be obtained for this release, so "
                     "the download was refused. Install manually from the "
-                    "Releases page.", timeout_s=12)
+                    "Releases page.", timeout_s=12, cooldown_s=600.0)
                 self._ui_queue.put(("dl_done", (False,)))
                 return
             if expected:
@@ -1122,7 +1181,7 @@ class App:
                     notify.notify("HookIP — update download failed",
                                   "The downloaded file did not match its "
                                   "checksum and was deleted. Try again.",
-                                  timeout_s=12)
+                                  timeout_s=12, cooldown_s=600.0)
                     # re-enable the button too — the mismatch path used to
                     # leave it stuck on 'downloading…' forever
                     self._ui_queue.put(("dl_done", (False,)))

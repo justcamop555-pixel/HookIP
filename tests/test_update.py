@@ -355,6 +355,104 @@ test_sha_pre_fallback_chain()
 test_worker_redirect_populates_checksum_sources()
 test_worker_asset_sha_pairing()
 
+
+def test_worker_caches_sha_at_check_time():
+    """NORMAL API path: when the assets list DOES contain the .sha256, the
+    check now fetches it immediately (~70-byte GET) and puts it in the
+    result's sha_pre. The old code only filled sha_pre on the
+    rate-limited/offline fallback paths — with a working API the
+    download-time checksum had exactly ONE live source, and one
+    transient asset-CDN failure refused a good 14 MB download."""
+    import json as _json
+    sha_line = (("ef" * 32) + "  HookIP.exe" + chr(10)).encode()
+
+    def fake_urlopen(req, timeout=None):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if url.endswith(".sha256"):
+            class S:
+                def read(self, n=-1): return sha_line
+                def __enter__(self): return self
+                def __exit__(self, *a): return None
+            return S()
+        data = _json.dumps({
+            "tag_name": "v3.0.0", "html_url": "https://github.com/r/tag/v3.0.0",
+            "prerelease": False, "body": "notes",
+            "assets": [{"name": n, "browser_download_url":
+                        f"https://github.com/r/releases/download/v3.0.0/{n}"}
+                       for n in ("HookIP.exe", "HookIP.exe.sha256")]}).encode()
+        class R:
+            def read(self, n=-1): return data
+            def __enter__(self): return self
+            def __exit__(self, *a): return None
+        return R()
+
+    captured = []
+    app = make_fake_app()
+    app.UPDATE_REPO = appmod.App.UPDATE_REPO
+    app._ui_queue = types.SimpleNamespace(put=lambda item: captured.append(item))
+    with _mock.patch.object(_urlreq, "urlopen", fake_urlopen),          _mock.patch.object(_urlreq, "build_opener",
+                            lambda *a, **k: (_ for _ in ()).throw(OSError("x"))):
+        appmod.App._update_worker(app)
+    (l, u, off, a, sa, pre, b, e, sp) = captured[0][1]
+    check("normal API path caches the checksum at CHECK time",
+          sp == "ef" * 32 and a and sa, f"pre={str(sp)[:12]}…")
+
+
+def test_download_time_reprobe():
+    """Download-time 4th source: when the .sha256 asset URL, the
+    check-time fetch and the notes ALL yield nothing, the worker now
+    re-probes the tag's .sha256 straight from github.com before
+    refusing. One transient CDN failure must not kill a good download."""
+    got_ok = []
+    import hashlib as _hl
+    payload = b'REPROBE-SHA-TEST' * 40
+    sha = _hl.sha256(payload).hexdigest()
+    d = tempfile.mkdtemp()
+    try:
+        app = make_fake_app()
+        app.UPDATE_REPO = appmod.App.UPDATE_REPO
+        app._update_body = ""            # notes carry no sha
+        app._downloaded_ok = False
+        app._dl_progress = lambda *a, **k: None
+        app.log = types.SimpleNamespace(
+            debug=lambda *a, **k: None, warn=lambda *a, **k: None,
+            error=lambda *a, **k: None, info=lambda *a, **k: None,
+            ok=lambda *a, **k: got_ok.append(a[0]))
+        app._update_asset_url = ("https://github.com/r/HookIP/releases/"
+                                 "download/v9.8.8/HookIP.exe")
+        app._update_sha_url = None       # source 1 unavailable
+        app._update_sha_pre = None       # source 2 unavailable
+        app._pending_ver = "v9.8.8"
+        exe = os.path.join(d, 'HookIP.exe')
+
+        def fake_urlopen(req, timeout=None):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.endswith(".sha256"):
+                class S:
+                    def read(self, n=-1): return (sha + "  HookIP.exe\n").encode()
+                    def __enter__(self): return self
+                    def __exit__(self, *a): return None
+                return S()
+            return _io2.BytesIO(payload)
+
+        with _mock.patch.object(appmod.sys, "frozen", True, create=True),              _mock.patch.object(appmod.sys, "executable", exe),              _mock.patch.object(_urlreq, "urlopen", fake_urlopen),              _mock.patch.object(_urlreq, "build_opener",
+                                lambda *a, **k: (_ for _ in ()).throw(OSError("x"))):
+            appmod.App._download_worker(
+                app, 'https://github.com/r/HookIP/releases/'
+                'download/v9.8.8/HookIP.exe')
+        newexe = os.path.join(d, 'HookIP.exe.new')
+        check("download-time re-probe rescues the download",
+              os.path.isfile(newexe) and open(newexe, 'rb').read() == payload,
+              "download refused" if not os.path.isfile(newexe) else "ok")
+        check("checksum source logged as download-time re-probe",
+              any("re-probe" in m for m in got_ok), str(got_ok))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+test_worker_caches_sha_at_check_time()
+test_download_time_reprobe()
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)
