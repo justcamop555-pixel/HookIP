@@ -286,8 +286,12 @@ class App:
         self.root.after(120, self._pump_tray)
         if not self.tray.available:
             self.log.debug("System tray unavailable — window-only mode.")
-        # update check (quiet at startup; manual button in Settings)
-        self.root.after(15000, self.check_updates)
+        # updates are MANUAL-ONLY: no startup check, no 12 h/30 min timers.
+        # The user said 'i never ask for update' — HookIP must never touch
+        # the update machinery uninvited (the old auto-check produced
+        # 'update available' toasts and, when a download was in flight,
+        # 'update download failed' toasts the user never asked for). The
+        # Settings → Updates button and the tray item stay.
         self._log_pos = 0  # kept for compatibility; pump now uses drain()
         self.root.after(250, self._pump_log)
         try:
@@ -688,22 +692,6 @@ class App:
         self.update_label.configure(text="checking…", fg=MUTED)
         threading.Thread(target=self._update_worker, daemon=True).start()
 
-    def _schedule_update_recheck(self, delay_ms):
-        """(Re)schedule the next automatic update check, cancelling any
-        pending one first. Both the 12 h cadence and the 30 min offline
-        retry used to stack a NEW timer on every result — repeated manual
-        checks and offline periods multiplied them permanently."""
-        try:
-            old = getattr(self, "_update_after", None)
-            if old:
-                self.root.after_cancel(old)
-        except (tk.TclError, RuntimeError, ValueError):
-            pass
-        try:
-            self._update_after = self.root.after(delay_ms, self.check_updates)
-        except (tk.TclError, RuntimeError):
-            pass
-
     def _update_worker(self):
         import json as _json
         import urllib.request
@@ -916,10 +904,8 @@ class App:
                 self.update_pill.configure(text="", fg=MUTED)
                 if not dl_locked:
                     self._dl_btn.pack_forget()
-                # offline is usually transient (or our own tunnel mid-restart)
-                # — re-check in 30 min instead of waiting 12 h (cancels any
-                # pending timer first; this path used to stack timers)
-                self._schedule_update_recheck(30 * 60 * 1000)
+                # MANUAL-ONLY updates: no automatic re-check timers (the
+                # user checks again themselves when they want to)
                 return
             self._update_url = url
             remote = self._ver_tuple(latest)
@@ -998,9 +984,7 @@ class App:
                     self._dl_btn.pack_forget()
         except (tk.TclError, RuntimeError):
             pass
-        # re-check every 12 h so a published update is noticed without a
-        # restart — cancels any pending timer first (no stacking)
-        self._schedule_update_recheck(12 * 3600 * 1000)
+        # MANUAL-ONLY updates: the worker never schedules its own re-check.
 
     def _download_update(self):
         url = getattr(self, "_update_asset_url", None)

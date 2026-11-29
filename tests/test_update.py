@@ -453,6 +453,36 @@ def test_download_time_reprobe():
 test_worker_caches_sha_at_check_time()
 test_download_time_reprobe()
 
+
+# ---- MANUAL-ONLY UPDATES (user: 'i never ask for update') ---------------
+# HookIP must never touch the update machinery uninvited: no startup
+# check timer, no 12 h / 30 min auto re-checks. Update activity happens
+# ONLY when the user clicks 'Check for updates' (Settings or tray).
+_src = open(os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), "hookip", "app.py"), encoding="utf-8").read()
+check("no startup auto-check timer (after 15000 gone)",
+      "after(15000, self.check_updates)" not in _src)
+check("no automatic re-check scheduler remains",
+      "_schedule_update_recheck" not in _src and
+      "check_updates)" not in _src.split("def check_updates")[0].split("after(")[-1])
+
+_q2 = []
+_app2 = make_fake_app()
+_app2._schedule_update_recheck = lambda ms: _q2.append(ms)
+appmod.App._update_result(_app2, None, None, offline=True, http_error=429)
+check("failed/offline check results schedule NO auto re-check",
+      _q2 == [], str(_q2))
+_app2b = make_fake_app()
+_app2b._schedule_update_recheck = lambda ms: _q2.append(ms)
+_app2b._ver_tuple = lambda s: appmod.App._ver_tuple(s)
+_app2b._update_toasted = set()
+appmod.App._update_result(
+    _app2b, "v1.2.1", "https://github.com/r/HookIP/releases/tag/v1.2.1",
+    offline=False, http_error=None,
+    asset=None, sha_asset=None, prerelease=False, body="notes")
+check("successful check result schedules NO auto re-check",
+      _q2 == [], str(_q2))
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)
