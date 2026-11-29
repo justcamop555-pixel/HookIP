@@ -660,6 +660,15 @@ class ProxyServer:
                 for h, entry in list(self._fails.items()):
                     if entry[0] < now:
                         del self._fails[h]
+                if len(self._fails) > 256:
+                    # expired entries freed nothing (a <60 s burst of >256
+                    # distinct failing hosts): drop the OLDEST entries, not
+                    # none — the old fallback left the map growing for the
+                    # rest of the minute
+                    oldest = sorted(self._fails.items(),
+                                    key=lambda kv: kv[1][0])
+                    for h, _ in oldest[:len(self._fails) - 256]:
+                        del self._fails[h]
             self._fails[host] = (time.time() + 60, count, capped)
         if capped:
             # dedupe the per-host DEBUG note: a browser retry-storm against a
@@ -695,7 +704,15 @@ class ProxyServer:
                               if not ts or ts[-1] < now - 600]:
                         del self._dpi_hist[h]
                     if len(self._dpi_hist) > 256:
-                        self._dpi_hist.clear()
+                        # drop the OLDEST hosts by newest kill — the old
+                        # fallback cleared the WHOLE map, wiping the DPI
+                        # memory of the hot hosts this map exists for
+                        oldest = sorted(
+                            self._dpi_hist,
+                            key=lambda h: self._dpi_hist[h][-1]
+                            if self._dpi_hist[h] else 0)
+                        for h in oldest[:len(self._dpi_hist) - 256]:
+                            del self._dpi_hist[h]
                 hist = self._dpi_hist[host] = []
             hist.append(now)
             del hist[:-8]              # keep the newest 8 kills per host
@@ -1001,6 +1018,14 @@ class ProxyServer:
         with self._state_lock:
             pref = self._strat_pref.get(host)
         strategies = [s for s in (pref, self.cfg.strategy) if s and s != "raw"]
+        # DEDUPE: the remembered winner is often the configured default
+        # (smart won while smart is the default) — the list comprehension
+        # above then contained it TWICE and the loop replayed the identical
+        # losing handshake twice before moving on (a wasted full attempt
+        # cycle: connect + ClientHello + probe on every failure).
+        seen_strats = set()
+        strategies = [s for s in strategies
+                      if not (s in seen_strats or seen_strats.add(s))]
         for alt in ("smart", "chunk", "random"):
             if alt not in strategies:
                 strategies.append(alt)
@@ -1105,11 +1130,22 @@ class ProxyServer:
                     # last resort (the old isinstance chain hit the
                     # DpiReset branch too — UpstreamDied subclasses it —
                     # and poisoned the host's DPI memory)
+                    if frag_now != stealth:
+                        # SAME escalation as the in-loop UpstreamDied branch:
+                        # the raw-pref path used to keep the default size,
+                        # so the first fragmented retry replayed a coarser
+                        # split than the equivalent non-raw-pref flow
+                        frag_now = stealth
                     need_backoff = True
                 elif isinstance(exc, DpiReset):
                     saw_dpi = True
                     dpi_kills += 1
-                    self._note_dpi(host)
+                    if not excl:
+                        # excluded hosts never fragment and never use the
+                        # hot-start memory — recording kills for them only
+                        # polluted the bounded map (their fake 'kills' could
+                        # evict a REAL host's adaptive memory)
+                        self._note_dpi(host)
                     need_backoff = True    # the strategies loop backs off
                 last_err = exc
                 attempt_errors.append(f"raw: {exc}")
@@ -1176,7 +1212,8 @@ class ProxyServer:
                 elif isinstance(exc, DpiReset):
                     saw_dpi = True
                     dpi_kills += 1
-                    self._note_dpi(host)
+                    if not excl:      # excluded hosts: no DPI memory (see raw-pref branch)
+                        self._note_dpi(host)
                     if frag_now != stealth:
                         # ADAPTIVE ESCALATION: after the first kill in
                         # this connection, every remaining fragmented
@@ -1208,6 +1245,14 @@ class ProxyServer:
         # but the fragmented attempts have already failed — connectivity
         # beats silence.
         if saw_dpi and not excl:
+            # honor the pending backoff here too: the last resort IS another
+            # reconnect, and the middlebox that killed three fragmented
+            # handshakes kills immediate reconnects just the same (the loop
+            # only paced ATTEMPTS 2..n — the kills after the final loop
+            # iteration used to flow straight into this connect)
+            if need_backoff:
+                _SLEEP(min(0.05 * (2 ** (dpi_kills - 1)), 0.25))
+                need_backoff = False
             try:
                 ssock = self._tunnel_once(csock, host, port, "raw", first,
                                           excl, force_no_frag=True,
@@ -1222,6 +1267,16 @@ class ProxyServer:
             except (OSError, ResolveError) as exc2:
                 attempt_errors.append(f"unfragmented: {exc2}")
                 last_err = exc2
+                if isinstance(exc2, DpiReset):
+                    # the PLAIN handshake was killed too — the strongest
+                    # DPI evidence in the whole flow (every fragmentation
+                    # pattern AND the default handshake died). The old flow
+                    # recorded nothing: the second round fired instantly
+                    # (no pacing) and the cross-connection memory saw only
+                    # 3 of the 4 kills, under-counting the hot threshold.
+                    dpi_kills += 1
+                    self._note_dpi(host)
+                    need_backoff = True
         # FLAP RETRY / ADAPTIVE SECOND ROUND: one more fresh attempt when
         # the 6 s budget allows.
         #   - a host that tunneled successfully BEFORE and now fails every
@@ -1239,11 +1294,21 @@ class ProxyServer:
         if not excl and (host in self._strat_pref or
                          (saw_dpi and not was_capped)) and \
                 (time.time() - t_start) < 6.0:
+            # pace the second round as well (see the last resort above):
+            # an immediate reconnect after the final kill is the exact
+            # pattern DPI middleboxes detect and reset
+            if need_backoff:
+                _SLEEP(min(0.05 * (2 ** (dpi_kills - 1)), 0.25))
+                need_backoff = False
             try:
                 ssock = self._tunnel_once(csock, host, port, "smart", first,
                                           excl, count_first=count_first,
                                           frag_size=stealth if saw_dpi else None)
-                if saw_dpi and host not in self._strat_pref:
+                if saw_dpi:
+                    # saw_dpi is THIS connection's evidence; the old
+                    # `and host not in self._strat_pref` mislabeled a real
+                    # DPI recovery as 'flapping' whenever a stale pref
+                    # (e.g. 'raw' from a previous network) existed
                     self.log.info(
                         f"{host}:{port} recovered on the adaptive second "
                         f"round with {stealth}-byte fragments after DPI "

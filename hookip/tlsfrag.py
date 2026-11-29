@@ -94,7 +94,15 @@ def hello_needed(data):
         return 5 - len(data)
     reclen = int.from_bytes(data[3:5], "big")
     total = 5 + reclen
-    if total > 17000:
+    # SAME structural ceiling as parse_client_hello (5 + 65535): the old
+    # 17 000 cap STOPPED COLLECTING on a legitimately padded >17 KB
+    # ClientHello that arrived across several reads — the incomplete
+    # record then failed parse and fell back to the unfragmented 4096-byte
+    # send, exposing the SNI to DPI even though parse had been widened to
+    # accept big padded hellos. Waiting longer is bounded: the sniff loop
+    # stops at 65 540 bytes, and the hello timeout still bounds a stream
+    # that never completes.
+    if total > 5 + 65535:
         return 0
     return max(0, total - len(data))
 

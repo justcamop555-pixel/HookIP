@@ -172,8 +172,36 @@ full = build_hello("example.com")
 check("hello_needed complete -> 0", tf.hello_needed(full) == 0)
 check("hello_needed partial body -> remaining",
       tf.hello_needed(full[:30]) == len(full) - 30)
-check("hello_needed oversized -> 0",
-      tf.hello_needed(b"\x16\x03\x01\xff\xff" + b"\x00" * 10) == 0)
+# a full-length declared record (reclen 0xFFFF = the structural maximum)
+# is WAITED for now: the old 17 000 cap stopped collecting on legitimately
+# padded >17 KB hellos, whose incomplete record then fell back to the
+# UNFRAGMENTED 4096-byte send (SNI exposed). hello_needed matches
+# parse_client_hello's ceiling; the sniff is bounded at 65 540 bytes.
+check("hello_needed full-length declared -> keeps waiting",
+      tf.hello_needed(b"\x16\x03\x01\xff\xff" + b"\x00" * 10) == 65525)
+
+# a >17 KB padded ClientHello arriving across several reads is now
+# collected to completion, parsed, and fragmented (SNI hidden) instead of
+# falling back to the unfragmented 4096-byte send
+full_padded = build_hello("padded.example.com", extra_ext=True)
+# extend with a padding extension (etype 21) to push past 17 KB: the
+# declared record length lives at bytes [3:5]
+pad_ext = struct.pack(">HH", 21, 20000) + b"\x00" * 20000
+pad_hello = (full_padded[:3]
+             + struct.pack(">H", int.from_bytes(full_padded[3:5], "big")
+                           + len(pad_ext))
+             + full_padded[5:] + pad_ext)
+info_p = tf.parse_client_hello(pad_hello)
+check("padded >17KB hello parses with SNI",
+      info_p is not None and info_p["host"] == "padded.example.com",
+      str(info_p and info_p["host"]))
+check("padded hello completes exactly", tf.hello_needed(pad_hello) == 0)
+check("padded hello partial -> still waiting",
+      tf.hello_needed(pad_hello[:10000]) == len(pad_hello) - 10000,
+      str(tf.hello_needed(pad_hello[:10000])))
+parts_p = tf.fragment(pad_hello, "smart", 2)
+check("padded hello fragmented, stream round-trips",
+      len(parts_p) > 1 and b"".join(parts_p) == pad_hello)
 
 # ---- chunk_size non-int fallback -------------------------------------
 for strat in ("smart", "chunk", "random"):

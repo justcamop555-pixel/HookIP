@@ -1841,16 +1841,18 @@ def test_adaptive_backoff_sleeps():
         res = {}
         th = run_tunnel_async(ps, client, peer, "backoff.test", 443, res)
         th.join(10)
-        # sleeps BEFORE attempts 2..n: escalating 0.05/0.1 (capped 0.25)
+        # sleeps BEFORE attempts 2..n AND before the raw last resort and
+        # the adaptive second round: escalating 0.05/0.1/0.2/0.25 (capped)
         check("adaptive: escalating backoff between killed attempts",
               len(slept) >= 2 and slept[0] <= slept[-1] and
               all(0 < s <= 0.25 for s in slept), str(slept))
-        # sleeps happen only BEFORE an in-loop attempt that follows a
-        # kill: smart-kill -> 0.05 before chunk, chunk-kill -> 0.1 before
-        # random; the random kill ends the LOOP (raw/second round are
-        # outside it and get no extra pause)
-        check("adaptive: backoff between in-loop attempts only",
-              slept == [0.05, 0.1], f"{slept} vs {calls}")
+        # pacing now covers EVERY reconnect after a kill, not only the
+        # in-loop attempts: smart-kill -> 0.05 before chunk, chunk-kill ->
+        # 0.1 before random, random-kill -> 0.2 before the raw last
+        # resort, whose own kill -> 0.25 (capped) before the second round
+        check("adaptive: backoff before in-loop attempts, last resort "
+              "and second round",
+              slept == [0.05, 0.1, 0.2, 0.25], f"{slept} vs {calls}")
         client.close(); peer.close()
 
         # plain (non-DPI) failures must NOT sleep
@@ -2005,6 +2007,118 @@ def test_adaptive_raw_pref_escalates():
         client.close(); peer.close()
     finally:
         proxymod._SLEEP = real_sleep
+
+
+def test_adaptive_dedupes_remembered_default():
+    """REGRESSION: a host whose remembered winner EQUALS the configured
+    default was attempted twice — the list comprehension built
+    ['smart', 'smart', 'chunk', 'random'] and the loop replayed the
+    identical losing handshake before moving on."""
+    ps = make_server(strategy="smart")
+    ps._remember_strat("dup.test", "smart")
+    calls = []
+
+    def fake(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        calls.append(strategy)
+        raise DpiReset(f"{host}:{port} reset during ClientHello")
+
+    ps._tunnel_once = fake
+    client, peer = socketpair()
+    res = {}
+    th = run_tunnel_async(ps, client, peer, "dup.test", 443, res)
+    th.join(10)
+    check("adaptive: remembered default not attempted twice",
+          calls.count("smart") == 2 and len(calls) == 5,
+          str(calls))   # smart(loop) chunk random raw smart(second round)
+    client.close(); peer.close()
+
+
+def test_excluded_host_keeps_no_dpi_memory():
+    """REGRESSION: an excluded host's DpiReset pollutes the shared DPI
+    map even though excluded hosts never fragment and never read the
+    hot-start memory — the fake kills could evict a REAL host's memory."""
+    ps = make_server(excluded=["lan.device.test"])
+
+    def fake(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        raise DpiReset(f"{host}:{port} reset during ClientHello")
+
+    ps._tunnel_once = fake
+    client, peer = socketpair()
+    res = {}
+    th = run_tunnel_async(ps, client, peer, "lan.device.test", 443, res)
+    th.join(10)
+    check("excluded host failure surfaces", isinstance(res.get("err"), OSError),
+          repr(res.get("err")))
+    check("excluded host recorded NO DPI memory",
+          "lan.device.test" not in ps._dpi_hist, str(ps._dpi_hist))
+    client.close(); peer.close()
+
+
+def test_last_resort_kill_recorded_and_paced():
+    """The unfragmented last resort being reset is the STRONGEST DPI
+    evidence (every pattern died) — it must feed the same adaptive
+    machinery: +1 kill in memory and a paced second round."""
+    ps = make_server()
+    real_sleep = proxymod._SLEEP
+    slept = []
+    proxymod._SLEEP = lambda s: slept.append(s)
+    try:
+        calls = []
+
+        def fake(csock, host, port, strategy, first, excl=False,
+                 force_no_frag=False, count_first=True, frag_size=None):
+            calls.append((strategy, frag_size))
+            raise DpiReset(f"{host}:{port} reset during ClientHello")
+
+        ps._tunnel_once = fake
+        client, peer = socketpair()
+        res = {}
+        th = run_tunnel_async(ps, client, peer, "lastkill.test", 443, res)
+        th.join(10)
+        # 3 in-loop kills + the raw last-resort kill = 4 recorded
+        check("last-resort kill recorded in DPI memory",
+              ps._recent_dpi("lastkill.test") >= 4,
+              str(ps._dpi_hist.get("lastkill.test")))
+        # the second round was PACED after the last-resort kill
+        check("second round paced after the last-resort kill",
+              slept and slept[-1] == 0.25, str(slept))
+        client.close(); peer.close()
+    finally:
+        proxymod._SLEEP = real_sleep
+
+
+def test_raw_pref_upstream_died_escalates():
+    """REGRESSION: a raw-pref host whose upstream died mid-connection
+    retried the fragmented strategies at the DEFAULT size, while the
+    identical in-loop UpstreamDied path escalates to stealth."""
+    ps = make_server(fragment_size=8)
+    with ps._state_lock:
+        ps._strat_pref["rawdead.test"] = "raw"
+    calls = []
+
+    def fake(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        calls.append((strategy, force_no_frag, frag_size))
+        raise UpstreamDied(f"{host} upstream died mid-connection")
+
+    ps._tunnel_once = fake
+    client, peer = socketpair()
+    res = {}
+    th = run_tunnel_async(ps, client, peer, "rawdead.test", 443, res)
+    th.join(10)
+    check("raw-pref upstream-died escalates fragments like the loop path",
+          calls[0][:2] == ("raw", True) and
+          # the 3 in-loop fragmented attempts escalate; the second round
+          # passes no override (saw_dpi is False for UpstreamDied — same
+          # contract as test_upstream_died_is_not_dpi)
+          all(fs == 2 for (_s, _f, fs) in calls[1:4] if _s != "raw") and
+          calls[-1] == ("smart", False, None),
+          str(calls))
+    check("raw-pref upstream-died records NO DPI memory",
+          "rawdead.test" not in ps._dpi_hist, str(ps._dpi_hist))
+    client.close(); peer.close()
 
 
 def test_dpi_hist_bounded():
@@ -2247,6 +2361,10 @@ if __name__ == "__main__":
     test_adaptive_respects_configured_min()
     test_adaptive_capped_host_no_second_round()
     test_adaptive_raw_pref_escalates()
+    test_adaptive_dedupes_remembered_default()
+    test_excluded_host_keeps_no_dpi_memory()
+    test_last_resort_kill_recorded_and_paced()
+    test_raw_pref_upstream_died_escalates()
     test_dpi_hist_bounded()
     test_hello_timeout_defaults_unchanged()
     test_upstream_target_shapes()

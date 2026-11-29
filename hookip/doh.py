@@ -592,20 +592,31 @@ class Resolver:
             elif not self.cfg.doh_enabled:
                 ips, ttl, doh_note = [], 120, None
             if not ips:
+                # A DoH NODATA verdict is authoritative for public hosts —
+                # skip plaintext fallbacks (saves 10s+ on dead/empty domains).
+                # Private/split-horizon hosts fall through to TCP/system.
+                if (verified_neg is None and doh_note
+                        and "NODATA" in doh_note
+                        and "verified via DoH" in doh_note
+                        and _public_hostname(
+                            host, getattr(self.cfg, "excluded", ()) or ())):
+                    verified_neg = doh_note
                 # a single unconfirmed DoH NXDOMAIN vote makes TCP DNS the
                 # second opinion (one agreeing server confirms it); with no
                 # DoH vote, two TCP servers must agree
-                try:
-                    ips, ttl = self._via_tcp_dns(
-                        host, qtype,
-                        doh_nx_vote=bool(doh_note
-                                         and doh_note.startswith("NXDOMAIN (unconfirmed")))
-                except VerifiedNegative:
-                    raise           # a confirming vote is a verdict, not noise
-                except (ResolveError, OSError):
-                    ips, ttl = [], ttl
-                if ips:
-                    source = "tcp"
+                if verified_neg is None:
+                    try:
+                        ips, ttl = self._via_tcp_dns(
+                            host, qtype,
+                            doh_nx_vote=bool(doh_note
+                                             and doh_note.startswith(
+                                                 "NXDOMAIN (unconfirmed")))
+                    except VerifiedNegative:
+                        raise           # a confirming vote is a verdict, not noise
+                    except (ResolveError, OSError):
+                        ips, ttl = [], ttl
+                    if ips:
+                        source = "tcp"
         except VerifiedNegative as exc:
             verified_neg = str(exc)
             ips, ttl = [], ttl
@@ -706,9 +717,16 @@ class Resolver:
                     # written with real addresses
                     with self._lock:
                         self._neg_cache.pop((host, qtype), None)
-                elif other_note and not other_note.startswith("NXDOMAIN"):
+                elif other_note and "NXDOMAIN" not in other_note:
                     # both types answered-empty: one honest merged verdict
                     other_kind = "AAAA" if qtype == dnsmsg.TYPE_A else "A"
+                    # Promote DoH NODATA for private hosts now that all
+                    # plaintext fallbacks have been exhausted (split-horizon
+                    # was already checked via TCP/UDP/system above).
+                    if (not verified_neg and doh_note
+                            and "NODATA" in doh_note
+                            and "verified via DoH" in doh_note):
+                        verified_neg = doh_note
                     if verified_neg and "(" in verified_neg:
                         kind = ("no A or AAAA records"
                                 if qtype == dnsmsg.TYPE_A
@@ -1074,6 +1092,10 @@ class Resolver:
                 break
             if kind == "nx":
                 nx_votes.append(res[1])
+                if len(set(nx_votes)) >= 2:
+                    verified = (f"{host}: NXDOMAIN (verified via DoH "
+                                f"{', '.join(sorted(set(nx_votes)))})")
+                    break
             elif kind == "nodata":
                 nodata.append(res[1])
             else:
