@@ -394,6 +394,185 @@ for _attr in ("update_label", "port_hint", "port_avail", "frag_hint",
 check("diag button tips use .get (no KeyError on a missing entry)",
       "Tooltip(b, tips.get(text, text))" in _app_src)
 
+# ---- 7. multi-VPN registry ------------------------------------------------
+# The registry recognizes more than WARP; confirmable VPNs are confirmed
+# by their own CLI before any 'connected' claim, and everything else is
+# reported HONESTLY as 'running, state unknown'.
+
+def reg_run(images, cli_outputs):
+    """Stub for the registry probes: tasklist returns `images`; any CLI
+    whose basename is a key of `cli_outputs` returns that text."""
+    def run(cmd, **kw):
+        if cmd and str(cmd[0]).lower().endswith("tasklist"):
+            rows = "".join(
+                f'"{img}","123","Console","1","1,000 K"\n' for img in images)
+            return types.SimpleNamespace(returncode=0, stdout=rows)
+        base = os.path.basename(str(cmd[0])).lower()
+        for k, v in cli_outputs.items():
+            if base.startswith(k):
+                if v is None:
+                    raise OSError("cli missing")
+                return types.SimpleNamespace(returncode=0, stdout=v, stderr="")
+        raise OSError("unexpected command")
+    return run
+
+
+def fake_cli_path(mapping):
+    return lambda names, fallback_paths=(): mapping.get(names[0])
+
+
+def reg_detect(images, cli_outputs, cli_map):
+    with mock.patch.object(vpndetect.subprocess, "run",
+                           reg_run(images, cli_outputs)), \
+         mock.patch.object(vpndetect, "_cli_path", fake_cli_path(cli_map)):
+        return vpndetect.detect(force=True)
+
+
+WG = {"wg": r"C:\fake\wg.exe"}
+MV = {"mullvad": r"C:\fake\mullvad.exe"}
+TS = {"tailscale": r"C:\fake\tailscale.exe"}
+PIA = {"piactl": r"C:\fake\piactl.exe"}
+
+# WireGuard: tunnel up / gui-only / CLI missing
+st = reg_detect(("wireguard.exe",), {"wg": "interface: home\n  ..."}, WG)
+check("wireguard tunnel up -> connected",
+      st and st["kind"] == "wireguard" and st["connected"] is True and
+      st["mode"] == "full", str(st))
+check("wireguard why explains routes-per-config",
+      "routes" in vpndetect.why_text(st), vpndetect.why_text(st))
+st = reg_detect(("wireguard.exe",), {"wg": ""}, WG)
+check("wireguard empty wg show -> installed, not connected",
+      st and st["mode"] == "off" and st["connected"] is False, str(st))
+st = reg_detect(("wireguard.exe",), {"wg": ""}, {})
+check("wireguard CLI missing -> honest state unknown",
+      st and st["connected"] is None and "state unknown" in st["detail"],
+      str(st))
+
+# Mullvad: connected / disconnected / 'Connecting' stays unknown
+st = reg_detect(("mullvadd.exe",),
+                {"mullvad": "Connected to se-mma-wg-001"}, MV)
+check("mullvad connected -> full tunnel",
+      st and st["kind"] == "mullvad" and st["connected"] is True, str(st))
+st = reg_detect(("mullvadd.exe",), {"mullvad": "Disconnected"}, MV)
+check("mullvad disconnected -> off",
+      st and st["mode"] == "off", str(st))
+st = reg_detect(("mullvadd.exe",),
+                {"mullvad": "Connecting to se-mma-wg-001"}, MV)
+check("mullvad 'Connecting' is NOT claimed as connected",
+      st and st["connected"] is None, str(st))
+
+# Tailscale: mesh connected / self-offline / logged out / unreadable
+st = reg_detect(("tailscaled.exe",),
+                {"tailscale": "100.64.0.1  myhost  user@  -"}, TS)
+check("tailscale connected -> mesh routing detail",
+      st and st["kind"] == "tailscale" and st["connected"] is True and
+      "mesh" in st["detail"], str(st))
+check("tailscale why explains MESH vs exit node",
+      "MESH" in vpndetect.why_text(st) and "exit node" in
+      vpndetect.why_text(st), vpndetect.why_text(st))
+st = reg_detect(("tailscaled.exe",),
+                {"tailscale": "100.64.0.1  myhost  user@  offline"}, TS)
+check("tailscale self-offline -> NOT connected",
+      st and st["connected"] is False, str(st))
+st = reg_detect(("tailscaled.exe",),
+                {"tailscale": "Logged out."}, TS)
+check("tailscale logged out -> off", st and st["mode"] == "off", str(st))
+st = reg_detect(("tailscaled.exe",),
+                {"tailscale": "Failed to connect to local Tailscale daemon"},
+                TS)
+check("tailscale daemon unreadable -> state unknown",
+      st and st["connected"] is None, str(st))
+
+# PIA
+st = reg_detect(("piactl.exe",), {"piactl": "Connected\n"}, PIA)
+check("pia connected -> full tunnel",
+      st and st["kind"] == "pia" and st["connected"] is True, str(st))
+st = reg_detect(("piactl.exe",), {"piactl": "Disconnected\n"}, PIA)
+check("pia disconnected -> off", st and st["mode"] == "off", str(st))
+
+# Presence-only VPNs (no CLI): running, state unknown — never a claim
+for kind, img in (("nordvpn", "nordvpn.exe"), ("protonvpn", "protonvpn.exe"),
+                  ("expressvpn", "expressvpn.exe"),
+                  ("surfshark", "surfshark.exe"),
+                  ("openvpn", "openvpn.exe")):
+    st = reg_detect((img,), {}, {})
+    check(f"{kind} presence-only -> state unknown",
+          st and st["kind"] == kind and st["connected"] is None and
+          "state unknown" in st["detail"], str(st))
+    w = vpndetect.why_text(st)
+    check(f"{kind} why stays CONDITIONAL (never a stated claim)",
+          "If its full-tunnel mode is on" in w and
+          "could not read whether" in w, w)
+
+# registry order: WARP wins when several VPNs run at once (its status
+# is confirmed; wireguard.exe's presence never even gets consulted)
+with mock.patch.object(
+        vpndetect.subprocess, "run",
+        fake_run(images=("wireguard.exe", "warp-svc.exe"),
+                 warp_status=CONNECTED, settings_out=SETTINGS_FULL)):
+    st = vpndetect.detect(force=True)
+check("WARP has registry priority over wireguard",
+      st is not None and st["kind"] == "cloudflare-warp", str(st))
+
+# WARP stays 'never guess': service present + CLI missing -> None
+# (NOT a presence-only answer — the service always runs when installed)
+st = reg_detect(("warp-svc.exe",), {"warp-cli": None}, {})
+check("warp service without CLI still yields None", st is None, str(st))
+
+# word-boundary fix: a 'disconnected' inside an unrelated error line must
+# NOT overrule an actual 'Status: Connected'
+with mock.patch.object(
+        vpndetect.subprocess, "run",
+        fake_run(images=("warp-svc.exe",), warp_status=(
+            "Error: the last session was disconnected unexpectedly\n"
+            "Status: Connected\n"), settings_out=SETTINGS_FULL)):
+    st = vpndetect.detect(force=True)
+    check("error-line 'disconnected' does not overrule Connected",
+          st is not None and st.get("mode") == "full", str(st))
+
+# an OFF vpn does not hide a CONNECTED one running alongside it
+with mock.patch.object(
+        vpndetect.subprocess, "run",
+        reg_run(("wireguard.exe", "warp-svc.exe"),
+                {"wg": "interface: home\n  ...", "warp-cli":
+                 "Status update: Disconnected\nSuccess"})), \
+     mock.patch.object(vpndetect, "_cli_path",
+                       fake_cli_path({"wg": r"C:\fake\wg.exe"})):
+    st = vpndetect.detect(force=True)
+check("OFF warp does not hide connected wireguard",
+      st is not None and st["kind"] == "wireguard" and
+      st["connected"] is True, str(st))
+# ... and when NOTHING else is up, the confirmed-OFF state is reported
+with mock.patch.object(
+        vpndetect.subprocess, "run",
+        reg_run(("warp-svc.exe",),
+                {"warp-cli": "Status update: Disconnected\nSuccess"})), \
+     mock.patch.object(vpndetect, "_cli_path", fake_cli_path({})):
+    st = vpndetect.detect(force=True)
+check("warp-only off state still reported",
+      st is not None and st.get("mode") == "off" and
+      st["kind"] == "cloudflare-warp", str(st))
+# an unreadable WARP status does not hide a presence-only answer either
+st = reg_detect(("nordvpn.exe", "warp-svc.exe"), {"warp-cli": None}, {})
+check("unreadable warp does not hide nordvpn presence answer",
+      st is not None and st["kind"] == "nordvpn" and
+      st["connected"] is None, str(st))
+
+# peek() must return a COPY (the old version handed out the shared
+# cache dict — a caller mutation silently corrupted the cache)
+with mock.patch.object(
+        vpndetect.subprocess, "run",
+        fake_run(images=("warp-svc.exe",), warp_status=CONNECTED,
+                 settings_out=SETTINGS_FULL)):
+    vpndetect.detect(force=True)
+shared = vpndetect.peek()
+check("peek returns a state", shared is not None)
+shared["mode"] = "tampered"
+again = vpndetect.peek()
+check("peek result mutation does not corrupt the cache",
+      again is not None and again.get("mode") != "tampered",
+      str(again))
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

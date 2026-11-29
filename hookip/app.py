@@ -2529,7 +2529,8 @@ class App:
         # no 'VPN active' claim, no toast — HookIP is doing the work
         if vpn_state and vpn_state.get("mode") != "off":
             self.log.info(
-                f"VPN detected: {vpn_state.get('kind')} ({vpn_state.get('detail')}) — "
+                f"VPN detected: {vpn_state.get('name') or vpn_state.get('kind')} "
+                f"({vpn_state.get('detail')}) — "
                 + vpndetect.why_text(vpn_state))
             self._ui_queue.put(("vpn", (vpn_state,)))
             protect_msg += ("\nVPN active: "
@@ -2816,14 +2817,15 @@ class App:
                     fg=MUTED)
                 if not self.vpn_pill.winfo_manager():
                     self.vpn_pill.pack(side="left", padx=(0, 8))
+                vname = state.get("name") or state.get("kind")
                 if self.vpn_tip:
                     self.vpn_tip.set_text(
-                        f"VPN detected: {state.get('kind')} — "
+                        f"VPN detected: {vname} — "
                         + vpndetect.why_text(state))
                 else:
                     self.vpn_tip = Tooltip(
                         self.vpn_pill,
-                        f"VPN detected: {state.get('kind')} — "
+                        f"VPN detected: {vname} — "
                         + vpndetect.why_text(state))
             else:
                 try:
@@ -3540,7 +3542,8 @@ class App:
         if vstate and vstate.get("mode") != "off":
             self._diag_result(
                 "VPN", "info",
-                f"{vstate.get('kind')} ({vstate.get('detail')}) — "
+                f"{vstate.get('name') or vstate.get('kind')} "
+                f"({vstate.get('detail')}) — "
                 + vpndetect.why_text(vstate))
         elif vstate:
             # installed but switched OFF — deliberately neutral: an OFF
