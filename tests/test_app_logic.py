@@ -897,7 +897,15 @@ _a1.proxy = _fp
 _a1.running = True
 _a1.cfg = types.SimpleNamespace(strat_memory={"site.com": "raw"})
 _a1_fn = types.MethodType(appmod.App._apply_network_change, _a1)
-_a1_fn()
+# the running case now also spawns the re-detection/probe workers: they
+# must NOT hit the real network or fire real toasts from a test. The fake
+# app is a SimpleNamespace, so both workers are stubbed on the INSTANCE.
+_a1._redetect_on_network_change = lambda: None
+_a1._captive_probe = lambda: None
+with mock.patch.object(appmod.winproxy, "read_current", return_value={}), \
+     mock.patch.object(appmod.winproxy, "detect_network_proxy", return_value=""), \
+     mock.patch.object(appmod, "notify"):
+    _a1_fn()
 check("network change (running): proxy adaptive state reset",
       _fp.resets == 1, str(_fp.resets))
 check("network change (running): persisted strategy memory cleared",
@@ -916,6 +924,103 @@ types.MethodType(appmod.App._apply_network_change, _a2)()
 check("network change (stopped): no proxy reset", _fp2.resets == 0)
 check("network change (stopped): strategy memory still cleared",
       _a2.cfg.strat_memory == {})
+
+# ---- network-change upstream re-detection ------------------------------
+def _redet_app(upstream="", detected=None, found="", running=True):
+    a = make_app()
+    a.running = running
+    a.proxy = _FakeProxy()
+    a.cfg = types.SimpleNamespace(upstream_proxy=upstream)
+    a._detected_upstream = detected
+    # real methods, bound to the fake (notify is patched by _run_redet)
+    a._announce_upstream = types.MethodType(appmod.App._announce_upstream, a)
+    a._upstream_gone = types.MethodType(appmod.App._upstream_gone, a)
+    return a
+
+
+def _run_redet(a, found):
+    with mock.patch.object(appmod.winproxy, "read_current", return_value={}), \
+         mock.patch.object(appmod.winproxy, "detect_network_proxy",
+                           return_value=found), \
+         mock.patch.object(appmod, "notify"):
+        types.MethodType(appmod.App._redetect_on_network_change, a)()
+    return a
+
+
+# empty field + the new network publishes a proxy -> adopt it (announce + reapply)
+_a = _run_redet(_redet_app(), "corp-proxy:8080")
+check("redetect: new network's proxy adopted",
+      _a.cfg.upstream_proxy == "corp-proxy:8080", str(_a.cfg.upstream_proxy))
+check("redetect: adoption is announced",
+      any("requires its own proxy" in m for _l, m in _a.log.lines),
+      str(_a.log.lines))
+check("redetect: adoption re-applies the system proxy",
+      ("reapply", ()) in _a._ui_queue, str(_a._ui_queue))
+
+# a DETECTION-set upstream from the OLD network is replaced
+_a = _run_redet(_redet_app("old-lan:8080", "old-lan:8080"), "corp-proxy:8080")
+check("redetect: stale detected upstream replaced",
+      _a.cfg.upstream_proxy == "corp-proxy:8080", str(_a.cfg.upstream_proxy))
+
+# same proxy on the new network -> no churn (no announce, no reapply)
+_a = _run_redet(_redet_app("corp-proxy:8080", "corp-proxy:8080"),
+                "corp-proxy:8080")
+check("redetect: unchanged proxy = no announce",
+      not any("requires its own proxy" in m for _l, m in _a.log.lines),
+      str(_a.log.lines))
+check("redetect: unchanged proxy = no reapply",
+      ("reapply", ()) not in _a._ui_queue, str(_a._ui_queue))
+
+# a USER-typed upstream is never replaced (the field wins, same as Start)
+_a = _run_redet(_redet_app("my-own:3128", "old-lan:8080"), "corp-proxy:8080")
+check("redetect: user-typed upstream untouched",
+      _a.cfg.upstream_proxy == "my-own:3128", str(_a.cfg.upstream_proxy))
+
+# no proxy on the new network -> detection-set value cleared (user stays)
+_a = _run_redet(_redet_app("old-lan:8080", "old-lan:8080"), "")
+check("redetect: proxy-less network clears the detected upstream",
+      _a.cfg.upstream_proxy == "" and
+      ("reapply", (False,)) in _a._ui_queue, str(_a.cfg.upstream_proxy))
+_a = _run_redet(_redet_app("my-own:3128", "old-lan:8080"), "")
+check("redetect: user-typed upstream survives proxy-less detection",
+      _a.cfg.upstream_proxy == "my-own:3128", str(_a.cfg.upstream_proxy))
+
+# stopped while detection ran -> no-op
+cfg_before = ""
+_a = _redet_app(running=False)
+_run_redet(_a, "corp-proxy:8080")
+check("redetect: stopped race is a no-op",
+      _a.cfg.upstream_proxy == "" and _a._ui_queue == [], str(_a._ui_queue))
+
+# detection raising -> honest debug, no crash
+_a = make_app()
+_a.running = True
+_a.proxy = _FakeProxy()
+_a.cfg = types.SimpleNamespace(upstream_proxy="")
+a_lines = len(_a.log.lines)
+with mock.patch.object(appmod.winproxy, "read_current", return_value={}), \
+     mock.patch.object(appmod.winproxy, "detect_network_proxy",
+                       side_effect=OSError(5, "denied")), \
+     mock.patch.object(appmod, "notify"):
+    types.MethodType(appmod.App._redetect_on_network_change, _a)()
+check("redetect: detection failure logged, nothing changed",
+      len(_a.log.lines) > a_lines and _a.cfg.upstream_proxy == "",
+      str(_a.log.lines[a_lines:]))
+
+# the once-per-session portal-toast guard resets on network change
+_a3 = make_app()
+_a3.running = True
+_a3.proxy = _FakeProxy()
+_a3.cfg = types.SimpleNamespace(strat_memory={})
+_a3._portal_toasted = True
+_a3._redetect_on_network_change = lambda: None
+_a3._captive_probe = lambda: None
+with mock.patch.object(appmod.winproxy, "read_current", return_value={}), \
+     mock.patch.object(appmod.winproxy, "detect_network_proxy", return_value=""), \
+     mock.patch.object(appmod, "notify"):
+    types.MethodType(appmod.App._apply_network_change, _a3)()
+check("network change: portal-toast guard reset for the new network",
+      _a3._portal_toasted is False)
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

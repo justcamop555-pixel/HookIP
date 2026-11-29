@@ -321,6 +321,17 @@ class App:
         # Settings → Updates button and the tray item stay.
         self._log_pos = 0  # kept for compatibility; pump now uses drain()
         self._sync_autostart_on_launch()
+        # self-heal a crash leftover: env entries written by a previous
+        # session that died before any cleanup. Only HookIP's own values
+        # (env.json record / exact 127.0.0.1:<port> form) are removed —
+        # a foreign HTTP_PROXY survives every path.
+        try:
+            cleared, detail = winproxy.clear_user_env_proxy(self.cfg.port)
+            if cleared:
+                self.log.ok("Cleared stale CLI-tool environment entries from "
+                            "a previous session (" + detail + ").")
+        except Exception:      # noqa: BLE001 — heal must never kill startup
+            pass
         self.root.after(250, self._pump_log)
         try:
             from .perf import profile as _p
@@ -743,6 +754,45 @@ class App:
         self.autostart_var.set(prev)
         self.log.error("Could not update the start-with-Windows setting: "
                        + detail)
+
+    def _toggle_env_proxy(self):
+        """Settings → 'Route CLI tools too' checkbox. Applies RIGHT AWAY:
+        while the proxy is running the env entries are set/cleared at once;
+        when stopped, the choice is just remembered (Start applies it).
+        Nothing is clobbered: a pre-existing HTTP_PROXY from another tool
+        makes the whole feature skip with an honest log line."""
+        enable = bool(self.envproxy_var.get())
+        prev = bool(self.cfg.env_proxy)
+        self.cfg.env_proxy = enable
+        if enable and self.running:
+            ok, detail = winproxy.set_user_env_proxy(self.cfg.port)
+            if ok:
+                self._cfg_save()
+                self.log.ok("CLI-tool routing ON — git/curl/pip/npm and "
+                            "friends now connect through HookIP (newly "
+                            "started processes; already-running shells "
+                            "keep their old environment). " + detail)
+            else:
+                self.cfg.env_proxy = prev
+                self.envproxy_var.set(prev)
+                self.log.warn("Could not enable CLI-tool routing: " + detail)
+            return
+        if not enable and self.running:
+            cleared, detail = winproxy.clear_user_env_proxy(self.cfg.port)
+            self._cfg_save()
+            if cleared:
+                self.log.ok("CLI-tool routing OFF — environment entries "
+                            "removed (" + detail + ").")
+            else:
+                self.log.info("CLI-tool routing OFF — nothing to remove ("
+                              + detail + ").")
+            return
+        self._cfg_save()
+        if enable:
+            self.log.ok("CLI-tool routing remembered — it takes effect on "
+                        "the next Start.")
+        else:
+            self.log.info("CLI-tool routing remembered OFF.")
 
     def _sync_autostart_on_launch(self):
         """Repair the Run entry if it drifted: the saved preference says ON
@@ -1936,6 +1986,22 @@ class App:
             grid, text="Start HookIP when Windows starts",
             variable=self.autostart_var, command=self._toggle_autostart)
         add_row("Startup", auto_c, 9)
+
+        self.envproxy_var = tk.BooleanVar(value=bool(getattr(self.cfg, "env_proxy", False)))
+        envp_c = ttk.Checkbutton(
+            grid, text="Route command-line tools too (HTTP_PROXY/HTTPS_PROXY)",
+            variable=self.envproxy_var, command=self._toggle_env_proxy)
+        add_row("CLI tools", envp_c, 10)
+        Tooltip(envp_c,
+                "While HookIP runs, also sets the user environment variables "
+                "HTTP_PROXY / HTTPS_PROXY (127.0.0.1:<port>) so CLI tools that "
+                "IGNORE the Windows system proxy — git, curl, pip, npm and "
+                "friends — connect on restricted networks instead of refusing. "
+                "Affects processes started after the change.\n"
+                "Never overwrites values set by another tool, and the entries "
+                "are removed again on Stop / exit / crash (never leave a dead "
+                "port in your environment). Default OFF because it changes "
+                "more than the system proxy.")
         Tooltip(auto_c,
                 "Launches HookIP when you sign in to Windows (per-user Run "
                 "entry — no admin rights needed).\n"
@@ -1978,7 +2044,7 @@ class App:
                     "No update is available right now (or a check is still "
                     "running) — the button lights up as soon as a newer "
                     "release is detected.")
-        add_row("Updates", upd, 10)
+        add_row("Updates", upd, 11)
 
         row = tk.Frame(setf, bg=PANEL)
         tk.Label(row, text="Excluded domains (one per line, wildcards allowed).\n"
@@ -2267,6 +2333,16 @@ class App:
                 self.log.ok("Internet restored: HookIP proxy settings cleared "
                             "(direct connection).")
                 winproxy.clear_runonce()
+                # a crashed session's env entries point at a dead port —
+                # the proxy fix alone would still break git/curl/pip until
+                # the next HookIP launch
+                try:
+                    cleared, detail = winproxy.clear_user_env_proxy(self.cfg.port)
+                    if cleared:
+                        self.log.ok("Stale CLI-tool environment entries "
+                                    "cleared too (" + detail + ").")
+                except Exception:
+                    pass
                 notify.notify("HookIP — internet restored",
                               "Stale HookIP proxy settings cleared — direct "
                               "connection is back.", expiration_min=15)
@@ -2341,6 +2417,11 @@ class App:
                 "network itself refuses direct access to some sites "
                 "right now. HookIP's bypass only works while HookIP runs: "
                 "press ▶ Start to route apps through HookIP again.")
+            if bool(getattr(self.cfg, "env_proxy", False)):
+                self.log.info(
+                    "CLI-tool routing was cleared with the stop (a stale "
+                    "HTTP_PROXY must not point at a dead port) — git/curl/"
+                    "pip lose their route here until you press Start again.")
             # once per restore-press: actionable, not spam
             notify.notify(
                 "HookIP — direct internet limited",
@@ -2514,6 +2595,13 @@ class App:
             (self.log.ok if n_w >= 2 else self.log.warn)(
                 f"Crash protection: {n_w}/2 watchdog process(es) watching "
                 "this session (heartbeat monitored).")
+            # CLI-tool routing (optional, default OFF): set the env entries
+            # AFTER the system proxy succeeded — if the start aborts (bad
+            # backup etc.) no env var may point at a dead port
+            if cfg.env_proxy:
+                ok, detail = winproxy.set_user_env_proxy(cfg.port)
+                (self.log.ok if ok else self.log.warn)(
+                    "CLI-tool routing: " + detail)
         except winproxy.BackupError as exc:
             # A FAILED BACKUP must not leave a half-started proxy: the
             # apply_* calls abort BEFORE any registry write, so nothing
@@ -2608,6 +2696,12 @@ class App:
                     "until then app installs and Store downloads may "
                     "refuse to connect. Stopping HookIP also removes any "
                     "interference from our side.")
+                if not bool(getattr(self.cfg, "env_proxy", False)):
+                    self.log.info(
+                        "If command-line tools (git, curl, pip, npm) refuse "
+                        "to connect here, they ignore the system proxy — "
+                        "enable 'Route command-line tools too' in Settings "
+                        "so they connect through HookIP instead.")
                 if location:
                     # once per session: every Start re-probed and re-toasted
                     # the SAME portal (the 30 s dedupe only gates rapid
@@ -2625,6 +2719,11 @@ class App:
                 "downloads, Windows services) do not go through HookIP and "
                 "may refuse to connect here regardless of the proxy. Browsing "
                 "through HookIP is unaffected.")
+            if not bool(getattr(self.cfg, "env_proxy", False)):
+                self.log.info(
+                    "If command-line tools (git, curl, pip, npm) refuse to "
+                    "connect here, they ignore the system proxy — enable "
+                    "'Route command-line tools too' in Settings.")
         except Exception as exc:  # noqa: BLE001 — a probe must never crash
             # its worker thread (an unexpected error here used to surface as
             # a dead thread with no explanation)
@@ -2733,6 +2832,12 @@ class App:
                     winproxy.clear_runonce()
                 except Exception:
                     pass
+                # the emergency path is exactly when a stale HTTP_PROXY
+                # would hurt: the proxy is dead, git/curl/pip would all fail
+                try:
+                    winproxy.clear_user_env_proxy(self.cfg.port)
+                except Exception:
+                    pass
                 self.log.ok("Emergency restore done — internet is back.")
                 notify.notify("HookIP — internet restored",
                               "The proxy stopped unexpectedly; your original internet settings were restored.",
@@ -2834,6 +2939,52 @@ class App:
         if not (proxy is not None and self.running):
             self.log.ok("Network changed — per-site strategy memory from "
                         "the previous network cleared.")
+            return
+        # The NEW network's situation is NOT the old one's: re-detect its
+        # mandatory proxy and re-probe restrictedness. Both used to run
+        # ONLY at Start — a mid-session move to a restricted Wi-Fi or
+        # Ethernet kept HookIP tunneling DIRECT (every connection
+        # refusing) until the next manual Stop/Start, with no hint why.
+        # Also reset the once-per-session portal-toast guard: a DIFFERENT
+        # network's portal deserves its own notification.
+        self._portal_toasted = False
+        threading.Thread(target=self._redetect_on_network_change,
+                         daemon=True).start()
+        threading.Thread(target=self._captive_probe, daemon=True).start()
+
+    def _redetect_on_network_change(self):
+        """Worker: the network changed while HookIP runs. Re-runs the SAME
+        detection Start performs: the new network may require its own
+        proxy (→ chain through it, re-apply without bypass entries) or the
+        previous one may be gone (→ _upstream_gone clears detection-set
+        values; a user-typed upstream stays, the field wins — same rule
+        as Start). Never raises; stopped-before-applied races no-op."""
+        try:
+            prev = winproxy.read_current()
+        except OSError:
+            prev = {}
+        try:
+            found = winproxy.detect_network_proxy(prev)
+        except Exception as exc:    # noqa: BLE001 — detection must never kill the watcher
+            self.log.debug(f"network-change detection failed: "
+                           f"{type(exc).__name__}: {exc}")
+            return
+        if self.proxy is None or not self.running:
+            return                      # stopped while detection ran
+        cur = str(getattr(self.cfg, "upstream_proxy", "") or "")
+        detected = getattr(self, "_detected_upstream", None)
+        user_typed = bool(cur) and cur != detected
+        if found and (not cur or (not user_typed and found != cur)):
+            # replace a stale DETECTION-set upstream with the new
+            # network's; a USER-typed one is never touched (field wins)
+            changed = found != cur
+            self.cfg.upstream_proxy = found
+            self._detected_upstream = found
+            if changed:
+                self._announce_upstream(found)
+            self._ui_queue.put(("reapply", ()))
+        elif not found:
+            self._upstream_gone()
 
     def _apply_vpn_state(self, state):
         """Main-thread: show/hide the VPN pill with the honest WHY.
@@ -3029,6 +3180,17 @@ class App:
             if proxy:
                 proxy.persist_strat_memory()
         except Exception:
+            pass
+        # CLI-tool routing: the env entries MUST NOT outlive the proxy —
+        # a stale HTTP_PROXY pointing at a dead port would break git/curl/
+        # pip wholesale. Value-matched removal never touches a foreign entry.
+        try:
+            cleared, detail = winproxy.clear_user_env_proxy(self.cfg.port)
+            if cleared:
+                self.log.ok("CLI-tool routing cleared (" + detail + ").")
+            elif self.cfg.env_proxy:
+                self.log.info("CLI-tool routing: nothing to clear (" + detail + ").")
+        except Exception:      # noqa: BLE001 — cleanup must never block the stop path
             pass
         self._set_running_ui(False)
         if tell_user:
@@ -3598,6 +3760,31 @@ class App:
         try:
             from .perf import profile
             self._diag_result("Performance profile", "info", profile().describe())
+        except Exception:
+            pass
+        try:
+            env = winproxy._read_env_values()
+            if env:
+                ours = {n: v for n, v in env.items()
+                        if winproxy._is_our_env_value(
+                            n, v, port=self.cfg.port,
+                            recorded=winproxy._env_record())}
+                foreign = {n: v for n, v in env.items() if n not in ours}
+                parts = []
+                if ours:
+                    parts.append("HookIP's CLI routing active: "
+                                 + ", ".join(sorted(ours)))
+                if foreign:
+                    parts.append("set by something else: "
+                                 + ", ".join(f"{n}={v}" for n, v
+                                             in sorted(foreign.items())))
+                self._diag_result("CLI env proxy", "info", " · ".join(parts))
+            else:
+                self._diag_result("CLI env proxy", "info",
+                                  "HTTP_PROXY/HTTPS_PROXY unset in the user "
+                                  "environment (the CLI-tool routing setting "
+                                  "is " + ("on" if self.cfg.env_proxy
+                                            else "off") + ")")
         except Exception:
             pass
         try:

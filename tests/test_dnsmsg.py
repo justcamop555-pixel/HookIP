@@ -164,6 +164,12 @@ def test_rcode_and_aaaa():
     check("AAAA ttl parsed", ttl == 120)
 
 
+# Invoke the function-based checks. These four were accidentally left UNCALLED:
+# run_all.py was green while only the inline checks below actually ran.
+for _test in (test_trailing_dot, test_qname_filter,
+              test_compression_pointers, test_rcode_and_aaaa):
+    _test()
+
 # ---- strict encode_query validation -------------------------------------
 # valid forms still encode
 try:

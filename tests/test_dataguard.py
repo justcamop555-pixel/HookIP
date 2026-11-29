@@ -774,7 +774,7 @@ try:
     try:
         with _mock.patch.object(_wpx, "BACKUP_PATH",
                                 os.path.join(d_bp, "proxy_backup.json")), \
-             _mock.patch.object(_wpx, "_write_restore_cmd", lambda vals: None), \
+             _mock.patch.object(_wpx, "_write_restore_cmd", lambda vals, port=None: None), \
              _mock.patch.object(dg, "encrypt_bytes",
                                 lambda data: (_ for _ in ()).throw(OSError("dpapi down"))):
             raised = None
@@ -797,7 +797,7 @@ try:
     try:
         with _mock.patch.object(_wpx, "BACKUP_PATH",
                                 os.path.join(d_bp2, "proxy_backup.json")), \
-             _mock.patch.object(_wpx, "_write_restore_cmd", lambda vals: None):
+             _mock.patch.object(_wpx, "_write_restore_cmd", lambda vals, port=None: None):
             _wpx.backup()
             raw = open(os.path.join(d_bp2, "proxy_backup.json"),
                        encoding="utf-8").read()

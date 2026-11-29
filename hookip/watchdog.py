@@ -209,6 +209,14 @@ def _restore_and_notify(backup_path, mem_backup, parent_pid=0, reason=None,
             clear_runonce()
         except Exception:
             pass
+        # CLI-tool routing: an HTTP_PROXY pointing at a now-dead proxy
+        # port breaks git/curl/pip wholesale after a crash — remove the
+        # env entries HookIP wrote (record-matched, foreign values stay)
+        try:
+            from .winproxy import clear_user_env_proxy
+            clear_user_env_proxy()
+        except Exception:
+            pass
     try:
         if restored:
             if reason == "unresponsive":

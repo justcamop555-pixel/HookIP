@@ -128,6 +128,180 @@ def set_autostart(enable):
         return False, str(exc)
 
 
+# ----------------------------------------------------------------------
+# Command-line-tool routing (Settings → "Route CLI tools too", default OFF).
+#
+# Some apps never read the Windows system proxy at all: git, curl, pip, npm
+# and friends follow the HTTP_PROXY / HTTPS_PROXY *environment variables*
+# instead. On restricted networks where direct traffic is refused, those
+# tools 'refuse to connect' no matter what HookIP does — unless the env
+# vars point at HookIP. Setting them in HKCU\Environment is user space
+# (NO admin), and a WM_SETTINGCHANGE("Environment") broadcast tells
+# Explorer and friends to hand the new values to newly started processes.
+#
+# Safety design:
+# - NOTHING is clobbered: if any of the three variables is already set
+#   with a value that is not provably HookIP's, the whole feature is
+#   skipped (a user's own proxy config must not be hijacked).
+# - What HookIP wrote is recorded in env.json next to the proxy backup,
+#   so Stop / crash-restore / next launch removes EXACTLY those values —
+#   by value match, never by name alone (a foreign HTTP_PROXY must
+#   survive every cleanup path, including a crash of HookIP itself).
+# - The values only affect processes STARTED AFTER the broadcast (or
+#   after Explorer restarts); already-running shells keep their old env.
+
+ENV_KEY = r"Environment"
+ENV_PATH = os.path.join(_app_dir(), "env.json")
+ENV_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
+
+
+def _env_record():
+    """Values HookIP last wrote ({} when missing/corrupt)."""
+    try:
+        with open(ENV_PATH, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _read_env_values():
+    r"""Current HKCU\Environment values for the three variables.
+    Never raises (unreadable registry = treat as unset)."""
+    out = {}
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, ENV_KEY, 0,
+                            winreg.KEY_READ) as k:
+            for name in ENV_NAMES:
+                try:
+                    v, _typ = winreg.QueryValueEx(k, name)
+                except OSError:
+                    continue
+                if isinstance(v, str) and v.strip():
+                    out[name] = v.strip()
+    except OSError:
+        pass
+    return out
+
+
+def _is_our_env_value(name, v, port=None, recorded=None):
+    """Provably written by HookIP? A value is ours only when it matches
+    what env.json recorded, the exact http://127.0.0.1:<port> form for
+    the given port, or the exact NO_PROXY form we write. Anything else
+    (even another local proxy on a different port) is foreign."""
+    v = (v or "").strip()
+    rec = (recorded or {}).get(name, "").strip()
+    if rec and rec == v:
+        return True
+    if name == "NO_PROXY":
+        return v.lower().replace(" ", "") in ("localhost,127.0.0.1",
+                                              "127.0.0.1,localhost")
+    if port is not None:
+        return v.lower() == f"http://127.0.0.1:{int(port)}"
+    return False
+
+
+def _broadcast_env_change():
+    """WM_SETTINGCHANGE("Environment") off-thread: Explorer caches the
+    env block and needs the broadcast to pass it to newly launched apps.
+    (New processes also read HKCU\\Environment at their own creation, so
+    a broadcast that nothing hears is harmless.)"""
+    def _send():
+        try:
+            ctypes.windll.user32.SendMessageTimeoutW(
+                HWND_BROADCAST, WM_SETTINGCHANGE, 0, "Environment",
+                0x0002, 3000, None)
+        except Exception:
+            pass
+    threading.Thread(target=_send, daemon=True).start()
+
+
+def set_user_env_proxy(port):
+    """Point HTTP_PROXY/HTTPS_PROXY at HookIP for NEW command-line
+    processes while HookIP runs. All-or-nothing: a pre-existing foreign
+    value skips the whole feature (never hijack a user's own setup).
+    Returns (ok, detail); detail is an honest reason when skipped."""
+    port = int(port)
+    env = {"HTTP_PROXY": f"http://127.0.0.1:{port}",
+           "HTTPS_PROXY": f"http://127.0.0.1:{port}",
+           "NO_PROXY": "localhost,127.0.0.1"}
+    recorded = _env_record()
+    cur = _read_env_values()
+
+    def _foreign(n, v):
+        """Not provably HookIP's? (NO_PROXY is special: its exact form is
+        a string a user could have written themselves, so the bare form
+        match is NEVER trusted here — only the record or an HTTP/HTTPS
+        pair that is ours makes it ours.)"""
+        if n == "NO_PROXY":
+            rec = (recorded.get("NO_PROXY") or "").strip()
+            if rec and rec == v:
+                return False
+            pair = ("HTTP_PROXY" in cur or "HTTPS_PROXY" in cur) and all(
+                _is_our_env_value(p, cur.get(p, ""), port=port,
+                                  recorded=recorded)
+                for p in ("HTTP_PROXY", "HTTPS_PROXY"))
+            return not pair
+        return not _is_our_env_value(n, v, port=port, recorded=recorded)
+
+    foreign = {n: v for n, v in cur.items() if _foreign(n, v)}
+    if foreign:
+        return False, ("skipped — already set by something else: "
+                       + ", ".join(f"{n}={v}" for n, v in sorted(foreign.items())))
+    try:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, ENV_KEY,
+                                0, winreg.KEY_SET_VALUE) as k:
+            for name, v in env.items():
+                winreg.SetValueEx(k, name, 0, winreg.REG_SZ, v)
+    except OSError as exc:
+        return False, f"registry write failed: {exc}"
+    try:
+        with open(ENV_PATH, "w", encoding="utf-8") as f:
+            json.dump(env, f)
+    except OSError:
+        pass    # best effort: exact-match cleanup also accepts the port form
+    _broadcast_env_change()
+    return True, f"HTTP_PROXY/HTTPS_PROXY → {env['HTTP_PROXY']}"
+
+
+def clear_user_env_proxy(port=None):
+    """Remove the env entries HookIP wrote. A value is removed only when
+    it matches env.json, the exact 127.0.0.1:<port> form, or our exact
+    NO_PROXY form — foreign values are NEVER touched. Returns
+    (cleared_any, detail)."""
+    recorded = _env_record()
+    cur = _read_env_values()
+    ours = [n for n, v in cur.items()
+            if _is_our_env_value(n, v, port=port, recorded=recorded)]
+    # NO_PROXY extra guard: with no record and no port to anchor it, the
+    # exact form alone is ambiguous — the user may have set the very same
+    # string themselves. NO_PROXY is only removable when HookIP's
+    # HTTP_PROXY or HTTPS_PROXY is provably ours in the SAME sweep.
+    if "NO_PROXY" in ours and "HTTP_PROXY" not in ours and \
+            "HTTPS_PROXY" not in ours:
+        ours.remove("NO_PROXY")
+    if not ours:
+        if recorded:
+            try:
+                os.remove(ENV_PATH)   # record describes nothing anymore
+            except OSError:
+                pass
+        return False, "nothing to clear"
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, ENV_KEY,
+                            0, winreg.KEY_SET_VALUE) as k:
+            for name in ours:
+                winreg.DeleteValue(k, name)
+    except OSError as exc:
+        return False, f"registry write failed: {exc}"
+    try:
+        os.remove(ENV_PATH)
+    except OSError:
+        pass    # gone later; a stale record is value-matched anyway
+    _broadcast_env_change()
+    return True, ", ".join(ours)
+
+
 
 # ----------------------------------------------------------------------
 def network_signature():
@@ -351,7 +525,7 @@ def backup(port=None, token=""):
         # NOT silent: apply_* must not overwrite the proxy settings with
         # no backup on disk
         raise BackupError(f"could not write the proxy backup: {exc}") from exc
-    _write_restore_cmd(cur)
+    _write_restore_cmd(cur, port=port)
 
 
 def _parse_backup_text(raw):
@@ -788,7 +962,7 @@ def _is_ours(vals, port=None, pac_token=""):
     return ps.startswith("127.0.0.1") or ("127.0.0.1" in ac and ".pac" in ac)
 
 
-def _write_restore_cmd(vals):
+def _write_restore_cmd(vals, port=None):
     # NOTE: ProxyServer values that embed credentials are STRIPPED here —
     # the cmd is a plaintext recovery artifact by nature (reg.exe must read
     # it), and writing 'user:***@host' would make *** the literal password
@@ -809,6 +983,21 @@ def _write_restore_cmd(vals):
     else:
         lines.append(f'reg delete "HKCU\\{KEY_PATH}" /v AutoConfigURL /f >nul 2>&1')
     lines.append(f'reg delete "HKCU\\{RUNONCE_PATH}" /v {RUNONCE_NAME} /f >nul 2>&1')
+    # CLI-tool routing (optional): a crash restored via THIS script would
+    # otherwise leave HTTP_PROXY/HTTPS_PROXY pointing at the dead port —
+    # git/curl/pip would fail wholesale until the next HookIP launch.
+    # VALUE-GUARDED deletes: reg query first, delete only when the value
+    # contains OUR exact host:port — a foreign proxy value is never touched.
+    # (NO_PROXY is deliberately NOT deleted here: without the HTTP/HTTPS
+    # guard pair, a value-only match could hit the user's own entry; the
+    # watchdog / next-launch paths clean it precisely instead.)
+    if port:
+        env_path = r"HKCU\Environment"
+        for var in ("HTTP_PROXY", "HTTPS_PROXY"):
+            lines.append(
+                f'reg query "{env_path}" /v {var} 2>nul | '
+                f'findstr /i /c:"http://127.0.0.1:{int(port)}" >nul && '
+                f'reg delete "{env_path}" /v {var} /f >nul 2>&1')
     os.makedirs(_app_dir(), exist_ok=True)
     # atomic: a truncated cmd in RunOnce runs HALF a script (the reg
     # delete lines execute, the restore adds do not) — a power loss

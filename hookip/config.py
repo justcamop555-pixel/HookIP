@@ -44,6 +44,7 @@ DEFAULTS = {
     "remember": True,
     "minimize_to_tray": True,
     "start_with_windows": False,  # HKCU Run-key autostart (Settings → Startup)
+    "env_proxy": False,           # also set HTTP_PROXY/HTTPS_PROXY (HKCU env) while running — for CLI tools that ignore the system proxy
     "pac_token": "",              # stable PAC URL token (generated once)
     "upstream_proxy": "",         # network's own mandatory proxy (restricted Wi-Fi), "" = none
     "strat_memory": {},           # host -> ClientHello strategy that last worked (persisted)
@@ -98,7 +99,7 @@ class Config:
         if clean.get("proxy_mode") not in ("manual", "pac", "both"):
             clean["proxy_mode"] = DEFAULTS["proxy_mode"]
         for k in ("doh_enabled", "verbose", "remember", "minimize_to_tray",
-                  "start_with_windows"):
+                  "start_with_windows", "env_proxy"):
             if not isinstance(clean.get(k), bool):
                 clean[k] = DEFAULTS[k]
         if not isinstance(clean.get("excluded"), list) or \

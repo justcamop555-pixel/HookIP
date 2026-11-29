@@ -10,7 +10,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2B-blue?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue?style=flat-square&logo=python&logoColor=white)
 ![Portable](https://img.shields.io/badge/portable-no%20install-blue?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-919%20checks-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-969%20checks-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 
 <img src="assets/screenshot.png" width="820" alt="HookIP main window — dashboard with live stats, VPN pill and one-click Start">
@@ -162,7 +162,7 @@ HookIP/
 ├── HookIP.exe              ← the runnable build (only on machines that built it)
 ├── run_hookip.py           ← entry point (source)
 ├── hookip/                 ← the application package (proxy, DoH, UI, tray, …)
-├── tests/                  ← 919 self-contained checks — `python tests/run_all.py`
+├── tests/                  ← 969 self-contained checks — `python tests/run_all.py`
 ├── assets/                 ← logos (published blue + test orange, .ico + PNG sizes), screenshot
 ├── packaging/              ← PyInstaller build script + version info
 ├── install.ps1             ← one-line installer (also attached to each release)

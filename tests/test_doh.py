@@ -1457,8 +1457,6 @@ if __name__ == "__main__":
     test_pending_full_waits_without_cpu_spin()
     test_doh_attempt_unexpected_exception()
     test_dohconn_handshake_failure_closes_socket()
-
-    test_dohconn_handshake_failure_closes_socket()
     test_doh_bypass_recorded_on_plaintext_success()
     test_doh_bypass_skips_doh_attempt()
     test_doh_bypass_dropped_when_plaintext_dies()

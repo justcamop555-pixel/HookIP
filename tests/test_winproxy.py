@@ -93,7 +93,7 @@ d = tempfile.mkdtemp()
 try:
     with mock.patch.object(wpx, "BACKUP_PATH",
                            os.path.join(d, "proxy_backup.json")), \
-         mock.patch.object(wpx, "_write_restore_cmd", lambda vals: None), \
+         mock.patch.object(wpx, "_write_restore_cmd", lambda vals, port=None: None), \
          mock.patch.object(wpx, "read_current", lambda: dict(NON_OURS)), \
          mock.patch.object(dg, "encrypt_bytes",
                            lambda data: (_ for _ in ()).throw(OSError("dpapi down"))):
@@ -121,7 +121,7 @@ d = tempfile.mkdtemp()
 try:
     with mock.patch.object(wpx, "BACKUP_PATH",
                            os.path.join(d, "proxy_backup.json")), \
-         mock.patch.object(wpx, "_write_restore_cmd", lambda vals: None), \
+         mock.patch.object(wpx, "_write_restore_cmd", lambda vals, port=None: None), \
          mock.patch.object(wpx, "read_current",
                            lambda: {"ProxyEnable": 1,
                                     "ProxyServer": "127.0.0.1:8931",
@@ -142,7 +142,7 @@ finally:
 try:
     with mock.patch.object(wpx, "BACKUP_PATH",
                            os.path.join(d, "proxy_backup.json")), \
-         mock.patch.object(wpx, "_write_restore_cmd", lambda vals: None), \
+         mock.patch.object(wpx, "_write_restore_cmd", lambda vals, port=None: None), \
          mock.patch.object(wpx, "read_current",
                            lambda: {"ProxyEnable": 1,
                                     "ProxyServer": "127.0.0.1:7890",
@@ -166,7 +166,7 @@ try:
     bp = os.path.join(d, "proxy_backup.json")
     with mock.patch.object(wpx, "BACKUP_PATH", bp), \
          mock.patch.object(wpx, "read_current", lambda: dict(NON_OURS)), \
-         mock.patch.object(wpx, "_write_restore_cmd", lambda vals: None), \
+         mock.patch.object(wpx, "_write_restore_cmd", lambda vals, port=None: None), \
          mock.patch.object(wpx, "_write", lambda v: None):
         wpx.backup(9311, "sess-token-42")
         check("backup_meta round trip", wpx.backup_meta() == (9311, "sess-token-42"),
@@ -200,7 +200,7 @@ try:
     bp = os.path.join(d, "proxy_backup.json")
     with mock.patch.object(wpx, "BACKUP_PATH", bp), \
          mock.patch.object(wpx, "read_current", lambda: dict(NON_OURS)), \
-         mock.patch.object(wpx, "_write_restore_cmd", lambda vals: None), \
+         mock.patch.object(wpx, "_write_restore_cmd", lambda vals, port=None: None), \
          mock.patch.object(wpx, "_write", lambda v: None):
         wpx.backup(8931, "old-token")     # crashed session (no Remember)
     stale_vals = {"ProxyEnable": 1, "ProxyServer": "127.0.0.1:8931",
@@ -504,6 +504,211 @@ with mock.patch("winreg.OpenKey",
                 lambda *a, **k: (_ for _ in ()).throw(OSError(5, "denied"))):
     check("unreadable registry → empty signature",
           wpx.network_signature() == "")
+
+# ---- CLI-tool env routing (HTTP_PROXY/HTTPS_PROXY in HKCU\Environment) -
+# the real HKCU\Environment is NEVER touched: a fake in-memory registry
+# captures every read/write/delete.
+_ENV = {}          # name -> str value (absent = unset)
+_DELETED = []
+
+
+class _EnvKey:
+    def __init__(self, path, sam=0):
+        self.path = path
+        self.sam = sam
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def QueryValueEx(self, name):
+        if name not in _ENV:
+            raise OSError(2, "missing")
+        return (_ENV[name], 1)
+
+    def SetValueEx(self, name, reserved, typ, value):
+        _ENV[name] = value
+
+    def DeleteValue(self, name):
+        _DELETED.append(name)
+        _ENV.pop(name, None)
+
+
+def _env_open(key, path=None, *a, **k):
+    return _EnvKey(getattr(path, "name", path),
+                   k.get("sam") or (a[2] if len(a) > 2 else 0))
+
+
+def _env_patch2():
+    """Route read/create/query/write/delete through the fake registry."""
+    return mock.patch.multiple(
+        "winreg", OpenKey=_env_open, CreateKeyEx=_env_open,
+        QueryValueEx=lambda k, n: k.QueryValueEx(n),
+        SetValueEx=lambda k, n, r, t, v: k.SetValueEx(n, r, t, v),
+        DeleteValue=lambda k, n: k.DeleteValue(n))
+
+
+def _no_env_broadcast():
+    """Silence the WM_SETTINGCHANGE broadcast thread."""
+    return mock.patch.object(wpx.ctypes.windll.user32,
+                             "SendMessageTimeoutW", create=True)
+
+
+import tempfile as _tf
+_d_env = _tf.mkdtemp(prefix="hookip_env_")
+_envfile = os.path.join(_d_env, "env.json")
+try:
+    with mock.patch.object(wpx, "ENV_PATH", _envfile):
+        # empty environment → set works, writes all three + the record file
+        _ENV.clear(); _DELETED.clear()
+        with _env_patch2(), _no_env_broadcast():
+            ok, detail = wpx.set_user_env_proxy(8890)
+        check("env: set on empty environment", ok, detail)
+        check("env: HTTP_PROXY written",
+              _ENV.get("HTTP_PROXY") == "http://127.0.0.1:8890", _ENV)
+        check("env: HTTPS_PROXY written",
+              _ENV.get("HTTPS_PROXY") == "http://127.0.0.1:8890", _ENV)
+        check("env: NO_PROXY written",
+              _ENV.get("NO_PROXY") == "localhost,127.0.0.1", _ENV)
+        with open(_envfile) as _f:
+            _rec = json.load(_f)
+        check("env: record file written",
+              _rec.get("HTTP_PROXY") == "http://127.0.0.1:8890", _rec)
+
+        # foreign HTTP_PROXY → the WHOLE feature is skipped, nothing changed
+        _ENV.clear(); _DELETED.clear()
+        _ENV["HTTP_PROXY"] = "http://127.0.0.1:8888"   # another tool's proxy
+        with _env_patch2(), _no_env_broadcast():
+            ok, detail = wpx.set_user_env_proxy(8890)
+        check("env: foreign value skips the feature", not ok, detail)
+        check("env: foreign value never overwritten",
+              _ENV["HTTP_PROXY"] == "http://127.0.0.1:8888", _ENV)
+        check("env: foreign skip writes no HTTPS_PROXY",
+              "HTTPS_PROXY" not in _ENV, _ENV)
+
+        # clear must NOT touch the foreign value
+        with _env_patch2(), _no_env_broadcast():
+            cleared, detail = wpx.clear_user_env_proxy(8890)
+        check("env: clear leaves foreign value", not cleared and
+              _ENV.get("HTTP_PROXY") == "http://127.0.0.1:8888", detail)
+
+        # our own values (via record) are removed exactly
+        _ENV.clear(); _DELETED.clear()
+        with _env_patch2(), _no_env_broadcast():
+            ok, _d = wpx.set_user_env_proxy(8890)
+            cleared, detail = wpx.clear_user_env_proxy(8890)
+        check("env: clear removes HookIP's values", ok and cleared, detail)
+        check("env: all three removed",
+              _DELETED == ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"], _DELETED)
+        check("env: record file removed after clear",
+              not os.path.exists(_envfile))
+
+        # clear with no record falls back to the exact port form
+        _ENV.clear(); _DELETED.clear()
+        _ENV["HTTP_PROXY"] = "http://127.0.0.1:9001"     # our old port
+        _ENV["NO_PROXY"] = "localhost,127.0.0.1"
+        with _env_patch2(), _no_env_broadcast():
+            cleared, detail = wpx.clear_user_env_proxy(9001)
+        check("env: port-form fallback clears", cleared and
+              "HTTP_PROXY" not in _ENV and "NO_PROXY" not in _ENV, detail)
+        # ...but NOT for a different port (foreign)
+        _ENV["HTTP_PROXY"] = "http://127.0.0.1:9001"
+        with _env_patch2(), _no_env_broadcast():
+            cleared, detail = wpx.clear_user_env_proxy(8890)
+        check("env: different port is foreign", not cleared and
+              _ENV.get("HTTP_PROXY") == "http://127.0.0.1:9001", detail)
+
+        # re-set after a previous session's leftovers is idempotent
+        _ENV.clear(); _DELETED.clear()
+        with _env_patch2(), _no_env_broadcast():
+            with open(_envfile, "w") as _f:
+                json.dump({"HTTP_PROXY": "http://127.0.0.1:8890",
+                           "HTTPS_PROXY": "http://127.0.0.1:8890",
+                           "NO_PROXY": "localhost,127.0.0.1"}, _f)
+            ok1, _ = wpx.set_user_env_proxy(8890)   # leftovers match record
+            ok2, _ = wpx.set_user_env_proxy(8890)   # now already ours
+        check("env: re-set over stale leftovers works", ok1 and ok2)
+
+        # unreadable registry: set fails honestly, clear reports nothing
+        def _denied(key, path=None, *a, **k):
+            raise OSError(5, "denied")
+        _ENV.clear(); _DELETED.clear()
+        with mock.patch("winreg.CreateKeyEx", _denied), _no_env_broadcast():
+            ok, detail = wpx.set_user_env_proxy(8890)
+        check("env: denied write fails honestly",
+              not ok and "denied" in detail, detail)
+        with mock.patch("winreg.OpenKey", _denied), _no_env_broadcast():
+            cleared, detail = wpx.clear_user_env_proxy(8890)
+        check("env: clear on unreadable registry is honest",
+              not cleared, detail)
+
+        # NO_PROXY ambiguity guard: with NO record and NO port anchor, a
+        # bare NO_PROXY matching our exact form is NOT deletable — the
+        # user may have written that very string themselves
+        _ENV.clear(); _DELETED.clear()
+        _ENV["NO_PROXY"] = "localhost,127.0.0.1"
+        with _env_patch2(), _no_env_broadcast():
+            cleared, detail = wpx.clear_user_env_proxy()
+        check("env: bare NO_PROXY (no anchor) is never deleted",
+              not cleared and _ENV.get("NO_PROXY") == "localhost,127.0.0.1",
+              detail)
+        # ...but IS deletable when HookIP's HTTP/HTTPS entry is ours too
+        _ENV["HTTP_PROXY"] = "http://127.0.0.1:8890"
+        with _env_patch2(), _no_env_broadcast():
+            cleared, detail = wpx.clear_user_env_proxy(8890)
+        check("env: NO_PROXY cleared alongside our HTTP_PROXY",
+              cleared and "NO_PROXY" not in _ENV, detail)
+
+        # SET-side NO_PROXY anchor: a user's own NO_PROXY with no proxy
+        # pair is foreign — the feature is skipped, their value untouched
+        _ENV.clear(); _DELETED.clear()
+        _ENV["NO_PROXY"] = "localhost,127.0.0.1"
+        with _env_patch2(), _no_env_broadcast():
+            ok, detail = wpx.set_user_env_proxy(8890)
+        check("env: user's standalone NO_PROXY blocks the feature",
+              not ok and _ENV.get("NO_PROXY") == "localhost,127.0.0.1",
+              detail)
+        # ...but a previous session's trio (record lost) re-sets fine
+        _ENV["HTTP_PROXY"] = "http://127.0.0.1:8890"
+        _ENV["HTTPS_PROXY"] = "http://127.0.0.1:8890"
+        with _env_patch2(), _no_env_broadcast():
+            ok, detail = wpx.set_user_env_proxy(8890)
+        check("env: trio leftovers (record lost) re-set fine", ok, detail)
+        # a stale record describing values already gone is dropped
+        _ENV.clear(); _DELETED.clear()
+        with _env_patch2(), _no_env_broadcast():
+            with open(_envfile, "w") as _f:
+                json.dump({"HTTP_PROXY": "http://127.0.0.1:8890"}, _f)
+            cleared, detail = wpx.clear_user_env_proxy(8890)
+        check("env: stale record dropped when nothing to clear",
+              not cleared and not os.path.exists(_envfile), detail)
+finally:
+    import shutil
+    shutil.rmtree(_d_env, ignore_errors=True)
+
+# ---- restore.cmd: guarded CLI-env cleanup lines ------------------------
+_rc = os.path.join(tempfile.mkdtemp(prefix="hookip_rc_"), "restore.cmd")
+try:
+    with mock.patch.object(wpx, "RESTORE_CMD", _rc):
+        wpx._write_restore_cmd({"ProxyEnable": 0}, port=8890)
+        _script = open(_rc, encoding="utf-8").read()
+    check("restore.cmd: env delete lines present with a port",
+          'reg query "HKCU\\Environment" /v HTTP_PROXY' in _script and
+          'findstr /i /c:"http://127.0.0.1:8890"' in _script and
+          'reg delete "HKCU\\Environment" /v HTTPS_PROXY /f' in _script,
+          _script[-400:])
+    check("restore.cmd: NO_PROXY deliberately not deleted by value",
+          'NO_PROXY' not in _script)
+    with mock.patch.object(wpx, "RESTORE_CMD", _rc):
+        wpx._write_restore_cmd({"ProxyEnable": 0})
+        _script2 = open(_rc, encoding="utf-8").read()
+    check("restore.cmd: no env lines without a port",
+          'Environment' not in _script2)
+finally:
+    import shutil as _sh
+    _sh.rmtree(os.path.dirname(_rc), ignore_errors=True)
 
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
