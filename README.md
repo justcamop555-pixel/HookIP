@@ -10,7 +10,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2B-blue?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue?style=flat-square&logo=python&logoColor=white)
 ![Portable](https://img.shields.io/badge/portable-no%20install-blue?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-673%20checks-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-919%20checks-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 
 <img src="assets/screenshot.png" width="820" alt="HookIP main window — dashboard with live stats, VPN pill and one-click Start">
@@ -39,34 +39,34 @@ no-admin, user-space idea and pushes it much further.
 | | SNIper | HookIP |
 |---|:---:|:---:|
 | ClientHello fragmentation | ✅ | ✅ **3 strategies**: `smart` (splits exactly at the SNI hostname, randomized per connection), `chunk`, `random` |
-| Adaptive retry on DPI kills | ❌ | ✅ remembers every kill per host, **backs off and escalates** (stealthier 2-byte fragments after the first kill), starts *hot* hosts at maximum stealth, and gives a fully-killed host **one second round with the hardest split** before giving up |
+| Adaptive retry on DPI kills | ❌ | ✅ remembers every kill per host, **backs off and escalates** (stealthier 2-byte fragments after the first kill), starts *hot* hosts at maximum stealth, and gives a fully-killed host **one second round with the hardest split** before giving up. Every reconnect is paced — the escalating backoff covers the in-loop retries, the plain last resort *and* the second round, and a kill on the unfragmented handshake is recorded as DPI evidence too |
 | DoH, SNI-less | ✅ (frag. only) | ✅ **4 resolvers**, TLS validated by **IP SAN — no SNI sent at all** (a filter can't block DoH by name), latency-ordered rotating failover with a circuit breaker |
-| Verified DNS verdicts | ❌ | ✅ NXDOMAIN is a **vote, not a verdict** — one filtering resolver can't kill a domain; plaintext fallbacks need corroboration; CNAME chains followed **order-independently** (reordered/cached answers can't hide the addresses) |
-| VPN-aware | ❌ | ✅ detects Cloudflare WARP (and VPN proxy modes), shows an honest **why** pill — HookIP's fragmentation is redundant *while* a full-tunnel VPN is up, and it says so instead of implying double protection; a **manual upstream proxy field** covers VPN-proxy-mode chaining |
+| Verified DNS verdicts | ❌ | ✅ NXDOMAIN is a **vote, not a verdict** — one filtering resolver can't kill a domain; a trusted **NODATA verdict short-circuits the fallback chain (~10 s faster on empty domains)** and caches for 5 min; NXDOMAIN voting stops the moment two resolvers agree; plaintext fallbacks need corroboration; CNAME chains followed **order-independently** |
+| VPN-aware | ❌ | ✅ a **registry of ten VPNs** — Cloudflare WARP, WireGuard, Mullvad, Tailscale and Private Internet Access confirmed **by their own CLIs**, NordVPN, Proton VPN, ExpressVPN, Surfshark and OpenVPN reported as *running, state unknown* (never a guess); three honesty levels: confirmed up / installed-and-off / state unknown; **Tailscale is explained as a mesh VPN** (HookIP still does the real work unless an exit node is on) and an honest **why** pill says what HookIP adds while a full-tunnel VPN is up (nothing — and it admits it) |
 | DNS cache | ❌ | ✅ **TTL cache + negative caching + in-flight coalescing** (10 parallel browser connections cause one lookup, not ten) |
 | Per-domain exclusions | ❌ | ✅ wildcard list — bypassed in **every** proxy mode (Windows bypass list / PAC `DIRECT`), pasted URLs auto-normalized |
 | Live dashboard | activity log | ✅ **connections, active, data up/down, failed, blocked + live traffic graph + top-domains table** |
 | Activity log | basic | ✅ color-coded, importance filter **+ live 🔍 text find**, horizontal scroll (nothing clipped), **↓ latest** jump when you scroll up, crash records, per-session encrypted file |
 | Diagnostics | ❌ | ✅ **one-click checks**: system/antivirus, every DoH resolver, port availability (**reserved-range detection** — Hyper-V/WSL blocks are named as such), end-to-end tunnel test — with **Copy report** |
-| Proxy modes | manual / PAC | ✅ `manual` + self-served **PAC** + **`both`** (widest app coverage) + an optional **upstream proxy** (chain through the network's own proxy or a VPN's local proxy) |
-| System tray | ❌ | ✅ X hides to tray and keeps protecting; tray menu shows/restores/exits |
-| Notifications | ❌ | ✅ Windows toasts for start, stop, restore, crash-recovery and updates — click a toast to bring HookIP up; identical repeated toasts are **auto-coalesced** so a flapping network can't spam you |
+| Proxy modes | manual / PAC | ✅ `manual` + self-served **PAC** + **`both`** (widest app coverage) + an optional **upstream proxy** (chain through the network's own proxy or a VPN's local HTTP proxy — scheme, credentials and IPv6 brackets accepted) |
+| System tray | ❌ | ✅ X hides to tray and keeps protecting; native tray menu (show/restore/start-stop/Check for updates/exit) with a live-port tooltip |
+| Notifications | ❌ | ✅ Windows toasts for start, stop, restore, crash-recovery — click a toast to bring HookIP up; identical repeated toasts are **auto-coalesced** so a flapping network can't spam you, and expired toasts are cleared from the Action Center |
 | Tooltips everywhere | ❌ | ✅ every control explains itself — including disabled ones ("why can't I click this yet") and the tab headers |
 | Crash safety | ✅ watchdog + RunOnce | ✅ encrypted registry backup, **TWO identical watchdog children** (killing one leaves the other), instant event-driven reaction, **heartbeat monitoring** (a frozen-but-alive app is detected ~40 s in), `RunOnce` restore, next-launch self-heal, emergency listener recovery, **plaintext recovery script fallback** when the encrypted backup can't be read |
-| Self-updating | ❌ | ✅ see **🔄 Updates** below — check, download, install — all in one click |
+| Self-updating | ❌ | ✅ see **🔄 Updates** below — check, download, install — all in one click (manual-only, never unsolicited) |
 | Hardware-aware | ❌ | ✅ a performance profile derived from cores + RAM (connection budgets, DoH pools, cache caps, UI cadence) — a 2-core laptop stays smooth, a desktop gets full throttle |
 | Data protection | ❌ | ✅ logs and settings **DPAPI-encrypted**, per-install key stored in the registry, ACL-hardened data folder — a copied folder yields nothing |
 | Portable, no install | ✅ | ✅ pure stdlib — **zero pip dependencies**, runs on x64 & ARM64 |
 
-## 🔄 Updates
+## 🔄 Updates (manual-only, on your terms)
 
-HookIP keeps itself current without any installer daemon:
+HookIP never phones home uninvited — **no startup check, no timers, no unsolicited
+toasts**. Updating is a thing *you* do, in one click:
 
-- **Checks GitHub Releases on launch and every 12 h** (30 min later when offline, with a
-  "· checked HH:MM" stamp so you know how fresh the verdict is).
-- **Honest states** — "update available: vX.Y.Z", "up to date", "pre-release ignored"
-  (unless you're on one), and **"build ahead of GitHub"** so a locally built newer build
-  never offers a downgrade.
+- Press **Check for updates** (Settings → Updates) or the tray-menu item. The result is
+  stamped right there: "update available: vX.Y.Z", "up to date", "pre-release ignored"
+  (unless you're on one), "build ahead of GitHub" (a locally built newer build never
+  offers a downgrade) — with a "· checked HH:MM" stamp.
 - **One-click download, checksum-verified** against the release's published `.sha256` —
   a mismatch deletes the file instead of leaving it for someone to run by mistake. If the
   checksum asset can't be fetched, the sha256 printed in the release notes is used; if no
@@ -82,13 +82,13 @@ HookIP keeps itself current without any installer daemon:
 
 | Version | Download | Notes |
 |---|---|---|
-| **latest** | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/latest) | portable, ~14 MB, no Python needed |
+| **v1.2.1** | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/latest) | portable, ~14 MB, no Python needed |
 
 Every version lives under [**Releases**](https://github.com/justcamop555-pixel/HookIP/releases) —
 each release ships its built `HookIP.exe`, a `HookIP.exe.sha256` checksum, the
 `install.ps1` script and a changelog. The repository itself is source-only.
-Once HookIP is installed it **updates itself** (see 🔄 Updates above) — you only ever
-download the exe again if something goes badly wrong.
+Once HookIP is installed it can **update itself from within** (see 🔄 Updates above) —
+you only ever download the exe again if something goes badly wrong.
 
 ## ⚡ One-line install (PowerShell)
 
@@ -110,13 +110,17 @@ Double-click `HookIP.exe`, press **Start**. A Windows notification confirms you'
 protected; Chrome, Steam, Discord, Spotify and most apps follow the Windows system proxy
 automatically (restart Discord-like apps that read the proxy at startup).
 
-- **X button** hides HookIP to the system tray — the proxy keeps running; the tray icon
-  restores the window or exits for real
+- **X button** hides HookIP to the system tray — the proxy keeps running; the native tray
+  menu restores the window, toggles the proxy, checks for updates or exits for real
 - **↺ Restore internet** is the rescue button: it puts Windows back on your previous
   connection at any time (even after a crash, even from a previous session, even when
   the encrypted backup can't be read — it falls back to the plaintext recovery script)
-- **⛓ VPN pill** appears when a VPN such as Cloudflare WARP is detected, with an honest
-  explanation of what HookIP does and doesn't add while it's up
+- **⛓ VPN pill** appears when one of the ten known VPNs is detected — confirmed VPNs
+  show their mode ("full tunnel", "mesh routing", "proxy mode (SOCKS5)"); a VPN seen
+  running but unreadable shows *"running, state unknown"* and the tooltip stays
+  conditional, never claiming protection it cannot see
+- **⚙ Start with Windows** — optional per-user autostart (HKCU Run key, no admin) so
+  HookIP is protecting before you open anything
 - **Exit** always stops the proxy and restores your settings first
 
 > The exe is not code-signed, so SmartScreen may ask about it on first launch —
@@ -158,8 +162,8 @@ HookIP/
 ├── HookIP.exe              ← the runnable build (only on machines that built it)
 ├── run_hookip.py           ← entry point (source)
 ├── hookip/                 ← the application package (proxy, DoH, UI, tray, …)
-├── tests/                  ← 673 self-contained checks — `python tests/run_all.py`
-├── assets/                 ← logo (.ico + PNG sizes), app screenshot
+├── tests/                  ← 919 self-contained checks — `python tests/run_all.py`
+├── assets/                 ← logos (published blue + test orange, .ico + PNG sizes), screenshot
 ├── packaging/              ← PyInstaller build script + version info
 ├── install.ps1             ← one-line installer (also attached to each release)
 ├── LICENSE                 ← MIT
@@ -174,11 +178,13 @@ HookIP/
 | Fragment size | `2` | Bytes per TCP segment while splitting the ClientHello (1–255; 2 is stealthiest). After a DPI kill the adaptive retry goes *at least* this small automatically |
 | Strategy | `smart` | `smart` = split at the SNI hostname · `chunk` = uniform pieces · `random` = randomized desync. Failed hosts remember what worked |
 | System proxy mode | `manual` | `pac` serves a PAC file · **`both`** sets manual + PAC together for the widest app coverage |
-| Upstream proxy | *(empty)* | Optional chain target: `host:port` or `http://user:pass@host:port`. For VPN **proxy mode** (e.g. WARP's `127.0.0.1:40000`) or restricted networks that force their own proxy. Leave empty with a full-tunnel VPN |
+| Upstream proxy | *(empty)* | Optional chain target: `host:port` or `http://user:pass@host:port` (scheme, credentials and `[::1]` brackets all accepted; HTTP CONNECT only — SOCKS is not spoken). For VPN **proxy mode** (e.g. WARP's `127.0.0.1:40000`) or restricted networks that force their own proxy. Leave empty with a full-tunnel VPN |
 | Secure DNS | on | DNS-over-HTTPS with SNI-less fragmented TLS + failover; off = system DNS |
 | Excluded domains | `localhost`, … | Sites that skip HookIP completely, in every mode (banking apps etc.). Accepts wildcards and pasted URLs |
+| Start with Windows | off | Per-user autostart via the HKCU Run key (no admin). The checkbox stays honest across external edits and permission failures |
 | Verbose log | off | Debug-level detail in the on-screen log (the log file always keeps it) |
 | Remember settings | on | Persists everything to `%LOCALAPPDATA%\HookIP\settings.json` |
+| Log retention | 14 days | Session logs older than this are purged; `0` = keep forever (config file) |
 | Hide to tray on X | on | X hides to the tray with the proxy running; off = X really exits |
 
 ## Data protection (anti-theft guard)
@@ -214,9 +220,9 @@ else. Status is shown in **Diagnostics → System → Data protection**.
 - **Sites still blocked?** The Diagnostics tab pinpoints it: DNS (resolver failover),
   antivirus HTTPS scanning (see below), or a dead endpoint — the Blocked counter counts
   genuinely dead/blocked domains so they don't look like failures
-- **Filter fighting back?** Adaptive retry escalates on its own: backoff between killed
-  attempts, stealthier fragments after each kill, a hot-start for recently killed hosts,
-  and a second round with the hardest split — all logged in plain language
+- **Filter fighting back?** Adaptive retry escalates on its own: paced backoff between
+  killed attempts, stealthier fragments after each kill, a hot-start for recently killed
+  hosts, and a second round with the hardest split — all logged in plain language
 - **Flaky site that sometimes works?** A host that tunneled successfully before gets one
   automatic extra round when the endpoint is *flapping* — and the first success after any
   failure clears the single-attempt cap instantly
@@ -247,8 +253,9 @@ else. Status is shown in **Diagnostics → System → Data protection**.
 ## 🚧 Limitations
 
 HookIP only defeats SNI-based filtering; it does not encrypt traffic or hide your IP
-(that is a VPN's job — and while a full-tunnel VPN like WARP is up, HookIP's core trick
-is redundant, which the app tells you honestly). Firefox must be set to *Use system
+(that is a VPN's job — and while a full-tunnel VPN is up, HookIP's core trick is
+redundant, which the app tells you honestly; with a mesh VPN like Tailscale it keeps
+doing the real work unless an exit node is on). Firefox must be set to *Use system
 proxy settings*. Antivirus HTTPS scanning (ESET, Kaspersky…) can undo the fragmentation —
 disable its SSL scanning if sites stay blocked. QUIC/HTTP-3 can't be fragmented, but
 browsers fall back to TCP automatically. Windows services (Store downloads, Windows
