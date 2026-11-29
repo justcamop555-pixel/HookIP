@@ -144,6 +144,13 @@ Run `packaging\build_exe.bat` — PyInstaller bundles everything into a single p
 binary (with the logo as its icon). `__build_id__` in `hookip/__init__.py` marks
 unpublished builds so the updater never offers a downgrade for them.
 
+Two visual variants, so a local build can never be mistaken for the published one:
+
+- `packaging\build_exe.bat` — the **published** build: blue icon, `HookIP_<arch>.exe`.
+- `packaging\build_exe.bat test` — the **local test** build: orange icon,
+  `HookIP-Test_<arch>.exe`, a `· TEST` marker in the window/tray titles and an orange
+  header logo. Keep it on your machine; do not upload it as a release.
+
 ### Project layout
 
 ```

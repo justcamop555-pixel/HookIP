@@ -45,6 +45,32 @@ def resource_path(name):
     return os.path.join(base, name)
 
 
+def _test_build():
+    """True for the LOCAL TEST build (`packaging\\build_exe.bat test`).
+    That build carries the ORANGE icon and a HookIP-Test_<arch>.exe name;
+    the published GitHub build keeps the BLUE icon. Detecting via the exe
+    name needs no config file to forget — the build script is the only
+    thing that decides the variant, and the marker travels with the exe
+    itself."""
+    try:
+        return "-test" in os.path.basename(sys.executable).lower()
+    except Exception:      # noqa: BLE001 — cosmetic detection only
+        return False
+
+
+def _icon_asset():
+    """The titlebar .ico for THIS build: orange hookip_test.ico for the
+    test build, the blue hookip.ico for the published one."""
+    return os.path.join("assets",
+                        "hookip_test.ico" if _test_build() else "hookip.ico")
+
+
+def _title_tag():
+    """' · TEST' marker for the window/tray titles of the test build —
+    the orange icon is easy to miss in a glance, the title is not."""
+    return " · TEST" if _test_build() else ""
+
+
 def _dl_stem(url):
     """Basename of a release-asset URL, minus the .sha256 suffix — used to
     pair an exe asset with ITS OWN checksum file. A mixed asset set
@@ -246,12 +272,13 @@ class App:
         self.watchdog = winproxy.Watchdog()
 
         root.title(f"{APP_NAME} v{__version__}"
-                   + (f" · build {__build_id__}" if __build_id__ else ""))
+                   + (f" · build {__build_id__}" if __build_id__ else "")
+                   + _title_tag())
         root.geometry("880x640")
         root.minsize(760, 560)
         root.configure(bg=BG)
         try:
-            root.iconbitmap(resource_path(os.path.join("assets", "hookip.ico")))
+            root.iconbitmap(resource_path(_icon_asset()))
         except (tk.TclError, OSError):
             pass
         self._style()
@@ -277,7 +304,7 @@ class App:
         # system tray (X button hides to tray; minimize stays a normal
         # minimize — hiding on minimize made double taskbar clicks "lose"
         # the window, which is why there is no <Unmap> binding)
-        self.tray = TrayIcon(f"{APP_NAME} — stopped")
+        self.tray = TrayIcon(f"{APP_NAME}{_title_tag()} — stopped")
         self.tray.start()
         # the pump is scheduled UNCONDITIONALLY: a first add failure used
         # to leave available=False with no pump running — the TaskbarCreated
@@ -1497,8 +1524,11 @@ class App:
         # without the glyph — a bundled PNG cannot fail to exist.
         self._brand_img = None
         try:
+            # the header brand follows the build variant: orange for the
+            # local test build, the published blue otherwise
+            brand = "hookip_test_32.png" if _test_build() else "hookip_32.png"
             self._brand_img = tk.PhotoImage(
-                file=resource_path(os.path.join("assets", "hookip_32.png")))
+                file=resource_path(os.path.join("assets", brand)))
             tk.Label(head, image=self._brand_img, bg=BG).pack(side="left")
             tk.Label(head, text="HookIP", font=("Segoe UI Semibold", 18),
                      bg=BG, fg=FG).pack(side="left", padx=(6, 0))
@@ -3039,11 +3069,12 @@ class App:
         if self.tray.available:
             # the tooltip carries the LIVE port while running (the tray is
             # the surface users see when the window is hidden)
-            tip = (f"{APP_NAME} — running on 127.0.0.1:{self._live_port}"
-                   if running else f"{APP_NAME} — stopped")
+            tip = (f"{APP_NAME}{_title_tag()} — running on "
+                   f"127.0.0.1:{self._live_port}"
+                   if running else f"{APP_NAME}{_title_tag()} — stopped")
             self.tray.set_tip(tip[:127])
         try:
-            self.root.title(f"{APP_NAME} v{__version__} — "
+            self.root.title(f"{APP_NAME} v{__version__}{_title_tag()} — "
                             f"{'running' if running else 'stopped'}")
         except (tk.TclError, RuntimeError):
             pass
