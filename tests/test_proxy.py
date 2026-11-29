@@ -1510,6 +1510,131 @@ def test_connect_parallel_closes_late_winner():
           "10.0.0.1" in closed, f"closed={closed}")
 
 
+def test_net_unreachable_classification():
+    """Only network/host-unreachable errors are routing blips."""
+    import errno as errno_mod
+    # construct Winsock-style errors the way Windows Python does
+    e10051 = OSError("[WinError 10051] unreachable network")
+    e10051.winerror = 10051
+    e10065 = OSError("[WinError 10065] host unreachable")
+    e10065.winerror = 10065
+    e10061 = OSError("[WinError 10061] refused")
+    e10061.winerror = 10061
+    eposix = OSError(errno_mod.ENETUNREACH, "Network is unreachable")
+    etimeout = socket.timeout("timed out")
+    try:
+        etimeout.errno = 10060
+    except Exception:
+        pass
+    check("10051 classified as routing blip", proxymod._net_unreachable(e10051))
+    check("10065 classified as routing blip", proxymod._net_unreachable(e10065))
+    check("refused (10061) is NOT a routing blip",
+          not proxymod._net_unreachable(e10061))
+    check("POSIX ENETUNREACH classified as routing blip",
+          proxymod._net_unreachable(eposix))
+    check("timeout is NOT a routing blip", not proxymod._net_unreachable(etimeout))
+
+
+def test_connect_parallel_reprobe_on_routing_blip():
+    """All attempts dying INSTANTLY with 10051 gets one quick re-round —
+    a WARP/VPN re-key recovers in a fraction of a second."""
+    ps = make_server()
+    ps.REPROBE_DELAY = 0.01
+    calls = []
+
+    class FakeSock:
+        def settimeout(self, t):
+            pass
+
+        def setsockopt(self, *a):
+            pass
+
+    def flaky_connect(addr, timeout=None):
+        calls.append(addr[0])
+        if len(calls) <= 1:      # first round: instant network-unreachable
+            err = OSError("[WinError 10051] unreachable network")
+            err.winerror = 10051
+            raise err
+        return FakeSock()
+
+    with mock.patch.object(socket, "create_connection", flaky_connect):
+        s = ps._connect_parallel(["20.236.150.10"], 443, timeout=3.0)
+    check("routing-blip re-round connects on the second round",
+          isinstance(s, FakeSock), type(s).__name__)
+    check("exactly one re-round happened (2 attempts for 1 address)",
+          len(calls) == 2, str(calls))
+
+    def dead_connect(addr, timeout=None):
+        calls.append(addr[0])
+        err = OSError("[WinError 10051] unreachable network")
+        err.winerror = 10051
+        raise err
+    calls.clear()
+    with mock.patch.object(socket, "create_connection", dead_connect):
+        try:
+            ps._connect_parallel(["20.236.150.10"], 443, timeout=3.0)
+            check("permanently unreachable still raises", False)
+        except OSError as exc:
+            check("permanently unreachable still raises", True)
+            check("error message keeps the address count",
+                  "all 1 addresses failed" in str(exc), str(exc))
+    check("permanent failure also got its re-round", len(calls) == 2, str(calls))
+
+
+def test_connect_parallel_no_reprobe_on_refused():
+    """Refused/timeout failures are not routing blips — no re-round delay."""
+    ps = make_server()
+    ps.REPROBE_DELAY = 5.0     # would visibly hang the suite if probed
+    calls = []
+
+    def refused_connect(addr, timeout=None):
+        calls.append(addr[0])
+        err = OSError("[WinError 10061] refused")
+        err.winerror = 10061
+        raise err
+
+    with mock.patch.object(socket, "create_connection", refused_connect):
+        try:
+            ps._connect_parallel(["10.0.0.9"], 443, timeout=3.0)
+            check("refused raises", False)
+        except OSError as exc:
+            check("refused raises", "all 1 addresses failed" in str(exc),
+                  str(exc))
+    check("refused got NO re-round (single attempt)", len(calls) == 1,
+          str(calls))
+
+
+def test_plain_http_connect_error_is_host_prefixed():
+    """The plain-HTTP path must not log bare 'all N addresses failed'
+    WARNs — every connect error carries host:port (log invariant)."""
+    ps = make_server()
+
+    class FakeClient:
+        def sendall(self, data):
+            pass
+
+        def close(self):
+            pass
+
+        def settimeout(self, t):
+            pass
+
+    ps.resolver.resolve = lambda host, qtype=1: ["203.0.113.7"]
+
+    def refused_connect(addr, timeout=None):
+        raise OSError("all 1 addresses failed ([WinError 10051] x)")
+
+    with mock.patch.object(socket, "create_connection", refused_connect):
+        try:
+            ps._plain_http(FakeClient(),
+                           b"GET /t HTTP/1.1\r\nHost: telemetry.example.com\r\n"
+                           b"\r\n", "GET", "http://telemetry.example.com/", {})
+            check("plain-http connect failure raises", False)
+        except OSError as exc:
+            check("plain-http connect error carries host:port",
+                  str(exc).startswith("telemetry.example.com:"), str(exc))
+
+
 def test_retry_stats_count_first_once():
     """Across two attempts (first dies mid-handshake, retry succeeds), the
     first flight is added to the upload stats exactly once."""
@@ -2108,6 +2233,10 @@ if __name__ == "__main__":
     test_invalid_port_rejected()
     test_pac_wildcards_and_safety()
     test_connect_parallel_closes_late_winner()
+    test_net_unreachable_classification()
+    test_connect_parallel_reprobe_on_routing_blip()
+    test_connect_parallel_no_reprobe_on_refused()
+    test_plain_http_connect_error_is_host_prefixed()
     test_retry_stats_count_first_once()
     test_upstream_died_is_not_dpi()
     test_reset_adaptive_state_on_network_change()

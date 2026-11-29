@@ -1,5 +1,6 @@
 """HookIP local proxy: CONNECT tunnelling with fragmented TLS ClientHello,
 plain-HTTP forwarding, PAC serving and live statistics."""
+import errno
 import fnmatch
 import functools
 import select
@@ -215,6 +216,21 @@ def _upstream_target(up):
         if not port.isdigit() or ":" in host:
             host, port = a, ""          # no port (or bare IPv6) -> default
     return host.strip("[]"), (int(port) if port.isdigit() else 8080)
+
+
+def _net_unreachable(exc):
+    """True when a connect error says 'network unreachable' (WinError
+    10051 / WSAEHOSTUNREACH 10065, or the POSIX ENETUNREACH/EHOSTUNREACH
+    equivalents). These fail INSTANTLY — unlike timeouts/refusals they
+    usually mean a momentary ROUTING blip (VPN/WARP re-key, adapter
+    flap), not a dead destination."""
+    win = getattr(exc, "winerror", None)
+    if win is not None:
+        return win in (10051, 10065)
+    return getattr(exc, "errno", None) in (
+        getattr(errno, "ENETUNREACH", None),
+        getattr(errno, "EHOSTUNREACH", None),
+    )
 
 
 def _parse_hostport(s, default_port):
@@ -1253,7 +1269,30 @@ class ProxyServer:
         address connects immediately, further candidates launch 150 ms apart.
         The old version fired up to 6 SYNs at once, which CDN anti-flood
         (Cloudflare & co.) sometimes answers with resets — Steam-style apps
-        then 'sometimes refuse to connect'."""
+        then 'sometimes refuse to connect'.
+
+        ROUTING-BLIP RE-ROUND: when EVERY attempt died INSTANTLY with
+        network-unreachable (WinError 10051/10065 — the user's log showed
+        hosts whose connections flapped between success and instant
+        10051s, a VPN/WARP re-key or route flap), one quick re-round
+        after REPROBE_DELAY turns those refusals into connections. A
+        genuinely dead network keeps failing, just ~0.3 s later; time-
+        outs/refusals never pay the delay (they are not routing blips)."""
+        candidates = ips[:6]
+        socks, errors = self._connect_round(candidates, port, timeout)
+        if not socks and errors and all(_net_unreachable(e) for e in errors):
+            time.sleep(self.REPROBE_DELAY)
+            socks, errors = self._connect_round(candidates, port, timeout)
+        if socks:
+            return socks[0]
+        last = errors[-1] if errors else "timeout"
+        raise OSError(f"all {len(candidates)} addresses failed ({last})")
+
+    REPROBE_DELAY = 0.3
+
+    def _connect_round(self, candidates, port, timeout):
+        """One staggered Happy-Eyeballs round. Returns ([winning socket],
+        errors) or ([], errors); losing sockets are closed, not leaked."""
         socks = []
         errors = []
         lock = threading.Lock()
@@ -1272,7 +1311,6 @@ class ProxyServer:
                 with lock:
                     errors.append(exc)
 
-        candidates = ips[:6]
         threads = []
         deadline = time.time() + timeout + 0.5
         for i, ip in enumerate(candidates):
@@ -1315,11 +1353,10 @@ class ProxyServer:
                     s.close()
                 except OSError:
                     pass
-            return socks[0]
+            return [socks[0]], errors
         for t in threads:
             t.join(timeout=0.5)
-        last = errors[-1] if errors else "timeout"
-        raise OSError(f"all {len(candidates)} addresses failed ({last})")
+        return [], errors
 
     def _via_upstream_plain(self):
         """Open a connection to the network's own proxy for a plain-HTTP
@@ -1643,12 +1680,17 @@ class ProxyServer:
             ips = self.resolver.resolve(host)
             try:
                 server = self._connect_parallel(ips, port, timeout=3.0)
-            except OSError:
+            except OSError as exc:
                 try:
                     csock.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                 except OSError:
                     pass
-                raise
+                # the plain-HTTP path used to re-raise the bare
+                # 'all N addresses failed' message — the ONLY unprefixed
+                # connect error in the log ('messages are host:port-
+                # complete by design'); the user's log showed dozens of
+                # unattributable 10051 WARNs from this exact spot
+                raise OSError(f"{host}:{port} {exc}") from exc
             server.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             server.settimeout(30)
             # rebuild request without proxy headers

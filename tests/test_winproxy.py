@@ -171,18 +171,25 @@ try:
         wpx.backup(9311, "sess-token-42")
         check("backup_meta round trip", wpx.backup_meta() == (9311, "sess-token-42"),
               str(wpx.backup_meta()))
-    # legacy plaintext backup without the "_hookip" key
-    legacy = json.dumps({"ProxyEnable": 1, "ProxyServer": "corp:8080",
-                         "ProxyOverride": None, "AutoConfigURL": None})
-    io.open(bp, "w", encoding="utf-8").write(legacy)
-    check("legacy backup: backup_meta returns (None, '')",
-          wpx.backup_meta() == (None, ""), str(wpx.backup_meta()))
-    with mock.patch.object(wpx, "_write", lambda v: None):
-        check("legacy backup still restores", wpx.restore_from_file(bp))
-    # missing / corrupt backups never raise
-    check("backup_meta on a missing file", wpx.backup_meta() == (None, ""))
-    io.open(bp, "w", encoding="utf-8").write("HKCFG1:zzz-not-a-blob")
-    check("backup_meta on a corrupt blob", wpx.backup_meta() == (None, ""))
+    # legacy plaintext backup without the "_hookip" key.
+    # ISOLATION: backup_meta() reads the module-level BACKUP_PATH — every
+    # call here must stay INSIDE the patch, or it reads the REAL backup
+    # file of a running HookIP session and the suite becomes environment-
+    # dependent (this exact leak fired while a live session had written
+    # %LOCALAPPDATA%\HookIP\proxy_backup.json).
+    with mock.patch.object(wpx, "BACKUP_PATH", bp):
+        legacy = json.dumps({"ProxyEnable": 1, "ProxyServer": "corp:8080",
+                             "ProxyOverride": None, "AutoConfigURL": None})
+        io.open(bp, "w", encoding="utf-8").write(legacy)
+        check("legacy backup: backup_meta returns (None, '')",
+              wpx.backup_meta() == (None, ""), str(wpx.backup_meta()))
+        with mock.patch.object(wpx, "_write", lambda v: None):
+            check("legacy backup still restores", wpx.restore_from_file(bp))
+        # missing / corrupt backups never raise (restore_from_file already
+        # DELETED bp after the successful legacy restore above)
+        check("backup_meta on a missing file", wpx.backup_meta() == (None, ""))
+        io.open(bp, "w", encoding="utf-8").write("HKCFG1:zzz-not-a-blob")
+        check("backup_meta on a corrupt blob", wpx.backup_meta() == (None, ""))
 finally:
     import shutil as _sh2
     _sh2.rmtree(d, ignore_errors=True)
