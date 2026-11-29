@@ -65,6 +65,56 @@ WATCHDOG_FLAG = "--hookip-watchdog"
 BACKUP_PATH = os.path.join(_app_dir(), "proxy_backup.json")
 RESTORE_CMD = os.path.join(_app_dir(), "restore.cmd")
 
+# Start-with-Windows (user preference, Settings → Startup): a plain HKCU
+# Run entry — per-user, NO admin rights, fully removable by unchecking.
+AUTOSTART_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_NAME = "HookIP"
+
+
+def autostart_command():
+    """What Windows should run at sign-in: the frozen exe, or pythonw +
+    run_hookip.py in a dev checkout (pythonw = no console window)."""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = os.path.join(root, "run_hookip.py")
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.isfile(pyw):
+        pyw = sys.executable
+    return f'"{pyw}" "{script}"'
+
+
+def get_autostart():
+    """Is the HKCU Run-key autostart entry present and non-empty?
+    Never raises (unreadable registry = not configured)."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY,
+                            0, winreg.KEY_READ) as k:
+            val, _typ = winreg.QueryValueEx(k, AUTOSTART_NAME)
+        return bool(str(val or "").strip())
+    except OSError:
+        return False
+
+
+def set_autostart(enable):
+    """Create/remove the per-user autostart entry. Returns (ok, detail):
+    detail is '' on success or the OSError text (e.g. registry write
+    denied). Removing a missing entry counts as success."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY,
+                            0, winreg.KEY_SET_VALUE) as k:
+            if enable:
+                winreg.SetValueEx(k, AUTOSTART_NAME, 0, winreg.REG_SZ,
+                                  autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(k, AUTOSTART_NAME)
+                except FileNotFoundError:
+                    pass        # already gone — the goal state is reached
+        return True, ""
+    except OSError as exc:
+        return False, str(exc)
+
 
 
 # ----------------------------------------------------------------------

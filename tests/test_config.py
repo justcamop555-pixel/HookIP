@@ -240,6 +240,17 @@ try:
 finally:
     _sh.rmtree(_pdir, ignore_errors=True)
 
+# ---- start_with_windows: default off, sanitized to a real bool ----------
+cfg_def = Config()
+check("start_with_windows defaults to OFF", cfg_def.start_with_windows is False,
+      repr(cfg_def.start_with_windows))
+cfg_sw = Config({"start_with_windows": "yes"})   # junk type from a
+                                                 # hand-edited file
+check("non-bool start_with_windows is reset to default",
+      cfg_sw.start_with_windows is False, repr(cfg_sw.start_with_windows))
+cfg_sw2 = Config({"start_with_windows": True})
+check("bool start_with_windows survives load", cfg_sw2.start_with_windows is True)
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

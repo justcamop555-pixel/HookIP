@@ -293,6 +293,7 @@ class App:
         # 'update download failed' toasts the user never asked for). The
         # Settings → Updates button and the tray item stay.
         self._log_pos = 0  # kept for compatibility; pump now uses drain()
+        self._sync_autostart_on_launch()
         self.root.after(250, self._pump_log)
         try:
             from .perf import profile as _p
@@ -421,6 +422,14 @@ class App:
                     # args[0] handed _apply_restore_probe a bare bool and
                     # crashed the pump ('bool' object is not subscriptable)
                     self._apply_restore_probe(args if args else None)
+                elif kind == "autostart_repaired":
+                    self.cfg.start_with_windows = True
+                    try:
+                        self.autostart_var.set(True)
+                    except Exception:   # noqa: BLE001 — widget may not exist
+                        pass
+                    self.log.debug("Start-with-Windows entry repaired (it was "
+                                   "missing while the setting was ON).")
 
         except queue.Empty:
             pass
@@ -682,6 +691,49 @@ class App:
         self.excl_text.delete("1.0", "end")
         self.excl_text.insert("1.0", "\n".join(DEFAULTS["excluded"]))
         self.log.info("Excluded domains reset to defaults (applied on next Start).")
+
+    def _toggle_autostart(self):
+        """Settings → Startup checkbox: apply the HKCU Run entry RIGHT AWAY
+        (not on the next Start) — the user's intent is about Windows
+        booting, not about the proxy running. Also persists the setting
+        immediately: closing the app must not silently undo it."""
+        enable = bool(self.autostart_var.get())
+        self.cfg.start_with_windows = enable
+        try:
+            self.cfg.save()
+        except Exception:          # noqa: BLE001 — save errors surface via cfg.last_save_error
+            pass
+        ok, detail = winproxy.set_autostart(enable)
+        if ok:
+            if enable:
+                self.log.ok("HookIP will start when Windows starts (you can "
+                            "still stop it in the tray). The proxy itself "
+                            "stays OFF until you press Start.")
+            else:
+                self.log.ok("HookIP will no longer start with Windows.")
+            return
+        # the registry write failed (e.g. policy lock-down): revert the
+        # checkbox and the saved setting so the UI tells the truth
+        self.autostart_var.set(not enable)
+        self.cfg.start_with_windows = not enable
+        self.log.error("Could not update the start-with-Windows setting: "
+                       + detail)
+
+    def _sync_autostart_on_launch(self):
+        """Repair the Run entry if it drifted: the saved preference says ON
+        but the registry entry is missing (policy cleanup, exe moved). Runs
+        in a worker thread — registry I/O must stay off the Tk UI thread.
+        Never raises."""
+        def _repair():
+            try:
+                pref = bool(getattr(self, "_autostart_pref", False))
+                if pref and not winproxy.get_autostart():
+                    ok, _detail = winproxy.set_autostart(True)
+                    if ok:
+                        self._ui_queue.put(("autostart_repaired", ()))
+            except Exception:      # noqa: BLE001 — a repair must never kill startup
+                pass
+        threading.Thread(target=_repair, daemon=True).start()
 
     def check_updates(self, manual=False):
         if getattr(self, "_update_running", False):
@@ -1837,6 +1889,25 @@ class App:
                 "Off: the X button really exits (stopping the proxy).\n"
                 "Minimize is always a normal minimize.")
 
+        # Reflect the real registry state, not just the saved preference:
+        # the entry can be missing (policy cleanup / exe moved) or present
+        # while the config was reset (remember=off). Capture the saved
+        # preference before syncing so the launch repair can restore a
+        # missing entry the user had opted into.
+        self._autostart_pref = bool(getattr(self.cfg, "start_with_windows", False))
+        _autostart_on = winproxy.get_autostart()
+        self.autostart_var = tk.BooleanVar(value=_autostart_on)
+        self.cfg.start_with_windows = _autostart_on
+        auto_c = ttk.Checkbutton(
+            grid, text="Start HookIP when Windows starts",
+            variable=self.autostart_var, command=self._toggle_autostart)
+        add_row("Startup", auto_c, 9)
+        Tooltip(auto_c,
+                "Launches HookIP when you sign in to Windows (per-user Run "
+                "entry — no admin rights needed).\n"
+                "The proxy itself stays OFF until you press Start (or use "
+                "the tray). Unchecking removes the entry completely.")
+
         upd = tk.Frame(grid, bg=PANEL)
         upd_btn = tk.Button(upd, text="Check for updates", command=lambda: self.check_updates(manual=True),
                             bg="#202634", fg=FG, bd=0, padx=10, pady=4,
@@ -1845,7 +1916,7 @@ class App:
         upd_btn.pack(side="left")
         Tooltip(upd_btn,
                 "Checks GitHub Releases for a newer HookIP version.\n"
-                "Also runs automatically ~15 s after launch and every 12 h.\n"
+                "Runs ONLY when you click this (never automatically).\n"
                 "When an update is out, a one-click download button "
                 "appears here.")
         self.update_label = tk.Label(upd, text="", bg=PANEL, fg=MUTED,
@@ -1872,9 +1943,8 @@ class App:
                 disabled_text=
                     "No update is available right now (or a check is still "
                     "running) — the button lights up as soon as a newer "
-                    "release is detected. It also runs automatically ~15 s "
-                    "after launch and every 12 h.")
-        add_row("Updates", upd, 9)
+                    "release is detected.")
+        add_row("Updates", upd, 10)
 
         row = tk.Frame(setf, bg=PANEL)
         tk.Label(row, text="Excluded domains (one per line, wildcards allowed).\n"

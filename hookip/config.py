@@ -43,6 +43,7 @@ DEFAULTS = {
     "excluded": ["localhost", "*.local", "*.lan", "127.0.0.1"],
     "remember": True,
     "minimize_to_tray": True,
+    "start_with_windows": False,  # HKCU Run-key autostart (Settings → Startup)
     "pac_token": "",              # stable PAC URL token (generated once)
     "upstream_proxy": "",         # network's own mandatory proxy (restricted Wi-Fi), "" = none
     "strat_memory": {},           # host -> ClientHello strategy that last worked (persisted)
@@ -96,7 +97,8 @@ class Config:
             clean["strategy"] = DEFAULTS["strategy"]
         if clean.get("proxy_mode") not in ("manual", "pac", "both"):
             clean["proxy_mode"] = DEFAULTS["proxy_mode"]
-        for k in ("doh_enabled", "verbose", "remember", "minimize_to_tray"):
+        for k in ("doh_enabled", "verbose", "remember", "minimize_to_tray",
+                  "start_with_windows"):
             if not isinstance(clean.get(k), bool):
                 clean[k] = DEFAULTS[k]
         if not isinstance(clean.get("excluded"), list) or \
