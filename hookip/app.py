@@ -413,7 +413,10 @@ class App:
                 elif kind == "auto_install":
                     self._install_downloaded(auto=True)
                 elif kind == "restore_probe":
-                    self._apply_restore_probe(args[0] if args else None)
+                    # args IS the (probe_ok, detail) tuple — passing only
+                    # args[0] handed _apply_restore_probe a bare bool and
+                    # crashed the pump ('bool' object is not subscriptable)
+                    self._apply_restore_probe(args if args else None)
 
         except queue.Empty:
             pass
@@ -2233,8 +2236,12 @@ class App:
     def _apply_restore_probe(self, result):
         """Main thread: report the honest post-restore state — restored
         registry is only half the story; apps also need DIRECT access to
-        actually work."""
-        probe_ok, detail = (result or (None, ""))[:2]
+        actually work. Defensive unpack: a malformed payload must never
+        kill the UI pump."""
+        if isinstance(result, tuple) and len(result) >= 2:
+            probe_ok, detail = result[0], result[1]
+        else:
+            probe_ok, detail = None, ""
         if probe_ok:
             self.log.ok("Direct internet verified — apps reach the network "
                         "without HookIP.")

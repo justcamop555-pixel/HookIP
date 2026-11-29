@@ -451,6 +451,67 @@ check("foreign PAC left untouched (heuristic is last resort)",
       any("Nothing to restore" in m for (lvl, m) in app_pac.log.lines),
       str(app_pac.log.lines))
 
+# restore-probe verdict: the pump must hand the WHOLE (probe_ok, detail)
+# tuple to _apply_restore_probe — passing args[0] (a bare bool) crashed
+# the UI pump twice per restore press ('bool' object is not subscriptable)
+probe_app = make_app()
+probe_app._pump_ui = lambda: None    # reschedule stub (pump re-arms itself)
+probe_calls = []
+probe_app._apply_restore_probe = lambda result: probe_calls.append(result)
+import queue as _qmod
+
+class _PumpQueue:
+    def __init__(self, items):
+        self._q = _qmod.Queue()
+        for it in items:
+            self._q.put(it)
+
+    def get_nowait(self):
+        return self._q.get_nowait()
+
+probe_app._ui_queue = _PumpQueue([
+    ("restore_probe", (True, "HTTP/1.1 200 OK")),
+    ("restore_probe", (False, "unreachable")),
+    ("restore_probe", (None, "could not run")),
+    ("restore_probe", ()),
+])
+appmod.App._pump_ui(probe_app)
+check("pump passes the whole probe tuple (not args[0])",
+      probe_calls == [(True, "HTTP/1.1 200 OK"),
+                      (False, "unreachable"),
+                      (None, "could not run"), None], str(probe_calls))
+
+# _apply_restore_probe unpacks defensively: a bare bool (the old broken
+# payload) must NOT raise, and verdicts route to the right log levels
+def _probe_verdict(result, log):
+    probe_app2 = make_app()
+    probe_app2._apply_restore_probe = types.MethodType(
+        appmod.App._apply_restore_probe, probe_app2)
+    probe_app2.log = log
+    probe_app2._apply_restore_probe(result)
+    return probe_app2.log
+
+log_ok = FakeLog()
+_probe_verdict((True, "HTTP/1.1 200 OK"), log_ok)
+check("probe OK -> 'direct internet verified' verdict",
+      any("verified" in m for (lvl, m) in log_ok.lines), str(log_ok.lines))
+
+log_fail = FakeLog()
+with mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
+    _probe_verdict((False, "10051 unreachable"), log_fail)
+check("probe FAIL -> honest WARN naming the network, not HookIP",
+      any(lvl == "warn" and "network itself" in m
+          for (lvl, m) in log_fail.lines), str(log_fail.lines))
+
+log_bad = FakeLog()
+try:
+    _probe_verdict(True, log_bad)      # the old broken payload shape
+    check("malformed probe payload never raises (ignored)", True)
+except Exception as exc:
+    check("malformed probe payload never raises (ignored)", False, str(exc))
+check("malformed payload produced no verdict (debug note only)",
+      all(lvl == "debug" for (lvl, m) in log_bad.lines), str(log_bad.lines))
+
 # 4d. stop_proxy: honest toast when the restore fell back to direct
 app_sp = make_app()
 app_sp.cfg = types.SimpleNamespace(port=8931)
