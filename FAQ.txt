@@ -69,6 +69,9 @@ WHAT HAPPENS IF HookIP CRASHES OR FREEZES?
 WHERE ARE MY SETTINGS AND LOGS?
   Everything lives in %LOCALAPPDATA%\HookIP:
     settings.json      your settings (encrypted at rest, per-install key)
+    env.json           record of the CLI-tool env entries HookIP wrote
+                       (so they can be removed exactly; exists only while
+                       CLI-tool routing is active)
     proxy_backup.json  your original proxy settings, encrypted (crash safety)
     restore.cmd        plaintext last-resort recovery script (see below)
     logs\              per-session logs, encrypted (.hlog)
@@ -115,13 +118,17 @@ WHAT ARE "EXCLUDED DOMAINS"?
 WHY DOES DIAGNOSTICS MENTION AN "UPSTREAM PROXY"?
   Some networks (offices, hotels, campuses) block direct internet and
   only allow traffic through the network's own proxy. HookIP detects that
-  automatically at Start and tunnels through it. You can also enter one
+  automatically at Start AND again on every network change (moving
+  Wi-Fi <-> Ethernet mid-session re-detects the new network's proxy
+  without a manual Stop/Start - a user-entered upstream always wins
+  over detection). You can also enter one
   manually: plain "host:port" (port defaults to 8080), "http://host:8080",
   with credentials "http://user:pass@host:port", IPv6 in brackets
   "[::1]:8080". HTTP CONNECT only - SOCKS is not spoken (a VPN's SOCKS
   proxy mode therefore cannot be chained; use its full-tunnel mode).
   When you leave that network, HookIP notices the proxy is gone and
-  stops chaining.
+  stops chaining (a proxy you entered yourself stays - remove it in
+  Settings).
 
 HOW DO UPDATES WORK?
   MANUAL-ONLY - HookIP never checks on its own. Press "Check for
@@ -166,10 +173,25 @@ SOME APPS ONLY WORK WHILE HookIP RUNS (refuse to connect when I stop it)
   a restricted network accept direct traffic. HookIP keeps verifying
   this after every restore: if direct access fails, it tells you
   instead of implying everything is fine. If an app needs the bypass,
-  keep HookIP running (Start). If the app does not follow Windows'
-  proxy settings at all (some CLI tools need HTTP_PROXY/HTTPS_PROXY
-  environment variables), set those to 127.0.0.1:8890 yourself while
-  HookIP runs and clear them when you stop HookIP.
+  keep HookIP running (Start).
+
+WHAT IS "ROUTE COMMAND-LINE TOOLS TOO" (Settings → CLI tools)?
+  Some tools never read the Windows system proxy: git, curl, pip, npm
+  and friends follow the HTTP_PROXY / HTTPS_PROXY environment variables
+  instead. On restricted networks where direct traffic is refused, they
+  'refuse to connect' no matter what HookIP does - unless you enable
+  this setting. While HookIP runs it sets those variables (plus
+  NO_PROXY=localhost,127.0.0.1) to 127.0.0.1:<port> in your user
+  environment, so command-line tools connect through HookIP too.
+  Honest limits: only processes STARTED AFTER the change pick it up
+  (an already-open terminal keeps its old environment until restarted),
+  and Windows services / Store downloads still bypass HookIP (they
+  never read user proxy settings).
+  Safety: nothing you set yourself is overwritten - if HTTP_PROXY,
+  HTTPS_PROXY or NO_PROXY already holds a value from another tool, the
+  feature is skipped and the log says so. What HookIP writes is removed
+  again on Stop, exit, crash (watchdog restore, recovery script) and at
+  the next launch - a stale entry never points at a dead port.
 
 WHY IS THE LOG FULL OF LINES I DIDN'T EXPECT?
   Browsers open and abandon connections constantly (preconnects), and

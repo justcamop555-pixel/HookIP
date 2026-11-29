@@ -52,7 +52,8 @@ no-admin, user-space idea and pushes it much further.
 | System tray | ❌ | ✅ X hides to tray and keeps protecting; native tray menu (show/restore/start-stop/Check for updates/exit) with a live-port tooltip |
 | Notifications | ❌ | ✅ Windows toasts for start, stop, restore, crash-recovery — click a toast to bring HookIP up; identical repeated toasts are **auto-coalesced** so a flapping network can't spam you, and expired toasts are cleared from the Action Center |
 | Tooltips everywhere | ❌ | ✅ every control explains itself — including disabled ones ("why can't I click this yet") and the tab headers |
-| Crash safety | ✅ watchdog + RunOnce | ✅ encrypted registry backup, **TWO identical watchdog children** (killing one leaves the other), instant event-driven reaction, **heartbeat monitoring** (a frozen-but-alive app is detected ~40 s in), `RunOnce` restore, next-launch self-heal, emergency listener recovery, **plaintext recovery script fallback** when the encrypted backup can't be read |
+| Crash safety | ✅ watchdog + RunOnce | ✅ encrypted registry backup, **TWO identical watchdog children** (killing one leaves the other), instant event-driven reaction, **heartbeat monitoring** (a frozen-but-alive app is detected ~40 s in), `RunOnce` restore, next-launch self-heal, emergency listener recovery, **plaintext recovery script fallback** (value-guarded cleanup included) when the encrypted backup can't be read |
+| CLI-tool routing | ❌ | ✅ optional: sets `HTTP_PROXY`/`HTTPS_PROXY` while running so git/curl/pip/npm (which ignore the system proxy) connect on restricted networks — never hijacks another tool's values, cleaned up on stop and after crashes |
 | Self-updating | ❌ | ✅ see **🔄 Updates** below — check, download, install — all in one click (manual-only, never unsolicited) |
 | Hardware-aware | ❌ | ✅ a performance profile derived from cores + RAM (connection budgets, DoH pools, cache caps, UI cadence) — a 2-core laptop stays smooth, a desktop gets full throttle |
 | Data protection | ❌ | ✅ logs and settings **DPAPI-encrypted**, per-install key stored in the registry, ACL-hardened data folder — a copied folder yields nothing |
@@ -178,6 +179,7 @@ HookIP/
 | Fragment size | `2` | Bytes per TCP segment while splitting the ClientHello (1–255; 2 is stealthiest). After a DPI kill the adaptive retry goes *at least* this small automatically |
 | Strategy | `smart` | `smart` = split at the SNI hostname · `chunk` = uniform pieces · `random` = randomized desync. Failed hosts remember what worked |
 | System proxy mode | `manual` | `pac` serves a PAC file · **`both`** sets manual + PAC together for the widest app coverage |
+| CLI tools | off | While HookIP runs, also sets the user environment variables `HTTP_PROXY`/`HTTPS_PROXY` (`127.0.0.1:<port>`) so command-line tools that **ignore the Windows system proxy** — git, curl, pip, npm — connect on restricted networks instead of refusing. Affects processes started after the change. Never overwrites values set by another tool, and the entries are removed again on Stop / exit / crash (a stale entry is never left behind) |
 | Upstream proxy | *(empty)* | Optional chain target: `host:port` or `http://user:pass@host:port` (scheme, credentials and `[::1]` brackets all accepted; HTTP CONNECT only — SOCKS is not spoken). For VPN **proxy mode** (e.g. WARP's `127.0.0.1:40000`) or restricted networks that force their own proxy. Leave empty with a full-tunnel VPN |
 | Secure DNS | on | DNS-over-HTTPS with SNI-less fragmented TLS + failover; off = system DNS |
 | Excluded domains | `localhost`, … | Sites that skip HookIP completely, in every mode (banking apps etc.). Accepts wildcards and pasted URLs |
@@ -215,8 +217,11 @@ else. Status is shown in **Diagnostics → System → Data protection**.
 - **Microsoft Store / UWP apps**: Windows blocks them from loopback proxies; HookIP tells
   Windows its settings changed properly, and the diagnostics tab shows exactly what state
   each mechanism is in
-- **Restricted / captive-portal Wi-Fi**: HookIP probes the network on every Start, chains
-  through the network's own proxy when it must, and warns you in plain language
+- **Restricted / captive-portal Wi-Fi**: HookIP probes the network on every Start **and again on
+  every network change** (Wi-Fi ↔ Ethernet mid-session re-detects the new network's own proxy
+  without a manual Stop/Start), chains through the network's own proxy when it must, and warns
+  you in plain language. Command-line tools that ignore the system proxy are covered by the
+  optional **CLI tools** setting (see the table above)
 - **Sites still blocked?** The Diagnostics tab pinpoints it: DNS (resolver failover),
   antivirus HTTPS scanning (see below), or a dead endpoint — the Blocked counter counts
   genuinely dead/blocked domains so they don't look like failures
