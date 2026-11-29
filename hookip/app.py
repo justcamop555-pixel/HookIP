@@ -698,13 +698,11 @@ class App:
         booting, not about the proxy running. Also persists the setting
         immediately: closing the app must not silently undo it."""
         enable = bool(self.autostart_var.get())
+        prev = bool(self.cfg.start_with_windows)
         self.cfg.start_with_windows = enable
-        try:
-            self.cfg.save()
-        except Exception:          # noqa: BLE001 — save errors surface via cfg.last_save_error
-            pass
         ok, detail = winproxy.set_autostart(enable)
         if ok:
+            self._cfg_save()
             if enable:
                 self.log.ok("HookIP will start when Windows starts (you can "
                             "still stop it in the tray). The proxy itself "
@@ -713,24 +711,30 @@ class App:
                 self.log.ok("HookIP will no longer start with Windows.")
             return
         # the registry write failed (e.g. policy lock-down): revert the
-        # checkbox and the saved setting so the UI tells the truth
-        self.autostart_var.set(not enable)
-        self.cfg.start_with_windows = not enable
+        # checkbox and the in-memory setting so the UI reflects reality
+        self.cfg.start_with_windows = prev
+        self.autostart_var.set(prev)
         self.log.error("Could not update the start-with-Windows setting: "
                        + detail)
 
     def _sync_autostart_on_launch(self):
         """Repair the Run entry if it drifted: the saved preference says ON
-        but the registry entry is missing (policy cleanup, exe moved). Runs
-        in a worker thread — registry I/O must stay off the Tk UI thread.
-        Never raises."""
+        but the registry entry is missing or points at a stale command
+        (policy cleanup, exe moved). Runs in a worker thread — registry I/O
+        must stay off the Tk UI thread. Never raises."""
         def _repair():
             try:
                 pref = bool(getattr(self, "_autostart_pref", False))
-                if pref and not winproxy.get_autostart():
-                    ok, _detail = winproxy.set_autostart(True)
-                    if ok:
-                        self._ui_queue.put(("autostart_repaired", ()))
+                if not pref:
+                    return
+                want = winproxy.autostart_command()
+                cur = winproxy.get_autostart_command()
+                if cur == want:
+                    return
+                missing = not bool(cur)
+                ok, _detail = winproxy.set_autostart(True)
+                if ok and missing:
+                    self._ui_queue.put(("autostart_repaired", ()))
             except Exception:      # noqa: BLE001 — a repair must never kill startup
                 pass
         threading.Thread(target=_repair, daemon=True).start()
@@ -2599,60 +2603,122 @@ class App:
     def _on_accept_death(self):
         """The listener died while Windows still points at it — without this
         hook the user's internet would be broken and the app would still say
-        'Running'. Emergency: restore the original proxy settings NOW.
-        BUGFIX: this runs on the proxy's accept thread — widget calls from a
-        non-main thread can crash Tk (right when the proxy already died), so
-        the UI refresh is marshalled through _ui_queue/_pump_ui."""
+        'Running'. Emergency: restore the original proxy setting so the user
+        is never left without internet."""
         try:
+            port = self.cfg.port
+            cur_ok = winproxy.proxy_port_listening(port)
+            self.running = False
+            if cur_ok:
+                # port is in use by something else (user started another proxy?) —
+                # do NOT touch the system proxy, but do stop HookIP cleanly
+                self.log.warn(f"Proxy is dead (listener gone) but a proxy is listening on :{port} now — "
+                              "not ours, leaving system proxy alone.")
+                notify.notify("HookIP — proxy stopped",
+                              f"The proxy on port {port} stopped, but another service is listening there. "
+                              "Your proxy settings were left unchanged.",
+                              timeout_s=15)
+                proxy = self.proxy
+                if proxy:
+                    try:
+                        proxy.stop()
+                    except Exception:
+                        pass
+                    self.proxy = None
+                try:
+                    self.watchdog.stop()
+                except Exception:
+                    pass
+                self._ui_queue.put(("emergency_done", True))
+                return
+
             self.log.error("Proxy listener died unexpectedly — restoring your "
                            "internet immediately.")
             notify.notify("HookIP — proxy crashed",
-                          "The proxy stopped unexpectedly; your original "
-                          "internet settings were restored.", timeout_s=12)
+                          "The proxy stopped unexpectedly. Restoring your internet settings...",
+                          timeout_s=12)
             self._emergency_restore()
-            self._ui_queue.put(("emergency_done", ()))
-        except Exception:
-            pass
+        except Exception as e:
+            self.log.error(f"Accept-death handler failed: {e}")
+            try:
+                self._ui_queue.put(("emergency_done", False))
+            except Exception:
+                pass
 
     def _emergency_restore(self):
         """Stop everything and put Windows back on the user's own settings,
         even if the proxy object is half-dead."""
         self.running = False
+        proxy = self.proxy
         try:
-            if self.proxy:
+            if proxy:
                 try:
-                    self.proxy.stop()
+                    proxy.stop()
                 except Exception:
                     pass
-            self.proxy = None
+                self.proxy = None
             try:
                 self.watchdog.stop()
             except Exception:
                 pass
-            # clear_runonce AFTER a successful restore: it deletes
-            # restore.cmd, so running it first killed every later
-            # recovery path that needs the script
             restored = False
             try:
                 if winproxy.has_backup():
                     restored = winproxy.restore_from_file()
-                    if not restored and winproxy.restore_from_cmd():
-                        restored = True
+                    if not restored:
+                        restored = winproxy.restore_from_cmd()
+                    if not restored:
+                        # Last resort: clear HookIP's proxy pointing so the
+                        # user gets a direct connection back, even if we
+                        # couldn't restore the exact previous settings.
+                        try:
+                            winproxy.remove_proxy()
+                            restored = True
+                            self.log.warn("Emergency restore: backup could not be applied; "
+                                          "cleared proxy settings to direct connection as a last resort.")
+                        except Exception:
+                            restored = False
                 else:
-                    winproxy.remove_proxy()
-                    restored = True
+                    try:
+                        winproxy.remove_proxy()
+                        restored = True
+                    except Exception:
+                        restored = False
+            except Exception as exc:
+                self.log.error(f"Emergency restore attempt failed: {exc}")
+                restored = False
+
+            # Persist strategy memory after system proxy is back, matching
+            # the normal stop path. The accept thread is dying, but this is
+            # a small write and better than losing learned strategies.
+            try:
+                if proxy:
+                    proxy.persist_strat_memory()
             except Exception:
                 pass
+
             if restored:
                 try:
                     winproxy.clear_runonce()
                 except Exception:
                     pass
-            self.log.ok("Emergency restore done — internet is back.")
+                self.log.ok("Emergency restore done — internet is back.")
+                notify.notify("HookIP — internet restored",
+                              "The proxy stopped unexpectedly; your original internet settings were restored.",
+                              timeout_s=12)
+            else:
+                self.log.error("Emergency restore could not restore your internet settings. "
+                               "Check Settings > Network & internet > Proxy, or run: "
+                               + winproxy.RESTORE_CMD)
+                notify.notify("HookIP — restore may have failed",
+                              "The proxy stopped unexpectedly and HookIP could not confirm your internet settings were restored. "
+                              "Check Settings > Network & internet > Proxy.",
+                              timeout_s=30)
         except Exception as exc:
             self.log.error(f"Emergency restore failed: {exc}")
         # UI refresh happens on the main thread via _pump_ui ("emergency_done")
         # — this hook runs on the accept thread and must not touch Tk directly
+
 
     def _refresh_vpn_pill(self):
         """Best-effort VPN detection for the header pill. Runs on a worker

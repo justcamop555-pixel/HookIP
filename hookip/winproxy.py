@@ -96,13 +96,25 @@ def get_autostart():
         return False
 
 
+def get_autostart_command():
+    """Return the current Run-key value string (or '' if absent).
+    Never raises."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY,
+                            0, winreg.KEY_READ) as k:
+            val, _typ = winreg.QueryValueEx(k, AUTOSTART_NAME)
+        return str(val or "")
+    except OSError:
+        return ""
+
+
 def set_autostart(enable):
     """Create/remove the per-user autostart entry. Returns (ok, detail):
     detail is '' on success or the OSError text (e.g. registry write
     denied). Removing a missing entry counts as success."""
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY,
-                            0, winreg.KEY_SET_VALUE) as k:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, AUTOSTART_RUN_KEY,
+                                0, winreg.KEY_SET_VALUE) as k:
             if enable:
                 winreg.SetValueEx(k, AUTOSTART_NAME, 0, winreg.REG_SZ,
                                   autostart_command())
