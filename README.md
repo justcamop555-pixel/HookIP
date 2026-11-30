@@ -10,7 +10,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2B-blue?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue?style=flat-square&logo=python&logoColor=white)
 ![Portable](https://img.shields.io/badge/portable-no%20install-blue?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-1077%20checks-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-1180%20checks-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 
 <img src="assets/screenshot.png" width="820" alt="HookIP main window — dashboard with live stats, VPN pill and one-click Start">
@@ -38,7 +38,7 @@ no-admin, user-space idea and pushes it much further.
 
 | | SNIper | HookIP |
 |---|:---:|:---:|
-| ClientHello fragmentation | ✅ | ✅ **3 strategies**: `smart` (splits exactly at the SNI hostname, randomized per connection), `chunk`, `random` |
+| ClientHello fragmentation | ✅ | ✅ **3 strategies**: `smart` (splits exactly at the SNI hostname, randomized per connection), `chunk`, `random` — and a hard guarantee that **no single TCP segment ever carries the whole hostname**, even with a large fragment size, plus SNI parsing that accepts hostnames **not in the first name-list entry** |
 | Adaptive retry on DPI kills | ❌ | ✅ remembers every kill per host, **backs off and escalates** (stealthier 2-byte fragments after the first kill), starts *hot* hosts at maximum stealth, and gives a fully-killed host **one second round with the hardest split** before giving up. Every reconnect is paced — the escalating backoff covers the in-loop retries, the plain last resort *and* the second round, and a kill on the unfragmented handshake is recorded as DPI evidence too |
 | DoH, SNI-less | ✅ (frag. only) | ✅ **4 resolvers**, TLS validated by **IP SAN — no SNI sent at all** (a filter can't block DoH by name), latency-ordered rotating failover with a circuit breaker |
 | Verified DNS verdicts | ❌ | ✅ NXDOMAIN is a **vote, not a verdict** — one filtering resolver can't kill a domain; a trusted **NODATA verdict short-circuits the fallback chain (~10 s faster on empty domains)** and caches for 5 min; NXDOMAIN voting stops the moment two resolvers agree; plaintext fallbacks need corroboration; CNAME chains followed **order-independently** |
@@ -50,12 +50,12 @@ no-admin, user-space idea and pushes it much further.
 | Diagnostics | ❌ | ✅ **one-click checks**: system/antivirus, every DoH resolver, port availability (**reserved-range detection** — Hyper-V/WSL blocks are named as such), end-to-end tunnel test — with **Copy report** |
 | Proxy modes | manual / PAC | ✅ `manual` + self-served **PAC** + **`both`** (widest app coverage) + an optional **upstream proxy** (chain through the network's own proxy or a VPN's local HTTP proxy — scheme, credentials and IPv6 brackets accepted) |
 | System tray | ❌ | ✅ X hides to tray and keeps protecting; native tray menu (show/restore/start-stop/Check for updates/exit) with a live-port tooltip |
-| Notifications | ❌ | ✅ Windows toasts for start, stop, restore, crash-recovery — click a toast to bring HookIP up; identical repeated toasts are **auto-coalesced** so a flapping network can't spam you, and expired toasts are cleared from the Action Center |
-| Tooltips everywhere | ❌ | ✅ every control explains itself — including disabled ones ("why can't I click this yet") and the tab headers |
+| Notifications | ❌ | ✅ Windows toasts for start, stop, restore, crash-recovery — click a toast to bring HookIP up **quietly** (no 'already running' popup on top of the raised window); identical repeated toasts are **auto-coalesced**, informational ones **expire** from the Action Center, and the every-Start confirmation is **silent** (no sound) |
+| Tooltips everywhere | ❌ | ✅ every control explains itself — including disabled ones ("why can't I click this yet") and the tab headers — with a calm **fade+drift entrance** that still works over every inner widget (stat-card numbers included) |
 | Crash safety | ✅ watchdog + RunOnce | ✅ encrypted registry backup, **TWO identical watchdog children** (killing one leaves the other), instant event-driven reaction, **heartbeat monitoring** (a frozen-but-alive app is detected ~40 s in), `RunOnce` restore, next-launch self-heal, emergency listener recovery, **plaintext recovery script fallback** (value-guarded cleanup included) when the encrypted backup can't be read |
 | CLI-tool routing | ❌ | ✅ optional: sets `HTTP_PROXY`/`HTTPS_PROXY` while running so git/curl/pip/npm (which ignore the system proxy) connect on restricted networks — never hijacks another tool's values, cleaned up on stop and after crashes |
 | Self-updating | ❌ | ✅ see **🔄 Updates** below — check, download, install — all in one click (manual-only, never unsolicited) |
-| Hardware-aware | ❌ | ✅ a performance profile derived from cores + RAM (connection budgets, DoH pools, cache caps, UI cadence) — a 2-core laptop stays smooth, a desktop gets full throttle |
+| Hardware-aware | ❌ | ✅ a performance profile derived from **physical** cores + RAM (connection budgets, DoH pools, cache caps, UI cadence) — a 2-core/4-thread Celeron stays smooth instead of being over-credited by its SMT count, a desktop gets full throttle |
 | Data protection | ❌ | ✅ logs and settings **DPAPI-encrypted** with a **split per-install key** (half in the registry, half in the data folder — individually useless), **length-padded blobs** (no size fingerprinting), **ACL-hardened** data folder *and* key registry, and an **anti-debug watch** (x64dbg-class tools can't silently dump the key) — a copied folder *or* a registry dump alone yields nothing |
 | Portable, no install | ✅ | ✅ pure stdlib — **zero pip dependencies**, runs on x64 & ARM64 |
 

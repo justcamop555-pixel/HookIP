@@ -1623,6 +1623,8 @@ class ProxyServer:
             dns_ms = (time.time() - t0) * 1000
         t1 = time.time()
         up_tail = b""   # CONNECT-tail bytes (non-empty only when chaining)
+        server = None   # every branch below either binds this or raises;
+        # the explicit check after the branches is the visible narrowing
         upstream = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
         if upstream:
             # ADAPTATION: a DEAD network proxy must not kill the whole
@@ -1686,6 +1688,11 @@ class ProxyServer:
                 kind = "timed out" if "timed out" in str(exc) else "refused/unreachable"
                 raise ConnectDead(
                     f"{host}:{port} could not connect ({len(ips)} address(es) tried, {kind})") from exc
+        if server is None:
+            # unreachable today (each branch binds or raises) — but a
+            # future edit that skips both must fail HERE, not on a send
+            raise ConnectDead(
+                f"{host}:{port} could not connect (no path assigned)")
         conn_ms = (time.time() - t1) * 1000
         server.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
@@ -1953,6 +1960,9 @@ class ProxyServer:
             # 'Expect: 100-continue' withholds its body until it sees an
             # interim response — pre-reading stalled the request for 30 s.
             # The relay loop below streams the rest of the body upstream.
+            if server is None:      # unreachable (use_up bound it above);
+                raise OSError(      # hard stop instead of a send on None
+                    f"{host}:{port} no upstream connection to send on")
             server.sendall(payload + b"\r\n\r\n" + body)
         else:
             ips = self.resolver.resolve(host)
@@ -1988,6 +1998,10 @@ class ProxyServer:
             sep = len(head) if sep < 0 else sep
             body = head[sep + 4:]
             server.sendall(("\r\n".join(out) + "\r\n\r\n").encode("latin1") + body)
+        if server is None:
+            # unreachable today (both branches bind or raise); a future
+            # edit that skips both must fail HERE, not on a send
+            raise OSError(f"{host}:{port} no connection to relay on")
         # relay response until close
         up = down = 0
         try:

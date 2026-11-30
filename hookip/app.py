@@ -3,6 +3,7 @@ import os
 import queue
 import re
 import secrets
+import sys
 import socket
 import ssl
 import subprocess
@@ -1736,6 +1737,12 @@ class App:
                 "or an error word). Leave empty to see everything; "
                 "combines with the 'Show' level filter.")
         self.log_search.bind("<KeyRelease>", lambda _e: self._apply_log_filter())
+        self.log_count_lbl = tk.Label(bar, text="", bg=PANEL, fg=MUTED)
+        self.log_count_lbl.pack(side="right", padx=(0, 10))
+        Tooltip(self.log_count_lbl,
+                "Lines shown vs. lines kept in the in-app history. The "
+                "encrypted session file on disk always holds every "
+                "entry of the session.")
         save_btn = tk.Button(bar, text="Save log…", command=self._export_log,
                              bg="#202634", fg=FG, bd=0, padx=10, pady=3,
                              activebackground="#2a3244", activeforeground=FG,
@@ -1817,6 +1824,16 @@ class App:
         self.log_text.tag_configure("res", foreground="#79c7c5")
         self.log_text.tag_configure("dim", foreground="#4a5468")
         self.log_text.tag_configure("connok", foreground="#6ea86e")
+        # 🔍 Find matches get a background highlight (a live filter can
+        # hide WHY a line matched — the mark keeps the hit visible)
+        self.log_text.tag_configure("hit", background="#33401f",
+                                    foreground="#ffd76a")
+        # right-click context menu (copy one line / everything shown)
+        self.log_menu = tk.Menu(self.log_text, tearoff=0)
+        self.log_menu.add_command(label="Copy line", command=self._copy_log_line)
+        self.log_menu.add_command(label="Copy everything shown",
+                                  command=self._copy_log_shown)
+        self.log_text.bind("<Button-3>", self._show_log_menu)
 
         # settings -------------------------------------------------------------
         setf = ttk.Frame(nb, style="Card.TFrame", padding=14)
@@ -2675,7 +2692,7 @@ class App:
             protect_msg += ("\nVPN active: "
                             + vpndetect.why_text(vpn_state).split(". ")[0] + ".")
         notify.notify("HookIP is protecting you", protect_msg,
-                      expiration_min=15)
+                      expiration_min=15, silent=True)
         # restricted-network probe (captive portals, proxy-only Wi-Fi):
         # direct, unproxied NCSI test — this is exactly the path app
         # installers and Windows services use, so its failure predicts
@@ -2768,7 +2785,7 @@ class App:
                 notify.notify("HookIP — proxy stopped",
                               f"The proxy on port {port} stopped, but another service is listening there. "
                               "Your proxy settings were left unchanged.",
-                              timeout_s=15)
+                              timeout_s=15, expiration_min=60)
                 proxy = self.proxy
                 if proxy:
                     try:
@@ -3175,12 +3192,18 @@ class App:
                 env = winproxy._read_env_values()
                 rec = winproxy._env_record()
                 absent, foreign = [], []
-                for n in ("HTTP_PROXY", "HTTPS_PROXY"):
+                for n in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
                     v = env.get(n, "")
                     if winproxy._is_our_env_value(
                             n, v, port=cfg.port, recorded=rec):
                         continue                   # ours, correct port
                     if v:
+                        # a REPLACED NO_PROXY that routes everything
+                        # around HookIP ('*') is a silent CLI-tool bypass;
+                        # other lists (additions) are harmless additions
+                        if n == "NO_PROXY" and "*" not in [
+                                x.strip() for x in v.lower().split(",")]:
+                            continue
                         foreign.append(f"{n}={v}")
                     else:
                         absent.append(n)
@@ -3437,6 +3460,88 @@ class App:
             return "dim"
         return None
 
+    # glyph prefixes for warn/error — color alone is invisible to
+    # colorblind users, and the on-screen format never carried the level
+    _LOG_GLYPH = {"warn": "⚠ ", "error": "✖ "}
+
+    def _render_log_entries(self, entries):
+        """THE one insert path for the on-screen log (pump + filter
+        re-render both call it — two independent inserters used to drift).
+        Emits '[ts] [glyph]msg' with the level tag, the semantic tag and
+        the 🔍 Find highlight."""
+        q = getattr(self, "_log_query", "")
+        for level, ts, msg, _date in entries:
+            glyph = self._LOG_GLYPH.get(level, "")
+            extra = self._log_semantic_tag(msg)
+            tags = (level, extra) if extra else (level,)
+            self.log_text.insert("end", f"[{ts}] ", "ts")
+            if glyph:
+                self.log_text.insert("end", glyph, tags)
+            if not q:
+                self.log_text.insert("end", f"{msg}\n", tags)
+                continue
+            low = str(msg).lower()
+            # some Unicode lowercases to a DIFFERENT length ('İ' → 'i̇'):
+            # slicing msg with positions found in low would corrupt the
+            # display — fall back to unhighlighted in that case
+            if len(low) != len(msg):
+                self.log_text.insert("end", f"{msg}\n", tags)
+                continue
+            start = 0
+            first = True
+            while True:
+                i = low.find(q, start)
+                if i < 0:
+                    self.log_text.insert("end", msg[start:] + "\n", tags)
+                    break
+                if i > start:
+                    self.log_text.insert("end", msg[start:i], tags)
+                # the FIRST hit in a line carries the highlight; every
+                # occurrence is matched by the filter anyway — highlighting
+                # all of them made dense lines unreadable
+                self.log_text.insert("end", msg[i:i + len(q)],
+                                     ("hit",) if first else tags)
+                first = False
+                start = i + len(q)
+
+    def _update_log_count(self):
+        try:
+            visible = sum(1 for level, _ts, msg, _d in self._log_all
+                          if self._log_entry_visible(level, msg))
+            self.log_count_lbl.configure(
+                text=f"{visible:,} of {len(self._log_all):,} lines")
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _show_log_menu(self, event):
+        try:
+            # remember the clicked line so 'Copy line' copies THAT one
+            self._log_menu_line = self._log_line_at(event.y)
+            self.log_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            try:
+                self.log_menu.grab_release()
+            except Exception:      # noqa: BLE001
+                pass
+        return "break"
+
+    def _log_line_at(self, y):
+        try:
+            idx = self.log_text.index(f"@{self.log_text.winfo_width() - 4},{y}")
+            return self.log_text.get(f"{idx} linestart", f"{idx} lineend")
+        except tk.TclError:
+            return ""
+
+    def _copy_log_line(self):
+        # the menu opens on the clicked line — remember it from the event
+        line = getattr(self, "_log_menu_line", "")
+        self.root.clipboard_clear()
+        self.root.clipboard_append(line)
+
+    def _copy_log_shown(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self.log_text.get("1.0", "end-1c"))
+
     def _log_entry_visible(self, level, msg):
         """One place decides what the on-screen log shows: the 'Show'
         importance filter AND the 🔍 Find box (live substring match)."""
@@ -3476,12 +3581,9 @@ class App:
                     self.log_text.configure(state="normal")
                     # decide BEFORE inserting — insertion itself shifts the view
                     at_bottom = self.log_text.yview()[1] >= 0.98
-                    for level, ts, msg, _date in new_entries:
-                        extra = self._log_semantic_tag(msg)
-                        tags = (level, extra) if extra else (level,)
-                        self.log_text.insert("end", f"[{ts}] ", "ts")
-                        self.log_text.insert("end", f"{msg}\n", tags)
+                    self._render_log_entries(new_entries)
                     self.log_text.configure(state="disabled")
+                    self._update_log_count()
                     # follow new lines only when the reader was already at the
                     # bottom — otherwise scrolling up gets yanked back down,
                     # and the ↓ latest button tells them what they are missing.
@@ -3538,15 +3640,13 @@ class App:
         try:
             self.log_text.configure(state="normal")
             self.log_text.delete("1.0", "end")
-            for level, ts, msg, _date in self._log_all:
-                if self._log_entry_visible(level, msg):
-                    extra = self._log_semantic_tag(msg)
-                    tags = (level, extra) if extra else (level,)
-                    self.log_text.insert("end", f"[{ts}] ", "ts")
-                    self.log_text.insert("end", f"{msg}\n", tags)
+            self._render_log_entries(
+                [e for e in self._log_all
+                 if self._log_entry_visible(e[0], e[2])])
             self.log_text.configure(state="disabled")
             self.log_text.yview_moveto(1.0)
             self.jump_latest.pack_forget()
+            self._update_log_count()
         except tk.TclError:
             pass
 
@@ -3554,6 +3654,10 @@ class App:
         rank = self._log_min_rank if min_rank is None else min_rank
         today = time.strftime("%Y-%m-%d")
         lines = [f"HookIP {__version__} log — {today}"]
+        # the export is the ONLY place session data exists unencrypted:
+        # say so, right at the top of the file
+        lines.append("(Decrypted export — contains the same data as the "
+                     "encrypted session log; store it carefully.)")
         for level, ts, msg, date in self._log_all:
             if logutil.LEVEL_RANK.get(level, 1) >= rank:
                 # per-entry date: a session spanning midnight must not
@@ -4420,12 +4524,20 @@ def run():
     if mutex is False:
         mutex = None
     elif mutex is None:
+        # a TOAST click launches us with 'hookip:show': the user tapped a
+        # notification to bring the window up — the intent is 'show the
+        # app', not 'tell me it is already running'. Signal + exit WITHOUT
+        # the modal dialog the plain launcher used to pop on top of the
+        # window we just raised.
+        toast_activation = any(
+            str(a).startswith("hookip:") for a in sys.argv[1:])
         root = tk.Tk()
         root.withdraw()
         if winproxy.notify_running_instance():
-            messagebox.showinfo(
-                APP_NAME,
-                f"{APP_NAME} is already running —\nit was brought to the front instead.")
+            if not toast_activation:
+                messagebox.showinfo(
+                    APP_NAME,
+                    f"{APP_NAME} is already running —\nit was brought to the front instead.")
         else:
             messagebox.showwarning(
                 APP_NAME,

@@ -17,10 +17,14 @@ def check(name, cond, note=""):
     print(("PASS " if cond else "FAIL ") + name + (f" {note}" if note else ""))
 
 
-def tier_for(cores, ram):
-    """Build a Profile with the hardware detection patched out."""
+def tier_for(cores, ram, physical=0):
+    """Build a Profile with the hardware detection patched out. By
+    default physical detection reports 'unknown' (0) so the logical
+    fallback applies — the same semantics the tier table documented
+    before physical-core detection existed."""
     with mock.patch.object(perf, "_cpu_count", lambda: cores), \
-         mock.patch.object(perf, "_ram_gb", lambda: ram):
+         mock.patch.object(perf, "_ram_gb", lambda: ram), \
+         mock.patch.object(perf, "_physical_cores", lambda: physical):
         return Profile()
 
 
@@ -33,6 +37,50 @@ def test_tiers():
     check("8 cores / 8 GB -> mid", tier_for(8, 8.0).tier == "mid")
     check("4 cores / 8 GB -> mid", tier_for(4, 8.0).tier == "mid")
     check("6 cores / 12 GB -> mid", tier_for(6, 12.0).tier == "mid")
+    # RAM boundary: the OS reports a nominal 12 GB machine as ~11.9 GB —
+    # the raw comparison used to miss the high tier on it
+    check("8 cores / 11.9 GB -> high (12 GB boundary)",
+          tier_for(8, 11.9).tier == "high")
+    check("8 cores / 7.9 GB -> still mid",
+          tier_for(8, 7.9).tier == "mid")
+    check("4 cores / 3.9 GB -> still low (4 GB boundary)",
+          tier_for(4, 3.9).tier == "low")
+
+
+def test_physical_cores():
+    """SMT mis-classification: logical thread counts overstated weak
+    hardware — a 2C/4T Celeron reports 4 logical cores and used to land
+    in mid; a 4C/8T ultrabook (i5-8250U) reports 8 and used to land in
+    HIGH. Physical counts fix both."""
+    check("2 physical/4 logical/8 GB -> low (Celeron)",
+          tier_for(4, 8.0, physical=2).tier == "low")
+    check("4 physical/8 logical/16 GB -> mid (ultrabook, NOT high)",
+          tier_for(8, 16.0, physical=4).tier == "mid")
+    check("6 physical/12 logical/16 GB -> high",
+          tier_for(12, 16.0, physical=6).tier == "high")
+    check("10 physical/16 logical/32 GB -> high",
+          tier_for(16, 32.0, physical=10).tier == "high")
+    check("2 physical/16 GB -> low", tier_for(4, 16.0, physical=2).tier == "low")
+    check("4 physical/3.5 GB -> low (RAM still binds)",
+          tier_for(8, 3.5, physical=4).tier == "low")
+    check("1 physical E-core alone -> low",
+          tier_for(2, 32.0, physical=1).tier == "low")
+    # detection failing (0) falls back to logical — old semantics
+    check("physical unknown: 2 logical/8 GB -> low (fallback)",
+          tier_for(2, 8.0, physical=0).tier == "low")
+    check("physical unknown: 4 logical/8 GB -> mid (fallback)",
+          tier_for(4, 8.0, physical=0).tier == "mid")
+    check("physical unknown: 8 logical/16 GB -> high (fallback)",
+          tier_for(8, 16.0, physical=0).tier == "high")
+    # describe() reports both counts honestly
+    p = tier_for(16, 32.0, physical=10)
+    check("describe() shows physical AND logical cores",
+          "10 physical/16 logical" in p.describe(), p.describe())
+    p2 = tier_for(8, 8.0, physical=0)
+    check("describe() falls back to logical only",
+          "8 logical cores" in p2.describe() and "physical" not in p2.describe(),
+          p2.describe())
+    check("describe() RAM n/a phrasing", "RAM n/a" in tier_for(8, 0.0).describe())
 
 
 def test_per_tier_limits():
@@ -106,8 +154,8 @@ def test_log_uses_profile():
         check("explicit maxlen still wins", lg2._buf.maxlen == 77)
 
 
-for fn in (test_tiers, test_per_tier_limits, test_profile_threadsafe,
-           test_log_uses_profile):
+for fn in (test_tiers, test_physical_cores, test_per_tier_limits,
+           test_profile_threadsafe, test_log_uses_profile):
     fn()
 
 print()

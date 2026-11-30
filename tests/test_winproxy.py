@@ -567,15 +567,15 @@ try:
             ok, detail = wpx.set_user_env_proxy(8890)
         check("env: set on empty environment", ok, detail)
         check("env: HTTP_PROXY written",
-              _ENV.get("HTTP_PROXY") == "http://127.0.0.1:8890", _ENV)
+              _ENV.get("HTTP_PROXY") == "http://127.0.0.1:8890", str(_ENV))
         check("env: HTTPS_PROXY written",
-              _ENV.get("HTTPS_PROXY") == "http://127.0.0.1:8890", _ENV)
+              _ENV.get("HTTPS_PROXY") == "http://127.0.0.1:8890", str(_ENV))
         check("env: NO_PROXY written",
-              _ENV.get("NO_PROXY") == "localhost,127.0.0.1", _ENV)
+              _ENV.get("NO_PROXY") == "localhost,127.0.0.1", str(_ENV))
         with open(_envfile) as _f:
             _rec = json.load(_f)
         check("env: record file written",
-              _rec.get("HTTP_PROXY") == "http://127.0.0.1:8890", _rec)
+              _rec.get("HTTP_PROXY") == "http://127.0.0.1:8890", str(_rec))
 
         # foreign HTTP_PROXY → the WHOLE feature is skipped, nothing changed
         _ENV.clear(); _DELETED.clear()
@@ -584,9 +584,9 @@ try:
             ok, detail = wpx.set_user_env_proxy(8890)
         check("env: foreign value skips the feature", not ok, detail)
         check("env: foreign value never overwritten",
-              _ENV["HTTP_PROXY"] == "http://127.0.0.1:8888", _ENV)
+              _ENV["HTTP_PROXY"] == "http://127.0.0.1:8888", str(_ENV))
         check("env: foreign skip writes no HTTPS_PROXY",
-              "HTTPS_PROXY" not in _ENV, _ENV)
+              "HTTPS_PROXY" not in _ENV, str(_ENV))
 
         # clear must NOT touch the foreign value
         with _env_patch2(), _no_env_broadcast():
@@ -601,7 +601,7 @@ try:
             cleared, detail = wpx.clear_user_env_proxy(8890)
         check("env: clear removes HookIP's values", ok and cleared, detail)
         check("env: all three removed",
-              _DELETED == ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"], _DELETED)
+              _DELETED == ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"], str(_DELETED))
         check("env: record file removed after clear",
               not os.path.exists(_envfile))
 
@@ -684,6 +684,30 @@ try:
             cleared, detail = wpx.clear_user_env_proxy(8890)
         check("env: stale record dropped when nothing to clear",
               not cleared and not os.path.exists(_envfile), detail)
+
+        # PARTIAL-WRITE ROLLBACK: a mid-loop registry failure must not
+        # leave half-written entries WITHOUT a record (the next-launch
+        # self-heal only clears the CURRENT port — after a port change
+        # the stale entry used to survive with a dead port)
+        _ENV.clear(); _DELETED.clear()
+        calls = {"n": 0}
+        def _fail_second(key, name, *a, **k):
+            calls["n"] += 1
+            if calls["n"] == 2:          # HTTPS_PROXY write fails
+                raise OSError(5, "AV locked mid-write")
+            # route through the fake key's own method (the patch stack
+            # replaced winreg.SetValueEx with a key-routing lambda)
+            return key.SetValueEx(name, a[0], a[1], a[2])
+        with _env_patch2(), _no_env_broadcast(), \
+             mock.patch("winreg.SetValueEx", _fail_second):
+            ok, detail = wpx.set_user_env_proxy(8890)
+        check("env: partial write fails honestly", not ok, detail)
+        check("env: rollback removed the HTTP_PROXY half-write",
+              "HTTP_PROXY" not in _ENV, str(_ENV))
+        check("env: rollback removed the NO_PROXY half-write",
+              "NO_PROXY" not in _ENV, str(_ENV))
+        check("env: no record written after a failed set",
+              not os.path.exists(_envfile), "record absent")
 finally:
     import shutil
     shutil.rmtree(_d_env, ignore_errors=True)
@@ -792,6 +816,8 @@ try:
             wpx.backup(8890, "tok")
         _payload = wpx._parse_backup_text(
             open(os.path.join(_d_wpad, "b.json"), encoding="utf-8").read())
+        assert isinstance(_payload, dict), \
+            "backup text did not parse — the test cannot continue"
         _saved_blob = bytes.fromhex(_payload.get("_connblob", ""))
         check("wpad: backup captured the original blob (bit ON)",
               len(_saved_blob) == len(_BLOB) and _saved_blob[8] == 0x09,
@@ -892,6 +918,43 @@ with mock.patch.object(wpx, "_WPAD_REASSERT_DELAYS", (0.0, 0.0, 0.0)), \
     wpx._reassert_wpad(False)
 check("wpad: re-assert bails out when the API is unreadable",
       _FLAGS_CALLS == [], str(_FLAGS_CALLS))
+
+# ---- proxy_port_listening: the accept-death emergency probe ------------
+# app.py calls winproxy.proxy_port_listening(port) — if that symbol ever
+# vanishes again, the emergency handler would AttributeError (swallowed
+# by its except) and the user's internet would NOT be restored. The
+# existence check is the regression test; behavior is checked live.
+check("accept-death probe exists on winproxy",
+      callable(getattr(wpx, "proxy_port_listening", None)))
+try:
+    import socket as _socket
+    _srv = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    _srv.bind(("127.0.0.1", 0))          # an OS-assigned free port
+    _srv.listen(1)
+    _live_port = _srv.getsockname()[1]
+    # find a port with nothing bound: try candidates until connect fails
+    _dead_port = None
+    for _cand in range(_live_port + 1, _live_port + 64):
+        _p = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        try:
+            _p.bind(("127.0.0.1", _cand))
+            _dead_port = _cand            # bindable = nothing listening
+        except OSError:
+            continue                      # taken — try the next one
+        finally:
+            _p.close()
+        if _dead_port is not None:
+            break
+    assert _dead_port is not None
+    check("probe: a real listener answers",
+          wpx.proxy_port_listening(_live_port) is True,
+          str(_live_port))
+    check("probe: nothing listening answers False",
+          wpx.proxy_port_listening(_dead_port) is False,
+          str(_dead_port))
+    _srv.close()
+except Exception as exc:            # noqa: BLE001 — sandboxed CI safety
+    check("port probe: skipped", "skipped" in str(exc), str(exc))
 
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")

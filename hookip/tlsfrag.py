@@ -55,24 +55,34 @@ def parse_client_hello(data):
         while p + 4 <= ext_end:
             etype, elen = struct.unpack(">HH", body[p:p + 4])
             p += 4
-            # only a server_name (etype 0) extension whose first list
-            # entry is the host_name type (0) yields an SNI — a non-host
-            # entry (e.g. other name types) must not become the 'host'
-            # (FALSE POSITIVE: the old code read the length bytes of ANY
-            # first entry as if it were the hostname); a second SNI
-            # extension never clobbers one we already parsed
+            # server_name (etype 0) extensions are scanned ENTRY BY
+            # ENTRY: a list whose first entry is a non-host type (some
+            # stacks put other name types first) used to end the search —
+            # no SNI found → the hello went out UNFRAGMENTED and the
+            # hostname sat in one segment for DPI to read. The first
+            # host_name entry in the list (even the second or third)
+            # yields the SNI; a second SNI extension never clobbers one
+            # we already parsed.
             if (etype == 0 and sni_start is None and elen >= 5
                     and p + elen <= len(body)):
-                # server_name_list: listlen(2) entrytype(1) namelen(2) name
-                if body[p + 2] == 0:
-                    nlen = int.from_bytes(body[p + 3:p + 5], "big")
-                    if p + 5 + nlen <= len(body):
-                        sni_start = 5 + p + 5
+                # server_name_list: listlen(2) then entries of
+                # entrytype(1) namelen(2) name
+                q = p + 2
+                data_end = p + elen
+                while q + 3 <= data_end:
+                    etype2 = body[q]
+                    nlen = int.from_bytes(body[q + 1:q + 3], "big")
+                    if q + 3 + nlen > len(body):
+                        break          # malformed — this ext yields nothing
+                    if etype2 == 0:    # host_name
+                        sni_start = 5 + q + 3
                         sni_end = sni_start + nlen
-                        host = body[p + 5:p + 5 + nlen].decode(
+                        host = body[q + 3:q + 3 + nlen].decode(
                             "ascii", "replace").lower()
-                # malformed name length (would read past the record):
-                # treated as no SNI from THIS extension; parsing continues
+                        break
+                    q += 3 + nlen      # next entry (non-host type)
+                # a malformed entry length stops this extension only;
+                # parsing continues with the next extension
             p += elen
         return {"total": total, "sni_start": sni_start, "sni_end": sni_end, "host": host}
     except (IndexError, ValueError, struct.error):
@@ -105,6 +115,36 @@ def hello_needed(data):
     if total > 5 + 65535:
         return 0
     return max(0, total - len(data))
+
+
+def _ensure_sni_split(parts, head, info):
+    """Post-pass guarantee: no single TCP segment may carry the whole
+    SNI hostname.
+
+    The configured chunk size can legally be large (up to 255, a
+    compatibility knob for middleboxes that choke on tiny segments) —
+    with n >= hostname length the per-strategy loops could emit the SNI
+    in ONE segment, silently disabling the bypass for a filter that
+    reads passively (no reset needed to LOG the hostname). Every part
+    that spans [sni_start, sni_end) whole is split at the hostname's
+    midpoint. Never makes anything coarser — only finer — so the
+    'never coarser than the configured size' contract holds."""
+    s, e = info["sni_start"], info["sni_end"]
+    if s is None or e is None or e - s < 2:
+        return parts
+    out = []
+    pos = 0                     # absolute offset of parts[0] in head
+    for p in parts:
+        a, b = pos, pos + len(p)
+        pos = b
+        if a <= s and e <= b and (b - a) > 0:
+            # split INSIDE the hostname, not at its edges
+            mid = s + (e - s) // 2
+            out.append(head[a:mid])
+            out.append(head[mid:b])
+        else:
+            out.append(p)
+    return [p for p in out if p]
 
 
 def fragment(data, strategy="smart", chunk_size=2):
@@ -166,6 +206,11 @@ def fragment(data, strategy="smart", chunk_size=2):
             i += size
         if e < len(head):
             parts.append(head[e:])
+    if has_sni:
+        # the hard guarantee, for EVERY strategy (see the helper): with a
+        # large configured chunk size the loops above could emit the
+        # whole hostname in one segment
+        parts = _ensure_sni_split(parts, head, info)
     if rest:
         parts.append(rest)
     return [p for p in parts if p]

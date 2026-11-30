@@ -13,6 +13,60 @@ disabled-state explanation can pass disabled_text=...
 import tkinter as tk
 
 
+# fade+slide-in: the tip used to pop in instantly, which read as a
+# hard blink; a short drift-up with alpha looks calm and gives the eye
+# a fraction of a second to place it. Any failure (window torn down
+# mid-animation, a WM without alpha support) falls back to instant.
+_FADE_STEPS = 6
+_FADE_INTERVAL_MS = 18
+_FADE_SLIDE_PX = 4
+
+
+def _animate_in(win, x, y, anchor_widget=None):
+    """Clamp the popup to the screen, then fade+slide it in.
+
+    `anchor_widget` (optional) is the widget the tip points at: when the
+    tip would overflow the screen BOTTOM it flips ABOVE that widget
+    instead of sliding off. Everything is best-effort and never raises:
+    a half-finished animation must not strand an invisible tip."""
+    try:
+        win.update_idletasks()
+        sw = win.winfo_screenwidth()
+        sh = win.winfo_screenheight()
+        tw = win.winfo_reqwidth()
+        th = win.winfo_reqheight()
+        if x + tw > sw - 8:
+            x = max(8, sw - tw - 8)
+        if y + th > sh - 8:
+            if anchor_widget is not None:
+                y = max(8, anchor_widget.winfo_rooty() - th - 6)
+            else:
+                y = max(8, sh - th - 8)
+        start_y = y + _FADE_SLIDE_PX
+        win.wm_geometry(f"+{x}+{start_y}")
+        win.wm_attributes("-alpha", 0.0)
+    except Exception:
+        return                     # instant show at whatever geometry holds
+
+    def step(i=1):
+        try:
+            frac = i / _FADE_STEPS
+            win.wm_attributes("-alpha", frac)
+            win.wm_geometry(f"+{x}+{int(start_y - _FADE_SLIDE_PX * frac)}")
+            if i < _FADE_STEPS:
+                win.after(_FADE_INTERVAL_MS, lambda: step(i + 1))
+            else:
+                win.wm_attributes("-alpha", 1.0)
+        except Exception:
+            # window destroyed mid-fade, or alpha refused mid-way — end
+            # the animation by forcing full opacity so the tip is usable
+            try:
+                win.wm_attributes("-alpha", 1.0)
+            except Exception:
+                pass
+    step()
+
+
 class Tooltip:
     def __init__(self, widget, text, delay=450, width=340, disabled_text=None):
         self.widget = widget
@@ -49,7 +103,30 @@ class Tooltip:
                 pass
             self._after = None
 
-    def _hide(self, _event=None):
+    def _pointer_inside(self, event):
+        """Is the pointer still over the tipped widget (or a widget packed
+        INSIDE it)?
+
+        A Leave fires for every crossing between the widget and its own
+        children: the dashboard stat cards tip their Frame, but the big
+        number and the caption are Labels packed inside — hovering the
+        number used to fire Leave on the frame, cancel the pending tip
+        and never re-arm (the inner label has no bindings), so the most
+        hovered part of the card had NO tooltip."""
+        try:
+            w = self.widget.winfo_containing(event.x_root, event.y_root)
+        except Exception:
+            return False
+        while w is not None:
+            if w is self.widget:
+                return True
+            w = getattr(w, "master", None)
+        return False
+
+    def _hide(self, event=None):
+        if event is not None and getattr(event, "type", "") == "Leave" \
+                and self._pointer_inside(event):
+            return                 # internal crossing — the hover continues
         self._cancel()
         if self._tip:
             try:
@@ -81,33 +158,33 @@ class Tooltip:
                 pass                  # show the normal text on disabled too
             else:
                 text = self.disabled_text
+        tip = None
         try:
             x = self.widget.winfo_rootx() + 8
             y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
-            self._tip = tk.Toplevel(master=self.widget.winfo_toplevel())
-            self._tip.wm_overrideredirect(True)
-            self._tip.attributes("-topmost", True)
-            self._tip.wm_geometry(f"+{x}+{y}")
+            tip = tk.Toplevel(master=self.widget.winfo_toplevel())
+            tip.wm_overrideredirect(True)
+            tip.attributes("-topmost", True)
+            tip.wm_geometry(f"+{x}+{y}")
             lbl = tk.Label(
-                self._tip, text=text, bg="#12161f", fg="#e6e9f0",
+                tip, text=text, bg="#12161f", fg="#e6e9f0",
                 relief="solid", borderwidth=1, font=("Segoe UI", 9),
                 justify="left", padx=8, pady=5, wraplength=self.width)
             lbl.pack()
-            # keep the tip on-screen: clamp at the edges, flip above the
-            # widget when it would overflow the bottom
-            self._tip.update_idletasks()
-            sw = self._tip.winfo_screenwidth()
-            sh = self._tip.winfo_screenheight()
-            tw = self._tip.winfo_reqwidth()
-            th = self._tip.winfo_reqheight()
-            if x + tw > sw - 8:
-                x = max(8, sw - tw - 8)
-            if y + th > sh - 8:
-                y = max(8, self.widget.winfo_rooty() - th - 6)
-            self._tip.wm_geometry(f"+{x}+{y}")
-            self._tip.bind("<Leave>", self._hide, add="+")
-            self._tip.bind("<Enter>", self._hide, add="+")
+            tip.bind("<Leave>", self._hide, add="+")
+            tip.bind("<Enter>", self._hide, add="+")
+            self._tip = tip           # committed: _hide() can tear it down
+            _animate_in(tip, x, y, anchor_widget=self.widget)
         except Exception:
+            # ORPHAN FIX: the tip used to be created and then dropped
+            # with _tip=None on a mid-construction failure — a window
+            # that existed but was never referenced again, so it could
+            # never be destroyed (a stuck ghost box on screen)
+            if tip is not None:
+                try:
+                    tip.destroy()
+                except Exception:
+                    pass
             self._tip = None
 
 
@@ -168,24 +245,29 @@ class NotebookTips:
         # the docstring promises 'never raises': teardown races (widget
         # destroyed between the schedule and this callback, display
         # changes mid-hover) must not take the app down
+        tip = None
         try:
-            self._tip = tk.Toplevel(master=self.nb.winfo_toplevel())
-            self._tip.wm_overrideredirect(True)
-            self._tip.attributes("-topmost", True)
             x = self.nb.winfo_rootx() + 12
             y = self.nb.winfo_rooty() + 40
-            self._tip.wm_geometry(f"+{x}+{y}")
+            tip = tk.Toplevel(master=self.nb.winfo_toplevel())
+            tip.wm_overrideredirect(True)
+            tip.attributes("-topmost", True)
+            tip.wm_geometry(f"+{x}+{y}")
             lbl = tk.Label(
-                self._tip, text=self.texts[idx], bg="#12161f", fg="#e6e9f0",
+                tip, text=self.texts[idx], bg="#12161f", fg="#e6e9f0",
                 relief="solid", borderwidth=1, font=("Segoe UI", 9),
                 justify="left", padx=8, pady=5, wraplength=380)
             lbl.pack()
-            self._tip.update_idletasks()
-            if x + self._tip.winfo_reqwidth() > self._tip.winfo_screenwidth() - 8:
-                x = max(8, self._tip.winfo_screenwidth()
-                        - self._tip.winfo_reqwidth() - 8)
-                self._tip.wm_geometry(f"+{x}+{y}")
-            self._tip.bind("<Leave>", self._hide, add="+")
-            self._tip.bind("<Enter>", self._hide, add="+")
+            tip.bind("<Leave>", self._hide, add="+")
+            tip.bind("<Enter>", self._hide, add="+")
+            self._tip = tip           # committed: _hide() can tear it down
+            # the tab tip had no bottom clamp (only an x-clamp) — a long
+            # tab description on a short screen used to slide off-screen
+            _animate_in(tip, x, y, anchor_widget=self.nb)
         except Exception:
+            if tip is not None:      # same orphan fix as Tooltip._show
+                try:
+                    tip.destroy()
+                except Exception:
+                    pass
             self._tip = None

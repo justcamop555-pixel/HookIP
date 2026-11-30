@@ -67,9 +67,13 @@ def reset_cooldown():
 
 
 def notify(title, message, timeout_s=8, cooldown_s=_COOLDOWN_S, force=False,
-           expiration_min=None):
+           expiration_min=None, silent=False):
     """Fire a Windows toast. Fire-and-forget; failures are silent (it is a
     nicety, never a reason to disturb the user).
+
+    silent=True drops the notification sound — for high-frequency
+    informational toasts (e.g. the 'protecting you' confirmation on
+    every Start, where a sound each time is noise, not information).
 
     Dedupe: an identical (title, message) toast within `cooldown_s` of the
     last one is suppressed (returns False) unless force=True — repeated
@@ -104,11 +108,13 @@ def notify(title, message, timeout_s=8, cooldown_s=_COOLDOWN_S, force=False,
                 f"AddMinutes({float(expiration_min)})\n")
         else:
             expiration_line = ""
+        audio = ('<audio silent="true"/>' if silent else
+                 '<audio src="ms-winsoundevent:Notification.Default"/>')
         ps = f"""
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-$xml.LoadXml('<toast activationType="protocol" launch="hookip:show" scenario="default"><visual><binding template="ToastGeneric"><text>{_esc(title)}</text><text>{_esc(message)}</text></binding></visual><audio src="ms-winsoundevent:Notification.Default"/></toast>')
+$xml.LoadXml('<toast activationType="protocol" launch="hookip:show" scenario="default"><visual><binding template="ToastGeneric"><text>{_esc(title)}</text><text>{_esc(message)}</text></binding></visual>{audio}</toast>')
 $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
 {expiration_line}[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('HookIP.Desktop').Show($toast)
 """

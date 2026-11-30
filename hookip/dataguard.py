@@ -256,10 +256,11 @@ def _load_key_full_fallback():
     return None
 
 
-def _write_key_v3(key):
+def _write_key_v3(key: bytes) -> bool:
     """Write the split storage for `key` (migration or fresh creation).
     Returns True when BOTH halves AND the full-key fallback are in
     place; False when any write failed (caller keeps the old storage)."""
+    assert isinstance(key, (bytes, bytearray)), "key must be bytes"
     a = secrets.token_bytes(_KEY_LEN)
     b = bytes(x ^ y for x, y in zip(a, key))
     wa = _dpapi_wrap(a, _WRAP_ENT_A)
@@ -459,6 +460,8 @@ def _load_key():
             # entropy (old behavior) rather than failing every write
             key = _LEGACY_ENTROPY
             _legacy_fallback = True
+        assert isinstance(key, (bytes, bytearray)), \
+            "the key path must yield bytes before the split"
         # split-key-in-memory: no single buffer in this process ever
         # holds the whole key between calls
         n = len(key)
@@ -479,7 +482,9 @@ def _load_key():
 def _key_material():
     """The whole key, derived on demand from the two in-memory halves.
     Returns None when the key is not loaded."""
-    if _KEY_H1 is None:
+    # BOTH halves must be loaded — _KEY_H2 alone is enough for a real
+    # recombination only when _KEY_H1 is also present
+    if _KEY_H1 is None or _KEY_H2 is None:
         return None
     return bytes(x ^ y for x, y in zip(_KEY_H1, _KEY_H2))
 

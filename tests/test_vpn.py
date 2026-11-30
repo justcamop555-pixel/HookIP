@@ -299,6 +299,22 @@ try:
                   notify.notify("F", "m") is False)
         check("retry after failed spawn still fires",
               notify.notify("F", "m") is True)
+
+        # silent=True: the audio element is replaced, script still valid
+        notify.reset_cooldown()
+        check("silent toast fires", notify.notify("S", "m", silent=True))
+        def newest():
+            files = sorted(os.listdir(_tmpd))
+            with open(os.path.join(_tmpd, files[-1]),
+                      encoding="utf-8-sig") as fh:
+                return fh.read()
+        stxt = newest()
+        check("silent toast embeds silent audio",
+              '<audio silent="true"/>' in stxt and
+              "Notification.Default" not in stxt, stxt[-200:])
+        check("normal toast keeps the default sound",
+              notify.notify("S2", "m") is True and
+              'ms-winsoundevent:Notification.Default' in newest())
 finally:
     _shutil.rmtree(_tmpd, ignore_errors=True)
 
@@ -320,6 +336,29 @@ try:
           r_ok is True and opened == [1, 1], str(opened))
 except ImportError:
     print("SKIP ensure_protocol checks (no winreg)")
+
+# sys_executable: the dev run resolves the PROJECT HookIP.exe (so the
+# toast protocol points at the built exe, not python.exe); a frozen run
+# resolves the RUNNING exe
+# sys.frozen is set by the pyinstaller bootloader, not declared in
+# sysmodule.c — go through __dict__ so the type checker does not flag it
+_old_frozen = getattr(sys, "frozen", None)
+try:
+    sys.__dict__.pop("frozen", None)
+    dev = notify.sys_executable()
+    check("sys_executable (dev) points at the project exe",
+          os.path.basename(dev) == "HookIP.exe" and
+          dev.startswith(os.path.dirname(os.path.dirname(
+              os.path.abspath(notify.__file__)))), dev)
+    sys.__dict__["frozen"] = True
+    frozen = notify.sys_executable()
+    check("sys_executable (frozen) points at the running exe",
+          frozen == sys.executable, frozen)
+finally:
+    if _old_frozen is not None:
+        sys.__dict__["frozen"] = _old_frozen
+    else:
+        sys.__dict__.pop("frozen", None)
 
 # ---- 5. tooltip policy: DISABLED widgets still get their tip ------------
 try:
@@ -371,6 +410,70 @@ try:
         check("NotebookTips._show after destroy raises nothing", False, repr(exc))
 except Exception as exc:        # headless CI (ImportError or TclError): skip, never fail
     print("SKIP tkinter tooltip checks:", exc)
+
+# ---- 5b. animated tooltips: fade completes, internal crossings, orphans --
+try:
+    import tkinter as tk
+    import time as _time
+    import types as _types
+    import unittest.mock as _umock
+    from hookip import tooltips as _tt
+    from hookip.tooltips import Tooltip as _Tooltip
+    _root2 = tk.Tk()
+    _root2.withdraw()
+
+    # 1) the fade finishes at full opacity (an interrupted fade must not
+    #    leave a ghost tip invisible at alpha 0)
+    _tipa = _Tooltip(tk.Button(_root2, text="fade"), "animated")
+    _tipa._show()
+    _win = _tipa._tip
+    check("animated tip exists", _win is not None)
+    if _win:
+        # the first fade step runs synchronously inside _show(), so the
+        # alpha on return is at most one step in (1/6) — the point of the
+        # check is 'did NOT show at full opacity instantly'
+        check("fade starts below half opacity",
+              _win.wm_attributes("-alpha") <= 0.5,
+              str(_win.wm_attributes("-alpha")))
+        for _ in range(15):          # ~450 ms of event-loop ticks
+            _time.sleep(0.03)
+            _root2.update()
+        check("fade reaches full opacity",
+              _win.wm_attributes("-alpha") == 1.0,
+              str(_win.wm_attributes("-alpha")))
+        _tipa._hide()
+
+    # 2) Leave-guard: a crossing ONTO A CHILD (dashboard stat card → its
+    #    number label) must NOT cancel the tip; a real Leave must
+    _frame = tk.Frame(_root2, width=80, height=40)
+    _inner = tk.Label(_frame, text="num")
+    _ct = _Tooltip(_frame, "card tip")
+    _ct._show()
+    check("card tip shown", _ct._tip is not None)
+    fake_leave = _types.SimpleNamespace(type="Leave", x_root=0, y_root=0)
+    with _umock.patch.object(_frame, "winfo_containing",
+                             lambda x, y: _inner):
+        _ct._hide(fake_leave)
+    check("Leave onto an inner child keeps the tip", _ct._tip is not None)
+    with _umock.patch.object(_frame, "winfo_containing",
+                             lambda x, y: None):
+        _ct._hide(fake_leave)
+    check("real Leave (pointer outside) hides the tip", _ct._tip is None)
+
+    # 3) orphan fix: a Toplevel whose construction fails mid-way must be
+    #    destroyed, not leaked as an unreferenced ghost window
+    class _BadTip(tk.Toplevel):
+        # base types the parameter None (its sentinel default) — the
+        # override must accept the same
+        def wm_overrideredirect(self, boolean=None):
+            raise tk.TclError("simulated mid-construction failure")
+    _tipx = _Tooltip(tk.Button(_root2, text="x"), "orphan test")
+    with _umock.patch.object(_tt.tk, "Toplevel", _BadTip):
+        _tipx._show()
+    check("failed construction leaves no orphan tip", _tipx._tip is None)
+    _root2.destroy()
+except Exception as exc:        # headless CI: skip, never fail
+    print("SKIP animated tooltip checks:", exc)
 
 # ---- 6. 'tooltips everywhere': dynamic status controls keep their tips --
 # A previous build promised tooltips on every control but missed five
@@ -567,6 +670,7 @@ with mock.patch.object(
     vpndetect.detect(force=True)
 shared = vpndetect.peek()
 check("peek returns a state", shared is not None)
+assert shared is not None      # narrows Optional for the mutation below
 shared["mode"] = "tampered"
 again = vpndetect.peek()
 check("peek result mutation does not corrupt the cache",

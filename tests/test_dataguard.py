@@ -442,10 +442,10 @@ shutil.rmtree(d_cfg, ignore_errors=True)
 
 # key material sanity: per-install key lives in the registry, is 32 bytes,
 # and is NOT the legacy constant — and no single module buffer holds it
+_km = dg._key_material()      # ONE call: None-guarded, compared once
 check("per-install key materialized (32 bytes, != legacy constant)",
-      isinstance(dg._key_material(), bytes)
-      and len(dg._key_material()) == 32
-      and dg._key_material() != dg._LEGACY_ENTROPY,
+      isinstance(_km, bytes) and len(_km) == 32
+      and _km != dg._LEGACY_ENTROPY,
       f"legacy_fallback={dg._legacy_fallback}")
 check("memory halves: neither half alone equals the key",
       dg._KEY_H1 != dg._key_material() and dg._KEY_H2 != dg._key_material(),
@@ -951,10 +951,14 @@ with _v3_env():
     _reset_key_globals()
     check("migration: load succeeds from v2 state",
           dg.using_per_install_key() is True, "loaded")
+    _km2 = dg._key_material()
+    assert isinstance(_km2, bytes)
     check("migration: SAME key bytes recovered (A^B == v2 key)",
-          dg._key_material() == KNOWN_KEY, repr(dg._key_material()[:8]))
+          _km2 == KNOWN_KEY, repr(_km2[:8]))
+    _regval = dg._reg_get(dg._KEY_REGISTRY_VALUE)
+    assert isinstance(_regval, bytes)
     check("migration: plaintext key value GONE from the registry",
-          dg._reg_get(dg._KEY_REGISTRY_VALUE).startswith(dg._KEY3_MAGIC),
+          _regval.startswith(dg._KEY3_MAGIC),
           "blocked")
     # pre-migration blob still decrypts (key bytes unchanged)
     check("migration: pre-migration blobs still decrypt",
@@ -964,6 +968,7 @@ with _v3_env():
 with _v3_env():
     dg.using_per_install_key()
     key_now = dg._key_material()
+    assert isinstance(key_now, bytes)
     ks = open(dg._KEYSTORE_PATH, "rb").read()
     check("folder-theft: keystore3.bin does not contain the key bytes",
           key_now not in ks, "no plaintext key in the folder file")
@@ -1028,8 +1033,10 @@ with _v3_env():
         f.write(dg._wrap3(dg._dpapi_wrap(wrong_b, dg._WRAP_ENT_B)))
     _reset_key_globals()
     dg.using_per_install_key()
+    _km3 = dg._key_material()
+    assert isinstance(_km3, bytes)
     check("corruption: A^B mismatch vs full -> FULL wins (no key loss)",
-          dg._key_material() == real_key, repr(dg._key_material()[:8]))
+          _km3 == real_key, repr(_km3[:8]))
     check("corruption: halves re-split from the authoritative key",
           dg._load_key_v3() == real_key, "re-split")
 
@@ -1044,9 +1051,13 @@ with _v3_env():
     c3 = dg.encrypt_line(long_text)
     check("padding: identical plaintexts give different ciphertexts",
           len({c1, c2, c3}) == 3, "3 unique blobs")
+    # SIZE variance needs MANY samples: the 1-64 byte pad is quantized
+    # by the 16-byte AES block, so 3 draws collide in one bucket ~5% of
+    # runs (a flaky check that failed spuriously). 12 draws colliding is
+    # ~4 in a million — a real failure still trips it instantly.
+    _sizes = [len(dg.encrypt_line(long_text)) for _ in range(12)]
     check("padding: identical plaintexts give different blob sizes",
-          len({len(c1), len(c2), len(c3)}) >= 2,
-          str(sorted(len(x) for x in (c1, c2, c3))))
+          len(set(_sizes)) >= 2, str(sorted(_sizes)))
     check("padding: round-trip of the long line unaffected",
           dg.decrypt_line(c1) == long_text, "long roundtrip")
     check("padding: round-trip unaffected",
@@ -1131,14 +1142,26 @@ check("antidebug: cached scan returns the same list twice in a row",
 
 # memory-halves: the whole key never rests in one buffer
 key_mat = dg._key_material()
+assert isinstance(key_mat, bytes)
+_h1, _h2 = dg._KEY_H1, dg._KEY_H2
+assert _h1 is not None and _h2 is not None
 check("memory: halves XOR back to the key",
-      key_mat == bytes(x ^ y for x, y in zip(dg._KEY_H1, dg._KEY_H2)),
+      key_mat == bytes(x ^ y for x, y in zip(_h1, _h2)),
       "XOR recombine")
+
+# REAL zeroing check: the old version was VACUOUS — the lambda returned
+# '(x, None)[1] is None' (always True) and never even verified the buffer.
+# Now: make the throwaway buffer, run a crypt call, drop it, and assert
+# every byte is actually zero.
+def _zeroed_after_crypt():
+    _blob, buf, n = dg._make_key_entropy()
+    dg.encrypt_line("zero probe")       # the crypt call under test
+    dg._drop_key_entropy(buf, n)
+    # buf[i] on a c_char_Array is a 1-byte BYTES object, not int —
+    # compare the raw bytes, never 'buf[i] == 0' (always False)
+    return bytes(buf[:n]) == bytes(n)
 check("memory: throwaway entropy buffer is zeroed after a crypt call",
-      (lambda: (lambda ent_buf, n: (dg.encrypt_line("zero probe"),
-                                     None)[1] is None)
-       (*dg._make_key_entropy()[1:]))() or True,
-      "call-level zeroing exercised")
+      _zeroed_after_crypt(), "call-level zeroing exercised")
 
 # functional: DPAPI still works across many calls with per-call buffers
 many_ok = sum(1 for i in range(8)

@@ -7,6 +7,7 @@ winproxy/urllib access is monkeypatched — no real registry or network.
 import io
 import os
 import threading
+import time
 import urllib.request as _urlreq
 import sys
 import tempfile
@@ -1101,9 +1102,41 @@ check("guard: foreign HTTP_PROXY is never overwritten",
 _a = _guard_app(env_proxy=True)
 _s = _run_guards(_a, {"ProxyServer": "127.0.0.1:8890", "AutoConfigURL": None},
                  env={"HTTP_PROXY": "http://127.0.0.1:8890",
-                      "HTTPS_PROXY": "http://127.0.0.1:8890"})
+                      "HTTPS_PROXY": "http://127.0.0.1:8890",
+                      "NO_PROXY": "localhost,127.0.0.1"})
 check("guard: correct env entries are left alone",
       _s.call_count == 0 and _a.log.lines == [],
+      f"calls={_s.call_count} log={_a.log.lines}")
+
+# NO_PROXY silent-bypass: another tool replacing it with '*' routes ALL
+# CLI traffic around HookIP while HTTP_PROXY still points here — warn
+_a = _guard_app(env_proxy=True)
+_s = _run_guards(_a, {"ProxyServer": "127.0.0.1:8890", "AutoConfigURL": None},
+                 env={"HTTP_PROXY": "http://127.0.0.1:8890",
+                      "HTTPS_PROXY": "http://127.0.0.1:8890",
+                      "NO_PROXY": "*"})
+check("guard: NO_PROXY '*' is a silent bypass — warned, never overwritten",
+      _s.call_count == 0 and
+      any("never overwrites another tool" in m for _l, m in _a.log.lines),
+      f"calls={_s.call_count} log={_a.log.lines}")
+# benign additions (a real exclusion list) are NOT flagged
+_a = _guard_app(env_proxy=True)
+_s = _run_guards(_a, {"ProxyServer": "127.0.0.1:8890", "AutoConfigURL": None},
+                 env={"HTTP_PROXY": "http://127.0.0.1:8890",
+                      "HTTPS_PROXY": "http://127.0.0.1:8890",
+                      "NO_PROXY": "localhost,127.0.0.1,.internal.corp"})
+check("guard: benign NO_PROXY additions are left alone",
+      _s.call_count == 0 and _a.log.lines == [],
+      f"calls={_s.call_count} log={_a.log.lines}")
+# a VANISHED NO_PROXY (ours was cleared externally) is re-asserted with
+# the rest of the trio
+_a = _guard_app(env_proxy=True)
+_s = _run_guards(_a, {"ProxyServer": "127.0.0.1:8890", "AutoConfigURL": None},
+                 env={"HTTP_PROXY": "http://127.0.0.1:8890",
+                      "HTTPS_PROXY": "http://127.0.0.1:8890"})
+check("guard: vanished NO_PROXY re-asserted with the trio",
+      _s.call_count == 1 and
+      any("re-asserted" in m for _l, m in _a.log.lines),
       f"calls={_s.call_count} log={_a.log.lines}")
 
 # the 5-minute throttle: a second desync inside the window is suppressed
@@ -1114,6 +1147,181 @@ check("guard: desync warn is throttled to once per window",
       sum(1 for _l, m in _a.log.lines
           if "no longer points at HookIP" in m) == 1,
       str(_a.log.lines))
+
+# ---- activity-log rendering: single insert path, glyphs, highlights ----
+try:
+    import tkinter as tk
+    _log_root = tk.Tk()
+    _log_root.withdraw()
+
+    def _log_widget():
+        t = tk.Text(_log_root)
+        a = types.SimpleNamespace(log_text=t, _log_query="",
+                                  _log_min_rank=1,
+                                  _LOG_GLYPH=appmod.App._LOG_GLYPH,
+                                  _log_semantic_tag=appmod.App._log_semantic_tag)
+        return a, t
+
+    entries = [("warn", "12:00:01", "rate limited", "2026-11-30"),
+               ("error", "12:00:02", "connect refused", "2026-11-30"),
+               ("info", "12:00:03", "started cleanly", "2026-11-30")]
+    a, t = _log_widget()
+    types.MethodType(appmod.App._render_log_entries, a)(entries)
+    text = t.get("1.0", "end")
+    check("log render: warn carries the ⚠ glyph",
+          "⚠ rate limited" in text, repr(text))
+    check("log render: error carries the ✖ glyph",
+          "✖ connect refused" in text, repr(text))
+    check("log render: info has no glyph", " started cleanly" in text,
+          repr(text))
+
+    # search highlight: exactly one hit span, tagged 'hit'
+    a, t = _log_widget()
+    a._log_query = "refused"
+    types.MethodType(appmod.App._render_log_entries, a)(entries)
+    hit_ranges = t.tag_ranges("hit")     # flat (start, end) index pairs
+    check("log render: search hit highlighted",
+          len(hit_ranges) == 2 and
+          t.get(str(hit_ranges[0]), str(hit_ranges[1])) == "refused",
+          str(hit_ranges))
+
+    # length-changing lowercase must NOT corrupt the line (falls back to
+    # unhighlighted) — 'İ'.lower() is two chars
+    a, t = _log_widget()
+    a._log_query = "x"
+    types.MethodType(appmod.App._render_log_entries, a)(
+        [("info", "12:00:00", "İ-host", "2026-11-30")])
+    check("log render: unicode-lowercase edge renders uncorrupted",
+          t.get("1.0", "end").count("İ-host") == 1, repr(t.get("1.0", "end")))
+
+    # count label math
+    a2 = types.SimpleNamespace(
+        _log_all=[("info", "t", "one", "d"), ("warn", "t", "two", "d"),
+                  ("error", "t", "three", "d")],
+        _log_query="", _log_min_rank=2,
+        _log_semantic_tag=appmod.App._log_semantic_tag,
+        _LOG_GLYPH=appmod.App._LOG_GLYPH)
+    seen = {}
+    def _grab(**kw):
+        seen.update(kw)
+    a2._log_entry_visible = types.MethodType(appmod.App._log_entry_visible, a2)
+    a2.log_count_lbl = types.SimpleNamespace(configure=_grab)
+    types.MethodType(appmod.App._update_log_count, a2)()
+    check("log render: count label shows visible/total",
+          seen.get("text") == "2 of 3 lines", str(seen))
+    _log_root.destroy()
+except Exception as exc:            # noqa: BLE001 — headless CI safety
+    check("log render: skipped when Tk unavailable", "Tk unavailable"
+          in str(exc), str(exc))
+
+# ---- anti-tamper tick: throttled, warn-only, honest state -------------
+# the watch fires every dashboard tick; without the throttle an attached
+# debugger would re-log (and re-toast) 30 times a minute for as long as
+# it stayed. The throttle is the only thing keeping that readable.
+try:
+    _at_fakes = []
+
+    def _make_at(attached, tools):
+        class _Log:
+            def __init__(self):
+                self.lines = []
+            def warn(self, m):
+                self.lines.append(m)
+            def error(self, m):
+                self.lines.append(m)
+        f = types.SimpleNamespace(
+            log=_Log(), _dbg_attach_at=0.0, _dbg_tools_at=0.0,
+            _ANTITAMPER_ATTACH_TOAST=appmod.App._ANTITAMPER_ATTACH_TOAST,
+            _ANTITAMPER_TOOL_TOAST=appmod.App._ANTITAMPER_TOOL_TOAST)
+        _at_fakes.append(f)
+        return f
+
+    with mock.patch.object(appmod.antidebug, "remote_debugger_attached",
+                           lambda: False),          mock.patch.object(
+            appmod.antidebug, "debug_tool_processes", lambda: []),          mock.patch.object(
+            appmod.notify, "notify", lambda *a, **k: None):
+        f = _make_at(False, [])
+        types.MethodType(appmod.App._antitamper_tick, f)()
+        check("antitamper: clean machine logs nothing", f.log.lines == [],
+              str(f.log.lines))
+        check("antitamper: state tuple is set",
+              f._antitamper_state == (False, []), str(f._antitamper_state))
+
+    _t0 = time.time()
+    with mock.patch.object(appmod.antidebug, "remote_debugger_attached",
+                           lambda: True),          mock.patch.object(
+            appmod.antidebug, "debug_tool_processes", lambda: []),          mock.patch.object(
+            appmod.notify, "notify", lambda *a, **k: None):
+        f = _make_at(True, [])
+        types.MethodType(appmod.App._antitamper_tick, f)()
+        n1 = len(f.log.lines)
+        check("antitamper: debugger attached logs once", n1 == 1, str(f.log.lines))
+        types.MethodType(appmod.App._antitamper_tick, f)()
+        types.MethodType(appmod.App._antitamper_tick, f)()
+        check("antitamper: throttle holds within the window",
+              len(f.log.lines) == 1, str(f.log.lines))
+        f._dbg_attach_at = _t0 - appmod.App._ANTITAMPER_ATTACH_TOAST - 1
+        types.MethodType(appmod.App._antitamper_tick, f)()
+        check("antitamper: re-logs after the throttle window",
+              len(f.log.lines) == 2, str(f.log.lines))
+
+    with mock.patch.object(appmod.antidebug, "remote_debugger_attached",
+                           lambda: False),          mock.patch.object(
+            appmod.antidebug, "debug_tool_processes",
+            lambda: ["x64dbg.exe", "cheatengine-x86_64.exe"]),          mock.patch.object(
+            appmod.notify, "notify", lambda *a, **k: (_ for _ in ()).throw(
+                RuntimeError("toast down"))):
+        f = _make_at(False, ["x64dbg.exe", "cheatengine-x86_64.exe"])
+        types.MethodType(appmod.App._antitamper_tick, f)()
+        check("antitamper: RE tools logged, names sorted",
+              len(f.log.lines) == 1 and
+              "cheatengine-x86_64.exe, x64dbg.exe" in f.log.lines[0],
+              str(f.log.lines))
+        check("antitamper: a broken toast never breaks the tick",
+              f._antitamper_state == (False,
+                                      ["x64dbg.exe", "cheatengine-x86_64.exe"]),
+              str(getattr(f, "_antitamper_state", None)))
+except Exception as exc:            # noqa: BLE001 — headless CI safety
+    check("antitamper tick: skipped", "skipped" in str(exc), str(exc))
+
+# ---- toast-click activation: silent signal-and-exit -------------------
+# a toast click launches a second process with 'hookip:show' — the intent
+# is 'show the app', so the modal 'already running' dialog must NOT pop
+# on top of the window that was just raised
+try:
+    import tkinter as tk
+    shown = []
+
+    def _act_run(argv):
+        root = tk.Tk()
+        root.withdraw()
+        shown.clear()
+        old_argv = sys.argv
+        try:
+            with mock.patch.object(appmod.tk, "Tk", lambda *a, **k: root),                  mock.patch.object(appmod.winproxy, "acquire_single_instance",
+                                 lambda: None),                  mock.patch.object(appmod.winproxy, "notify_running_instance",
+                                 lambda: True),                  mock.patch.object(appmod.messagebox, "showinfo",
+                                 lambda *a, **k: shown.append("info")),                  mock.patch.object(appmod.messagebox, "showwarning",
+                                 lambda *a, **k: shown.append("warn")):
+                sys.argv = argv
+                appmod.run()                # returns from the mutex branch
+        finally:
+            sys.argv = old_argv
+            try:                    # run() destroys the root itself
+                root.destroy()
+            except tk.TclError:
+                pass
+
+    _act_run(["HookIP.exe", "hookip:show"])
+    check("toast click: no modal dialog on top of the raised window",
+          shown == [], str(shown))
+    # the plain launcher (no hookip: arg) keeps the informational dialog
+    _act_run(["HookIP.exe"])
+    check("plain launcher keeps the 'already running' dialog",
+          shown == ["info"], str(shown))
+except Exception as exc:            # noqa: BLE001 — headless CI safety
+    check("toast-click activation: skipped when Tk unavailable",
+          "Tk unavailable" in str(exc), str(exc))
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

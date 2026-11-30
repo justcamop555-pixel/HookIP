@@ -245,3 +245,26 @@ WHY DOES HookIP WARN ABOUT DEBUGGERS OR x64dbg?
 WHERE DO I GET HookIP?
   https://github.com/justcamop555-pixel/HookIP - Releases page. The exe
   and its SHA-256 checksum live there; no other distribution exists.
+
+WHY DOES A TOAST CLICK SOMETIMES DO NOTHING VISIBLE?
+  Clicking a HookIP toast tells the RUNNING app to come to the front -
+  silently (v1.2.18 fixed a popup that answered 'already running' on
+  top of the window you just raised). If the window was minimized to
+  the tray, it restores; if HookIP is NOT running, clicking a stale
+  toast just starts it normally. Nothing else happens - no settings
+  are touched by a toast click.
+
+WHY DOES THE START NOTIFICATION NOT PLAY A SOUND ANYMORE?
+  The 'HookIP is protecting you' confirmation appears on every Start -
+  a sound each time was noise, not information. Important toasts keep
+  their sound: update available, install failed, debugger/RE-tool
+  warnings, crash recovery.
+
+WHY DOES THE FRAGMENT SIZE SETTING NOT SEND THE WHOLE HOSTNAME IN ONE
+PIECE?
+  Fragment size is a compatibility knob (bigger pieces for middleboxes
+  that choke on tiny segments). But the SNI hostname is the one thing
+  being hidden, so HookIP guarantees - on every strategy - that no
+  single TCP segment ever carries the WHOLE hostname, even when your
+  configured size is larger than it. You may see coarser fragments
+  elsewhere; the hostname itself is always split.

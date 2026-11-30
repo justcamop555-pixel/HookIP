@@ -2226,11 +2226,16 @@ def test_norm_domain_cached():
     """_norm_domain runs per connection over the whole pattern list; it
     must be lru_cached (pure function of the string) and stay correct."""
     f = proxymod._norm_domain
-    before = f.cache_info().hits
+    # lru_cache wraps at runtime but the static type is the plain
+    # function — resolve cache_info dynamically and FAIL LOUDLY when a
+    # refactor drops the caching (that is the point of this test)
+    ci = getattr(f, "cache_info", None)
+    assert ci is not None, "_norm_domain lost its lru_cache wrapper"
+    before = ci().hits
     f("Example.COM")
     f("Example.COM")
-    check("_norm_domain is lru_cached", f.cache_info().hits > before,
-          str(f.cache_info()))
+    check("_norm_domain is lru_cached", ci().hits > before,
+          str(ci()))
     check("_norm_domain correctness unchanged",
           f("Bücher.COM") == "xn--bcher-kva.com" and
           f("Host.COM:8443") == "host.com" and

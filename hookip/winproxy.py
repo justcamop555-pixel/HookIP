@@ -10,6 +10,7 @@ import ctypes.wintypes as wt
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 from typing import Any
@@ -248,12 +249,34 @@ def set_user_env_proxy(port):
     if foreign:
         return False, ("skipped — already set by something else: "
                        + ", ".join(f"{n}={v}" for n, v in sorted(foreign.items())))
+    # bound BEFORE the try: the rollback except reads it, and a linter
+    # rightly flags a try-block assignment as possibly unbound there
+    written = []
     try:
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, ENV_KEY,
                                 0, winreg.KEY_SET_VALUE) as k:
             for name, v in env.items():
                 winreg.SetValueEx(k, name, 0, winreg.REG_SZ, v)
+                written.append((name, v))
     except OSError as exc:
+        # PARTIAL-WRITE ROLLBACK: a failure mid-loop used to leave e.g.
+        # HTTP_PROXY set with NO record (the record write never ran) —
+        # and the next-launch self-heal only clears the CURRENT port's
+        # form, so after a port change the stale entry survived with a
+        # dead port. Delete exactly what WE just wrote (the values are
+        # known — provably ours), then report the failure.
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, ENV_KEY,
+                                0, winreg.KEY_SET_VALUE) as k:
+                for name, v in written:
+                    try:
+                        cur_v, _t = winreg.QueryValueEx(k, name)
+                    except OSError:
+                        continue
+                    if isinstance(cur_v, str) and cur_v.strip() == v:
+                        winreg.DeleteValue(k, name)
+        except OSError:
+            pass
         return False, f"registry write failed: {exc}"
     try:
         with open(ENV_PATH, "w", encoding="utf-8") as f:
@@ -512,6 +535,28 @@ def clear_wpad_bit():
         return False
     notify_shell()
     return True
+
+
+def proxy_port_listening(port):
+    """Is anything accepting TCP connections on 127.0.0.1:<port>?
+
+    The accept-death emergency path needs this to tell 'our listener is
+    gone and NOTHING replaced it' (restore the user's internet) from
+    'our listener died but another proxy took the port' (leave the
+    system proxy alone — it may be the other tool's config). A probe
+    FAILURE returns False (restore): a broken internet is recoverable
+    by a restore; a silently left dead proxy is not."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.3)
+    try:
+        return s.connect_ex(("127.0.0.1", int(port))) == 0
+    except OSError:
+        return False
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
 
 
 def read_current():

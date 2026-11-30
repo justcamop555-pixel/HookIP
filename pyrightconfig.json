@@ -1,0 +1,7 @@
+{
+  "include": ["hookip", "tests"],
+  "typeCheckingMode": "standard",
+  "reportMissingImports": false,
+  "useLibraryCodeForTypes": true,
+  "verboseOutput": false
+}

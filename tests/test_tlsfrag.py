@@ -110,11 +110,11 @@ check("random with chunk_size 1 still splits within the SNI",
 # ---- 1: 'random' with SNI LAST — hostname never whole in one segment --
 rec_last = build_hello("example-hostname-12345.com", sni_last=True)
 info_last = tf.parse_client_hello(rec_last)
-name = b"example-hostname-12345.com"
+sname = b"example-hostname-12345.com"
 violations = 0
 for _ in range(50):
     parts = tf.fragment(rec_last, "random", 2)
-    if any(name in p for p in parts):
+    if any(sname in p for p in parts):
         violations += 1
 check("random: SNI-last never whole in one segment (50 runs)",
       violations == 0, f"{violations}/50 violations")
@@ -289,6 +289,68 @@ for p in parts:
     cum += len(p)
 check("random with chunk_size=1 splits 0..SNI-end into 1-byte pieces",
       not viol and cum >= e, f"viol={viol} cum={cum} e={e}")
+
+# ---- hard guarantee: no segment carries the whole hostname ------------
+# a large configured chunk size (compatibility knob, up to 255) used to
+# emit the whole hostname in ONE segment with every strategy — silently
+# disabling the bypass for a filter that reads passively
+host = "subdomain.example-long-name.com"
+hello = build_hello(host)
+info = tf.parse_client_hello(hello)
+assert info is not None, "a valid ClientHello must parse"
+s, e = info["sni_start"], info["sni_end"]
+for strat in ("smart", "chunk", "random"):
+    for n in (2, 32, 255):
+        parts = tf.fragment(hello, strat, n)
+        # walk absolute offsets; find any single part covering [s,e)
+        pos = 0
+        whole = False
+        for p in parts:
+            if pos <= s and s + (e - s) <= pos + len(p):
+                whole = True
+            pos += len(p)
+        check(f"no whole-SNI segment ({strat}, n={n})", not whole,
+              f"parts={[len(p) for p in parts]} s={s} e={e}")
+        # reassembly must still equal the original bytes
+        check(f"reassembly intact ({strat}, n={n})",
+              b"".join(parts) == hello, "bytes lost or duplicated")
+# ... and the guarantee never makes anything COARSER: a 1-byte config
+# still produces all-1-byte pieces inside the SNI span
+parts = tf.fragment(hello, "smart", 1)
+pos = 0
+sizes = []
+for p in parts:
+    if pos >= s and pos < e:
+        sizes.append(len(p))
+    pos += len(p)
+check("guarantee never coarsens (n=1 stays 1-byte)",
+      sizes and max(sizes) == 1, str(sizes))
+
+# ---- multi-entry server_name_list: non-host first entry ---------------
+# some stacks put another name type first; the old parser stopped at the
+# first entry, found no SNI, and the hello went out UNFRAGMENTED
+mname = "hidden.example.net"
+nb = mname.encode()
+sni_ext_raw = (struct.pack(">H", len(nb) + 5)     # list: TWO entries
+               + b"\x02" + struct.pack(">H", 2) + b"ab"   # non-host entry
+               + b"\x00" + struct.pack(">H", len(nb))
+               + nb)                              # host_name second
+# (named _raw: `sni_ext` is the helper FUNCTION defined above — rebinding
+# it to bytes is what the type checker rightly refused)
+ext_blob = struct.pack(">HH", 0, len(sni_ext_raw)) + sni_ext_raw
+hs_body = (b"\x03\x03" + b"\x11" * 32 + b"\x00"
+           + b"\x00\x02\x13\x01" + b"\x01\x00"
+           + struct.pack(">H", len(ext_blob)) + ext_blob)
+hs = b"\x01" + struct.pack(">I", len(hs_body))[1:] + hs_body
+hello2 = b"\x16\x03\x01" + struct.pack(">H", len(hs)) + hs
+info2 = tf.parse_client_hello(hello2)
+check("second-entry host_name is parsed as the SNI",
+      info2 and info2["host"] == mname and info2["sni_start"] is not None,
+      str(info2))
+parts2 = tf.fragment(hello2, "smart", 2)
+check("second-entry SNI is still fragmented",
+      any(len(p) <= 2 for p in parts2) and b"".join(parts2) == hello2,
+      f"{[len(p) for p in parts2]}")
 
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")

@@ -80,6 +80,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
 SUITES = [
+    "test_harness.py",     # the runner itself — a broken runner hides
+                           # every other failure, so it goes first
+    "test_types.py",       # pyright over hookip/ + tests/ — the same
+                           # findings VS Code's Pylance shows, surfaced
+                           # in the battery instead of via screenshots
     "test_perf.py",        # fast logic first, real-process suites last
     "test_dnsmsg.py",
     "test_tlsfrag.py",
@@ -128,8 +133,24 @@ def _restore_wpad_flag(conn_path, want_on):
         pass
 
 
-def main():
-    args = sys.argv[1:]
+def _nums(summary):
+    """Parse 'Summary: a/b ...' (module-level so the harness suite can
+    test the parsing the TOTAL depends on)."""
+    body = summary.split("Summary:", 1)[-1].strip()
+    got = body.split("/")[0].strip()
+    want = body.split("/")[1].split()[0].strip() if "/" in body else "0"
+    try:
+        return int(got), int(want)
+    except ValueError:
+        return 0, 0
+
+
+def main(argv=None):
+    # a bare string must be ONE token, not char-iterable ('h' in
+    # 'no_such_suite' matched test_harness.py and spawned infinite
+    # recursion when the harness suite called main with a string)
+    args = list(sys.argv[1:]) if argv is None else (
+        [argv] if isinstance(argv, str) else list(argv))
     quiet = "-q" in args
     args = [a for a in args if a != "-q"]
     picked = [s for s in SUITES if any(a in s for a in args)]
@@ -145,14 +166,28 @@ def main():
     for suite in picked:
         path = os.path.join(HERE, suite)
         t0 = time.time()
-        proc = subprocess.run(
-            [sys.executable, path], capture_output=True, text=True,
-            cwd=ROOT, timeout=600)
-        dt = time.time() - t0
-        tail = (proc.stdout or "").strip().splitlines()
-        summary = next((ln for ln in reversed(tail) if "Summary:" in ln),
-                       "Summary: 0/0 (no summary — crashed?)")
-        ok = proc.returncode == 0
+        try:
+            proc = subprocess.run(
+                [sys.executable, path], capture_output=True, text=True,
+                cwd=ROOT, timeout=600)
+            dt = time.time() - t0
+            tail = (proc.stdout or "").strip().splitlines()
+            summary = next((ln for ln in reversed(tail) if "Summary:" in ln),
+                           "Summary: 0/0 (no summary — crashed?)")
+            ok = proc.returncode == 0
+        except subprocess.TimeoutExpired:
+            # a hung suite used to crash the WHOLE runner here (the
+            # TimeoutExpired was uncaught) — every later suite was never
+            # run and the canary never restored the machine state
+            dt = time.time() - t0
+            proc = None
+            summary = "Summary: 0/0 (TIMEOUT after 600 s — hung suite)"
+            ok = False
+        except OSError as exc:             # interpreter could not start
+            dt = time.time() - t0
+            proc = None
+            summary = f"Summary: 0/0 (could not run: {exc})"
+            ok = False
         results.append((suite, summary, dt, ok))
         # per-suite canary: name the suite that leaked instead of only
         # failing at the end — the WPAD flag is checked here too (a leak
@@ -160,7 +195,9 @@ def main():
         # settings' state)
         if snap is not None:
             now = _real_proxy_snapshot()
-            if now[1] != snap[1]:
+            # None = the snapshot itself failed this time (registry read
+            # raced) — verify-elsewhere, never crash the runner here
+            if now is not None and now[1] != snap[1]:
                 _restore_real_proxy(snap)
                 failed = True
                 print(f"!!! {suite} LEAKED into the user's real Internet "
@@ -184,21 +221,27 @@ def main():
         if not quiet:
             print(f"--- {suite} ({dt:.1f}s) {'PASS' if ok else 'FAIL'} ---")
             if not ok:
-                # surface the failing suite's full output, tail first
-                out = (proc.stdout or "") + (proc.stderr or "")
-                print("\n".join(out.strip().splitlines()[-40:]))
+                # the synthetic summary names WHY nothing ran (timeout /
+                # interpreter failure) — show it before the tail output
+                print(f"    {summary}")
+                out = (proc.stdout or "") + (proc.stderr or "") \
+                    if proc is not None else "(suite did not run)"
+                if out.strip():
+                    print("\n".join(out.strip().splitlines()[-40:]))
         else:
             print(f"{suite:<20} {'PASS' if ok else 'FAIL':<4} {summary.split(':')[-1].strip():<12} {dt:.1f}s")
+            if not ok:
+                # quiet mode must not swallow WHY it failed: the failing
+                # checks' own lines are the fastest path to the problem
+                if proc is not None:
+                    fails = [ln for ln in (proc.stdout or "").splitlines()
+                             if ln.startswith("FAIL ")]
+                    for ln in fails[:15]:
+                        print("    " + ln)
+                    if proc.stderr and len(fails) == 0:
+                        print("    stderr: "
+                              + (proc.stderr.strip().splitlines()[-1]))
         failed = failed or not ok
-
-    def _nums(summary):
-        body = summary.split("Summary:", 1)[-1].strip()
-        got = body.split("/")[0].strip()
-        want = body.split("/")[1].split()[0].strip() if "/" in body else "0"
-        try:
-            return int(got), int(want)
-        except ValueError:
-            return 0, 0
 
     totals = [_nums(s) for _, s, _, _ in results]
     total_pass = sum(a for a, _ in totals)
@@ -211,7 +254,9 @@ def main():
         key_path, before, conn_state = snap
         conn_path, wpad_before = conn_state[0], conn_state[1]
         flags_before = conn_state[2] if len(conn_state) > 2 else None
-        if _real_proxy_snapshot()[1] != before:
+        after = _real_proxy_snapshot()      # None = snapshot failed —
+        # verify-skip, never crash the runner's final canary
+        if after is not None and after[1] != before:
             _restore_real_proxy(snap)
             failed = True
             print()

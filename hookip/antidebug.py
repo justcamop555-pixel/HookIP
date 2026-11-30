@@ -116,6 +116,9 @@ def debug_tool_processes(max_age=60.0):
     found = []
     try:
         n = 4096
+        count = 0    # bound before the loop: an API failure on the FIRST
+        # probe broke before the assignment, and the sweep below then
+        # relied on the blanket except to mask the NameError
         while True:
             pids = (wintypes.DWORD * n)()
             needed = wintypes.DWORD()
