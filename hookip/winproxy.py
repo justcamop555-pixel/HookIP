@@ -349,6 +349,171 @@ def network_signature():
     return "dns:" + ",".join(sorted(servers)) if servers else ""
 
 
+# ----------------------------------------------------------------------
+# WPAD hardening: the 'Automatically detect settings' flag (byte 8, bit
+# 0x08 of the DefaultConnectionSettings blob) is a REAL bypass vector.
+# WinINET automatic configuration takes PRECEDENCE over a manual proxy:
+# on a network that publishes a WPAD proxy/PAC (hotels, offices), a
+# manual-mode HookIP could be fully bypassed — traffic flowing to the
+# network's proxy while HookIP's UI claims protection. HookIP therefore
+# clears the flag while it runs and restores the original state on every
+# restore path. PAC mode sets an explicit AutoConfigURL, which outranks
+# auto-detect — but the flag is cleared in ALL modes so nothing
+# network-published can quietly re-route traffic.
+#
+# WHY THE WinINET API (and NOT the registry blob): the flag lives in
+# byte 8 of the DefaultConnectionSettings blob, but WinINET owns that
+# blob and re-serializes it from its IN-MEMORY state — a directly-patched
+# blob is silently reverted by the next stale flush (observed live: the
+# user's flag came back CLEARED after a restore). The documented
+# INTERNET_OPTION_PER_CONNECTION_OPTION path updates WinINET's memory
+# AND the registry atomically — no race, user scope, no admin.
+
+CONN_KEY = (r"Software\Microsoft\Windows\CurrentVersion"
+            r"\Internet Settings\Connections")
+CONN_BLOB_NAME = "DefaultConnectionSettings"
+WPAD_BIT = 0x08                       # PROXY_TYPE_AUTO_DETECT / blob byte 8
+_CONN_BLOB_KEY = "_connblob"          # backup-payload key: original blob (hex)
+_CONN_FLAGS_KEY = "_connflags"        # backup-payload key: original flags (int)
+# An external service (warp-svc was observed doing this) may rewrite the
+# auto-detect flag shortly AFTER a restore wins the race. A BOUNDED
+# re-assert covers that window without fighting the service forever —
+# if the flag still drifts after the last check, that is the external
+# service's doing and the user's checkbox remains functional.
+_WPAD_REASSERT_DELAYS = (3.0, 10.0, 30.0)
+
+
+def _reassert_wpad(expected_on):
+    """Bounded guard: re-apply ONLY the AUTO_DETECT bit when it drifted
+    from the state a restore just wrote. Runs on a daemon thread; never
+    raises."""
+    for _delay in _WPAD_REASSERT_DELAYS:
+        try:
+            time.sleep(_delay)
+            flags = _conn_flags()
+            if flags is None or \
+                    bool(flags & PROXY_TYPE_AUTO_DETECT) == expected_on:
+                return
+            _set_conn_flags((flags | WPAD_BIT) if expected_on
+                            else (flags & ~WPAD_BIT))
+            notify_shell()
+        except Exception:              # noqa: BLE001 — a guard must never crash
+            return
+
+_WININET = ctypes.WinDLL("wininet", use_last_error=True)
+INTERNET_OPTION_PER_CONNECTION_OPTION = 75
+INTERNET_PER_CONN_FLAGS = 1
+PROXY_TYPE_AUTO_DETECT = 0x08
+
+
+class _PerConnOption(ctypes.Structure):
+    class _Value(ctypes.Union):
+        _fields_ = [("dwValue", wt.DWORD), ("pszValue", wt.LPWSTR),
+                    ("ftValue", wt.FILETIME)]
+    _fields_ = [("dwOption", wt.DWORD), ("Value", _Value)]
+
+
+class _PerConnOptionList(ctypes.Structure):
+    _fields_ = [("dwSize", wt.DWORD), ("pszConnection", wt.LPWSTR),
+                ("dwOptionCount", wt.DWORD), ("dwOptionError", wt.DWORD),
+                ("pOptions", ctypes.POINTER(_PerConnOption))]
+
+
+def _conn_flags():
+    """Current INTERNET_PER_CONN_FLAGS for the default (LAN) connection —
+    the authoritative source of the auto-detect state (None when the API
+    is unavailable/failed; the blob byte is the fallback)."""
+    try:
+        opt = _PerConnOption()
+        opt.dwOption = INTERNET_PER_CONN_FLAGS
+        lst = _PerConnOptionList()
+        lst.dwSize = ctypes.sizeof(lst)
+        lst.pszConnection = None            # the default/LAN connection
+        lst.dwOptionCount = 1
+        lst.pOptions = ctypes.pointer(opt)
+        size = wt.DWORD(ctypes.sizeof(lst))
+        if _WININET.InternetQueryOptionW(None, INTERNET_OPTION_PER_CONNECTION_OPTION,
+                                         ctypes.byref(lst), ctypes.byref(size)):
+            return int(opt.Value.dwValue)
+    except Exception:                      # noqa: BLE001 — never crash on flags
+        pass
+    return None
+
+
+def _set_conn_flags(flags):
+    """Write the connection flags via the WinINET API — updates WinINET's
+    in-memory state AND the registry in one step (no stale-flush race).
+    Returns True when the call succeeded."""
+    try:
+        opt = _PerConnOption()
+        opt.dwOption = INTERNET_PER_CONN_FLAGS
+        opt.Value.dwValue = int(flags) & 0xFFFFFFFF
+        lst = _PerConnOptionList()
+        lst.dwSize = ctypes.sizeof(lst)
+        lst.pszConnection = None
+        lst.dwOptionCount = 1
+        lst.pOptions = ctypes.pointer(opt)
+        ok = _WININET.InternetSetOptionW(
+            None, INTERNET_OPTION_PER_CONNECTION_OPTION,
+            ctypes.byref(lst), wt.DWORD(ctypes.sizeof(lst)))
+        return bool(ok)
+    except Exception:                      # noqa: BLE001 — never crash on flags
+        return False
+
+
+def _read_conn_blob():
+    """The DefaultConnectionSettings binary blob (None when missing).
+    Kept for the encrypted backup and the plaintext recovery script —
+    the FLAG itself is managed through the WinINET API."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, CONN_KEY) as k:
+            v, _typ = winreg.QueryValueEx(k, CONN_BLOB_NAME)
+        return bytes(v) if isinstance(v, (bytes, bytearray)) else None
+    except OSError:
+        return None
+
+
+def _blob_wpad_on(blob):
+    return bool(blob and len(blob) > 8 and (blob[8] & WPAD_BIT))
+
+
+def _write_conn_blob(blob):
+    """Restore the ORIGINAL blob verbatim (backup/recovery-script paths
+    only — best-effort fidelity; the FLAG is restored via the API)."""
+    try:
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, CONN_KEY,
+                                0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, CONN_BLOB_NAME, 0, winreg.REG_BINARY,
+                              bytes(blob))
+    except OSError:
+        pass
+
+
+def read_wpad_detect():
+    """Is 'Automatically detect settings' (WPAD) currently ON?
+    Authoritative source: the WinINET connection flags; the blob byte is
+    the fallback when the API query fails. Never raises."""
+    flags = _conn_flags()
+    if flags is not None:
+        return bool(flags & PROXY_TYPE_AUTO_DETECT)
+    return _blob_wpad_on(_read_conn_blob())
+
+
+def clear_wpad_bit():
+    """Turn the WPAD auto-detect flag OFF through the WinINET API (only
+    the AUTO_DETECT bit is touched; every other flag is preserved).
+    Call ONLY after a successful backup(): the original flags live in
+    the encrypted backup and are written back by every restore path.
+    Returns True when a change was made."""
+    flags = _conn_flags()
+    if flags is None or not (flags & PROXY_TYPE_AUTO_DETECT):
+        return False
+    if not _set_conn_flags(flags & ~PROXY_TYPE_AUTO_DETECT):
+        return False
+    notify_shell()
+    return True
+
+
 def read_current():
     vals = {}
     try:
@@ -376,6 +541,41 @@ def _write(vals):
                 winreg.SetValueEx(k, name, 0, winreg.REG_SZ, str(v))
         enable = 1 if vals.get("ProxyEnable") else 0
         winreg.SetValueEx(k, "ProxyEnable", 0, winreg.REG_DWORD, enable)
+    # restore path: write the ORIGINAL DefaultConnectionSettings blob back
+    # verbatim (it carries the WPAD auto-detect flag the apply side
+    # cleared). Absent in legacy backups — the flag was never cleared by
+    # old versions, so there is nothing to restore.
+    blob = vals.get(_CONN_BLOB_KEY)
+    if blob:
+        try:
+            _write_conn_blob(bytes.fromhex(str(blob)))
+        except (ValueError, TypeError, OSError):
+            pass
+    # the WPAD flag is restored through the WinINET API (atomic with
+    # WinINET's memory — a registry blob write alone gets reverted by the
+    # next stale flush). Legacy backups carry neither key: old versions
+    # never cleared the flag, so there is nothing to restore.
+    flags = vals.get(_CONN_FLAGS_KEY)
+    if flags is None and blob:
+        try:                           # legacy-with-blob: derive from byte 8
+            cur = _conn_flags()
+            if cur is not None:
+                on = bool(bytes.fromhex(str(blob))[8:9][0] & WPAD_BIT) \
+                    if len(bytes.fromhex(str(blob))) > 8 else False
+                flags = (cur | WPAD_BIT) if on else (cur & ~WPAD_BIT)
+        except (ValueError, TypeError, OSError, IndexError):
+            flags = None
+    if flags is not None:
+        try:
+            _set_conn_flags(int(flags))
+            # bounded re-assert: an external service may rewrite the flag
+            # within seconds of the restore (warp-svc did in testing)
+            threading.Thread(
+                target=_reassert_wpad,
+                args=(bool(int(flags) & PROXY_TYPE_AUTO_DETECT),),
+                daemon=True).start()
+        except (ValueError, TypeError):
+            pass
     notify_shell()
 
 
@@ -509,6 +709,17 @@ def backup(port=None, token=""):
     try:
         payload = dict(cur)
         payload["_hookip"] = {"port": port, "token": token}
+        connblob = _read_conn_blob()
+        if connblob:
+            # the ORIGINAL Connections blob: the apply side clears the
+            # WPAD auto-detect flag, so the restore paths (including the
+            # plaintext recovery script) need the verbatim original
+            payload[_CONN_BLOB_KEY] = connblob.hex()
+        connflags = _conn_flags()
+        if connflags is not None:
+            # the AUTHORITATIVE original flag state, restored through the
+            # WinINET API (atomic with WinINET's memory — no stale flush)
+            payload[_CONN_FLAGS_KEY] = connflags
         blob = dataguard.encrypt_bytes(json.dumps(payload).encode("utf-8"))
         tmp = BACKUP_PATH + f".{threading.get_ident()}.tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -628,6 +839,7 @@ def discard_backup(path=None):
 # restore.cmd line grammar (see _write_restore_cmd):
 #   reg add "HKCU\<KEY_PATH>" /v <Name> /t REG_<TYPE> /d "<value>" /f
 #   reg delete "HKCU\<KEY_PATH>" /v <Name> /f
+#   reg add "HKCU\<CONN_KEY>"  /v DefaultConnectionSettings /t REG_BINARY /d "<hex>" /f
 _ADD_RE = re.compile(
     r'reg\s+add\s+"HKCU\\(?P<key>[^"]+)"\s+/v\s+(?P<name>\w+)\s+'
     r'/t\s+REG_(?P<typ>[A-Z]+)\s+/d\s+(?:"(?P<val>[^"]*)"|(?P<val2>\S+))\s+/f',
@@ -658,6 +870,12 @@ def restore_from_cmd(path=None):
             "ProxyOverride": None, "AutoConfigURL": None}
     parsed = False
     for m in _ADD_RE.finditer(text):
+        if m.group("key").lower() == CONN_KEY.lower() and \
+                m.group("name") == CONN_BLOB_NAME:
+            # the original Connections blob (WPAD flag included)
+            vals[_CONN_BLOB_KEY] = (m.group("val") or "")
+            parsed = True
+            continue
         if m.group("key").lower() != KEY_PATH.lower():
             continue
         name = m.group("name")
@@ -983,6 +1201,12 @@ def _write_restore_cmd(vals, port=None):
     else:
         lines.append(f'reg delete "HKCU\\{KEY_PATH}" /v AutoConfigURL /f >nul 2>&1')
     lines.append(f'reg delete "HKCU\\{RUNONCE_PATH}" /v {RUNONCE_NAME} /f >nul 2>&1')
+    # the ORIGINAL Connections blob (WPAD flag included) — the apply side
+    # may have cleared the auto-detect bit, so the script restores it
+    _cb = _read_conn_blob()
+    if _cb:
+        lines.append(f'reg add "HKCU\\{CONN_KEY}" /v {CONN_BLOB_NAME} '
+                     f'/t REG_BINARY /d "{_cb.hex()}" /f')
     # CLI-tool routing (optional): a crash restored via THIS script would
     # otherwise leave HTTP_PROXY/HTTPS_PROXY pointing at the dead port —
     # git/curl/pip would fail wholesale until the next HookIP launch.

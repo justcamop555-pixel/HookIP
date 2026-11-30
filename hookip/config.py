@@ -47,6 +47,7 @@ DEFAULTS = {
     "env_proxy": False,           # also set HTTP_PROXY/HTTPS_PROXY (HKCU env) while running — for CLI tools that ignore the system proxy
     "pac_token": "",              # stable PAC URL token (generated once)
     "upstream_proxy": "",         # network's own mandatory proxy (restricted Wi-Fi), "" = none
+    "upstream_failover": True,    # when the network's proxy is DEAD (not refusing): try direct so the outage does not kill the whole session
     "strat_memory": {},           # host -> ClientHello strategy that last worked (persisted)
     "log_retention_days": 14,     # session logs older than this are purged; 0 = keep forever
 }
@@ -99,7 +100,7 @@ class Config:
         if clean.get("proxy_mode") not in ("manual", "pac", "both"):
             clean["proxy_mode"] = DEFAULTS["proxy_mode"]
         for k in ("doh_enabled", "verbose", "remember", "minimize_to_tray",
-                  "start_with_windows", "env_proxy"):
+                  "start_with_windows", "env_proxy", "upstream_failover"):
             if not isinstance(clean.get(k), bool):
                 clean[k] = DEFAULTS[k]
         if not isinstance(clean.get("excluded"), list) or \

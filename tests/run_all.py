@@ -33,12 +33,32 @@ def _real_proxy_snapshot():
             except FileNotFoundError:
                 v = None
             vals[name] = v
-    return (key_path, vals)
+    # the WPAD auto-detect state — the AUTHORITATIVE value lives in
+    # WinINET's connection flags (the blob gets reverted by WinINET's own
+    # flush), so both are snapshotted when hookip is importable
+    conn_path = key_path + r"\Connections"
+    wpad = None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, conn_path) as k:
+            blob, _t = winreg.QueryValueEx(k, "DefaultConnectionSettings")
+            if isinstance(blob, (bytes, bytearray)) and len(blob) > 8:
+                wpad = bool(blob[8] & 0x08)
+    except OSError:
+        pass
+    flags = None
+    try:
+        from hookip import winproxy as _wpx
+        flags = _wpx._conn_flags()
+    except Exception:
+        pass
+    return (key_path, vals, (conn_path, wpad, flags))
 
 
 def _restore_real_proxy(snap):
     import winreg
-    key_path, vals = snap
+    # snap is (key_path, vals, (conn_path, wpad, flags)) — unpack by index
+    # (the WPAD state is restored by _restore_wpad_flag, not here)
+    key_path, vals = snap[0], snap[1]
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0,
                             winreg.KEY_SET_VALUE) as k:
@@ -76,6 +96,38 @@ SUITES = [
 ]
 
 
+def _restore_wpad_flag(conn_path, want_on):
+    """Restore the WPAD auto-detect state: the AUTHORITATIVE value lives
+    in WinINET's connection flags (the registry blob alone gets reverted
+    by WinINET's next flush), so the flags are set through the WinINET
+    API when hookip is importable, with the blob as the fallback."""
+    try:
+        sys.path.insert(0, ROOT)
+        from hookip import winproxy as _wpx
+        flags = _wpx._conn_flags()
+        if flags is not None:
+            target = (flags | 0x08) if want_on else (flags & ~0x08)
+            _wpx._set_conn_flags(target)
+            return
+    except Exception:
+        pass
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, conn_path) as k:
+            blob, _t = winreg.QueryValueEx(k, "DefaultConnectionSettings")
+        patched = bytearray(blob)
+        if want_on:
+            patched[8] |= 0x08
+        else:
+            patched[8] &= ~0x08 & 0xFF
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, conn_path,
+                            0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, "DefaultConnectionSettings",
+                              0, winreg.REG_BINARY, bytes(patched))
+    except OSError:
+        pass
+
+
 def main():
     args = sys.argv[1:]
     quiet = "-q" in args
@@ -102,6 +154,33 @@ def main():
                        "Summary: 0/0 (no summary — crashed?)")
         ok = proc.returncode == 0
         results.append((suite, summary, dt, ok))
+        # per-suite canary: name the suite that leaked instead of only
+        # failing at the end — the WPAD flag is checked here too (a leak
+        # there is silent and would flip the user's 'Automatically detect
+        # settings' state)
+        if snap is not None:
+            now = _real_proxy_snapshot()
+            if now[1] != snap[1]:
+                _restore_real_proxy(snap)
+                failed = True
+                print(f"!!! {suite} LEAKED into the user's real Internet "
+                      "Settings — original values restored, run FAILED.")
+            elif snap[2][1] is not None or snap[2][2] is not None:
+                wpad_now = (now[2][1] if len(now) > 2 else None)
+                flags_now = (now[2][2] if len(now) > 2 else None)
+                blob_drift = (wpad_now is not None
+                              and wpad_now != snap[2][1])
+                flags_drift = (flags_now is not None and snap[2][2] is not None
+                               and (flags_now & 0x08) != (snap[2][2] & 0x08))
+                if blob_drift or flags_drift:
+                    _restore_wpad_flag(snap[2][0], snap[2][1])
+                    # NOT a hard failure: external services (e.g. warp-svc)
+                    # rewrite this flag asynchronously AFTER a suite exits,
+                    # so the attribution is unreliable — restore + warn
+                    print(f"note: the WPAD 'Automatically detect settings' "
+                          f"flag changed during/after {suite} — restored. "
+                          "(Can also be an external service reacting to "
+                          "proxy churn, not a suite leak.)")
         if not quiet:
             print(f"--- {suite} ({dt:.1f}s) {'PASS' if ok else 'FAIL'} ---")
             if not ok:
@@ -129,7 +208,9 @@ def main():
     # identical to the baseline — any leak restores the user's values and
     # fails the whole run
     if snap is not None:
-        key_path, before = snap
+        key_path, before, conn_state = snap
+        conn_path, wpad_before = conn_state[0], conn_state[1]
+        flags_before = conn_state[2] if len(conn_state) > 2 else None
         if _real_proxy_snapshot()[1] != before:
             _restore_real_proxy(snap)
             failed = True
@@ -137,6 +218,47 @@ def main():
             print("!!! a test LEAKED into the user's real Internet Settings "
                   f"({key_path}) — original values restored, run FAILED. "
                   "Find the unpatched write in the suites above.")
+        elif wpad_before is not None or flags_before is not None:
+            import winreg
+            wpad_now = None
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, conn_path) as k:
+                    blob, _t = winreg.QueryValueEx(k, "DefaultConnectionSettings")
+                    if isinstance(blob, (bytes, bytearray)) and len(blob) > 8:
+                        wpad_now = bool(blob[8] & 0x08)
+            except OSError:
+                pass
+            flags_now = None
+            try:
+                from hookip import winproxy as _wpx
+                flags_now = _wpx._conn_flags()
+            except Exception:
+                pass
+            blob_drift = (wpad_now is not None and wpad_now != wpad_before)
+            flags_drift = (flags_now is not None and flags_before is not None
+                           and (flags_now & 0x08) != (flags_before & 0x08))
+            if blob_drift or flags_drift:
+                # restore the flag bit in the blob (read-modify-write)
+                try:
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, conn_path) as k:
+                        blob, _t = winreg.QueryValueEx(k, "DefaultConnectionSettings")
+                    patched = bytearray(blob)
+                    if wpad_before:
+                        patched[8] |= 0x08
+                    else:
+                        patched[8] &= ~0x08 & 0xFF
+                    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, conn_path,
+                                        0, winreg.KEY_SET_VALUE) as k:
+                        winreg.SetValueEx(k, "DefaultConnectionSettings",
+                                          0, winreg.REG_BINARY, bytes(patched))
+                    failed = True
+                    print()
+                    print("!!! a test LEAKED into the user's WPAD "
+                          "'Automatically detect settings' flag — original "
+                          "state restored, run FAILED. Find the unpatched "
+                          "write in the suites above.")
+                except OSError:
+                    pass
     print()
     print(f"TOTAL: {total_pass}/{total_all} checks in {len(results)} suites — "
           f"{'ALL GREEN' if not failed and results else 'FAILURES PRESENT'}")

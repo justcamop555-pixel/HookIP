@@ -287,7 +287,8 @@ app4.cfg = types.SimpleNamespace(port=9401, proxy_mode="manual",
                                  excluded=["a.test"], upstream_proxy="")
 applied = []
 with mock.patch.object(appmod.winproxy, "apply_manual",
-                       lambda port, bypass=None: applied.append(bypass)):
+                       lambda port, bypass=None: applied.append(bypass)), \
+     mock.patch.object(appmod.winproxy, "clear_wpad_bit", lambda: False):
     appmod.App._reapply_system_proxy(app4)      # not running -> nothing
     check("reapply: no-op when not running", applied == [])
     app4.running = True
@@ -1021,6 +1022,98 @@ with mock.patch.object(appmod.winproxy, "read_current", return_value={}), \
     types.MethodType(appmod.App._apply_network_change, _a3)()
 check("network change: portal-toast guard reset for the new network",
       _a3._portal_toasted is False)
+
+# ---- silent-bypass guards (per-tick) ------------------------------------
+def _guard_app(mode="manual", env_proxy=False, port=8890):
+    a = make_app()
+    a.running = True
+    a.cfg = types.SimpleNamespace(port=port, proxy_mode=mode,
+                                  env_proxy=env_proxy)
+    a.pac_token = "tok123"
+    return a
+
+
+def _run_guards(a, cur, *, wpad=False, env=None):
+    with mock.patch.object(appmod.winproxy, "read_current",
+                           return_value=cur), \
+         mock.patch.object(appmod.winproxy, "read_wpad_detect",
+                           return_value=wpad), \
+         mock.patch.object(appmod.winproxy, "clear_wpad_bit",
+                           return_value=True), \
+         mock.patch.object(appmod.winproxy, "_read_env_values",
+                           return_value=env or {}), \
+         mock.patch.object(appmod.winproxy, "_env_record", return_value={}), \
+         mock.patch.object(appmod.winproxy, "set_user_env_proxy",
+                           return_value=(True, "set")) as _s, \
+         mock.patch.object(appmod.winproxy, "mask_proxy", lambda p: p):
+        types.MethodType(appmod.App._system_proxy_guards, a)()
+    return _s
+
+
+# desync: system proxy hijacked by another tool -> honest warn
+_a = _guard_app()
+_run_guards(_a, {"ProxyServer": "10.0.0.9:8080", "AutoConfigURL": None})
+check("guard: desync warn",
+      any("no longer points at HookIP" in m for _l, m in _a.log.lines),
+      str(_a.log.lines))
+
+# our manual proxy + a FOREIGN PAC: _is_ours stays True, the guard must NOT
+_a = _guard_app()
+_run_guards(_a, {"ProxyServer": "127.0.0.1:8890",
+                 "AutoConfigURL": "http://corp/wpad.dat"})
+check("guard: foreign PAC while manual is detected",
+      any("Another tool set a PAC script" in m for _l, m in _a.log.lines),
+      str(_a.log.lines))
+# our own token PAC is never 'foreign'
+_a = _guard_app(mode="both")
+_run_guards(_a, {"ProxyServer": "127.0.0.1:8890",
+                 "AutoConfigURL": "http://127.0.0.1:8890/tok123.pac"})
+check("guard: our own PAC is not foreign", _a.log.lines == [],
+      str(_a.log.lines))
+
+# WPAD re-enabled externally mid-session -> re-cleared + warned
+_a = _guard_app()
+_s = _run_guards(_a, {"ProxyServer": "127.0.0.1:8890", "AutoConfigURL": None},
+                 wpad=True)
+check("guard: WPAD re-enable is re-cleared",
+      any("re-enabled externally" in m for _l, m in _a.log.lines),
+      str(_a.log.lines))
+_a = _guard_app()
+_s = _run_guards(_a, {"ProxyServer": "127.0.0.1:8890", "AutoConfigURL": None},
+                 wpad=False)
+check("guard: no WPAD churn when the flag is off", _a.log.lines == [],
+      str(_a.log.lines))
+
+# env routing: entries vanished -> re-asserted; foreign value -> honest warn
+_a = _guard_app(env_proxy=True)
+_s = _run_guards(_a, {"ProxyServer": "127.0.0.1:8890", "AutoConfigURL": None})
+check("guard: vanished env entries re-asserted",
+      _s.call_count == 1 and
+      any("re-asserted" in m for _l, m in _a.log.lines),
+      f"calls={_s.call_count} log={_a.log.lines}")
+_a = _guard_app(env_proxy=True)
+_s = _run_guards(_a, {"ProxyServer": "127.0.0.1:8890", "AutoConfigURL": None},
+                 env={"HTTP_PROXY": "http://127.0.0.1:8888"})
+check("guard: foreign HTTP_PROXY is never overwritten",
+      _s.call_count == 0 and
+      any("never overwrites another tool" in m for _l, m in _a.log.lines),
+      f"calls={_s.call_count} log={_a.log.lines}")
+_a = _guard_app(env_proxy=True)
+_s = _run_guards(_a, {"ProxyServer": "127.0.0.1:8890", "AutoConfigURL": None},
+                 env={"HTTP_PROXY": "http://127.0.0.1:8890",
+                      "HTTPS_PROXY": "http://127.0.0.1:8890"})
+check("guard: correct env entries are left alone",
+      _s.call_count == 0 and _a.log.lines == [],
+      f"calls={_s.call_count} log={_a.log.lines}")
+
+# the 5-minute throttle: a second desync inside the window is suppressed
+_a = _guard_app()
+_run_guards(_a, {"ProxyServer": "10.0.0.9:8080", "AutoConfigURL": None})
+_run_guards(_a, {"ProxyServer": "10.0.0.9:8080", "AutoConfigURL": None})
+check("guard: desync warn is throttled to once per window",
+      sum(1 for _l, m in _a.log.lines
+          if "no longer points at HookIP" in m) == 1,
+      str(_a.log.lines))
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

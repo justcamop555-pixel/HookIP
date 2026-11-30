@@ -2291,6 +2291,172 @@ def test_parse_hostport_shapes():
           "; ".join(detail))
 
 
+def test_upstream_auth():
+    """Upstream credentials: parsed, SENT (Proxy-Authorization: Basic on
+    the CONNECT to that proxy and injected into plain requests), 407
+    answered with a session-once actionable warning."""
+    import base64
+    from hookip.proxy import (_upstream_creds, _upstream_auth_header,
+                              _note_upstream_407, _masked_up)
+
+    # credentials NEVER reach a log line verbatim
+    check("mask: plain creds masked",
+          _masked_up("user:pw@proxy.corp:8080") == "user:***@proxy.corp:8080")
+    check("mask: scheme form masked",
+          _masked_up("http://u:p@h:1") == "http://u:***@h:1")
+    check("mask: IPv6 bracket form masked",
+          _masked_up("u:p@[::1]:8080") == "u:***@[::1]:8080")
+    check("mask: no creds unchanged",
+          _masked_up("proxy.corp:8080") == "proxy.corp:8080")
+    check("mask: empty stays empty", _masked_up("") == "")
+    proxymod._CRED_WARNED = False
+    proxymod._AUTH_WARNED = False
+
+    # credential parsing (verbatim field shapes)
+    check("creds: plain host:pass form",
+          _upstream_creds("user:pw@proxy.corp:8080") == ("user", "pw"))
+    check("creds: scheme prefix",
+          _upstream_creds("http://user:pw@proxy.corp:8080") == ("user", "pw"))
+    check("creds: no password",
+          _upstream_creds("user@proxy.corp:8080") == ("user", ""))
+    check("creds: none -> None", _upstream_creds("proxy.corp:8080") is None)
+    check("creds: empty user -> None", _upstream_creds(":pw@h:1") is None)
+    check("creds: IPv6 brackets",
+          _upstream_creds("u:p@[::1]:8080") == ("u", "p"))
+
+    want = base64.b64encode(b"user:pw")
+    check("auth header: Basic token",
+          _upstream_auth_header("http://user:pw@h:1")
+          == b"Proxy-Authorization: Basic " + want + b"\r\n")
+    check("auth header: empty without creds",
+          _upstream_auth_header("proxy.corp:8080") == b"")
+
+    # CONNECT path: an authenticating LAN proxy receives the header
+    got = {}
+    done = threading.Event()
+    lsock = socket.socket()
+    lsock.bind(("127.0.0.1", 0))
+    lsock.listen(1)
+    lport = lsock.getsockname()[1]
+
+    def serve():
+        try:
+            c, _a = lsock.accept()
+            c.settimeout(5)
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                d = c.recv(4096)
+                if not d:
+                    break
+                buf += d
+            got["req"] = buf
+            c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            time.sleep(0.2)
+            c.close()
+        except OSError:
+            pass
+        done.set()
+        lsock.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    ps = make_server(upstream_proxy=f"user:pw@127.0.0.1:{lport}")
+    server, tail = ps._via_upstream("example.com", 443)
+    done.wait(5)
+    req = got.get("req", b"")
+    check("CONNECT auth: header sent to the LAN proxy",
+          b"Proxy-Authorization: Basic " + want in req, req[:200])
+    check("CONNECT auth: placed before the terminator",
+          req.rstrip(b"\r\n").endswith(b"Proxy-Authorization: Basic " + want),
+          req[:200])
+    server.close()
+    check("CONNECT auth: password never in the log",
+          all("pw" not in m for _l, m in ps.log.lines), str(ps.log.lines))
+    check("CONNECT auth: creds note logged once",
+          any("Proxy-" in m and "Basic" in m for _l, m in ps.log.lines)
+          and sum(1 for _l, m in ps.log.lines if "Basic" in m) == 1,
+          str(ps.log.lines))
+
+    # 407: refused CONNECT + session-once actionable warning
+    proxymod._AUTH_WARNED = False
+    got.clear()
+    lsock2 = socket.socket()
+    lsock2.bind(("127.0.0.1", 0))
+    lsock2.listen(1)
+    l2port = lsock2.getsockname()[1]
+
+    def serve407():
+        try:
+            c, _a = lsock2.accept()
+            c.settimeout(5)
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                d = c.recv(4096)
+                if not d:
+                    break
+                buf += d
+            got["req"] = buf
+            c.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+                      b"Proxy-Authenticate: Basic realm=\"corp\"\r\n\r\n")
+            time.sleep(0.2)
+            c.close()
+        except OSError:
+            pass
+        done.set()
+        lsock2.close()
+
+    threading.Thread(target=serve407, daemon=True).start()
+    ps2 = make_server(upstream_proxy=f"127.0.0.1:{l2port}")
+    raised = None
+    try:
+        ps2._via_upstream("example.com", 443)
+    except OSError as e:
+        raised = e
+    done.wait(5)
+    check("407: CONNECT refused raises",
+          raised is not None and "refused CONNECT" in str(raised), str(raised))
+    check("407: actionable warning logged",
+          any("requires authentication" in m and "user:pass@" in m
+              for _l, m in ps2.log.lines), str(ps2.log.lines))
+    _note_upstream_407(ps2.log, "127.0.0.1:9")
+    check("407: warning is session-once",
+          sum(1 for _l, m in ps2.log.lines if "requires authentication" in m)
+          == 1, str(ps2.log.lines))
+
+    # plain-HTTP path: the header is injected into the forwarded request
+    responses = (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                 b"Connection: close\r\n\r\nhi")
+    got2, done2, _srv, origin_port = origin_server(responses=responses)
+    ps3 = make_server(upstream_proxy=f"user:pw@127.0.0.1:{origin_port}")
+    client, client_peer = socketpair()
+    head = (f"GET http://127.0.0.1:{origin_port}/x HTTP/1.1\r\n"
+            f"Host: 127.0.0.1\r\nConnection: close\r\n\r\n").encode()
+    result = {}
+
+    def call_plain():
+        try:
+            ps3._plain_http(client, head, "GET",
+                            f"http://127.0.0.1:{origin_port}/x",
+                            ProxyServer._parse_head(head)[2])
+            result["ok"] = True
+        except Exception as e:
+            result["err"] = e
+
+    th = threading.Thread(target=call_plain, daemon=True)
+    th.start()
+    th.join(8)
+    done2.wait(5)
+    check("plain auth: Proxy-Authorization injected",
+          got2.get("data") and b"\r\nProxy-Authorization: Basic " + want
+          + b"\r\n" in got2["data"] + b"\r\n", repr(got2.get("data", b"")[:140]))
+    check("plain auth: previous header not glued onto",
+          got2.get("data") and b"closeProxy-Authorization" not in got2["data"],
+          repr(got2.get("data", b"")[:140]))
+    check("plain auth: request completes", result.get("ok"),
+          repr(result.get("err")))
+    client.close(); client_peer.close()
+
+
+
 # ---- timeout constants: shrunken per instance in tests, defaults intact --
 def test_hello_timeout_defaults_unchanged():
     """The class-level timeouts exist so tests can shrink them per
@@ -2371,6 +2537,109 @@ if __name__ == "__main__":
     test_via_upstream_connect_tail_preserved()
     test_relay_initial_down_delivered_and_counted()
     test_parse_hostport_shapes()
+    test_upstream_auth()
+
+    # ================= adaptive upstream circuit breaker =================
+    import hookip.proxy as _px
+
+    def test_upstream_breaker():
+        """A DEAD network's proxy must not kill the whole session: 3
+        network-level failures open a circuit that goes DIRECT (when
+        failover is on), an HTTP refusal never counts, success closes,
+        network-change resets, half-open re-probes."""
+        ps = make_server(port=9433, upstream_proxy="192.0.2.99:8080",
+                         upstream_failover=True)
+        check("breaker: fresh session — circuit closed",
+              ps._up_circuit_open() is False, "closed")
+        ps._up_net_fail()
+        ps._up_net_fail()
+        check("breaker: 2 failures do not open the circuit",
+              ps._up_circuit_open() is False, "still closed")
+
+        # a refusal (UpRefused) is NOT circuit evidence — and never fallback
+        # (circuit deliberately NOT open here: an open circuit skips the
+        # upstream entirely, which is a different, already-covered path)
+        with mock.patch.object(ps, "_via_upstream",
+                               side_effect=_px.UpRefused("407 auth")):
+            cs, ss = socketpair()
+            try:
+                ps._tunnel_once(cs, "example.com", 443, "smart", b"", False)
+                err = None
+            except OSError as e:
+                err = e
+            check("breaker: refusal → ConnectDead, no fail-count",
+                  isinstance(err, _px.ConnectDead) and ps._up_fail_n == 2,
+                  f"fails={ps._up_fail_n} err={err}")
+
+        opened = ps._up_net_fail()
+        check("breaker: 3rd failure opens the circuit",
+              opened is True and ps._up_circuit_open() is True, "open")
+
+        # circuit open + failover ON: the dead proxy is SKIPPED, direct used
+        with mock.patch.object(ps, "_via_upstream",
+                               side_effect=AssertionError(
+                                   "circuit open — upstream must be skipped")) as vu, \
+             mock.patch.object(ps, "_connect_parallel",
+                               return_value=ss) as cp, \
+             mock.patch.object(ps, "_relay", return_value=None):
+            cs2, ss2 = socketpair()
+            try:
+                ps._tunnel_once(cs2, "example.com", 443, "raw", b"", False,
+                                force_no_frag=True)
+                ok, err = True, None
+            except OSError as e:
+                ok, err = False, e
+            check("breaker: open circuit goes direct, upstream skipped",
+                  ok and vu.call_count == 0 and cp.call_count == 1,
+                  f"{err}")
+
+        # failover OFF: traffic never routes around the upstream
+        ps2 = make_server(port=9434, upstream_proxy="192.0.2.99:8080",
+                          upstream_failover=False)
+        for _ in range(4):
+            ps2._up_net_fail()
+        check("breaker: failover off — circuit opens, no fallback below",
+              ps2._up_circuit_open() is True, "open")
+        with mock.patch.object(ps2, "_via_upstream",
+                               side_effect=OSError("timeout")) as vu2:
+            cs3, ss3 = socketpair()
+            try:
+                ps2._tunnel_once(cs3, "example.com", 443, "raw", b"", False,
+                                 force_no_frag=True)
+                err = None
+            except OSError as e:
+                err = e
+            check("breaker: failover off → fail closed, upstream attempted",
+                  isinstance(err, _px.ConnectDead) and vu2.call_count == 1,
+                  f"{err}")
+
+        # success closes; network-change resets; half-open re-probes
+        ps._up_ok()
+        check("breaker: success closes the circuit",
+              ps._up_circuit_open() is False and ps._up_fail_n == 0,
+              "closed")
+        ps._up_net_fail()
+        ps._up_net_fail()
+        ps._up_net_fail()
+        check("breaker: re-opened after 3 more failures",
+              ps._up_circuit_open() is True, "open")
+        ps.reset_upstream_circuit()
+        check("breaker: network-change reset probes upstream immediately",
+              ps._up_circuit_open() is False and ps._up_fail_n == 0,
+              "reset")
+        with mock.patch.object(ps, "_via_upstream",
+                               side_effect=OSError("still dead")):
+            cs4, ss4 = socketpair()
+            try:
+                ps._tunnel_once(cs4, "example.com", 443, "raw", b"", False,
+                                force_no_frag=True)
+            except OSError:
+                pass
+            check("breaker: half-open — cooldown expiry re-probes upstream",
+                  ps._up_fail_n == 1, f"fails={ps._up_fail_n}")
+            cs4.close(); ss4.close()
+
+    test_upstream_breaker()
 
     print()
     print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")

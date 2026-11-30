@@ -206,6 +206,42 @@ IS MY BROWSING HISTORY STORED ANYWHERE?
   set log_retention_days in settings.json). Nothing is ever sent
   anywhere by HookIP itself.
 
+HOW IS MY DATA PROTECTED AGAINST STEALING (INFOSTEALERS)?
+  Everything HookIP writes to disk is DPAPI-encrypted with a per-install
+  key that is SPLIT in two: half A (DPAPI-wrapped) lives in the registry,
+  half B (DPAPI-wrapped) lives next to the data (keystore3.bin), plus a
+  DPAPI-wrapped full-key recovery fallback in the registry. A stolen
+  folder alone decrypts to nothing; a registry dump alone yields wrapped
+  blobs that do not combine without both locations. Every blob is also
+  LENGTH-PADDED (1-64 random bytes) so the sizes of stolen files do not
+  fingerprint the hostnames inside. The data folder AND the key registry
+  are ACL-locked to your account + SYSTEM, the key never sits whole in
+  one memory buffer (XOR halves, zeroed after each encryption call), and
+  a debugger attached to HookIP (x64dbg-class) or a reverse-engineering
+  tool running on the machine is detected and loudly warned about
+  (log + tray toast + Diagnostics -> Anti-tamper). Honest limits: malware
+  running as YOUR account with both halves can still win - that is
+  antivirus territory; and the registry fallback unwraps with standard
+  DPAPI for a targeted dumper that decodes the wrapper.
+
+WHAT DOES "DEAD PROXY -> TRY DIRECT" DO?
+  If the network's own proxy (the one HookIP chains through on
+  restricted Wi-Fi) goes DOWN, HookIP stops hammering it: after 3 dead
+  attempts in a row it tries DIRECT for 20 seconds at a time, retrying
+  the proxy afterwards - so one dead box does not kill the whole
+  session. A proxy that REFUSES (auth/filter, e.g. 407) never triggers
+  this: it is alive, and a restricted network still requires it. Off =
+  fail closed: traffic only ever goes through the upstream.
+
+WHY DOES HookIP WARN ABOUT DEBUGGERS OR x64dbg?
+  Tools like x32dbg/x64dbg can attach to a program and read its memory -
+  which is the one place an encryption key must briefly exist. HookIP
+  cannot stop an OS-granted debugger (no user-space app can), but it
+  DETECTS it: a debugger attached to HookIP's process, or a known RE
+  tool running on the machine, raises a throttled log warning + tray
+  toast + a Diagnostics -> Anti-tamper row. Warn-only: HookIP keeps
+  working - a false positive must not break a working proxy.
+
 WHERE DO I GET HookIP?
   https://github.com/justcamop555-pixel/HookIP - Releases page. The exe
   and its SHA-256 checksum live there; no other distribution exists.

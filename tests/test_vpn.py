@@ -573,6 +573,44 @@ check("peek result mutation does not corrupt the cache",
       again is not None and again.get("mode") != "tampered",
       str(again))
 
+# ---- bug-fix regressions: presence-only never hides a confirmed-up -----
+# a CLI-less WireGuard GUI running alongside a CONNECTED Mullvad used to
+# return 'WireGuard, state unknown' and never probe Mullvad at all
+st = reg_detect(("wireguard.exe", "mullvadd.exe"),
+                {"wg": None, "mullvad": "Connected to se-mma-wg-001"},
+                {"wg": r"C:\fake\wg.exe", "mullvad":
+                 r"C:\fake\mullvad.exe"})
+check("CLI-less WireGuard does NOT hide a connected Mullvad",
+      st is not None and st["kind"] == "mullvad" and
+      st["connected"] is True, str(st))
+# ... and with nothing confirmed up, the weak answer still wins
+st = reg_detect(("wireguard.exe", "mullvadd.exe"),
+                {"wg": None, "mullvad": "Connecting to se-mma-wg-001"},
+                {"wg": r"C:\fake\wg.exe", "mullvad":
+                 r"C:\fake\mullvad.exe"})
+check("unreadable first entry still reported when nothing stronger exists",
+      st is not None and st["kind"] == "wireguard" and
+      st["connected"] is None, str(st))
+# 'state unknown' beats confirmed-off: something MIGHT be up — never say
+# 'off' while an unreadable app is running
+st = reg_detect(("mullvadd.exe", "wireguard.exe"),
+                {"mullvad": "Disconnected", "wg": None},
+                {"mullvad": r"C:\fake\mullvad.exe",
+                 "wg": r"C:\fake\wg.exe"})
+check("unknown-state app outranks a confirmed-OFF VPN",
+      st is not None and st["kind"] == "wireguard" and
+      st["connected"] is None, str(st))
+
+# ---- bug-fix regression: 'offline' inside a HOSTNAME is not a state ----
+st = reg_detect(("tailscaled.exe",),
+                {"tailscale": "100.64.0.1  my-offline-box  user@  -"}, TS)
+check("tailscale hostname containing 'offline' stays CONNECTED",
+      st is not None and st["connected"] is True, str(st))
+st = reg_detect(("tailscaled.exe",),
+                {"tailscale": "100.64.0.1  myhost  user@  offline"}, TS)
+check("tailscale trailing offline token still reads as disconnected",
+      st is not None and st["connected"] is False, str(st))
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

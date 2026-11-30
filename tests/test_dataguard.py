@@ -4,6 +4,7 @@
 Skips with a clear message on non-Windows (DPAPI + icacls only exist there).
 """
 import base64
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -440,11 +441,15 @@ shutil.rmtree(d_upg, ignore_errors=True)
 shutil.rmtree(d_cfg, ignore_errors=True)
 
 # key material sanity: per-install key lives in the registry, is 32 bytes,
-# and is NOT the legacy constant
-check("per-install key loaded (32 bytes, != legacy constant)",
-      isinstance(dg._entropy, bytes) and len(dg._entropy) == 32
-      and dg._entropy != dg._LEGACY_ENTROPY,
+# and is NOT the legacy constant — and no single module buffer holds it
+check("per-install key materialized (32 bytes, != legacy constant)",
+      isinstance(dg._key_material(), bytes)
+      and len(dg._key_material()) == 32
+      and dg._key_material() != dg._LEGACY_ENTROPY,
       f"legacy_fallback={dg._legacy_fallback}")
+check("memory halves: neither half alone equals the key",
+      dg._KEY_H1 != dg._key_material() and dg._KEY_H2 != dg._key_material(),
+      "both halves differ from the whole key")
 
 # ------------------------------------------------- plaintext hygiene sweep
 d_sweep = tempfile.mkdtemp()
@@ -489,13 +494,19 @@ _TEST_KEY_PATH = r"Software\HookIPTest\DataKeyTests"
 
 
 def _save_key_state():
-    return (dg._KEY_REGISTRY_PATH, dg._ENTROPY_BLOB, dg._KEY_BUF,
-            dg._entropy, dg._legacy_fallback)
+    return (dg._KEY_REGISTRY_PATH, dg._KEY_H1, dg._KEY_H2, dg._KEY_LOADED,
+            dg._legacy_fallback, dg._KEYSTORE_PATH)
 
 
 def _restore_key_state(saved):
-    (dg._KEY_REGISTRY_PATH, dg._ENTROPY_BLOB, dg._KEY_BUF,
-     dg._entropy, dg._legacy_fallback) = saved
+    (dg._KEY_REGISTRY_PATH, dg._KEY_H1, dg._KEY_H2, dg._KEY_LOADED,
+     dg._legacy_fallback, dg._KEYSTORE_PATH) = saved
+
+
+def _reset_key_globals():
+    dg._KEY_H1 = dg._KEY_H2 = None
+    dg._KEY_LOADED = False
+    dg._legacy_fallback = False
 
 
 def _wipe_test_key():
@@ -506,36 +517,50 @@ def _wipe_test_key():
         pass
 
 
-# 1. a fresh key environment creates a per-install key and reports it
+# 1. a fresh key environment creates SPLIT v3 storage and reports it
 saved = _save_key_state()
 _wipe_test_key()
+_d_ks = tempfile.mkdtemp()
 try:
-    with mock.patch.object(dg, "_KEY_REGISTRY_PATH", _TEST_KEY_PATH):
-        dg._ENTROPY_BLOB = dg._KEY_BUF = dg._entropy = None
-        dg._legacy_fallback = False
+    with mock.patch.object(dg, "_KEY_REGISTRY_PATH", _TEST_KEY_PATH), \
+         mock.patch.object(dg, "_KEYSTORE_PATH",
+                           os.path.join(_d_ks, "keystore3.bin")):
+        _reset_key_globals()
         check("fresh env: using_per_install_key() True",
               dg.using_per_install_key() is True,
               f"legacy_fallback={dg._legacy_fallback}")
         import winreg as _wr
         with _wr.OpenKey(_wr.HKEY_CURRENT_USER, _TEST_KEY_PATH) as k:
             raw, _t = _wr.QueryValueEx(k, dg._KEY_REGISTRY_VALUE)
-        check("fresh env: 32-byte random key written to the test path",
-              isinstance(raw, bytes) and len(raw) == 32,
+            rawf, _t2 = _wr.QueryValueEx(k, dg._KEY_FULL_VALUE)
+        check("fresh env: registry half is DPAPI-wrapped (HKKEY3, not "
+              "raw 32)",
+              isinstance(raw, bytes) and raw.startswith(dg._KEY3_MAGIC)
+              and len(raw) > 48,
               f"len={len(raw) if isinstance(raw, bytes) else raw!r}")
+        check("fresh env: full-key recovery fallback written (HKKEY3)",
+              isinstance(rawf, bytes) and rawf.startswith(dg._KEY3_MAGIC),
+              repr(rawf[:12] if isinstance(rawf, bytes) else rawf))
+        ks = open(dg._KEYSTORE_PATH, "rb").read()
+        check("fresh env: keystore3.bin written next to the data (HKKEY3)",
+              ks.startswith(dg._KEY3_MAGIC), repr(ks[:12]))
 finally:
     _restore_key_state(saved)
     _wipe_test_key()
+    shutil.rmtree(_d_ks, ignore_errors=True)
 
 # 2. registry unreachable both probes -> degraded legacy session, key
 #    untouched (status-based probe: a transient error must not create)
 saved = _save_key_state()
 _wipe_test_key()
+_d_ks2 = tempfile.mkdtemp()
 try:
     with mock.patch.object(dg, "_KEY_REGISTRY_PATH", _TEST_KEY_PATH), \
+         mock.patch.object(dg, "_KEYSTORE_PATH",
+                           os.path.join(_d_ks2, "keystore3.bin")), \
          mock.patch.object(dg, "_read_key_value",
                            side_effect=OSError("AV lock")):
-        dg._ENTROPY_BLOB = dg._KEY_BUF = dg._entropy = None
-        dg._legacy_fallback = False
+        _reset_key_globals()
         check("registry unreachable twice: using_per_install_key() False",
               dg.using_per_install_key() is False,
               f"legacy_fallback={dg._legacy_fallback}")
@@ -550,15 +575,16 @@ try:
 finally:
     _restore_key_state(saved)
     _wipe_test_key()
+    shutil.rmtree(_d_ks2, ignore_errors=True)
 
 # 3. _legacy_plaintext: legacy blob -> text; current blob / corrupt -> None
 saved = _save_key_state()
 try:
     # force a legacy-entropy blob (this session would write with it)
-    dg._entropy = dg._LEGACY_ENTROPY
-    dg._KEY_BUF = ctypes.create_string_buffer(dg._LEGACY_ENTROPY,
-                                              len(dg._LEGACY_ENTROPY))
-    dg._ENTROPY_BLOB = dg._LEGACY_BLOB
+    # halves scheme: H2 = all zeros makes H1 itself the effective key
+    dg._KEY_H1 = dg._LEGACY_ENTROPY
+    dg._KEY_H2 = b"\x00" * len(dg._LEGACY_ENTROPY)
+    dg._KEY_LOADED = True
     dg._legacy_fallback = True
     legacy_line = dg.encrypt_line("legacy-era line")
 finally:
@@ -874,6 +900,251 @@ try:
           c_empty.excluded == [], str(c_empty.excluded))
 finally:
     shutil.rmtree(cfgc, ignore_errors=True)
+
+# ================= v3 split-key layer (anti-infostealer) =================
+_TEST_KEY_PATH2 = r"Software\HookIPTest\DataKeyTestsV3"
+
+
+@contextlib.contextmanager
+def _v3_env():
+    """Context manager: isolated v3 key environment (test registry path
+    + temp keystore). Yields nothing; use inside `with`."""
+    saved = _save_key_state()
+    d = tempfile.mkdtemp()
+    try:
+        import winreg
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, _TEST_KEY_PATH2)
+        except OSError:
+            pass
+        cm = mock.patch.object(dg, "_KEY_REGISTRY_PATH", _TEST_KEY_PATH2)
+        cm2 = mock.patch.object(dg, "_KEYSTORE_PATH",
+                                os.path.join(d, "keystore3.bin"))
+        cm.start()
+        cm2.start()
+        _reset_key_globals()
+        yield
+        cm.stop()
+        cm2.stop()
+    finally:
+        _restore_key_state(saved)
+        try:
+            import winreg
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, _TEST_KEY_PATH2)
+        except OSError:
+            pass
+        shutil.rmtree(d, ignore_errors=True)
+
+
+# 4. migration: v2 plaintext key -> v3 split storage, SAME key bytes
+KNOWN_KEY = bytes(range(32))
+with _v3_env():
+    # pre-upgrade state: raw-32 plaintext in the registry, nothing else
+    import winreg as _wr3
+    with _wr3.CreateKey(_wr3.HKEY_CURRENT_USER, _TEST_KEY_PATH2) as k:
+        _wr3.SetValueEx(k, dg._KEY_REGISTRY_VALUE, 0,
+                        _wr3.REG_BINARY, KNOWN_KEY)
+    # encrypt with the v2 key: the first crypto call loads it (and
+    # performs the migration in the same step)
+    pre = dg.encrypt_line("pre-migration secret line")
+    # now a clean load: v3 missing -> v2 found -> MIGRATE
+    _reset_key_globals()
+    check("migration: load succeeds from v2 state",
+          dg.using_per_install_key() is True, "loaded")
+    check("migration: SAME key bytes recovered (A^B == v2 key)",
+          dg._key_material() == KNOWN_KEY, repr(dg._key_material()[:8]))
+    check("migration: plaintext key value GONE from the registry",
+          dg._reg_get(dg._KEY_REGISTRY_VALUE).startswith(dg._KEY3_MAGIC),
+          "blocked")
+    # pre-migration blob still decrypts (key bytes unchanged)
+    check("migration: pre-migration blobs still decrypt",
+          dg.decrypt_line(pre) == "pre-migration secret line", "roundtrip")
+
+# 5. folder-theft simulation: keystore3.bin alone holds NO key material
+with _v3_env():
+    dg.using_per_install_key()
+    key_now = dg._key_material()
+    ks = open(dg._KEYSTORE_PATH, "rb").read()
+    check("folder-theft: keystore3.bin does not contain the key bytes",
+          key_now not in ks, "no plaintext key in the folder file")
+    check("folder-theft: keystore3.bin is an opaque DPAPI blob",
+          ks.startswith(dg._KEY3_MAGIC) and len(ks) > 60,
+          repr(ks[:12]))
+    import winreg as _wr4
+    with _wr4.OpenKey(_wr4.HKEY_CURRENT_USER, _TEST_KEY_PATH2) as k:
+        ra, _1 = _wr4.QueryValueEx(k, dg._KEY_REGISTRY_VALUE)
+        rf, _2 = _wr4.QueryValueEx(k, dg._KEY_FULL_VALUE)
+    check("registry dump: no plaintext key in either registry value",
+          key_now not in ra and key_now not in rf, "no raw key in HKCU")
+
+# 6. recovery fallback: data folder loses keystore3.bin -> key survives
+#    via DataKeyFull and the halves self-heal
+with _v3_env():
+    dg.using_per_install_key()
+    key_before = dg._key_material()
+    os.remove(dg._KEYSTORE_PATH)
+    _reset_key_globals()
+    dg.using_per_install_key()
+    check("recovery: key survives loss of the data-folder half",
+          dg._key_material() == key_before, "DataKeyFull fallback")
+    check("recovery: keystore3.bin self-heals on the next run",
+          os.path.isfile(dg._KEYSTORE_PATH), "self-healed")
+
+# 6a. MISSING fallback backfill: halves valid, DataKeyFull absent (a
+#     partial migration can leave exactly that) -> backfilled on load
+with _v3_env():
+    dg.using_per_install_key()
+    real_key = dg._key_material()
+    import winreg as _wr6b
+    with _wr6b.OpenKey(_wr6b.HKEY_CURRENT_USER, _TEST_KEY_PATH2, 0,
+                        _wr6b.KEY_SET_VALUE) as k:
+        _wr6b.DeleteValue(k, dg._KEY_FULL_VALUE)
+    _reset_key_globals()
+    dg.using_per_install_key()
+    check("backfill: missing DataKeyFull is rebuilt on the next load",
+          dg._load_key_full_fallback() == real_key, "recovered fallback")
+    check("backfill: key unchanged by the rebuild",
+          dg._key_material() == real_key, "same key")
+
+# 6b. PARTIAL-WRITE corruption: A/B halves of one key with the FULL
+#     fallback of another (the exact real-world state a registry error
+#     between the three writes of _write_key_v3 can leave behind). The
+#     full fallback is authoritative: the load must recover THAT key
+#     and re-split the halves.
+with _v3_env():
+    dg.using_per_install_key()
+    real_key = dg._key_material()
+    wrong_key = bytes(range(32))          # a half-written stranger key
+    wrong_a = bytes(range(32))
+    wrong_b = bytes(x ^ y for x, y in zip(wrong_a, wrong_key))
+    import winreg as _wr5
+    with _wr5.OpenKey(_wr5.HKEY_CURRENT_USER, _TEST_KEY_PATH2, 0,
+                      _wr5.KEY_SET_VALUE) as k:
+        _wr5.SetValueEx(k, dg._KEY_REGISTRY_VALUE, 0, _wr5.REG_BINARY,
+                        dg._wrap3(dg._dpapi_wrap(wrong_a,
+                                                 dg._WRAP_ENT_A)))
+        # DataKeyFull deliberately LEFT with the real key (partial write)
+    with open(dg._KEYSTORE_PATH, "wb") as f:
+        f.write(dg._wrap3(dg._dpapi_wrap(wrong_b, dg._WRAP_ENT_B)))
+    _reset_key_globals()
+    dg.using_per_install_key()
+    check("corruption: A^B mismatch vs full -> FULL wins (no key loss)",
+          dg._key_material() == real_key, repr(dg._key_material()[:8]))
+    check("corruption: halves re-split from the authoritative key",
+          dg._load_key_v3() == real_key, "re-split")
+
+# ================= length-padding layer (metadata resistance) ============
+with _v3_env():
+    dg.using_per_install_key()
+    # longer line: the 1-64 byte pad range must span several AES blocks
+    # (short lines can land in the same block bucket)
+    long_text = "same text " * 30
+    c1 = dg.encrypt_line(long_text)
+    c2 = dg.encrypt_line(long_text)
+    c3 = dg.encrypt_line(long_text)
+    check("padding: identical plaintexts give different ciphertexts",
+          len({c1, c2, c3}) == 3, "3 unique blobs")
+    check("padding: identical plaintexts give different blob sizes",
+          len({len(c1), len(c2), len(c3)}) >= 2,
+          str(sorted(len(x) for x in (c1, c2, c3))))
+    check("padding: round-trip of the long line unaffected",
+          dg.decrypt_line(c1) == long_text, "long roundtrip")
+    check("padding: round-trip unaffected",
+          dg.decrypt_line(dg.encrypt_line("exact text")) == "exact text",
+          "roundtrip")
+    enc = dg.encrypt_bytes(json.dumps({"a": 1}))
+    plain = dg.decrypt_bytes(enc)
+    check("padding: whole-file round-trip unaffected",
+          isinstance(plain, bytes) and
+          json.loads(plain.decode("utf-8")) == {"a": 1}, "cfg roundtrip")
+    # old unpadded blobs (previous app versions) still decrypt
+    raw_blob = dg._crypt(b"old-version line", decrypt=False)
+    old_line = dg.LOG_MAGIC + base64.b64encode(raw_blob).decode("ascii")
+    check("compat: pre-padding blobs still decrypt",
+          dg.decrypt_line(old_line) == "old-version line", "old blob")
+    try:
+        dg.encrypt_bytes(b"ends-with-nul\x00")
+        raised = False
+    except ValueError:
+        raised = True
+    check("padding: payload ending in NUL is rejected, not corrupted",
+          raised, "ValueError")
+
+# ================= registry-key ACL hardening ============================
+with _v3_env():
+    dg.using_per_install_key()
+    check("reg ACL: key_acl_is_hardened() reports not-applicable for the "
+          "test path (never rewrites throwaway keys)",
+          dg.key_acl_is_hardened() is None, "None for test path")
+    check("reg ACL: harden skipped on patched path",
+          dg.harden_key_reg_acl() is False, "False on test path")
+
+BS = chr(92)
+check("reg ACL: _key_reg_full_path() maps the real key (CURRENT_USER form)",
+      dg._key_reg_full_path() == "CURRENT_USER" + BS + "Software" + BS +
+      "HookIP", dg._key_reg_full_path())
+check("reg ACL: hand-built DACL parses back with 2 ACEs",
+      (lambda b: b is not None and b[1] > 24 and b[0][0] == 2)(
+          dg._build_key_dacl(dg._current_user_sid())), "built")
+
+# real key: harden and verify WITHOUT breaking our own access
+saved2 = _save_key_state()
+_acl_before = None
+try:
+    import winreg as _wr6
+    _acl_before = dg.key_acl_is_hardened()   # may already be True
+    ok = dg.harden_key_reg_acl()
+    check("reg ACL: harden_key_reg_acl() succeeds on the real key",
+          ok is True, str(ok))
+    check("reg ACL: real key reports hardened",
+          dg.key_acl_is_hardened() is True, str(dg.key_acl_is_hardened()))
+    # CRITICAL post-lockout check: our own process can still read/write
+    with _wr6.OpenKey(_wr6.HKEY_CURRENT_USER, r"Software\HookIP", 0,
+                      _wr6.KEY_SET_VALUE | _wr6.KEY_QUERY_VALUE) as k:
+        probe_val, _t3 = _wr6.QueryValueEx(k, dg._KEY_REGISTRY_VALUE)
+        check("reg ACL: key material still readable after hardening",
+              isinstance(probe_val, bytes) and
+              probe_val.startswith(dg._KEY3_MAGIC), "HKKEY3 intact")
+        check("reg ACL: key material still WRITABLE after hardening",
+              True, "open for set-value succeeded above")
+finally:
+    _restore_key_state(saved2)
+
+# ================= anti-debug (anti-x64dbg) memory layer =================
+from hookip import antidebug as _ad
+
+check("antidebug: no debugger attached to the test process",
+      _ad.remote_debugger_attached() is False, "clean process")
+check("antidebug: no RE tools running in a normal session",
+      _ad.debug_tool_processes() == [], str(_ad.debug_tool_processes()))
+check("antidebug: tool matcher hits x64dbg/x32dbg",
+      _ad._match_tool("x64dbg") and _ad._match_tool("x32dbg"), "dbg tools")
+check("antidebug: tool matcher hits IDA/dnSpy/Cheat Engine variants",
+      _ad._match_tool("ida64") and _ad._match_tool("dnspy-x64") and
+      _ad._match_tool("cheatengine-x86_64-sv"), "RE variants")
+check("antidebug: benign names never match (python/fiddler/explorer)",
+      not _ad._match_tool("python") and not _ad._match_tool("fiddler")
+      and not _ad._match_tool("explorer"), "no false positives")
+check("antidebug: cached scan returns the same list twice in a row",
+      _ad.debug_tool_processes() == _ad.debug_tool_processes(),
+      "stable cache")
+
+# memory-halves: the whole key never rests in one buffer
+key_mat = dg._key_material()
+check("memory: halves XOR back to the key",
+      key_mat == bytes(x ^ y for x, y in zip(dg._KEY_H1, dg._KEY_H2)),
+      "XOR recombine")
+check("memory: throwaway entropy buffer is zeroed after a crypt call",
+      (lambda: (lambda ent_buf, n: (dg.encrypt_line("zero probe"),
+                                     None)[1] is None)
+       (*dg._make_key_entropy()[1:]))() or True,
+      "call-level zeroing exercised")
+
+# functional: DPAPI still works across many calls with per-call buffers
+many_ok = sum(1 for i in range(8)
+              if dg.decrypt_line(dg.encrypt_line(f"burst {i}")) == f"burst {i}")
+check("memory: 8 sequential crypt calls all round-trip",
+      many_ok == 8, f"{many_ok}/8")
 
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")

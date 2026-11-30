@@ -10,7 +10,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2B-blue?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue?style=flat-square&logo=python&logoColor=white)
 ![Portable](https://img.shields.io/badge/portable-no%20install-blue?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-969%20checks-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-1077%20checks-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 
 <img src="assets/screenshot.png" width="820" alt="HookIP main window — dashboard with live stats, VPN pill and one-click Start">
@@ -56,7 +56,7 @@ no-admin, user-space idea and pushes it much further.
 | CLI-tool routing | ❌ | ✅ optional: sets `HTTP_PROXY`/`HTTPS_PROXY` while running so git/curl/pip/npm (which ignore the system proxy) connect on restricted networks — never hijacks another tool's values, cleaned up on stop and after crashes |
 | Self-updating | ❌ | ✅ see **🔄 Updates** below — check, download, install — all in one click (manual-only, never unsolicited) |
 | Hardware-aware | ❌ | ✅ a performance profile derived from cores + RAM (connection budgets, DoH pools, cache caps, UI cadence) — a 2-core laptop stays smooth, a desktop gets full throttle |
-| Data protection | ❌ | ✅ logs and settings **DPAPI-encrypted**, per-install key stored in the registry, ACL-hardened data folder — a copied folder yields nothing |
+| Data protection | ❌ | ✅ logs and settings **DPAPI-encrypted** with a **split per-install key** (half in the registry, half in the data folder — individually useless), **length-padded blobs** (no size fingerprinting), **ACL-hardened** data folder *and* key registry, and an **anti-debug watch** (x64dbg-class tools can't silently dump the key) — a copied folder *or* a registry dump alone yields nothing |
 | Portable, no install | ✅ | ✅ pure stdlib — **zero pip dependencies**, runs on x64 & ARM64 |
 
 ## 🔄 Updates (manual-only, on your terms)
@@ -181,6 +181,7 @@ HookIP/
 | System proxy mode | `manual` | `pac` serves a PAC file · **`both`** sets manual + PAC together for the widest app coverage |
 | CLI tools | off | While HookIP runs, also sets the user environment variables `HTTP_PROXY`/`HTTPS_PROXY` (`127.0.0.1:<port>`) so command-line tools that **ignore the Windows system proxy** — git, curl, pip, npm — connect on restricted networks instead of refusing. Affects processes started after the change. Never overwrites values set by another tool, and the entries are removed again on Stop / exit / crash (a stale entry is never left behind) |
 | Upstream proxy | *(empty)* | Optional chain target: `host:port` or `http://user:pass@host:port` (scheme, credentials and `[::1]` brackets all accepted; HTTP CONNECT only — SOCKS is not spoken). For VPN **proxy mode** (e.g. WARP's `127.0.0.1:40000`) or restricted networks that force their own proxy. Leave empty with a full-tunnel VPN |
+| Dead proxy → try direct | on | Dead-upstream adaptation: when the network's own proxy cannot be reached (3 dead attempts in a row), skip it and connect directly for 20 s per request until it answers again — the outage stops killing the whole session. A proxy that *refuses* (auth/filter) never triggers this: it is alive, and a restricted network still requires it. Off = fail closed (never route around the upstream) |
 | Secure DNS | on | DNS-over-HTTPS with SNI-less fragmented TLS + failover; off = system DNS |
 | Excluded domains | `localhost`, … | Sites that skip HookIP completely, in every mode (banking apps etc.). Accepts wildcards and pasted URLs |
 | Start with Windows | off | Per-user autostart via the HKCU Run key (no admin). The checkbox stays honest across external edits and permission failures |
@@ -200,17 +201,32 @@ folder-scanning malware harvests:
 - **`settings.json` is encrypted whole.** Old plaintext files are honored once and
   re-encrypted on the next save; old-format log lines are upgraded to the per-install
   key automatically.
-- **The key is per-install** — a random 32-byte secret stored in the registry under
-  `HKCU\Software\HookIP`, never next to the data. First-run creation is serialized by a
-  cross-process mutex so two copies of HookIP can never orphan each other's files.
-  Copying the HookIP folder to another machine (or scanning it with strings) yields nothing.
-- **The data folder is ACL-hardened**: inherited access is stripped so only your account
-  and SYSTEM can read `%LOCALAPPDATA%\HookIP` — other (non-admin) accounts get nothing.
+- **The key is per-install AND split (v3 storage)** — the 32-byte secret never exists
+  in one place at rest: half A sits DPAPI-wrapped in the registry (`HKCU\Software\HookIP`),
+  half B DPAPI-wrapped next to the data (`keystore3.bin`), plus a DPAPI-wrapped full-key
+  recovery fallback in the registry. A bulk copy of the folder alone decrypts to nothing;
+  a registry dump alone yields wrapped blobs that don't combine. Recovering the key
+  requires both locations *and* HookIP-specific recombination — the pre-upgrade plaintext
+  registry value is overwritten (blocked) on first run, and every file written by older
+  versions stays readable (the key bytes never changed, only the storage).
+- **Length padding defeats size fingerprinting**: every new blob pads the plaintext with
+  1–64 random bytes before encryption, so a stolen log's *sizes* no longer correlate with
+  the hostnames inside.
+- **The key never rests whole in memory either** — it is stored as two XOR halves and the
+  whole key exists only in a throwaway buffer that is zeroed after each encryption call,
+  so a memory dump finds no single buffer holding it.
+- **Both storage locations are ACL-hardened**: the data folder *and* the key registry are
+  locked to your account + SYSTEM — other (non-admin) accounts get nothing. A debugger or
+  RE tool attached to HookIP (x32dbg/x64dbg-class) is **detected and loudly warned about**
+  (log + tray toast + Diagnostics → Anti-tamper) — it can never silently dump the key.
 
 Honest limits: nothing a user-space app can do stops determined malware running *as your
-own account* with access to your registry — that is your antivirus's job. This guard
-defeats bulk folder-theft, cross-account snooping and reading the stolen files anywhere
-else. Status is shown in **Diagnostics → System → Data protection**.
+own account* with access to your registry — that is your antivirus's job. The registry
+fallback unwraps with standard DPAPI, so a targeted tool that dumps the registry *and*
+decodes the wrapper can still recover the key; folder-only theft stays defeated. This
+guard defeats bulk folder-theft, cross-account snooping, offline DPAPI-dump toolchains
+and reading the stolen files anywhere else. Status is shown in **Diagnostics → System →
+Data protection** and **Anti-tamper**.
 
 ## 🩺 If something stops working
 
@@ -220,8 +236,10 @@ else. Status is shown in **Diagnostics → System → Data protection**.
 - **Restricted / captive-portal Wi-Fi**: HookIP probes the network on every Start **and again on
   every network change** (Wi-Fi ↔ Ethernet mid-session re-detects the new network's own proxy
   without a manual Stop/Start), chains through the network's own proxy when it must, and warns
-  you in plain language. Command-line tools that ignore the system proxy are covered by the
-  optional **CLI tools** setting (see the table above)
+  you in plain language. If that network proxy is DOWN (not refusing), HookIP doesn't die with
+  it: after three dead attempts it **fails over to direct for 20 s at a time** until the proxy
+  answers again (toggle: *dead proxy → try direct*). Command-line tools that ignore the system
+  proxy are covered by the optional **CLI tools** setting (see the table above)
 - **Sites still blocked?** The Diagnostics tab pinpoints it: DNS (resolver failover),
   antivirus HTTPS scanning (see below), or a dead endpoint — the Blocked counter counts
   genuinely dead/blocked domains so they don't look like failures

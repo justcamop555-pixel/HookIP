@@ -710,6 +710,189 @@ finally:
     import shutil as _sh
     _sh.rmtree(os.path.dirname(_rc), ignore_errors=True)
 
+# ---- WPAD auto-detect hardening (WinINET API based) --------------------
+# a fake DefaultConnectionSettings blob with the auto-detect bit ON
+_BLOB = bytearray(48)
+_BLOB[8] = 0x09          # proxy enabled + WPAD auto-detect (this machine's
+                         # real default!) - exactly the bypass vector
+_CONN = {}               # fake Connections subkey values
+
+def _conn_patch():
+    def _conn_open(key, path=None, *a, **k):
+        p = getattr(path, "name", path)
+
+        class _K:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a2):
+                return False
+
+            def QueryValueEx(self, name):
+                if name not in _CONN:
+                    raise OSError(2, "missing")
+                return (_CONN[name], 3)
+
+            def SetValueEx(self, name, res, typ, val):
+                _CONN[name] = val
+        return _K()
+    return mock.patch.multiple("winreg", OpenKey=_conn_open,
+                               CreateKeyEx=_conn_open, CreateKey=_conn_open,
+                               QueryValueEx=lambda k, n: k.QueryValueEx(n),
+                               SetValueEx=lambda k, n, r, t, v:
+                                   k.SetValueEx(n, r, t, v),
+                               DeleteValue=lambda k, n: None)
+
+
+_d_wpad = tempfile.mkdtemp(prefix="hookip_wpad_")
+try:
+    _CONN.clear()
+    _CONN["DefaultConnectionSettings"] = bytes(_BLOB)
+    _FLAGS_CALLS = []
+
+    # the real WinINET API is never touched: query is mocked per-case, the
+    # setter records its argument
+    with mock.patch.object(wpx, "_set_conn_flags",
+                           lambda f: _FLAGS_CALLS.append(f) or True), \
+         mock.patch.object(wpx, "BACKUP_PATH", os.path.join(_d_wpad, "b.json")), \
+         mock.patch.object(wpx, "RESTORE_CMD", os.path.join(_d_wpad, "restore.cmd")), \
+         mock.patch.object(wpx, "ENV_PATH", os.path.join(_d_wpad, "env.json")), \
+         _conn_patch(), _no_env_broadcast():
+        # read: API flags are authoritative
+        with mock.patch.object(wpx, "_conn_flags", lambda: 0x09):
+            check("wpad: read via API flags", wpx.read_wpad_detect() is True)
+        with mock.patch.object(wpx, "_conn_flags", lambda: 0x01):
+            check("wpad: read via API flags (off)", wpx.read_wpad_detect() is False)
+        with mock.patch.object(wpx, "_conn_flags", lambda: None):
+            check("wpad: API failure falls back to the blob byte",
+                  wpx.read_wpad_detect() is True)
+
+        # clear: only the AUTO_DETECT bit, all other flags preserved
+        _FLAGS_CALLS.clear()
+        with mock.patch.object(wpx, "_conn_flags", lambda: 0x09):
+            ok = wpx.clear_wpad_bit()
+        check("wpad: clear flips only the AUTO_DETECT bit",
+              ok is True and _FLAGS_CALLS == [0x01], str(_FLAGS_CALLS))
+        with mock.patch.object(wpx, "_conn_flags", lambda: 0x01):
+            check("wpad: clear is a no-op when the flag is off",
+                  wpx.clear_wpad_bit() is False and _FLAGS_CALLS == [0x01])
+        with mock.patch.object(wpx, "_conn_flags", lambda: None):
+            check("wpad: clear fails honestly when the API is unavailable",
+                  wpx.clear_wpad_bit() is False)
+
+        # backup captures BOTH the blob and the authoritative flags...
+        _FLAGS_CALLS.clear()
+        _CONN["DefaultConnectionSettings"] = bytes(_BLOB)   # bit ON
+        with mock.patch.object(wpx, "read_current",
+                               lambda: {"ProxyEnable": 0, "ProxyServer": None,
+                                        "ProxyOverride": None,
+                                        "AutoConfigURL": None}), \
+             mock.patch.object(wpx, "_conn_flags", lambda: 0x09), \
+             mock.patch.object(wpx, "_set_conn_flags", lambda f: True):
+            wpx.backup(8890, "tok")
+        _payload = wpx._parse_backup_text(
+            open(os.path.join(_d_wpad, "b.json"), encoding="utf-8").read())
+        _saved_blob = bytes.fromhex(_payload.get("_connblob", ""))
+        check("wpad: backup captured the original blob (bit ON)",
+              len(_saved_blob) == len(_BLOB) and _saved_blob[8] == 0x09,
+              f"len={len(_saved_blob)}" if _saved_blob else "none")
+        check("wpad: backup captured the original flags",
+              _payload.get("_connflags") == 0x09, str(_payload.get("_connflags")))
+
+        # ...the recovery script embeds the blob...
+        wpx._write_restore_cmd({"ProxyEnable": 0}, port=8890)
+        _script = open(os.path.join(_d_wpad, "restore.cmd"),
+                       encoding="utf-8").read()
+        check("wpad: restore.cmd carries the original blob",
+              "REG_BINARY" in _script and _BLOB.hex() in _script)
+
+        # ...and the restore path writes the flags back via the API
+        _FLAGS_CALLS.clear()
+        with mock.patch.object(wpx, "_conn_flags", lambda: 0x01), \
+             mock.patch.object(wpx, "_set_conn_flags",
+                               lambda f: _FLAGS_CALLS.append(f) or True):
+            ok = wpx.restore_from_file()
+        check("wpad: restore_from_file restores the original flags via API",
+              ok is True and _FLAGS_CALLS == [0x09], str(_FLAGS_CALLS))
+        check("wpad: restore_from_file rewrote the original blob",
+              _CONN["DefaultConnectionSettings"] == bytes(_BLOB))
+
+        # legacy backup WITHOUT flags but WITH a blob: derived from byte 8
+        _legacy = {"ProxyEnable": 0, "ProxyServer": None, "ProxyOverride": None,
+                   "AutoConfigURL": None, "_connblob": _BLOB.hex()}
+        open(os.path.join(_d_wpad, "legacy.json"), "w").write(json.dumps(_legacy))
+        _FLAGS_CALLS.clear()
+        with mock.patch.object(wpx, "BACKUP_PATH",
+                               os.path.join(_d_wpad, "legacy.json")), \
+             mock.patch.object(wpx, "_conn_flags", lambda: 0x01), \
+             mock.patch.object(wpx, "_set_conn_flags",
+                               lambda f: _FLAGS_CALLS.append(f) or True):
+            ok = wpx.restore_from_file()
+        check("wpad: legacy-with-blob derives the flag from byte 8",
+              ok is True and _FLAGS_CALLS == [0x09], str(_FLAGS_CALLS))
+
+        # legacy backup with NEITHER key (old versions never cleared the
+        # flag): restore succeeds and touches no flags
+        open(os.path.join(_d_wpad, "old.json"), "w").write(json.dumps(
+            {"ProxyEnable": 0, "ProxyServer": None, "ProxyOverride": None,
+             "AutoConfigURL": None}))
+        _FLAGS_CALLS.clear()
+        with mock.patch.object(wpx, "BACKUP_PATH",
+                               os.path.join(_d_wpad, "old.json")), \
+             mock.patch.object(wpx, "_set_conn_flags",
+                               lambda f: _FLAGS_CALLS.append(f) or True):
+            ok = wpx.restore_from_file()
+        check("wpad: legacy-without-flags touches no flags",
+              ok is True and _FLAGS_CALLS == [], str(_FLAGS_CALLS))
+
+        # restore_from_cmd parses the binary blob line too
+        _CONN["DefaultConnectionSettings"] = bytes(bytearray(_BLOB[:8]) +
+                                                   bytearray([0x01]) +
+                                                   bytearray(_BLOB[9:]))
+        _seen = {}
+        def _fake_write(v):
+            _seen.update(v)
+        with mock.patch.object(wpx, "_write", _fake_write), \
+             mock.patch.object(wpx, "_set_conn_flags", lambda f: True):
+            ok = wpx.restore_from_cmd()
+        check("wpad: restore_from_cmd parses the blob line",
+              ok is True and _seen.get("_connblob") == _BLOB.hex(),
+              str(_seen.get("_connblob", ""))[:40])
+finally:
+    import shutil
+    shutil.rmtree(_d_wpad, ignore_errors=True)
+
+# the bounded post-restore re-assert (external-service drift guard)
+_flag_state = {"v": 0x01}
+def _stateful_flags():
+    return _flag_state["v"]
+def _recording_set(f):
+    _FLAGS_CALLS.append(f)
+    _flag_state["v"] = f
+    return True
+with mock.patch.object(wpx, "_WPAD_REASSERT_DELAYS", (0.0, 0.0, 0.0)), \
+     mock.patch.object(wpx, "_conn_flags", _stateful_flags), \
+     mock.patch.object(wpx, "_set_conn_flags", _recording_set):
+    wpx._reassert_wpad(True)
+check("wpad: re-assert restores a drifted flag",
+      _FLAGS_CALLS == [0x09] and _flag_state["v"] == 0x09, str(_FLAGS_CALLS))
+_FLAGS_CALLS.clear()
+with mock.patch.object(wpx, "_WPAD_REASSERT_DELAYS", (0.0, 0.0, 0.0)), \
+     mock.patch.object(wpx, "_conn_flags", lambda: 0x09), \
+     mock.patch.object(wpx, "_set_conn_flags",
+                       lambda f: _FLAGS_CALLS.append(f) or True):
+    wpx._reassert_wpad(True)
+check("wpad: re-assert is a no-op when the state matches",
+      _FLAGS_CALLS == [], str(_FLAGS_CALLS))
+_FLAGS_CALLS.clear()
+with mock.patch.object(wpx, "_WPAD_REASSERT_DELAYS", (0.0, 0.0, 0.0)), \
+     mock.patch.object(wpx, "_conn_flags", lambda: None), \
+     mock.patch.object(wpx, "_set_conn_flags",
+                       lambda f: _FLAGS_CALLS.append(f) or True):
+    wpx._reassert_wpad(False)
+check("wpad: re-assert bails out when the API is unreadable",
+      _FLAGS_CALLS == [], str(_FLAGS_CALLS))
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

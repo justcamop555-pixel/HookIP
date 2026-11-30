@@ -25,6 +25,7 @@ from .proxy import ProxyServer, Stats
 from .tooltips import Tooltip, NotebookTips
 from . import winproxy
 from . import notify
+from . import antidebug
 from . import vpn as vpndetect
 from .tray import TrayIcon
 from .doh import RESOLVERS, _DoHConn
@@ -1641,7 +1642,6 @@ class App:
             "are redundant and its direct DoH queries are hidden by the "
             "VPN. Hidden when no VPN (or a switched-off one) is found.")
         self._vpn_refresh_scheduled = False
-        self._vpn_refresh_scheduled = False
         # after the window paints — on a WORKER thread: detect() spawns
         # subprocesses (tasklist, warp-cli) and must never run on the UI
         # thread, where a hung probe could freeze the window
@@ -1926,15 +1926,35 @@ class App:
         add_row("Upstream proxy", up_row, 4)   # row 4; later rows shift down
         Tooltip(up_e,
                 "Chain HookIP through another HTTP proxy before the "
-                "internet (empty = direct). Accepts host:port only — "
-                "e.g. 192.168.1.1:8080.\n"
-                "NO credentials and NO SOCKS: HookIP sends plain HTTP "
-                "CONNECT, so a user:pass@ part is ignored (and warned "
-                "about), and WARP's proxy mode is SOCKS5 which HookIP "
-                "cannot chain through — use the VPN's full-tunnel mode "
-                "instead.\n"
+                "internet (empty = direct). Accepts host:port and "
+                "user:pass@host:port — e.g. 192.168.1.1:8080 or "
+                "user:pass@192.168.1.1:8080.\n"
+                "Credentials are sent as Proxy-Authorization to THAT proxy "
+                "only and are masked in every log; SOCKS is NOT supported: "
+                "HookIP sends plain HTTP CONNECT, and WARP's proxy mode is "
+                "SOCKS5 which cannot be chained — use the VPN's "
+                "full-tunnel mode instead.\n"
                 "Typical use: the network's own mandatory proxy on "
-                "restricted Wi-Fi (also detected automatically).")
+                "restricted Wi-Fi (also detected automatically).\n"
+                "If that proxy is DOWN, HookIP can fail over to direct "
+                "(checkbox below) so one dead box does not kill the "
+                "session.")
+        self.upfailover_var = tk.BooleanVar(
+            value=bool(getattr(self.cfg, "upstream_failover", True)))
+        upf_c = ttk.Checkbutton(
+            up_row, text="dead proxy → try direct",
+            variable=self.upfailover_var)
+        upf_c.pack(side="left", padx=(8, 0))
+        Tooltip(upf_c,
+                "When the upstream proxy cannot be reached (3 dead "
+                "attempts in a row), skip it and connect directly for "
+                "20 s per request until it answers again — the outage "
+                "stops killing the whole session.\n"
+                "A proxy that REFUSES (auth/filter) never triggers this: "
+                "it is alive, and a restricted network still requires "
+                "going through it.\n"
+                "Off = keep failing closed (traffic only through the "
+                "upstream, never around it).")
         self.doh_var = tk.BooleanVar(value=self.cfg.doh_enabled)
         doh_c = ttk.Checkbutton(grid, text="Use DNS-over-HTTPS (recommended)",
                                 variable=self.doh_var)
@@ -2483,6 +2503,7 @@ class App:
         field = self.upstream_var.get().strip()
         cfg.upstream_proxy = winproxy._clean_upstream(field) if field else ""
         self._user_upstream = cfg.upstream_proxy
+        cfg.upstream_failover = bool(self.upfailover_var.get())
         cfg.proxy_mode = self.mode_var.get()
         cfg.doh_enabled = self.doh_var.get()
         cfg.verbose = self.verbose_var.get()
@@ -2971,6 +2992,12 @@ class App:
             return
         if self.proxy is None or not self.running:
             return                      # stopped while detection ran
+        # the network just moved: old dead-upstream evidence is stale —
+        # the circuit breaker probes again immediately
+        try:
+            self.proxy.reset_upstream_circuit()
+        except Exception:           # noqa: BLE001 — adaptation must never kill re-detection
+            pass
         cur = str(getattr(self.cfg, "upstream_proxy", "") or "")
         detected = getattr(self, "_detected_upstream", None)
         user_typed = bool(cur) and cur != detected
@@ -3018,13 +3045,164 @@ class App:
 
     def _apply_proxy_settings(self, cfg, bypass=None):
         """Write the system proxy per the configured mode. May raise
-        winproxy.BackupError (nothing was written then) or OSError."""
+        winproxy.BackupError (nothing was written then) or OSError.
+        Also clears the Windows 'Automatically detect settings' (WPAD)
+        flag: WinINET auto-configuration takes PRECEDENCE over a manual
+        proxy, so on a network that publishes WPAD the traffic would
+        silently bypass HookIP while the UI claims protection. The
+        original blob is in the encrypted backup — every restore path
+        (Stop, exit, crash, recovery script) writes it back."""
         if cfg.proxy_mode == "manual":
             winproxy.apply_manual(cfg.port, bypass=bypass)
         elif cfg.proxy_mode == "pac":
             winproxy.apply_pac(cfg.port, self.pac_token)
         else:
             winproxy.apply_both(cfg.port, self.pac_token, bypass=bypass)
+        if winproxy.clear_wpad_bit():
+            self.log.ok("Windows 'Automatically detect settings' (WPAD) was "
+                        "ON — a network-published proxy would have quietly "
+                        "overridden HookIP. Cleared for this session; your "
+                        "original setting comes back on Stop.")
+
+    # anti-tamper throttle: toasts fire at most this often per signal
+    _ANTITAMPER_ATTACH_TOAST = 1800.0   # 30 min for an attached debugger
+    _ANTITAMPER_TOOL_TOAST = 3600.0     # 1 h for running RE tools
+
+    def _antitamper_tick(self):
+        """Anti-debug watch, every dashboard tick. Warn-only: a debugger
+        attached to HookIP's PID or a known RE tool (x64dbg/x32dbg/IDA/
+        dnSpy/Cheat Engine) running on the machine raises a throttled log
+        warning + tray toast. Never changes behavior — a false positive
+        must not break a working proxy."""
+        now = time.time()
+        attached = antidebug.remote_debugger_attached()   # one syscall
+        if attached and now - getattr(self, "_dbg_attach_at", 0) > \
+                self._ANTITAMPER_ATTACH_TOAST:
+            self._dbg_attach_at = now
+            self.log.warn(
+                "ANTI-TAMPER: a debugger is attached to HookIP's process "
+                "— memory (incl. encryption key material) is visible to "
+                "it. If this is not you, detach and restart HookIP.")
+            try:
+                notify.notify(
+                    "HookIP — debugger detected",
+                    "A debugger is attached to HookIP. Its memory can be "
+                    "read. If this is not you, restart HookIP.",
+                    timeout_s=30)
+            except Exception:          # noqa: BLE001
+                pass
+        tools = antidebug.debug_tool_processes()          # cached ~1 min
+        if tools and now - getattr(self, "_dbg_tools_at", 0) > \
+                self._ANTITAMPER_TOOL_TOAST:
+            self._dbg_tools_at = now
+            self.log.warn(
+                "ANTI-TAMPER: reverse-engineering tool(s) are running on "
+                "this machine: " + ", ".join(sorted(tools)) +
+                ". HookIP keeps running, but its memory can be "
+                "inspected by them.")
+            try:
+                notify.notify(
+                    "HookIP — reverse-engineering tools detected",
+                    ", ".join(sorted(tools)) +
+                    " is running. HookIP memory can be inspected.",
+                    timeout_s=30)
+            except Exception:          # noqa: BLE001
+                pass
+        # Diagnostics reads this
+        self._antitamper_state = (attached, tools)
+
+    def _system_proxy_guards(self):
+        """DESYNC WATCH (crash-safety mirror) + silent-bypass guards, run
+        every dashboard tick while HookIP is running (each read is ~µs).
+        A watchdog-forced restore, another tool changing the setting, or a
+        group-policy refresh silently takes HookIP OUT of the path — the
+        UI would keep saying 'running' while traffic flows around it.
+        All warnings share one 5-minute throttle (_desync_warn_at).
+        Never raises (callers wrap it anyway; it must never break a tick).
+        """
+        cfg = self.cfg
+        try:
+            cur = winproxy.read_current()
+        except OSError:
+            cur = None
+        now_ts = time.time()
+        if cur is not None and not winproxy._is_ours(
+                cur, cfg.port, self.pac_token):
+            if now_ts - getattr(self, "_desync_warn_at", 0) > 300:
+                self._desync_warn_at = now_ts
+                self.log.warn(
+                    "System proxy no longer points at HookIP "
+                    "(changed externally or restored by crash "
+                    "protection) — traffic is bypassing HookIP. "
+                    "Press ⏹ Stop, then ▶ Start to re-arm.")
+        # silent-bypass guards:
+        #
+        # 1. A FOREIGN PAC URL outranks the manual proxy: another tool (or
+        #    a policy refresh) setting AutoConfigURL while HookIP runs in
+        #    manual mode re-routes everything and the _is_ours check above
+        #    stays quiet (ProxyServer is still ours) — exactly the
+        #    'running but bypassed' lie.
+        # 2. The WPAD auto-detect flag can be re-enabled by an external
+        #    service mid-session; in manual mode a network-published
+        #    proxy would then win. Re-clear it (the backup holds the
+        #    original) and warn throttled.
+        # 3. CLI-tool env entries can be overwritten by another tool while
+        #    running; when routing is ON, re-assert HookIP's values (or
+        #    honestly warn when another tool's value blocks it).
+        if cur is not None and cfg.proxy_mode == "manual":
+            ac = str(cur.get("AutoConfigURL") or "")
+            foreign_pac = bool(ac) and not (
+                self.pac_token and self.pac_token in ac
+                and ac.endswith(".pac"))
+            if foreign_pac and now_ts - getattr(
+                    self, "_desync_warn_at", 0) > 300:
+                self._desync_warn_at = now_ts
+                self.log.warn(
+                    "Another tool set a PAC script (AutoConfigURL: "
+                    + winproxy.mask_proxy(ac) + ") — a PAC outranks the "
+                    "manual proxy, so traffic is bypassing HookIP. "
+                    "Press ⏹ Stop, then ▶ Start to re-arm.")
+            if winproxy.read_wpad_detect() and now_ts - getattr(
+                    self, "_desync_warn_at", 0) > 300:
+                winproxy.clear_wpad_bit()
+                self._desync_warn_at = now_ts
+                self.log.warn(
+                    "Windows WPAD auto-detect was re-enabled externally — "
+                    "cleared again (a network-published proxy would "
+                    "otherwise bypass HookIP's manual proxy).")
+        if getattr(cfg, "env_proxy", False):
+            try:
+                env = winproxy._read_env_values()
+                rec = winproxy._env_record()
+                absent, foreign = [], []
+                for n in ("HTTP_PROXY", "HTTPS_PROXY"):
+                    v = env.get(n, "")
+                    if winproxy._is_our_env_value(
+                            n, v, port=cfg.port, recorded=rec):
+                        continue                   # ours, correct port
+                    if v:
+                        foreign.append(f"{n}={v}")
+                    else:
+                        absent.append(n)
+                if foreign and now_ts - getattr(
+                        self, "_desync_warn_at", 0) > 300:
+                    self._desync_warn_at = now_ts
+                    self.log.warn(
+                        "Another tool set its own "
+                        + ", ".join(foreign) + " — CLI-tool routing is NOT "
+                        "active for those (HookIP never overwrites another "
+                        "tool's values). Turn the setting off if you want "
+                        "to keep that tool's configuration.")
+                elif absent and now_ts - getattr(
+                        self, "_desync_warn_at", 0) > 300:
+                    ok, detail = winproxy.set_user_env_proxy(cfg.port)
+                    if ok:
+                        self._desync_warn_at = now_ts
+                        self.log.warn(
+                            "CLI-tool env entries vanished (cleared "
+                            "externally) — re-asserted: " + detail)
+            except Exception:                  # noqa: BLE001 — guard must never break the tick
+                pass
 
     def _handle_backup_error(self, exc):
         """A FAILED BACKUP must not leave a half-started proxy: the
@@ -3463,19 +3641,17 @@ class App:
                 # while traffic flows direct. Poll the registry every dash
                 # tick (a registry read is ~µs) and warn throttled.
                 try:
-                    cur = winproxy.read_current()
-                except OSError:
-                    cur = None
-                if cur is not None and not winproxy._is_ours(
-                        cur, self.cfg.port, self.pac_token):
-                    now_ts = time.time()
-                    if now_ts - getattr(self, "_desync_warn_at", 0) > 300:
-                        self._desync_warn_at = now_ts
-                        self.log.warn(
-                            "System proxy no longer points at HookIP "
-                            "(changed externally or restored by crash "
-                            "protection) — traffic is bypassing HookIP. "
-                            "Press ⏹ Stop, then ▶ Start to re-arm.")
+                    self._system_proxy_guards()
+                except Exception:          # noqa: BLE001 — guards must never break the tick
+                    pass
+            # ANTI-TAMPER WATCH: a debugger attached to HookIP's PID (or
+            # an RE tool parked on the machine) can dump memory — the one
+            # place the whole key exists for a moment. Warn-only, throttled
+            # toasts; never changes behavior (no self-denial-of-service).
+            try:
+                self._antitamper_tick()
+            except Exception:      # noqa: BLE001 — never break the tick
+                pass
             if self.root.state() == "normal":
                 self._draw_spark()
             if self.root.state() != "normal":
@@ -3763,6 +3939,21 @@ class App:
         except Exception:
             pass
         try:
+            wpad = winproxy.read_wpad_detect()
+            self._diag_result(
+                "WPAD auto-detect", "info",
+                ("Windows 'Automatically detect settings' is ON — HookIP "
+                  "clears it while running (a network-published proxy "
+                  "would otherwise override HookIP's manual proxy and "
+                  "quietly bypass it); restored on Stop."
+                  if wpad else
+                  "Windows 'Automatically detect settings' is off — a "
+                  "network-published WPAD proxy cannot bypass HookIP.")
+                + (" (ON right now — HookIP is not running or the "
+                    "network flag was re-enabled)" if wpad else ""))
+        except Exception:
+            pass
+        try:
             env = winproxy._read_env_values()
             if env:
                 ours = {n: v for n, v in env.items()
@@ -3818,14 +4009,22 @@ class App:
             except Exception:
                 key_mode = "unknown"
             degraded = getattr(self.cfg, "degraded", False)
-            if n_plain == 0 and cfg_enc and acl_ok and not n_migrating and not degraded:
+            try:
+                reg_acl = dataguard.key_acl_is_hardened()
+            except Exception:
+                reg_acl = False
+            acl_all_ok = acl_ok and reg_acl is not False
+            if (n_plain == 0 and cfg_enc and acl_all_ok and not n_migrating
+                    and not degraded):
                 self._diag_result(
                     "Data protection", "OK",
                     f"logs encrypted {n_enc}/{len(log_files)} · settings "
-                    f"encrypted ({key_mode}) · folder locked to your "
-                    "account · limits: same-user software can still "
-                    "reverse DPAPI; old plaintext may persist in free "
-                    "disk space, OneDrive history and backups")
+                    f"encrypted ({key_mode}, split across registry + "
+                    "data folder) · folder + key registry locked to your "
+                    "account · limits: same-user software with BOTH "
+                    "halves can still reverse DPAPI; old plaintext may "
+                    "persist in free disk space, OneDrive history and "
+                    "backups")
             else:
                 missing = []
                 if n_plain:
@@ -3837,10 +4036,35 @@ class App:
                     missing.append("settings stored as plaintext")
                 if not acl_ok:
                     missing.append("folder ACL default")
+                if reg_acl is False:
+                    missing.append("key registry ACL default")
                 if degraded or key_mode != "per-install key":
                     missing.append(f"encryption key: {key_mode}")
                 self._diag_result("Data protection", "WARN",
                                   " · ".join(missing) + " — retry on next start", "warn")
+        except Exception:
+            pass
+        # anti-tamper: debugger attached to THIS process, or known RE
+        # tools on the machine (x64dbg/x32dbg can dump memory and reach
+        # the encryption key — say so instead of staying silent)
+        try:
+            t_attached, t_tools = getattr(self, "_antitamper_state", (False, []))
+            if t_attached:
+                self._diag_result(
+                    "Anti-tamper", "WARN",
+                    "debugger ATTACHED to HookIP — memory incl. key "
+                    "material is visible to it; detach and restart",
+                    "warn")
+            elif t_tools:
+                self._diag_result(
+                    "Anti-tamper", "WARN",
+                    "RE tool(s) running on this machine: " +
+                    ", ".join(sorted(t_tools)) + " — they can inspect "
+                    "HookIP memory", "warn")
+            else:
+                self._diag_result(
+                    "Anti-tamper", "OK",
+                    "no debugger attached · no RE tools running")
         except Exception:
             pass
         cur = winproxy.read_current()

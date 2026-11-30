@@ -304,7 +304,10 @@ def _confirm_tailscale(spec):
                 "connected": False}, True
     first = txt.strip().splitlines()
     if first and re.match(r"^\d+\.\d+\.\d+\.\d+\s", first[0]):
-        if "offline" in first[0].lower():
+        # 'offline' is only trusted as a STANDALONE trailing token: a
+        # hostname that merely CONTAINS 'offline' ("my-offline-box") used
+        # to flip a CONNECTED tunnel into 'installed, not connected'
+        if re.search(r"\boffline\s*$", first[0], re.IGNORECASE):
             return {"kind": "tailscale", "name": spec["name"],
                     "mode": "off", "detail": "installed, not connected",
                     "connected": False}, True
@@ -363,6 +366,7 @@ def _probe():
     if not names:
         return None, False            # tasklist failed — not confident
     off_answer = None                 # first confirmed-OFF state (fallback)
+    weak = None                       # first presence-only 'state unknown'
     unresolved = False                # a present-but-unreadable CLI state
     for spec in _VPNS:
         # images are matched lowercased against the lowercased table
@@ -389,9 +393,21 @@ def _probe():
                 # does, (None, False) keeps the 20 s retry alive
                 unresolved = True
                 continue
-        return {"kind": spec["kind"], "name": spec["name"],
-                "mode": None, "connected": None,
-                "detail": f"{spec['name']} running, state unknown"}, True
+        if weak is None:
+            weak = {"kind": spec["kind"], "name": spec["name"],
+                    "mode": None, "connected": None,
+                    "detail": f"{spec['name']} running, state unknown"}
+        # a presence-only answer NEVER ends the probe (a CONFIRMED-UP
+        # entry later in the registry used to be hidden behind it: a
+        # CLI-less WireGuard GUI running alongside a connected Mullvad
+        # reported 'WireGuard, state unknown' and never looked at
+        # Mullvad). Keep scanning; the weak answer is returned only when
+        # nothing stronger was found.
+        continue
+    if weak is not None:
+        return weak, True             # unknown beats confirmed-off: a VPN
+                                      # MIGHT be up — never say 'off' while
+                                      # something is unreadable
     if off_answer is not None:
         return off_answer, True
     return None, not unresolved       # nothing in the registry answered

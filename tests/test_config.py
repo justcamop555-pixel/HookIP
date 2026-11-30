@@ -251,6 +251,15 @@ check("non-bool start_with_windows is reset to default",
 cfg_sw2 = Config({"start_with_windows": True})
 check("bool start_with_windows survives load", cfg_sw2.start_with_windows is True)
 
+# ---- env_proxy: same sanitization guarantees --------------------------
+check("env_proxy defaults to OFF", cfg_def.env_proxy is False,
+      repr(cfg_def.env_proxy))
+cfg_ep = Config({"env_proxy": 1})          # int masquerading as bool
+check("non-bool env_proxy is reset to default", cfg_ep.env_proxy is False,
+      repr(cfg_ep.env_proxy))
+cfg_ep2 = Config({"env_proxy": True})
+check("bool env_proxy survives load", cfg_ep2.env_proxy is True)
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

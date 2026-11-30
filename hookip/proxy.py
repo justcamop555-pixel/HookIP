@@ -41,6 +41,15 @@ class ConnectDead(OSError):
 
 
 class UpstreamDied(DpiReset):
+    pass
+
+
+class UpRefused(OSError):
+    """The network proxy is ALIVE but refused the CONNECT (407 auth, 403
+    filter, ...). Deliberately NOT ConnectDead: a refusing proxy proves
+    reachability, so it must not open the dead-upstream circuit breaker
+    (and trigger direct failover — the network REQUIRES the proxy; going
+    direct against an auth failure would leak filtered traffic)."""
     """The upstream server accepted the connection but died before ever
     sending anything back (mid-handshake reset after our 1.5s probe window).
     Retrying with a different fragmentation strategy can defeat it."""
@@ -218,6 +227,52 @@ def _upstream_target(up):
     return host.strip("[]"), (int(port) if port.isdigit() else 8080)
 
 
+def _upstream_creds(up):
+    """(user, password) of the configured upstream proxy, or None.
+    The Settings field stores the string VERBATIM (['user:pass@']host[:port]
+    after an optional scheme). Passwords containing '@' were never supported
+    by the parser (rpartition takes the LAST '@' as the host separator) —
+    unchanged. Everything is used ONLY for the Proxy-Authorization header
+    sent to that one configured proxy; logs keep using mask_proxy()."""
+    a = str(up or "").strip()
+    if "@" not in a:
+        return None
+    creds = a.split("://", 1)[1] if "://" in a else a
+    creds = creds.rpartition("@")[0]
+    if not creds:
+        return None
+    user, _, pwd = creds.partition(":")
+    if not user:
+        return None
+    return user, pwd
+
+
+def _masked_up(up):
+    """The upstream string with embedded credentials masked, for ANY log
+    line. The verbatim value used to go into debug AND error messages
+    ('user:pw@host' — a password straight into the activity log)."""
+    a = str(up or "").strip()
+    if "@" not in a:
+        return a
+    head, sep, tail = a.rpartition("@")
+    creds = head.split("://", 1)[1] if "://" in head else head
+    user, _, _pwd = creds.partition(":")
+    return (head[: head.rindex(creds)] if creds else head) \
+        + (user + ":***" if creds else "") + sep + tail
+
+
+def _upstream_auth_header(up):
+    """b'Proxy-Authorization: Basic <b64>\\r\\n' for the configured
+    upstream, or b'' when it carries no credentials."""
+    creds = _upstream_creds(up)
+    if not creds:
+        return b""
+    import base64
+    token = base64.b64encode(
+        f"{creds[0]}:{creds[1]}".encode("utf-8", "surrogateescape"))
+    return b"Proxy-Authorization: Basic " + token + b"\r\n"
+
+
 def _net_unreachable(exc):
     """True when a connect error says 'network unreachable' (WinError
     10051 / WSAEHOSTUNREACH 10065, or the POSIX ENETUNREACH/EHOSTUNREACH
@@ -251,23 +306,45 @@ def _parse_hostport(s, default_port):
     return s, default_port
 
 
-_CRED_WARNED = False      # module-level: warn ONCE per session
+_CRED_WARNED = False      # module-level: note ONCE per session
+_AUTH_WARNED = False      # module-level: 407 warning ONCE per session
+
+_UP_FAIL_OPEN = 3         # consecutive dead-upstream attempts → circuit opens
+_UP_COOLDOWN = 20.0       # direct-failover window before a half-open probe
 
 
-def _warn_upstream_credentials(log, up):
-    """The configured upstream carries user:pass@ — _upstream_target
-    strips it and no Proxy-Authorization is ever sent, so an
-    authenticating proxy answers 407 and every connection fails as
-    ConnectDead. Say so ONCE instead of failing silently."""
+def _note_upstream_creds(log, up):
+    """The configured upstream carries user:pass@ — HookIP now SENDS them
+    (Proxy-Authorization: Basic) on its CONNECT to that proxy. Say so ONCE
+    per session so the credentials in the Settings field are visibly used
+    (and so a masked field isn't mistaken for dead config)."""
     global _CRED_WARNED
-    if _CRED_WARNED or "@" not in str(up or ""):
+    if _CRED_WARNED or _upstream_creds(up) is None:
         return
     _CRED_WARNED = True
+    log.info(
+        "Upstream proxy credentials configured — sent as Proxy-"
+        "Authorization (Basic) to that proxy only. They are never logged "
+        "(masked) and never forwarded anywhere else.")
+
+
+def _note_upstream_407(log, up):
+    """The network's proxy answered 407: it REQUIRES authentication and no
+    credentials are configured. Every connection through it will keep
+    failing — say so ONCE with the exact fix, instead of a per-connection
+    'refused CONNECT' the user can't act on."""
+    global _AUTH_WARNED
+    if _AUTH_WARNED:
+        return
+    _AUTH_WARNED = True
+    phost, pport = _upstream_target(up)
     log.warn(
-        "The upstream proxy contains credentials (user:pass@host:port) — "
-        "HookIP sends plain HTTP CONNECT and cannot authenticate, so the "
-        "password part is ignored. If this proxy requires a password, "
-        "connections through it will fail with 407.")
+        "The network's own proxy requires authentication (HTTP 407) — "
+        "HookIP chains without credentials, so connections through it "
+        "fail. Fix: enter it as user:pass@"
+        + (f"{phost}:{pport}" if phost else "host:port")
+        + " in Settings → Upstream proxy (HookIP then sends the "
+        "credentials to that proxy only).")
 
 
 class ProxyServer:
@@ -364,7 +441,50 @@ class ProxyServer:
         # on EVERY chained connection — the same DNS cost it was saving
         # by not resolving the target
         self._up_addr_cache = {}
+        # ADAPTIVE upstream circuit breaker: the network's own proxy going
+        # DOWN must not kill the whole session. After _UP_FAIL_OPEN
+        # consecutive NETWORK-level failures (refusals with an HTTP status
+        # do NOT count — the proxy is alive), the circuit opens for
+        # _UP_COOLDOWN seconds: requests skip the dead proxy and try
+        # direct (when cfg.upstream_failover). After the cooldown one real
+        # attempt goes upstream again (half-open); success closes it.
+        self._up_fail_n = 0
+        self._up_open_until = 0.0        # time.monotonic() deadline
+        self._up_failover_noted = False  # one-time "failover engaged" log
         self.running = False
+
+    # ---- adaptive upstream circuit breaker ---------------------------
+    def _up_circuit_open(self):
+        with self._state_lock:
+            return time.monotonic() < self._up_open_until
+
+    def _up_ok(self):
+        """A real upstream success — close the circuit."""
+        with self._state_lock:
+            self._up_fail_n = 0
+            self._up_open_until = 0.0
+            self._up_failover_noted = False
+
+    def _up_net_fail(self):
+        """One NETWORK-level upstream failure (dead connect, timeout,
+        reset — never an HTTP refusal: UpRefused proves the proxy is
+        alive). Returns True when THIS failure just opened the circuit
+        (the caller may immediately fail over to direct)."""
+        with self._state_lock:
+            self._up_fail_n += 1
+            opened = (self._up_fail_n >= _UP_FAIL_OPEN
+                      and time.monotonic() >= self._up_open_until)
+            if opened:
+                self._up_open_until = time.monotonic() + _UP_COOLDOWN
+        return opened
+
+    def reset_upstream_circuit(self):
+        """Called on network-change re-detection: the network just moved,
+        so old dead-upstream evidence is stale — probe again immediately."""
+        with self._state_lock:
+            self._up_fail_n = 0
+            self._up_open_until = 0.0
+            self._up_failover_noted = False
 
     def _upstream_ips(self, phost, ttl=60):
         """Addresses of the network's own proxy, cached ttl seconds
@@ -1427,11 +1547,11 @@ class ProxyServer:
         """Open a connection to the network's own proxy for a plain-HTTP
         request (the request itself carries the absolute-URI target)."""
         up = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
-        _warn_upstream_credentials(self.log, up)
+        _note_upstream_creds(self.log, up)
         phost, pport_i = _upstream_target(up)
         ips = self._upstream_ips(phost)
         server = self._connect_parallel(ips, pport_i, timeout=5.0)
-        self.log.debug(f"plain HTTP through network proxy {up}")
+        self.log.debug(f"plain HTTP through network proxy {_masked_up(up)}")
         return server
 
     def _via_upstream(self, host, port, timeout=5.0):
@@ -1439,15 +1559,21 @@ class ProxyServer:
         and require every connection to go through the network's own proxy.
         Chain through it: CONNECT to the LAN proxy, then fragment our
         ClientHello INSIDE that tunnel — the LAN proxy sees only a TLS
-        handshake to the target, its filtering cannot read the SNI either."""
+        handshake to the target, its filtering cannot read the SNI either.
+        Credentials configured as user:pass@host:port are sent as
+        Proxy-Authorization (Basic) to THAT proxy only — an authenticating
+        LAN proxy used to answer 407 to every CONNECT."""
         up = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
-        _warn_upstream_credentials(self.log, up)
+        _note_upstream_creds(self.log, up)
+        auth = _upstream_auth_header(up)
         phost, pport_i = _upstream_target(up)
         ips = self._upstream_ips(phost)
         server = self._connect_parallel(ips, pport_i, timeout=timeout)
         try:
             server.settimeout(timeout)
-            server.sendall(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
+            server.sendall(
+                f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n".encode()
+                + auth + b"\r\n")
             resp = b""
             while b"\r\n\r\n" not in resp and len(resp) < 16384:
                 part = server.recv(4096)
@@ -1456,8 +1582,10 @@ class ProxyServer:
                 resp += part
             line = resp.split(b"\r\n", 1)[0]
             if b" 200 " not in line:
-                raise OSError(f"network proxy refused CONNECT to {host}:{port} "
-                              f"({line.decode(errors='replace')[:80]})")
+                if b" 407 " in line:
+                    _note_upstream_407(self.log, up)
+                raise UpRefused(f"network proxy refused CONNECT to {host}:{port} "
+                                f"({line.decode(errors='replace')[:80]})")
             server.settimeout(None)
             # a chatty proxy can push bytes right after the header
             # terminator — they are TUNNEL bytes (server -> client) and
@@ -1465,7 +1593,7 @@ class ProxyServer:
             # client could never diagnose). Returned as (socket, tail);
             # _relay delivers the tail to the client first.
             tail = resp.split(b"\r\n\r\n", 1)[1]
-            self.log.debug(f"{host}:{port} chained through network proxy {up}")
+            self.log.debug(f"{host}:{port} chained through network proxy {_masked_up(up)}")
             return server, tail
         except OSError:
             try:
@@ -1497,16 +1625,60 @@ class ProxyServer:
         up_tail = b""   # CONNECT-tail bytes (non-empty only when chaining)
         upstream = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
         if upstream:
-            try:
-                server, up_tail = self._via_upstream(host, port)
-            except OSError as exc:
-                # ConnectDead (not a plain OSError): the CONNECT to the
-                # network proxy died BEFORE any ClientHello byte, so a
-                # different fragmentation strategy cannot help — a plain
-                # OSError made _tunnel re-try all three strategies against
-                # a proxy that had just refused/timed out
-                raise ConnectDead(
-                    f"{host}:{port} through network proxy {upstream}: {exc}") from exc
+            # ADAPTATION: a DEAD network proxy must not kill the whole
+            # session. When the circuit is open (_UP_FAIL_OPEN consecutive
+            # network-level failures) and failover is on, skip the dead
+            # proxy and go direct for this request; after the cooldown one
+            # real attempt goes upstream again (half-open → success closes).
+            failover = bool(getattr(self.cfg, "upstream_failover", True))
+            open_c = self._up_circuit_open()
+            use_direct = failover and open_c
+            if not use_direct:
+                try:
+                    server, up_tail = self._via_upstream(host, port)
+                    self._up_ok()
+                except UpRefused as exc:
+                    # the proxy is ALIVE but refusing (auth/filter) — that
+                    # is not dead-upstream evidence AND no direct fallback:
+                    # a restricted network REQUIRES its proxy; going direct
+                    # here would push filtered traffic into the open
+                    raise ConnectDead(
+                        f"{host}:{port} through network proxy {_masked_up(upstream)}: {exc}") from exc
+                except OSError as exc:
+                    opened = self._up_net_fail()
+                    if not (failover and (open_c or opened)):
+                        # ConnectDead (not a plain OSError): the CONNECT to
+                        # the network proxy died BEFORE any ClientHello
+                        # byte, so a different fragmentation strategy
+                        # cannot help — a plain OSError made _tunnel
+                        # re-try all three strategies against a proxy that
+                        # had just refused/timed out
+                        raise ConnectDead(
+                            f"{host}:{port} through network proxy {_masked_up(upstream)}: {exc}") from exc
+                    use_direct = True
+                    if not self._up_failover_noted:
+                        self._up_failover_noted = True
+                        self.log.warn(
+                            f"network proxy {_masked_up(upstream)} looks "
+                            "DEAD (" + str(self._up_fail_n) + " failed "
+                            "attempts) — trying DIRECT for "
+                            + str(int(_UP_COOLDOWN)) + "s per request until "
+                            "it answers again (Settings → Upstream proxy "
+                            "can turn this off)")
+            if use_direct:
+                self.log.debug(
+                    f"{host}:{port} upstream circuit open — direct attempt")
+                try:
+                    ips = self.resolver.resolve(host)
+                except ResolveError:
+                    raise
+                try:
+                    server = self._connect_parallel(ips, port, timeout=3.0)
+                except OSError as exc:
+                    raise ConnectDead(
+                        f"{host}:{port} could not connect directly (network "
+                        f"proxy {_masked_up(upstream)} is dead too): {exc}") from exc
+                up_tail = b""
         else:
             try:
                 server = self._connect_parallel(ips, port, timeout=3.0)
@@ -1714,18 +1886,49 @@ class ProxyServer:
         self.stats.conn_open(host)
         path = "/" + (rest[1].split("/", 1)[1] if "/" in rest[1] else "")
         upstream = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
-        if upstream:
+        # ADAPTATION: same dead-upstream circuit as the CONNECT path —
+        # when the network's proxy is down, plain HTTP falls back to a
+        # direct rebuild instead of 502-ing every request for 20 s
+        failover = bool(getattr(self.cfg, "upstream_failover", True))
+        open_c = self._up_circuit_open() if upstream else False
+        use_up = bool(upstream) and not (failover and open_c)
+        server = None
+        if upstream and not use_up:
+            self.log.debug(
+                f"{host} upstream circuit open — direct rebuild attempt")
+        if use_up:
             # plain HTTP through the network's own proxy: a proxy request IS
             # the original absolute-URI head — forward it verbatim
             try:
                 server = self._via_upstream_plain()
-            except OSError:
+                self._up_ok()
+            except UpRefused:
+                # alive but refusing — not circuit evidence, no fallback
                 try:
                     csock.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                 except OSError:
                     pass
                 raise
-            server.settimeout(30)
+            except OSError as exc:
+                opened = self._up_net_fail()
+                if not (failover and (open_c or opened)):
+                    try:
+                        csock.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                    except OSError:
+                        pass
+                    raise
+                if not self._up_failover_noted:
+                    self._up_failover_noted = True
+                    self.log.warn(
+                        f"network proxy {_masked_up(upstream)} looks DEAD "
+                        "(" + str(self._up_fail_n) + " failed attempts) — "
+                        "trying DIRECT for " + str(int(_UP_COOLDOWN)) + "s "
+                        "per request until it answers again (Settings → "
+                        "Upstream proxy can turn this off)")
+                use_up = False          # fall through to the direct rebuild
+            else:
+                server.settimeout(30)
+        if use_up:
             # header lines come from the HEAD ONLY — the buffer also
             # holds the start of the body, and splitting the whole blob
             # duplicated body lines (then appended the body again)
@@ -1736,6 +1939,16 @@ class ProxyServer:
                    if l and not l.lower().startswith((b"proxy-connection:",
                                                       b"proxy-authorization:"))]
             payload = b"\r\n".join(out)
+            # upstream credentials: injected as Proxy-Authorization (the
+            # client's own proxy-auth header was stripped above — the
+            # request now carries HookIP's configured credentials, which
+            # never appear in any log). On its OWN line: a bare append
+            # used to glue it onto the previous header
+            # ('Connection: closeProxy-Authorization: …' — one header the
+            # proxy read as a mangled Connection value, auth lost).
+            _auth = _upstream_auth_header(upstream).rstrip(b"\r\n")
+            if _auth:
+                payload += b"\r\n" + _auth
             # NO Content-Length pre-read here: a client that sent
             # 'Expect: 100-continue' withholds its body until it sees an
             # interim response — pre-reading stalled the request for 30 s.
