@@ -98,8 +98,14 @@ def _do_restore(backup_path, mem_backup, mem_vals=None):
                 return True
         except OSError:
             pass                    # registry/file error mid-restore — retry
-        if not (mem_backup and _rewrite_backup(mem_backup, backup_path)):
-            time.sleep(0.5)         # nothing to rewrite; pause before retry
+        if mem_backup:
+            _rewrite_backup(mem_backup, backup_path)
+        # pause after EVERY failed attempt: the old code only slept when
+        # the rewrite was skipped, so a rewritable backup meant three
+        # back-to-back restore_from_file calls in a few milliseconds —
+        # a transient registry/DPAPI lock burned the whole retry budget
+        # instantly instead of outlasting it
+        time.sleep(0.5)
     if isinstance(mem_vals, dict):
         try:
             _write_proxy(mem_vals)
@@ -184,7 +190,22 @@ def _restore_and_notify(backup_path, mem_backup, parent_pid=0, reason=None,
                 h_done = _k32.CreateEventW(
                     None, True, False, f"HookIP_Restored_{int(parent_pid)}")
                 if h_done and _k32.WaitForSingleObject(h_done, 0) == 0:
-                    return True             # twin already restored + notified
+                    # twin already restored + notified — stand down WITHOUT
+                    # leaking the mutex this twin just acquired (the old
+                    # bare return left the mutex held and both handles
+                    # open; harmless only because the process exits)
+                    if h_mutex:
+                        try:
+                            _k32.ReleaseMutex(h_mutex)
+                        except OSError:
+                            pass
+                    for h in (h_done, h_mutex):
+                        if h:
+                            try:
+                                _k32.CloseHandle(h)
+                            except OSError:
+                                pass
+                    return True
         if not owned:
             return False                    # twin is doing it; not ours
     except OSError:
@@ -311,6 +332,19 @@ def main(backup_path, parent_pid, event_name, beat_event_name=None):
         timeout_ms = HEARTBEAT_TIMEOUT_MS if h_beat is not None else SELF_CHECK_MS
 
         while True:
+            # SUSPENSION GUARD: kernel wait timeouts count WALL-CLOCK time,
+            # and on modern standby (S0 low-power idle — every modern
+            # laptop) a suspended process's wait consumes the sleep. A
+            # 30-min lid-close made the 25 s heartbeat wait return
+            # WAIT_TIMEOUT the instant the machine woke, the 15 s grace
+            # re-check 'elapsed' the same way (it was consumed by the same
+            # sleep), and the watchdog restored the proxy under the LIVE
+            # app — internet 'disconnected by itself', and nothing ever
+            # re-applied. Record when each wait STARTED; if it consumed
+            # far more wall time than we granted it, both processes were
+            # frozen together and the timeout says NOTHING about the
+            # app's health — re-arm a fresh wait instead of firing.
+            wait_started = time.monotonic()
             if len(waits) == 1:
                 w = _k32.WaitForSingleObject(waits[0], timeout_ms)
             else:
@@ -330,12 +364,23 @@ def main(backup_path, parent_pid, event_name, beat_event_name=None):
                     _rewrite_backup(mem_backup, backup_path)
                 continue
             if w == WAIT_TIMEOUT:
+                if time.monotonic() - wait_started > timeout_ms / 1000.0 + 5.0:
+                    # the wait was suspended through (sleep/standby) — the
+                    # app never had a chance to miss a beat; re-arm
+                    continue
                 if h_beat is not None:
                     # no beat for ~25 s — but suspend/resume can stall the
                     # beat thread without anything being wrong: one grace
                     # re-check before declaring the app unresponsive
+                    grace_started = time.monotonic()
                     g = _k32.WaitForSingleObject(h_beat, HEARTBEAT_GRACE_MS)
                     if g == 0:
+                        continue
+                    if time.monotonic() - grace_started > \
+                            HEARTBEAT_GRACE_MS / 1000.0 + 5.0:
+                        # the GRACE ITSELF was suspended through — the
+                        # beat verdict is unknown; re-arm, never fire on
+                        # evidence a suspension erased
                         continue
                     # parent alive but silent for ~40 s: wedged — restore
                     _restore_and_notify(backup_path, mem_backup, parent_pid,

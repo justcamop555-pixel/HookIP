@@ -143,6 +143,24 @@ if ($expected) {
 }
 
 Unblock-File $dest -ErrorAction SilentlyContinue
+
+# Flush the Windows icon cache. The exe always carries its own blue
+# icon, but Explorer caches file icons BY PATH: anyone who first
+# installed v1.0.x (which shipped a wrong icon) keeps seeing that stale
+# icon on the updated exe until the cache is flushed. SHCNE_ASSOCCHANGED
+# makes Explorer drop every cached icon and re-extract — no reboot,
+# no explorer restart needed; ie4uinit is belt-and-braces for Win10+.
+try {
+    Add-Type -Namespace Win32 -Name ShellNotify -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("shell32.dll")]
+public static extern void SHChangeNotify(int wEventId, int uFlags, IntPtr dwItem1, IntPtr dwItem2);
+'@
+    [Win32.ShellNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+} catch { }
+foreach ($flag in @("-show", "-ClearIconCache")) {
+    Start-Process ie4uinit.exe -ArgumentList $flag -WindowStyle Hidden -ErrorAction SilentlyContinue
+}
+
 Write-Host "✔ HookIP installed ($([math]::Round((Get-Item $dest).Length / 1MB, 1)) MB)" -ForegroundColor Green
 Write-Host "  Double-click it and press Start." -ForegroundColor Gray
 

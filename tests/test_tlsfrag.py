@@ -352,6 +352,89 @@ check("second-entry SNI is still fragmented",
       any(len(p) <= 2 for p in parts2) and b"".join(parts2) == hello2,
       f"{[len(p) for p in parts2]}")
 
+
+# ---- 8: TIMEOUT-TRUNCATED hello — the SNI must not leak whole ---------
+# the sniff loop gives up mid-record on a stalled client; the partial
+# bytes are still a real ClientHello (the hostname sits early). fragment()
+# used to fail the full parse and send the WHOLE partial hello in 4096-
+# byte chunks — effectively unfragmented, SNI in one segment.
+full_hello = build_hello("truncated.example.com")
+info_full = tf.parse_client_hello(full_hello)
+sni_s, sni_e = info_full["sni_start"], info_full["sni_end"]
+# cut the stream INSIDE the record, after the hostname is complete
+cut = sni_e + 8                      # a few bytes past the hostname end
+partial = full_hello[:cut]
+check("precondition: partial is really incomplete",
+      tf.parse_client_hello(partial) is None)
+info_p = tf.parse_client_hello(partial, allow_partial=True)
+check("partial parse recovers the SNI",
+      info_p is not None and info_p["host"] == "truncated.example.com"
+      and info_p["total"] == cut, str(info_p))
+for strat in ("smart", "chunk", "random"):
+    pp = tf.fragment(partial, strat, 2)
+    joined = b"".join(pp)
+    check(f"partial hello ({strat}): no segment carries the whole hostname",
+          not any(partial[sni_s:sni_e] in p for p in pp),
+          f"{[len(x) for x in pp]}")
+    check(f"partial hello ({strat}): bytes preserved in order",
+          joined == partial, "" )
+# the hostname ITSELF truncated → no SNI parseable → emergency split
+half_cut = sni_s + (sni_e - sni_s) // 2
+partial2 = full_hello[:half_cut]
+info_p2 = tf.parse_client_hello(partial2, allow_partial=True)
+check("host_name-cut partial parse yields no SNI",
+      info_p2 is not None and info_p2["host"] is None
+      and info_p2["total"] == half_cut, str(info_p2))
+pp2 = tf.fragment(partial2, "smart", 2)
+check("host_name-cut partial → emergency 1–3 byte pieces",
+      all(len(p) <= 3 for p in pp2) and b"".join(pp2) == partial2,
+      f"{[len(x) for x in pp2]}")
+
+
+# ---- 9: unparseable TLS record → emergency split, never 4096 ----------
+# a TLS-record-looking blob that is NOT a parseable hello must not go out
+# in 4096-byte chunks from a FRAGMENTING proxy (the non-TLS 4096 relay
+# split is only for data with no TLS header at all)
+for blob in (b"\x16\x03\x01\x00\x05\x99",          # rec hdr cut mid-handshake
+             b"\x16\x03\x01\x00\x08\x02" + b"\xff" * 3,  # mangled structures
+             b"\x16" + bytes(range(1, 200))):       # garbage body
+    em = tf.fragment(blob, "smart", 2)
+    check("emergency: TLS-looking blob split small (never 4096)",
+          all(len(p) <= 3 for p in em) and b"".join(em) == blob,
+          f"{[len(x) for x in em]}")
+# non-TLS data keeps the relay 4096 split
+nt = b"SSH-2.0-OpenSSH_test\r\n"
+nt_p = tf.fragment(nt, "smart", 2)
+check("non-TLS data keeps 4096 relay split",
+      nt_p == [nt], str([len(x) for x in nt_p]))
+
+
+# ---- 10: randomized split point in the guarantee post-pass -----------
+# the old deterministic midpoint split was itself a fingerprint: every
+# connection cut the hostname at the same relative byte
+big_hello = build_hello("a" * 60 + ".example.com")
+bi = tf.parse_client_hello(big_hello)
+bs, be = bi["sni_start"], bi["sni_end"]
+splits = set()
+for _ in range(60):
+    bp = tf._ensure_sni_split([big_hello[:bi["total"]]],
+                              big_hello[:bi["total"]], bi)
+    # first hostname segment ends somewhere in (s, e)
+    s0 = 0
+    for seg in bp:
+        if s0 < bs + (be - bs) and s0 + len(seg) > bs:
+            if s0 + len(seg) < be:
+                splits.add(s0 + len(seg) - bs)
+            break
+        s0 += len(seg)
+check("guarantee split point varies across connections",
+      len(splits) >= 10, f"{sorted(splits)[:8]} (n={len(splits)})")
+# contract holds for every randomized split: both halves shorter than the
+# hostname → never the whole hostname in one segment
+bp2 = tf.fragment(big_hello, "chunk", 255)
+check("randomized split still keeps the whole-hostname guarantee",
+      not any(big_hello[bs:be] in p for p in bp2))
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

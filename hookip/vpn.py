@@ -187,6 +187,14 @@ def _warp_status():
         return "connected"
     if re.search(r"status(\s+update)?:\s*disconnected\b", low):
         return "disconnected"
+    # a status line that says SOMETHING ELSE (Connecting, Registering,
+    # error codes) is authoritative in its own right: the old code fell
+    # through to the bare-word check, so an error line merely MENTIONING
+    # 'disconnected' ('the last session was disconnected unexpectedly')
+    # turned a live 'Status: Connecting' into a claimed OFF — the exact
+    # lie this function exists to prevent
+    if re.search(r"status(\s+update)?:", low):
+        return None
     if re.search(r"\bdisconnected\b", low):
         return "disconnected"
     return None
@@ -375,7 +383,9 @@ def _probe():
             continue
         confirm = _CONFIRMS.get(spec["kind"]) if spec.get("confirm") else None
         if confirm is not None:
-            state, confident = confirm(spec)
+            state, _confident = confirm(spec)
+            # _confident is deliberately unused HERE: the state dict alone
+            # decides this registry-driven registry path's display
             if state is not None:
                 if state.get("connected") is False:
                     # installed and switched OFF is NOT an active VPN:
@@ -466,6 +476,164 @@ def peek():
     old version handed out the SHARED cache dict, so any caller that
     mutated the result silently corrupted the cache for everyone."""
     return dict(_last) if _last else None
+
+
+# ---- installed-but-not-running detection ------------------------------
+# Process presence (detect()) can only see RUNNING apps: a VPN whose
+# GUI is closed and whose service is stopped is INVISIBLE to it — yet
+# "do I already have one of those?" is exactly what the user needs to
+# know before installing a second VPN. installed() answers from the
+# registry instead: uninstall entries and the service registry key (a
+# service is registered whenever it is INSTALLED, running or not).
+_INSTALL_MARKERS = (
+    ("cloudflare-warp", "Cloudflare WARP",
+     ("cloudflare warp", "cloudflarewarp", "warp-svc")),
+    ("wireguard", "WireGuard", ("wireguard",)),
+    ("mullvad", "Mullvad VPN", ("mullvad",)),
+    ("tailscale", "Tailscale", ("tailscale",)),
+    ("pia", "Private Internet Access", ("private internet access", "pia-")),
+    ("nordvpn", "NordVPN", ("nordvpn",)),
+    ("protonvpn", "Proton VPN", ("proton vpn", "protonvpn")),
+    ("expressvpn", "ExpressVPN", ("expressvpn",)),
+    ("surfshark", "Surfshark", ("surfshark",)),
+    ("openvpn", "OpenVPN", ("openvpn",)),
+)
+
+_INSTALL_UNINSTALL_KEYS = (
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+    r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+)
+_INSTALL_SERVICES_KEY = (
+    r"SYSTEM\CurrentControlSet\Services")
+
+_installed_cache_lock = threading.Lock()
+# (names_tuple, monotonic-at) — annotated so the Optional-tuple shape is
+# declared, not inferred assignment-by-assignment
+_installed_cache: tuple[tuple[str, ...], float] | None = None
+_INSTALLED_TTL = 600.0             # installs/uninstalls are rare: 10 min
+
+
+def _registry_strings():
+    """(uninstall_displaynames_lower, service_key_names_lower) — ONE pass
+    over the registry. The first draft enumerated the whole Services key
+    (~600 subkeys) once PER VPN — 60 enumerations for 10 markers; this
+    reads everything twice per hive and every match happens in memory.
+    Enumeration only: no value read can raise on odd entries; every
+    OSError is a skip."""
+    try:
+        import winreg
+    except ImportError:
+        return set(), set()
+    displaynames, services = set(), set()
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for base in _INSTALL_UNINSTALL_KEYS:
+            try:
+                with winreg.OpenKey(hive, base) as bk:
+                    for i in range(winreg.QueryInfoKey(bk)[0]):
+                        try:
+                            sub = winreg.OpenKey(bk, winreg.EnumKey(bk, i))
+                        except OSError:
+                            continue
+                        with sub:
+                            try:
+                                dn = winreg.QueryValueEx(sub, "DisplayName")[0]
+                            except OSError:
+                                continue
+                            displaynames.add(str(dn).lower())
+            except OSError:
+                continue            # uninstall base unreadable on this hive
+        try:
+            with winreg.OpenKey(hive, _INSTALL_SERVICES_KEY) as sk:
+                for i in range(winreg.QueryInfoKey(sk)[0]):
+                    try:
+                        services.add(winreg.EnumKey(sk, i).lower())
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return displaynames, services
+
+
+def installed(force=False):
+    """Names of VPN apps INSTALLED on this machine, running or not.
+
+    Detection is registry-based (uninstall entries + service keys) and
+    deliberately INDEPENDENT of process presence: a VPN whose window is
+    closed and whose service is stopped is invisible to detect() but
+    still installed. Best effort: any registry read failure skips that
+    key, and an unreadable registry answers [] — never raises. Cached
+    for 10 minutes (installs and uninstalls are rare); force=True
+    re-reads. The PIA marker is 'pia-' (with the dash) to keep 'pia'
+    from matching unrelated words (e.g. 'Olympia', 'thailand')."""
+    global _installed_cache
+    with _installed_cache_lock:
+        if not force and _installed_cache is not None:
+            names, at = _installed_cache
+            if time.monotonic() - at < _INSTALLED_TTL:
+                return list(names)
+    found = []
+    try:
+        displaynames, service_names = _registry_strings()
+    except Exception:                  # noqa: BLE001 — best effort, never raise
+        displaynames, service_names = set(), set()
+    for kind, display, markers in _INSTALL_MARKERS:
+        hit = (any(m in dn for dn in displaynames for m in markers)
+               or any(m in sn for sn in service_names for m in markers))
+        if hit:
+            found.append(display)
+    with _installed_cache_lock:
+        _installed_cache = (tuple(found), time.monotonic())
+    return found
+
+
+def transition_note(prev, cur):
+    """What changed between two detect() states, for the watcher to
+    toast. PURE (no Tk, no processes) so the transition rules are
+    testable. prev/cur are detect() dicts or None. Returns
+    (log_level, title, body) or None when there is nothing worth saying.
+
+    Rules:
+    - the FIRST observation is the baseline, never an event (the Start
+      toast already mentions an active VPN; a toast at boot would be
+      the app telling the user what they already know)
+    - VPN ON  -> OFF: HookIP is doing the real work again — worth a
+      toast (the pill HIDES for an off VPN, so without this the user
+      would see the VPN pill just disappear with no explanation)
+    - VPN OFF/absent -> ON: the advice changes with the mode — say it
+    - unknown-state flapping (connected=None) changes NOTHING (the
+      pill text already covers it); only LOG it at debug level"""
+    def _on(st):
+        return bool(st) and st.get("connected") is True
+
+    def _off(st):
+        return bool(st) and st.get("connected") is False
+
+    if prev is None:
+        return None                     # first observation = the baseline:
+                                        # NOT an event (at startup the Start
+                                        # toast already mentions an active
+                                        # VPN — a second toast would repeat
+                                        # what the user already knows)
+    prev_on, cur_on = _on(prev), _on(cur)
+    if prev_on and not cur_on:
+        name = (prev.get("name") or prev.get("kind") or "the VPN")
+        return ("ok", f"{name} disconnected",
+                f"{name} is no longer connected — HookIP's SNI "
+                "fragmentation and DoH are doing the real work again.")
+    if cur_on and not prev_on:
+        name = (cur.get("name") or cur.get("kind") or "a VPN")
+        body = why_text(cur)
+        return ("info", f"{name} connected", body)
+    # both connected but a DIFFERENT VPN: the user switched tools — the
+    # pill text updates anyway, but 'X -> Y' is real information (a
+    # WARP-for-Mullvad swap changes the mode and the advice)
+    if prev_on and cur_on and (prev.get("kind") or prev.get("name")) != \
+            (cur.get("kind") or cur.get("name")):
+        old = prev.get("name") or prev.get("kind") or "one VPN"
+        new = cur.get("name") or cur.get("kind") or "another VPN"
+        return ("info", f"{new} connected",
+                f"Switched from {old} to {new}. " + why_text(cur))
+    return None
 
 
 _WHY_CONNECTED_OVERRIDE = {

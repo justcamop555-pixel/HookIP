@@ -3,11 +3,17 @@ import random
 import struct
 
 
-def parse_client_hello(data):
+def parse_client_hello(data, allow_partial=False):
     """Parse the first TLS record if it is a ClientHello.
 
     Returns dict(total, sni_start, sni_end, host) with byte offsets absolute
     in *data*, or None when the payload is not a complete ClientHello record.
+
+    allow_partial=True additionally accepts a TIMEOUT-TRUNCATED record:
+    the sniff loop gave up mid-record, but everything up to the cut is
+    still real ClientHello bytes. Only structures that fit ENTIRELY inside
+    the received bytes are trusted — a host_name entry that itself is cut
+    in half yields no SNI (the caller then uses the emergency split).
     """
     try:
         if len(data) < 5 or data[0] != 0x16:
@@ -26,7 +32,14 @@ def parse_client_hello(data):
         if reclen == 0 or total > 5 + 65535:
             return None
         if len(data) < total:
-            return None
+            if not allow_partial:
+                return None
+            if len(data) < 6:      # not even the handshake header arrived
+                return None
+            # partial mode: the head is everything that arrived; every
+            # structure below is bounds-checked against the RECEIVED
+            # bytes, so a truncated record yields only what is complete
+            total = len(data)
         body = data[5:total]
         if body[0] != 0x01:
             return None
@@ -63,8 +76,14 @@ def parse_client_hello(data):
             # host_name entry in the list (even the second or third)
             # yields the SNI; a second SNI extension never clobbers one
             # we already parsed.
+            # BOUNDS: the name list and its entries are checked against
+            # ext_end (this extension's declared end), not len(body) —
+            # a buggy elen reaching past the extension must not read the
+            # FOLLOWING extension's bytes as name entries (a crafted
+            # neighbour extension could otherwise plant a fake host_name
+            # and steer the fragment split to attacker-chosen offsets).
             if (etype == 0 and sni_start is None and elen >= 5
-                    and p + elen <= len(body)):
+                    and p + elen <= ext_end):
                 # server_name_list: listlen(2) then entries of
                 # entrytype(1) namelen(2) name
                 q = p + 2
@@ -72,7 +91,7 @@ def parse_client_hello(data):
                 while q + 3 <= data_end:
                     etype2 = body[q]
                     nlen = int.from_bytes(body[q + 1:q + 3], "big")
-                    if q + 3 + nlen > len(body):
+                    if q + 3 + nlen > data_end:
                         break          # malformed — this ext yields nothing
                     if etype2 == 0:    # host_name
                         sni_start = 5 + q + 3
@@ -138,10 +157,16 @@ def _ensure_sni_split(parts, head, info):
         a, b = pos, pos + len(p)
         pos = b
         if a <= s and e <= b and (b - a) > 0:
-            # split INSIDE the hostname, not at its edges
-            mid = s + (e - s) // 2
-            out.append(head[a:mid])
-            out.append(head[mid:b])
+            # split INSIDE the hostname, not at its edges. The split
+            # point is RANDOM, not the fixed midpoint: a deterministic
+            # cut is itself a fingerprint (every connection splits the
+            # hostname at the same relative byte). Both halves stay
+            # strictly shorter than the hostname, so the guarantee —
+            # no whole hostname in one segment — still holds, and the
+            # pass stays never-coarser (only finer).
+            split = random.randint(s + 1, e - 1)
+            out.append(head[a:split])
+            out.append(head[split:b])
         else:
             out.append(p)
     return [p for p in out if p]
@@ -154,6 +179,16 @@ def fragment(data, strategy="smart", chunk_size=2):
     Returns a list of byte chunks to sendall() in order.
     """
     info = parse_client_hello(data)
+    if info is None and data[:1] == b"\x16":
+        # TIMEOUT-TRUNCATED hello: the sniff loop gave up mid-record, but
+        # everything up to the cut is still real ClientHello — usually
+        # WITH the SNI already inside (the hostname sits early in the
+        # record). The old fallback sent the whole partial hello in
+        # 4096-byte segments: effectively UNFRAGMENTED — the SNI sat in
+        # one segment for DPI exactly when the connection was already
+        # behaving badly. Partial parse recovers the SNI from the
+        # received bytes; the strategies below then split it normally.
+        info = parse_client_hello(data, allow_partial=True)
     try:
         n = min(255, max(1, int(chunk_size)))   # 255 = config ceiling: an
         # unbounded size (hand-edited settings, a buggy caller) would send
@@ -161,11 +196,40 @@ def fragment(data, strategy="smart", chunk_size=2):
     except (TypeError, ValueError):
         n = 2
     if info is None:
+        if data[:1] == b"\x16":
+            # EMERGENCY: a TLS record we cannot parse even partially (the
+            # record header itself is cut, or the structures are too
+            # mangled to locate the SNI). Never send this in 4096-byte
+            # chunks — a fragmenting proxy must not be the thing that
+            # hands DPI a clean big segment. Random 1–3-byte pieces: no
+            # piece can carry a hostname of 4+ chars whole (every real
+            # host is ≥ 4). TCP reassembly makes any split correct.
+            parts = []
+            i = 0
+            while i < len(data):
+                size = random.randint(1, 3)
+                parts.append(data[i:i + size])
+                i += size
+            return parts or [b""]
+        # non-TLS data (SSH/SMTP banners, unknown bytes): keep the coarse
+        # 4096-byte relay split — there is no SNI to hide in it
         return [data[i:i + 4096] for i in range(0, len(data), 4096)] or [b""]
 
     head = data[:info["total"]]
     rest = data[info["total"]:]
     has_sni = info["sni_start"] is not None
+    if not has_sni and data[:1] == b"\x16" and hello_needed(data) != 0:
+        # truncated record whose SNI never arrived complete — no structure
+        # to split at, but a partial hello must not leave the proxy as one
+        # big segment either (the tail of the hostname may still be
+        # arriving). Same emergency split as below.
+        parts = []
+        i = 0
+        while i < len(data):
+            size = random.randint(1, 3)
+            parts.append(data[i:i + size])
+            i += size
+        return parts or [b""]
 
     if not has_sni:
         # nothing to hide (IP-literal hosts, ECH-only edge cases): every

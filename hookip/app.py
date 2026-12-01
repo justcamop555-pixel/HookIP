@@ -7,7 +7,6 @@ import sys
 import socket
 import ssl
 import subprocess
-import sys
 import threading
 import time
 import traceback
@@ -23,6 +22,7 @@ from .config import Config, SETTINGS_PATH, DEFAULTS, APP_DIR as _APP_DIR
 from .logutil import Log
 from .perf import profile
 from .proxy import ProxyServer, Stats
+from .proxy import _upstream_target   # noqa: E402 — loop-guard parser
 from .tooltips import Tooltip, NotebookTips
 from . import winproxy
 from . import notify
@@ -276,8 +276,8 @@ class App:
         root.title(f"{APP_NAME} v{__version__}"
                    + (f" · build {__build_id__}" if __build_id__ else "")
                    + _title_tag())
-        root.geometry("880x640")
         root.minsize(760, 560)
+        root.geometry(self._restore_geometry())   # or the default
         root.configure(bg=BG)
         try:
             root.iconbitmap(resource_path(_icon_asset()))
@@ -315,6 +315,25 @@ class App:
         self.root.after(120, self._pump_tray)
         if not self.tray.available:
             self.log.debug("System tray unavailable — window-only mode.")
+        # Windows session end (logoff / shutdown / restart): catch the
+        # WM_QUERYENDSESSION/WM_ENDSESSION broadcasts Tk can never see and
+        # run the real close path — a proxy left engaged through a reboot
+        # leaves the machine pointing at a dead 127.0.0.1:<port>
+        self._close_done = False
+        self._end_watch = None
+        try:
+            self._end_watch = winproxy.SessionEndWatcher(
+                lambda: self._ui_queue.put(("session_end", ())))
+            if self._end_watch.start():
+                self.log.debug("Session-end watcher running.")
+            else:
+                self._end_watch = None
+                self.log.debug("Session-end watcher unavailable — "
+                               "RunOnce restore is the fallback.")
+        except Exception as exc:            # noqa: BLE001 — never blocks startup
+            self._end_watch = None
+            self.log.debug(f"session-end watcher not started: "
+                           f"{type(exc).__name__}: {exc}")
         # updates are MANUAL-ONLY: no startup check, no 12 h/30 min timers.
         # The user said 'i never ask for update' — HookIP must never touch
         # the update machinery uninvited (the old auto-check produced
@@ -427,6 +446,8 @@ class App:
                 kind, args = self._ui_queue.get_nowait()
                 if kind == "show":
                     self._show_self()
+                elif kind == "session_end":
+                    self._handle_session_end()
                 elif kind == "update":
                     self._update_result(*args)
                 elif kind == "diag_done":
@@ -439,6 +460,8 @@ class App:
                     self._set_running_ui(False)
                 elif kind == "reapply":
                     self._reapply_system_proxy(args[0] if args else True)
+                elif kind == "reapply_drift":
+                    self._repair_proxy_drift()
                 elif kind == "vpn":
                     self._apply_vpn_state(args[0] if args else None)
                 elif kind == "upstream_ui":
@@ -652,10 +675,11 @@ class App:
     @staticmethod
     def _unusable_in_pac(p):
         """Patterns the served PAC must skip (they would corrupt its JS):
-        control characters, quotes, backslashes. Mirrors the guard in
-        ProxyServer._serve_pac — keep both in sync."""
+        control characters, quotes, backslashes, ';'. Mirrors the guard
+        in ProxyServer._serve_pac — keep both in sync (';' is also the
+        WinINET ProxyOverride separator, so every side drops it)."""
         return (any(ord(c) < 0x20 or ord(c) == 0x7f for c in p)
-                or '"' in p or "'" in p or "\\" in p)
+                or '"' in p or "'" in p or "\\" in p or ";" in p)
 
     def _upstream_gone(self):
         """Detection found no network proxy on this network. Clear the
@@ -687,6 +711,25 @@ class App:
         shown = ", ".join(pats[:5]) + (
             f" … (+{len(pats) - 5} more)" if len(pats) > 5 else "")
         self.log.info(f"{len(pats)} domain exclusion(s) active: {shown}")
+        # WinINET silently truncates the manual ProxyOverride when it
+        # outgrows its internal buffer (~2 KB) — bypass entries beyond
+        # the cap vanish and traffic goes through HookIP instead. The
+        # tunnel side still excludes them, so the OUTCOME stays right,
+        # just with an extra hop; PAC mode has no such limit. Warn once
+        # so the user knows WHY manual mode behaves slightly differently
+        try:
+            from .winproxy import LOCAL_PROXY_OVERRIDE, bypass_patterns
+            total = (len(LOCAL_PROXY_OVERRIDE)
+                     + sum(len(p) + 1 for p in bypass_patterns(pats)))
+            if total > 1900:
+                self.log.warn(
+                    f"The exclusion list is large (bypass list ~{total} "
+                    "chars) — Windows truncates the manual-mode bypass "
+                    "list around 2 KB, so some entries are handled with "
+                    "an extra hop there. Fewer or narrower patterns fix "
+                    "it; PAC mode has no such limit.")
+        except Exception:              # noqa: BLE001 — warn is best effort
+            pass
         for p in pats:
             if self._unusable_in_pac(p):
                 self.log.warn(
@@ -825,7 +868,14 @@ class App:
         self._update_running = True
         self._update_manual = manual
         self.update_label.configure(text="checking…", fg=MUTED)
-        threading.Thread(target=self._update_worker, daemon=True).start()
+        try:
+            threading.Thread(target=self._update_worker, daemon=True).start()
+        except RuntimeError as exc:
+            # 'can't start new thread': without this, the flag stayed True
+            # forever (same stuck-'already running' trap as a worker death)
+            self._update_running = False
+            self.update_label.configure(text="check failed (no thread)", fg=MUTED)
+            self.log.error(f"Update check could not start: {exc}")
 
     def _update_worker(self):
         import json as _json
@@ -870,8 +920,16 @@ class App:
                     f"https://github.com/{self.UPDATE_REPO}/releases/latest",
                     headers={"User-Agent": "HookIP-updater"})
                 with fetch(req2) as r2:
-                    tag = r2.geturl().rsplit("/tag/", 1)[-1]
-                    if tag and tag != "latest":
+                    final = r2.geturl()
+                    if "/tag/" not in final:
+                        # NO releases at all: the redirect lands on the
+                        # plain releases page — the old rsplit returned
+                        # the WHOLE URL as the 'tag', producing a bogus
+                        # verdict ('build ahead of GitHub' against a
+                        # version string that was actually a URL)
+                        return None
+                    tag = final.rsplit("/tag/", 1)[-1]
+                    if tag and "/" not in tag and tag != "latest":
                         return tag
             except (OSError, ValueError):
                 pass
@@ -980,8 +1038,16 @@ class App:
             # leave the update check permanently stuck on 'already running')
             offline = True
             http_error = 0          # bad response, not offline
-        self._ui_queue.put(("update", (latest, url, offline, asset, sha_asset,
-                                       prerelease, body, http_error, sha_pre)))
+        try:
+            self._ui_queue.put(("update", (latest, url, offline, asset, sha_asset,
+                                           prerelease, body, http_error, sha_pre)))
+        finally:
+            # an unexpected exception ANYWHERE in the worker (memory error,
+            # a fault in a fallback path) must never leave _update_running
+            # stuck True — every future check would say 'already running'
+            # and the pill would sit on 'checking…' until the app restarts.
+            # _update_result clears it too; this is the worker-side net.
+            self._update_running = False
 
     @staticmethod
     def _ver_tuple(s):
@@ -1005,8 +1071,13 @@ class App:
         self._update_running = False
         # checksum obtained at CHECK time (github.com, rate-limit-proof):
         # a fallback source when the .sha256 asset cannot be fetched at
-        # DOWNLOAD time (same origin, fetched minutes earlier)
-        self._update_sha_pre = sha_pre
+        # DOWNLOAD time (same origin, fetched minutes earlier).
+        # GUARDED like the newer-release block below: _update_sha_pre is
+        # a LIVE verification source for an in-flight download — over-
+        # writing it mid-download (even with None on an offline check)
+        # corrupts that download's checksum chain.
+        if not bool(getattr(self, "_downloading", False)):
+            self._update_sha_pre = sha_pre
         # a running download OWNS the download button: a concurrent
         # 'Check for updates' used to rebind it to '⬇ Download' (or hide
         # it) mid-download — and a second download then corrupted the
@@ -1090,19 +1161,42 @@ class App:
                                   f"{latest} is out (you have v{__version__}). "
                                   "Click the banner in the app to get it.",
                                   timeout_s=12)
-                # one-click download straight from the release (public repo)
-                if asset:
-                    self._update_asset_url = asset
-                    self._update_sha_url = sha_asset
-                    self._update_body = body
-                    self._update_sha_pre = sha_pre
-                    self._pending_ver = latest
+                if _test_build():
+                    # a TEST build must not self-update: the frozen install
+                    # path renames the RUNNING exe away and gives the
+                    # download its exact NAME — the stable release would
+                    # end up running as 'HookIP-Test_x64.exe' (blue-icon
+                    # exe carrying the [TEST] title marker). Test builds
+                    # get the Releases-page pointer instead.
+                    self.log.ok(
+                        f"Update available ({latest}) — this is a TEST "
+                        "build, so it does not self-update. Install from "
+                        "the Releases page to switch to the stable build.")
+                    self._update_asset_url = None
+                elif asset:
+                    # one-click download straight from the release (public
+                    # repo). GUARDED against a running download: a
+                    # concurrent re-check used to rebind the checksum
+                    # sources MID-DOWNLOAD — the in-flight file was then
+                    # verified against the NEW release's checksum and a
+                    # GOOD download was deleted as a false mismatch. The
+                    # button was already guarded; the state was not.
                     if not dl_locked:
+                        self._update_asset_url = asset
+                        self._update_sha_url = sha_asset
+                        self._update_body = body
+                        self._update_sha_pre = sha_pre
+                        self._pending_ver = latest
                         self._dl_btn.configure(text=f"⬇ Download {latest}", state="normal")
-                    if not dl_locked:
                         self._dl_btn.pack(side="left", padx=(10, 0))
-                    self.log.info("A one-click download is available in "
-                                  "Settings → Updates.")
+                        self.log.info("A one-click download is available in "
+                                      "Settings → Updates.")
+                    else:
+                        # a download is in flight: leave its state alone,
+                        # the button is owned by the download anyway
+                        self.log.debug(
+                            f"{latest} seen while a download is running — "
+                            "its checksum sources stay untouched.")
                 if getattr(self, "_update_manual", False):
                     pr = "\n(This is a pre-release build.)" if prerelease else ""
                     if messagebox.askyesno(
@@ -1125,6 +1219,13 @@ class App:
         url = getattr(self, "_update_asset_url", None)
         if not url:
             return
+        if _test_build():
+            # belt and braces: test builds never get the button (see
+            # _update_result), but a stale URL from a pre-update check
+            # must not self-update the test exe either
+            self.log.warn("This is a TEST build — updates are not "
+                          "installed from here. Use the Releases page.")
+            return
         if getattr(self, "_downloading", False):
             self.log.info("A download is already running — it owns the "
                           "button until it finishes.")
@@ -1134,7 +1235,19 @@ class App:
             self._dl_btn.configure(state="disabled", text="downloading… 0.0 MB")
         except tk.TclError:
             pass
-        threading.Thread(target=self._download_worker, args=(url,), daemon=True).start()
+        try:
+            threading.Thread(target=self._download_worker, args=(url,),
+                             daemon=True).start()
+        except RuntimeError as exc:
+            # 'can't start new thread' on a loaded low-end machine: the
+            # flag used to stay True forever — the button stuck on
+            # 'downloading…' with no dl_done ever arriving
+            self._downloading = False
+            self.log.error(f"Update download could not start: {exc}")
+            try:
+                self._dl_btn.configure(state="normal", text="⬇ Download")
+            except tk.TclError:
+                pass
 
     def _dl_progress(self, mb, note=""):
         """Worker-thread safe: route through the UI queue."""
@@ -1449,6 +1562,17 @@ class App:
                 else:
                     messagebox.showerror(APP_NAME, msg)
                 return
+            # Windows Explorer caches file icons BY PATH: users who first
+            # ran an early build (v1.0.x shipped a different icon) keep
+            # seeing that stale icon on the updated exe forever unless the
+            # cache is flushed. SHCNE_ASSOCCHANGED makes Explorer drop
+            # every cached icon and re-extract them from the files — no
+            # reboot, no explorer restart. Best effort, never fatal.
+            try:
+                import ctypes
+                ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)
+            except Exception:
+                pass
             exe_path = exe            # the REAL running exe (any name)
             exe_dir = os.path.dirname(exe)
         else:
@@ -1519,6 +1643,62 @@ class App:
         except Exception:
             pass
 
+    def _restore_geometry(self):
+        """The window size/position for this launch: the SAVED one when it
+        is valid, else a default tall enough for every tab (the Settings
+        tab needs ~780px total — at the old fixed 640 the Settings file
+        line and the excluded-domains box were BELOW the fold, reachable
+        only by resizing the window). Saved geometries are validated: a
+        tiny/off-screen leftover (monitor unplugged) must not strand the
+        window outside the desktop."""
+        default = f"880x{min(780, max(560, self.root.winfo_screenheight() - 80))}"
+        saved = ""
+        try:
+            saved = str(self.cfg.win_geometry or "")
+        except (AttributeError, TypeError):
+            pass
+        if not saved:
+            return default
+        import re as _re
+        m = _re.match(r"^(\d+)x(\d+)([+-]\d+[+-]\d+)?$", saved)
+        if not m:
+            return default
+        w, h = int(m.group(1)), int(m.group(2))
+        w = max(760, w)
+        h = max(560, h)
+        geo = f"{w}x{h}"
+        if m.group(3):
+            geo += m.group(3)
+        # at least 120x60 px must intersect the primary screen — a fully
+        # off-screen restore is unreachable for a tray-hidden app
+        import re as _re2
+        pm = _re2.match(r"^[+-](\d+)[+-](\d+)$", m.group(3) or "")
+        if pm:
+            x, y = int(pm.group(1)), int(pm.group(2))
+            sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+            if x > sw - 120 or y > sh - 60 or x + 120 < 0 or y + 60 < 0:
+                return default
+        return geo
+
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _vscrollbar(parent, widget):
+        """Win7-style blue UP/DOWN scrollbar (W7.Vertical from _style)
+        wired to `widget`; the caller places it (pack it BEFORE the
+        widget it scrolls)."""
+        sb = ttk.Scrollbar(parent, style="W7.Vertical.TScrollbar",
+                           command=widget.yview)
+        widget.configure(yscrollcommand=sb.set)
+        return sb
+
+    @staticmethod
+    def _hscrollbar(parent, widget):
+        """Win7-style blue LEFT/RIGHT scrollbar wired to `widget`."""
+        sb = ttk.Scrollbar(parent, style="W7.Horizontal.TScrollbar",
+                           orient="horizontal", command=widget.xview)
+        widget.configure(xscrollcommand=sb.set)
+        return sb
+
     # ------------------------------------------------------------------
     def _style(self):
         s = ttk.Style(self.root)
@@ -1566,6 +1746,72 @@ class App:
         self.root.option_add("*TCombobox*Listbox.foreground", FG)
         self.root.option_add("*TCombobox*Listbox.selectBackground", "#2d3b5c")
         self.root.option_add("*TCombobox*Listbox.selectForeground", FG)
+
+        # W7 scrollbars: the ORIGINAL Windows 7 classic scrollbar — arrow
+        # buttons at BOTH ends (up/down and left/right) — in the app's
+        # blue theme. The trough/thumb are IMAGE elements (clam draws its
+        # trough AND thumb from the same `background` color — the first
+        # version ended up one solid blue bar with an INVISIBLE thumb:
+        # scroll position was unreadable). Images give exact control:
+        # dark trough, blue thumb with a light top edge and a dark
+        # bottom edge, like the real Win7 chrome. The arrow buttons stay
+        # clam's own (colored by -background below).
+        blue, blue_hi, blue_act = "#2d5fb8", "#3d78e0", "#4d8cf5"
+
+        def _w7_img(w, h, rows):
+            img = tk.PhotoImage(master=self.root, width=w, height=h)
+            for y, row in enumerate(rows):
+                img.put("{ " + " ".join(row) + " }", to=(0, y))
+            return img
+
+        sb_w = 15   # bar width in px (matches clam's default ~14-15px)
+        edge, body = "#245093", "#2d5fb8"
+        top_hi, bot_lo, trough_c = "#5b93f5", "#1c4080", "#0d1017"
+        v_trough = _w7_img(sb_w, 1, [[trough_c] * sb_w])
+        v_thumb = _w7_img(sb_w, 9, [
+            [edge] + [top_hi] * (sb_w - 2) + [edge],
+            *[([edge] + [body] * (sb_w - 2) + [edge]) for _ in range(7)],
+            [edge] + [bot_lo] * (sb_w - 2) + [edge]])
+        h_trough = _w7_img(1, sb_w, [[trough_c] for _ in range(sb_w)])
+        h_thumb = _w7_img(9, sb_w, [
+            [top_hi] * 9,
+            *([body] * 9 for _ in range(7)),
+            [bot_lo] * 9])
+        # keep the PhotoImage objects alive: ttk stores the element
+        # images WITHOUT holding a Python reference — GC'd images blank
+        # the scrollbar the first time Tk flushes its cache
+        self._sb_imgs = (v_trough, v_thumb, h_trough, h_thumb)
+        # ttk.Style's stub types layout()/element_create() as the GETTER
+        # only (layoutspec None) — the setters are legitimate Tcl; route
+        # them through an Any-typed binding so the rest of _style stays
+        # fully typed without ignore comments.
+        from typing import Any as _Any, cast as _cast
+        w7_layout = _cast(_Any, s.layout)   # setter overload hidden by the stub
+        w7_elem = _cast(_Any, s.element_create)
+        w7_elem("W7V.trough", "image", v_trough, sticky="ns")
+        w7_elem("W7V.thumb", "image", v_thumb,
+                border=(2, 2, 2, 2), sticky="nsew")
+        w7_elem("W7H.trough", "image", h_trough, sticky="we")
+        w7_elem("W7H.thumb", "image", h_thumb,
+                border=(2, 2, 2, 2), sticky="nsew")
+        w7_layout("W7.Vertical.TScrollbar", [
+            ("W7V.trough", {"sticky": "ns", "children": [
+                ("uparrow", {"side": "top"}),
+                ("W7V.thumb", {"expand": True, "sticky": "nsew"}),
+                ("downarrow", {"side": "bottom"})]})])
+        w7_layout("W7.Horizontal.TScrollbar", [
+            ("W7H.trough", {"sticky": "we", "children": [
+                ("leftarrow", {"side": "left"}),
+                ("W7H.thumb", {"expand": True, "sticky": "nsew"}),
+                ("rightarrow", {"side": "right"})]})])
+        for _name in ("W7.Vertical.TScrollbar", "W7.Horizontal.TScrollbar"):
+            s.configure(_name, troughcolor="#0d1017", background=blue,
+                        bordercolor="#2a3040", lightcolor=blue,
+                        darkcolor=blue, arrowcolor="#c9d6f0",
+                        relief="flat")
+            s.map(_name,
+                  background=[("active", blue_hi), ("pressed", blue_act)],
+                  arrowcolor=[("pressed", "white"), ("active", "white")])
 
     def _build(self):
         # header ----------------------------------------------------------
@@ -1642,7 +1888,6 @@ class App:
             "full-tunnel VPN up, HookIP's fragmentation and secure DNS "
             "are redundant and its direct DoH queries are hidden by the "
             "VPN. Hidden when no VPN (or a switched-off one) is found.")
-        self._vpn_refresh_scheduled = False
         # after the window paints — on a WORKER thread: detect() spawns
         # subprocesses (tasklist, warp-cli) and must never run on the UI
         # thread, where a hung probe could freeze the window
@@ -1650,8 +1895,10 @@ class App:
             target=self._refresh_vpn_pill, daemon=True).start())
         # the recurring re-arm lives ENTIRELY on the main thread: after
         # schedules the loop, the loop (main thread) re-schedules itself
-        # and spawns each detection worker
-        self.root.after(5 * 60 * 1000, self._vpn_refresh_loop)
+        # and spawns each detection worker (30 s cadence: fast enough to
+        # notice the user switching a VPN on or off)
+        self._last_vpn_state = None      # transition baseline (set by worker)
+        self.root.after(30 * 1000, self._vpn_refresh_loop)
         # flat-button hover feedback (header buttons)
         for btn, hot, cold in ((self.restore_btn, "#2a3244", "#202634"),):
             btn.bind("<Enter>", lambda e, b=btn, c=hot: b.configure(bg=c), add="+")
@@ -1696,6 +1943,20 @@ class App:
                 "Down/up traffic per second over the last 3 minutes\n"
                 "(green = received, blue = sent). Shows 'now' and 'peak' "
                 "rates while running; a 'stopped' note when off.")
+        # Secure-DNS live badge: the one thing the dashboard never showed
+        # — whether encrypted resolution is actually happening, or the
+        # network has knocked DoH down and plaintext DNS is serving the
+        # lookups (the exact condition whose WARNs used to be the only
+        # signal, buried in the log).
+        self.doh_badge = tk.Label(dash, text="Secure DNS: DoH active",
+                                  bg=PANEL, fg=OK, font=("Segoe UI", 9))
+        self.doh_badge.pack(anchor="w", pady=(4, 0))
+        Tooltip(self.doh_badge,
+                "Live Secure-DNS health. Green: encrypted DoH resolution is "
+                "active. Amber: DoH is unreachable on this network and "
+                "lookups are served by plaintext DNS the network can read "
+                "or forge. A tamper count means sudden NXDOMAINs appeared "
+                "for domains that resolved normally minutes earlier.")
         tk.Label(dash, text="Top domains this session", bg=PANEL, fg=MUTED).pack(anchor="w", pady=(14, 2))
         cols = ("domain", "conns", "up", "down")
         self.dom_tree = ttk.Treeview(dash, columns=cols, show="headings", height=7)
@@ -1703,6 +1964,8 @@ class App:
                              ("up", "Sent", 90), ("down", "Received", 100)):
             self.dom_tree.heading(cid, text=text)
             self.dom_tree.column(cid, width=w, anchor="w")
+        dom_sb_y = self._vscrollbar(dash, self.dom_tree)
+        dom_sb_y.pack(side="right", fill="y", pady=(6, 0))
         self.dom_tree.pack(fill="both", expand=True)
         Tooltip(self.dom_tree,
                 "The sites your apps used most this session, ranked by "
@@ -1730,8 +1993,12 @@ class App:
         self._log_query = ""
         tk.Label(bar, text="🔍 Find:", bg=PANEL, fg=MUTED).pack(side="left", padx=(10, 4))
         self.log_search = tk.Entry(bar, bg="#171c26", fg=FG, bd=0,
-                                   insertbackground=FG, width=18)
-        self.log_search.pack(side="left")
+                                   insertbackground=FG, width=16)
+        # expand=True: the entry absorbs leftover toolbar space instead of
+        # the toolbar crowding the Find box into a truncated sliver when
+        # the window is narrow (the fixed-width neighbours keep their
+        # size, the LAST-packed left widget shrinks first — this one)
+        self.log_search.pack(side="left", fill="x", expand=True, padx=(0, 6))
         Tooltip(self.log_search,
                 "Show only lines containing this text (e.g. a hostname "
                 "or an error word). Leave empty to see everything; "
@@ -1780,17 +2047,12 @@ class App:
         Tooltip(self.jump_latest,
                 "You scrolled up while new lines arrived — click to jump "
                 "back to the live tail (it follows again automatically).")
-        # basename only: the full path made the toolbar so wide it was
-        # clipped by the Find box (the full path lives in the tooltip)
-        sf_lbl = tk.Label(bar, text=f"Session: {os.path.basename(self._log_file)}",
-                          bg=PANEL, fg=MUTED, font=("Segoe UI", 8))
-        sf_lbl.pack(side="right", padx=8)
-        Tooltip(sf_lbl,
-                f"This session's encrypted log file (.hlog): {self._log_file}\n\n"
-                "Each line is DPAPI-encrypted with a per-install key "
-                "before it touches disk — a copied file shows no browsing "
-                f"history. Logs are kept in {self._log_dir} "
-                "and pruned by age (default: 14 days).")
+        # no session-file label on the toolbar: the toolbar's fixed
+        # widgets (filter, find, buttons, counter) already overflow at the
+        # 880px default width — the label overlapped the Logs folder
+        # button. The session file is still visible where it belongs: the
+        # FIRST LOG LINE announces it, and the 'Logs folder' button's
+        # tooltip carries the full encrypted-path story already
         logwrap = tk.Frame(logf, bg=PANEL)
         logwrap.pack(fill="both", expand=True)
         # The Text MUST be a CHILD of logwrap. The first version packed it
@@ -1802,10 +2064,14 @@ class App:
         self.log_text = tk.Text(logwrap, bg="#0d1017", fg=FG, insertbackground=FG,
                                 font=("Consolas", 9), state="disabled", wrap="none",
                                 height=10)
-        sb_x = tk.Scrollbar(logwrap, orient="horizontal", command=self.log_text.xview)
-        self.log_text.configure(xscrollcommand=sb_x.set)
+        # Win7-style blue scrollbars, BOTH directions: the log pane had
+        # only a horizontal bar (and no vertical at all — long sessions
+        # were scroll-by-wheel-only)
+        sb_y = self._vscrollbar(logwrap, self.log_text)
+        sb_x = self._hscrollbar(logwrap, self.log_text)
         # wrap='none' with NO horizontal scrollbar used to clip long lines
         # (hostnames, error text) — you could see they existed, never read them
+        sb_y.pack(side="right", fill="y")
         self.log_text.pack(side="top", fill="both", expand=True)
         sb_x.pack(side="bottom", fill="x")
         Tooltip(self.log_text,
@@ -2083,6 +2349,27 @@ class App:
                     "release is detected.")
         add_row("Updates", upd, 11)
 
+        # UNINSTALL: the one job that used to take many manual steps —
+        # stop, restore, find the RunOnce entry, find the autostart
+        # entry, find the env variables, delete the exe, delete the data
+        # folder — in the right order, or a leftover entry kept
+        # re-appearing or pointing at a deleted file.
+        del_row = tk.Frame(grid, bg=PANEL)
+        del_btn = tk.Button(
+            del_row, text="Uninstall HookIP…", command=self._uninstall,
+            bg="#33202a", fg="#f0a8b2", bd=0, padx=10, pady=4,
+            activebackground="#452530", activeforeground="#ffd6dc",
+            cursor="hand2")
+        del_btn.pack(side="left")
+        Tooltip(del_btn,
+                "Removes HookIP completely, in one safe order: stops the "
+                "proxy and restores your ORIGINAL Windows connection "
+                "settings, clears the autostart entry, the crash-cleanup "
+                "registration and the CLI-tool env variables, then deletes "
+                "the program file and all data (settings, logs, backup) "
+                "after HookIP exits. Asks for confirmation first.")
+        add_row("Uninstall", del_row, 12)
+
         row = tk.Frame(setf, bg=PANEL)
         tk.Label(row, text="Excluded domains (one per line, wildcards allowed).\n"
                            "These sites skip HookIP completely — useful for\n"
@@ -2097,10 +2384,14 @@ class App:
         self.set_widgets.append(rb)   # disabled while the proxy runs
         Tooltip(rb, "Put the excluded list back to the default entries.")
         row.pack(fill="x", pady=(10, 2))
-        self.excl_text = tk.Text(setf, bg="#0d1017", fg=FG, insertbackground=FG,
+        exclwrap = tk.Frame(setf, bg=PANEL)
+        exclwrap.pack(fill="x")
+        self.excl_text = tk.Text(exclwrap, bg="#0d1017", fg=FG, insertbackground=FG,
                                  font=("Consolas", 9), height=5)
         self.excl_text.insert("1.0", "\n".join(self.cfg.excluded))
-        self.excl_text.pack(fill="x")
+        sb_excl = self._vscrollbar(exclwrap, self.excl_text)
+        sb_excl.pack(side="right", fill="y")
+        self.excl_text.pack(side="left", fill="both", expand=True)
         self.set_widgets.append(self.excl_text)
         Tooltip(self.excl_text,
                 "Domains that skip HookIP completely, in every proxy mode:\n"
@@ -2174,7 +2465,11 @@ class App:
         self.diag_tree.tag_configure("fail", foreground=ERR)
         self.diag_tree.tag_configure("warn", foreground=WARN)
         self.diag_tree.tag_configure("info", foreground=MUTED)
+        diag_sb_y = self._vscrollbar(diagf, self.diag_tree)
+        diag_sb_x = self._hscrollbar(diagf, self.diag_tree)
+        diag_sb_y.pack(side="right", fill="y", pady=(10, 0))
         self.diag_tree.pack(fill="both", expand=True, pady=(10, 0))
+        diag_sb_x.pack(side="bottom", fill="x")
         Tooltip(self.diag_tree,
                 "Diagnostic results: green = pass, amber = needs attention, "
                 "red = failed. Rows appear as each check finishes.")
@@ -2518,7 +2813,22 @@ class App:
         # through a dead LAN proxy, exactly what _upstream_gone exists
         # to prevent).
         field = self.upstream_var.get().strip()
-        cfg.upstream_proxy = winproxy._clean_upstream(field) if field else ""
+        # SELF-LOOP GUARD: an upstream pointing at HookIP's OWN listen
+        # address chains every connection into ITSELF (infinite proxy
+        # recursion). Loopback upstreams at OTHER ports (a local
+        # Clash/V2Ray) are legitimate and stay allowed.
+        loop_err = _upstream_self_loop(field, int(cfg.port))
+        if loop_err:
+            self.log.error(loop_err)
+            return
+        # the field is stored VERBATIM (trimmed): _clean_upstream STRIPS
+        # the user:pass@ part — using it here made the app silently DROP
+        # the credentials the user typed for an authenticating corporate
+        # proxy (every CONNECT then got a 407, and the 407 advisory told
+        # them to enter exactly what the app was stripping). The proxy
+        # layer parses scheme/creds per connection (_upstream_target/_
+        # upstream_creds); nothing needs normalizing ahead of time.
+        cfg.upstream_proxy = field
         self._user_upstream = cfg.upstream_proxy
         cfg.upstream_failover = bool(self.upfailover_var.get())
         cfg.proxy_mode = self.mode_var.get()
@@ -2633,6 +2943,21 @@ class App:
             (self.log.ok if n_w >= 2 else self.log.warn)(
                 f"Crash protection: {n_w}/2 watchdog process(es) watching "
                 "this session (heartbeat monitored).")
+            # WEAK-SPOT CHECK: HookIP sets the per-user WinINET proxy. Apps
+            # that use the SERVICE-level WinHTTP proxy instead bypass
+            # HookIP entirely — on a filtered network (school/corporate)
+            # they connect straight into the filter and 'refuse to
+            # connect' even while HookIP works perfectly for everything
+            # else. Warn once per start so the cause is diagnosable.
+            _wh = winproxy.winhttp_proxy_string()
+            if _wh:
+                self.log.warn(
+                    f"Windows WinHTTP proxy is set to {_wh} — apps that use "
+                    "the service-level proxy (some games, launchers, "
+                    "updaters) bypass HookIP and hit the network's filter "
+                    "directly. If an app refuses to connect while HookIP is "
+                    "on, clear it in an ADMIN terminal: 'netsh winhttp "
+                    "reset proxy'.")
             # CLI-tool routing (optional, default OFF): set the env entries
             # AFTER the system proxy succeeded — if the start aborts (bad
             # backup etc.) no env var may point at a dead port
@@ -2900,19 +3225,60 @@ class App:
         updated via the pump queue. Re-arming happens ONLY on the main
         thread (_vpn_refresh_loop) — the old version called
         self.root.after(...) from this WORKER, a cross-thread Tcl call
-        (undefined behaviour, can crash the interpreter)."""
+        (undefined behaviour, can crash the interpreter).
+
+        Also the ON/OFF watcher: the result is compared with the previous
+        one and a real connected→not-connected (or the reverse) transition
+        is logged AND toasted — the user flipping their VPN should see
+        HookIP notice (the pill HIDES for an off VPN, so without the
+        toast an off transition looked like the pill just vanish)."""
         if self._closing.is_set():
             return
         try:
-            state = vpndetect.detect()
+            # force=True: the watcher's WHOLE JOB is noticing changes —
+            # a cached 'no VPN' answer is trusted 5 minutes, which would
+            # delay a VPN being switched ON by up to 5.5 min (30 s loop
+            # + stale cache). The forced probe re-populates the cache
+            # for every other caller (Start toast, diagnostics).
+            state = vpndetect.detect(force=True)
         except Exception:
             state = None
+        # transitions are compared on the worker (pure dict logic in
+        # vpn.py) and only their EFFECTS (log, toast, pill) reach the UI.
+        # The BASELINE is the first COMPLETED probe: transition_note()
+        # treats prev=None as the baseline (no toast on the first
+        # answer), so the app must track "never probed" separately —
+        # otherwise a VPN connecting after a probe that found nothing
+        # would be swallowed: nothing -> connected would look like a
+        # first observation and never toast
+        try:
+            if not getattr(self, "_vpn_baseline_set", False):
+                self._vpn_baseline_set = True
+                self._last_vpn_state = state
+                note = None
+            else:
+                prev = self._last_vpn_state
+                note = vpndetect.transition_note(prev, state)
+                self._last_vpn_state = state
+            if note:
+                level, title, body = note
+                getattr(self.log, level, self.log.info)(
+                    f"VPN: {title} — {body}")
+                try:
+                    notify.notify(title, body, timeout_s=15)
+                except Exception:      # noqa: BLE001 — toast is best effort
+                    pass
+        except Exception:              # noqa: BLE001 — never breaks the pill
+            pass
         self._ui_queue.put(("vpn", (state,)))
 
     def _vpn_refresh_loop(self):
-        # periodic re-check: WARP can connect/disconnect while HookIP runs
+        # periodic re-check: VPNs connect/disconnect on the user's
+        # whim — 30 s keeps the answer honest without hammering
+        # tasklist (a probe costs ~0.1 s; a stuck CLI probe up to ~8 s
+        # on a broken install, still serialized on its own thread)
         try:
-            self.root.after(5 * 60 * 1000, self._vpn_refresh_loop)
+            self.root.after(30 * 1000, self._vpn_refresh_loop)
         except (RuntimeError, tk.TclError):
             return
         threading.Thread(target=self._refresh_vpn_pill, daemon=True).start()
@@ -2941,6 +3307,22 @@ class App:
         while not self._closing.is_set():
             if self._closing.wait(self._NETCHECK_INTERVAL):
                 return
+            # DRIFT CHECK (sleep/resume self-repair): while the proxy is
+            # running, the system settings must still point at HookIP. A
+            # watchdog restore after standby, a policy push or another
+            # tool can take the proxy away SILENTLY — the app used to
+            # keep claiming protection it no longer had (the reported
+            # 'closed the laptop, came back, no internet and HookIP
+            # never noticed'). The repair itself runs on the MAIN thread.
+            if self.running and self.proxy is not None:
+                try:
+                    cur = winproxy.read_current()
+                    if not winproxy._is_ours(
+                            cur, self._live_port or self.cfg.port,
+                            self.pac_token):
+                        self._ui_queue.put(("reapply_drift", ()))
+                except Exception:
+                    pass                # unreadable registry — next tick
             try:
                 sig = winproxy.network_signature()
             except Exception:
@@ -3144,14 +3526,21 @@ class App:
             cur = None
         now_ts = time.time()
         if cur is not None and not winproxy._is_ours(
-                cur, cfg.port, self.pac_token):
+                cur, getattr(self, "_live_port", None) or cfg.port,
+                self.pac_token):
             if now_ts - getattr(self, "_desync_warn_at", 0) > 300:
                 self._desync_warn_at = now_ts
+                # the network-watch loop AUTO-REPAIRS this exact condition
+                # (reapply_drift, 60-s cadence) since the sleep/resume fix —
+                # the old message ordered manual stop/start the repair was
+                # about to make unnecessary
                 self.log.warn(
                     "System proxy no longer points at HookIP "
                     "(changed externally or restored by crash "
-                    "protection) — traffic is bypassing HookIP. "
-                    "Press ⏹ Stop, then ▶ Start to re-arm.")
+                    "protection) — traffic is briefly bypassing HookIP. "
+                    "HookIP re-applies it automatically within a minute "
+                    "(watch for the confirmation); if it does not, "
+                    "press ⏹ Stop, then ▶ Start.")
         # silent-bypass guards:
         #
         # 1. A FOREIGN PAC URL outranks the manual proxy: another tool (or
@@ -3178,7 +3567,9 @@ class App:
                     "Another tool set a PAC script (AutoConfigURL: "
                     + winproxy.mask_proxy(ac) + ") — a PAC outranks the "
                     "manual proxy, so traffic is bypassing HookIP. "
-                    "Press ⏹ Stop, then ▶ Start to re-arm.")
+                    "HookIP re-applies its settings within a minute "
+                    "(watch for the confirmation); if the PAC keeps "
+                    "returning, press ⏹ Stop, then ▶ Start.")
             if winproxy.read_wpad_detect() and now_ts - getattr(
                     self, "_desync_warn_at", 0) > 300:
                 winproxy.clear_wpad_bit()
@@ -3246,6 +3637,40 @@ class App:
         except Exception:
             pass
         self.proxy = None
+
+    def _repair_proxy_drift(self):
+        """MAIN thread (via _pump_ui): the system proxy stopped pointing
+        at HookIP while the proxy is running — the classic case is the
+        sleep/resume watchdog restore (modern standby consumed the
+        watchdog's wait timeouts; the fix makes the watchdog
+        suspension-aware, but any other taker — a policy push, another
+        tool — must heal the same way). The watchdog's restore wrote the
+        user's ORIGINAL settings and deleted the backup + RunOnce entry:
+        re-apply goes through the FULL Start sequence (backup first, then
+        the proxy, RunOnce, fresh watchdog twins), so crash protection is
+        whole again instead of silently gone for the session."""
+        if not (self.running and self.proxy):
+            return                      # stopped while the tick queued
+        # after a sleep the network may have changed too — the drift
+        # repair is the proxy-side only; the netwatch signature tick
+        # handles adaptive-state resets on its own cadence
+        restricted = bool(str(getattr(self.cfg, "upstream_proxy", "") or
+                              "").strip())
+        try:
+            self._apply_proxy_settings(
+                self.cfg, bypass=None if restricted else self.cfg.excluded)
+            winproxy.set_runonce()
+            self.watchdog.start(self._live_port or self.cfg.port)
+            self.log.ok(
+                "System proxy re-applied — something took it away while "
+                "HookIP was running (a sleep/resume watchdog restore, a "
+                "policy tool, or manual change). Internet is protected "
+                "again; crash protection re-armed.")
+        except winproxy.BackupError as exc:
+            self._handle_backup_error(exc)
+        except Exception as exc:    # noqa: BLE001 — repair is best-effort
+            self.log.warn(f"Could not re-apply the drifted system proxy: "
+                          f"{type(exc).__name__}: {exc}")
 
     def _reapply_system_proxy(self, restricted=True):
         """Re-apply the system proxy after a background detection changed
@@ -3320,6 +3745,156 @@ class App:
         # deliberately NOT reflected into the Settings field: a detected
         # value written there (and persisted by cfg.save) would come back
         # on the next launch at home as if the user had typed it
+
+    # ------------------------------------------------------------------
+    def _uninstall(self):
+        """Settings → 'Uninstall HookIP': everything the app ever touched,
+        removed in ONE safe order. The manual job this replaces took many
+        steps and was easy to do halfway — a leftover autostart or RunOnce
+        entry kept launching (or pointing at) a deleted file, a leftover
+        env variable kept breaking git/curl, and deleting the running exe
+        was impossible anyway.
+
+        Order matters: (1) freeze all self-heal loops, (2) stop the proxy
+        → the watchdog and the FULL restore chain run (backup → recovery
+        script → registry sweep), (3) belt: sweep any HookIP state still
+        in the registry, (4) remove autostart / RunOnce / env entries,
+        (5) log + toast, (6) spawn a DETACHED waiter that deletes the exe
+        and all data AFTER this process exits (a running exe cannot
+        delete itself), (7) close WITHOUT saving settings — nothing of a
+        removed app should persist."""
+        frozen = bool(getattr(sys, "frozen", False))
+        exe = os.path.abspath(sys.executable) if frozen else ""
+        exe_dir = os.path.dirname(exe) if exe else ""
+        portable = bool(exe) and os.path.isfile(
+            os.path.join(exe_dir, "HookIP.portable"))
+        data_dir = _APP_DIR
+        what = ("stop the proxy and restore your original Windows "
+                "connection settings, then remove:\n"
+                " • the autostart entry, crash-cleanup registration and "
+                "CLI-tool env variables\n"
+                f" • the program file and all data ({data_dir})")
+        if not frozen:
+            what = ("stop the proxy and restore your original Windows "
+                    "connection settings, then remove the data folder "
+                    f"({data_dir}) — you are running from source, so the "
+                    "code itself is not touched")
+        if not messagebox.askokcancel(APP_NAME, "Uninstall HookIP?\n\nThis "
+                                      "will " + what +
+                                      "\n\nThis cannot be undone.",
+                                      icon="warning"):
+            return
+        # freeze the self-heal loops FIRST: no dashboard tick may re-arm a
+        # watchdog or re-apply the proxy between the steps below
+        self._closing.set()
+        # the close latch: a session-end broadcast arriving during the
+        # removal must not run the normal close path (it would SAVE the
+        # settings of the app being deleted and destroy the window twice)
+        self._close_done = True
+        if self._end_watch:
+            try:
+                self._end_watch.stop()
+            except Exception:
+                pass
+        if self.running:
+            try:
+                self.stop_proxy(tell_user=False)   # silent — uninstall speaks
+            except Exception as exc:  # noqa: BLE001 — uninstall is best-effort
+                self.log.warn(f"Uninstall: stop failed ({exc}) — "
+                              "continuing with the removal")
+        # BELT: nothing of ours may remain in the registry (a crash before
+        # the restore, a degraded-key session, a watchdog mid-restore)
+        try:
+            cur = winproxy.read_current()
+            ours_now = cur is not None and (
+                winproxy.looks_like_ours(cur)
+                or f"127.0.0.1:{self.cfg.port}" in str(cur.get("ProxyServer") or "")
+                or (self.pac_token or "") in str(cur.get("AutoConfigURL") or ""))
+            if ours_now:
+                winproxy.remove_proxy()
+                self.log.ok("Uninstall: stale HookIP proxy settings removed "
+                            "— connection is set to direct.")
+        except Exception as exc:    # noqa: BLE001
+            self.log.warn(f"Uninstall: could not verify the system proxy "
+                          f"({exc}) — check Settings if your internet "
+                          "behaves oddly after this.")
+        try:
+            winproxy.set_autostart(False)
+        except Exception as exc:    # noqa: BLE001
+            self.log.warn(f"Uninstall: autostart entry removal failed ({exc})")
+        try:
+            winproxy.clear_runonce()
+        except Exception as exc:    # noqa: BLE001
+            self.log.warn(f"Uninstall: crash-cleanup entry removal failed ({exc})")
+        try:
+            cleared, detail = winproxy.clear_user_env_proxy(self.cfg.port)
+            if cleared:
+                self.log.ok(f"Uninstall: CLI-tool env variables removed ({detail}).")
+        except Exception as exc:    # noqa: BLE001
+            self.log.warn(f"Uninstall: env variable cleanup failed ({exc})")
+        self.log.ok(
+            "Uninstall: connection settings restored, registrations "
+            "removed. HookIP closes now — the program and data files are "
+            "deleted right after. Goodbye!")
+        try:
+            notify.notify(
+                "HookIP — uninstalled",
+                "Connection settings restored and everything removed. "
+                "Thanks for using HookIP!", timeout_s=15)
+        except Exception:
+            pass
+        # DETACHED deletion waiter: waits for THIS process to fully exit,
+        # then removes the exe (and its .old), then the data. Portable
+        # mode shares the exe's folder with possibly unrelated files —
+        # delete only the files HookIP created there, never the folder.
+        targets = []
+        dir_target = None
+        if exe:
+            targets += [exe, exe + ".old"]
+        if portable:
+            for name in ("settings.json", "settings.json.bad", "proxy_backup.json",
+                         "restore.cmd", "env.json", "last_crash.txt",
+                         "HookIP.portable"):
+                targets.append(os.path.join(exe_dir, name))
+            targets.append(os.path.join(exe_dir, "logs"))
+        else:
+            dir_target = data_dir
+        ps_lines = _uninstall_waiter_lines(targets, dir_target, os.getpid())
+        try:
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden",
+                 "-ExecutionPolicy", "Bypass", "-Command", ps_lines],
+                creationflags=0x08000000)   # CREATE_NO_WINDOW
+        except OSError as exc:
+            # the waiter failed: say where the leftovers are instead of
+            # letting the user assume a clean uninstall
+            self.log.warn(
+                f"Uninstall: could not start the file-deletion helper ({exc}) "
+                f"— delete {exe or 'the program'} and {data_dir} manually.")
+            messagebox.showwarning(
+                APP_NAME,
+                "HookIP is unregistered and stopped, but the file deletion "
+                f"helper could not start.\nDelete these manually:\n"
+                f"{exe or '(run from source — no exe)'}\n{data_dir}")
+        # close WITHOUT saving settings — nothing of a removed app persists
+        # (also skips the strategy-memory persist: the data file is about
+        # to be deleted anyway)
+        try:
+            self.log.session_end()
+        except Exception:
+            pass
+        try:
+            self.log.close_file()
+        except Exception:
+            pass
+        try:
+            self.tray.stop()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            os._exit(0)             # destroy failed (pump race) — still exit
 
     def stop_proxy(self, tell_user=True):
         if not self.running:
@@ -3710,11 +4285,28 @@ class App:
                     self._wd_restarts = getattr(self, "_wd_restarts", 0) + 1
                     if self._wd_restarts <= 3:
                         try:
-                            self.watchdog.start(self.cfg.port)
-                            self.log.warn(
-                                "Watchdog child died — restarted "
-                                f"automatically ({self.watchdog.watchers()} "
-                                "of 2 protection processes were live).")
+                            respawned = self.watchdog.ensure_pair()
+                            if respawned:
+                                # respawn ONLY the dead twin — the old
+                                # start()-based re-arm first KILLED the
+                                # healthy one, leaving a 1-2 s window with
+                                # NO crash protection on every re-arm
+                                self.log.warn(
+                                    "Watchdog child died — respawned it "
+                                    "without touching the healthy twin "
+                                    f"({self.watchdog.watchers()} of 2 "
+                                    "protection processes live).")
+                            else:
+                                # the LIVE port (same rule the drift repair
+                                # and Start use) — cfg.port is its only
+                                # possible value while running, but stay
+                                # consistent
+                                self.watchdog.start(
+                                    self._live_port or self.cfg.port)
+                                self.log.warn(
+                                    "Watchdog child died — restarted "
+                                    f"automatically ({self.watchdog.watchers()} "
+                                    "of 2 protection processes were live).")
                         except OSError:
                             pass
                     elif not getattr(self, "_wd_cap_warned", False):
@@ -3756,6 +4348,32 @@ class App:
                 self._antitamper_tick()
             except Exception:      # noqa: BLE001 — never break the tick
                 pass
+            # SECURE-DNS BADGE: what the activity log only says in WARNs,
+            # the dashboard now says at a glance (text compared, so the
+            # update is a no-op most ticks)
+            badge = getattr(self, "doh_badge", None)
+            if badge is not None and self.proxy is not None:
+                try:
+                    st = self.proxy.resolver.secure_dns_status()
+                    if not st["doh_enabled"]:
+                        txt, color = "Secure DNS: off (plain DNS)", MUTED
+                    elif st["degraded"]:
+                        txt = (f"Secure DNS: DoH unreachable — plaintext DNS "
+                               f"serving ({st['plaintext_fallbacks']} lookup(s))")
+                        color = WARN
+                    else:
+                        txt, color = "Secure DNS: DoH active", OK
+                    if st["bypassed"]:
+                        txt += f" · {st['bypassed']} domain(s) on plain DNS"
+                    if st["tamper_events"]:
+                        txt += (f" · {st['tamper_events']} tamper "
+                                "alert(s)")
+                        color = WARN
+                    if txt != getattr(self, "_last_doh_badge", None):
+                        self._last_doh_badge = txt
+                        badge.configure(text=txt, fg=color)
+                except Exception:      # noqa: BLE001 — badge must never break the tick
+                    pass
             if self.root.state() == "normal":
                 self._draw_spark()
             if self.root.state() != "normal":
@@ -3796,7 +4414,7 @@ class App:
         self.spark.delete("all")
         w = max(50, self.spark.winfo_width() - 8)
         h = self.spark.winfo_height() - 8
-        samples = list(self.stats.samples)[-180:]
+        samples = self.stats.snapshot_samples()[-180:]
         if not self.running:
             self.spark.create_text(
                 w // 2, max(12, h // 2), text="stopped — live traffic appears here",
@@ -4031,6 +4649,24 @@ class App:
                 "VPN", "info",
                 "no VPN detected (None also covers a failed probe) — "
                 "HookIP's SNI fragmentation and DoH apply as usual")
+        # INSTALLED-but-not-running VPNs: process presence cannot see a
+        # VPN whose GUI is closed and service is stopped — the registry
+        # can. Knowing what is already on the machine matters (do not
+        # install a second VPN on top of the first)
+        try:
+            installed = vpndetect.installed()
+            if installed:
+                self._diag_result(
+                    "VPN installed", "info",
+                    f"installed on this machine (may not be running): "
+                    f"{', '.join(installed)}")
+            else:
+                self._diag_result(
+                    "VPN installed", "info",
+                    "no VPN apps found in the Windows uninstall/service "
+                    "registry")
+        except Exception:              # noqa: BLE001 — diagnostics only
+            pass
         import platform
         self._diag_result("Environment", "info",
                           f"HookIP {__version__}"
@@ -4451,6 +5087,25 @@ class App:
             finally:
                 tls.close()
 
+    def _handle_session_end(self):
+        """Windows is ending the session (logoff / shutdown / restart).
+        Run the real close path NOW: WM_ENDSESSION gives roughly five
+        seconds before the hard kill, and a proxy left engaged through a
+        reboot leaves the machine pointing at a dead 127.0.0.1:<port> —
+        no internet until HookIP runs again. The close path restores the
+        system proxy first (fastest, most important part), then saves.
+        Idempotent: a second broadcast (or a racing X click) is a no-op
+        via the _close_done latch.
+        """
+        if self._close_done:
+            return
+        try:
+            self.log.info("Windows session is ending — restoring the "
+                          "system proxy before shutdown…")
+        except Exception:
+            pass
+        self.on_close()
+
     def _on_close_request(self):
         """X button: hide to tray when tray mode is on — the proxy keeps
         running and the tray icon is the way back. Real exit lives in the
@@ -4466,13 +5121,31 @@ class App:
         self.on_close()
 
     def on_close(self):
+        # single-shot latch: tray Exit, a session-end broadcast and the X
+        # button can race — a second run would destroy an already
+        # destroyed window and session_end/close the log twice
+        if getattr(self, "_close_done", False):
+            return
+        self._close_done = True
         try:
             self._closing.set()
+            # the session-end watcher must not deliver a second broadcast
+            # while we are mid-close (its event is latched inside the
+            # watcher too, but stop() also frees the hidden window)
+            if self._end_watch:
+                try:
+                    self._end_watch.stop()
+                except Exception:
+                    pass
             if self.running:
                 self.stop_proxy(tell_user=False)   # no toast during exit
             # the final save must never skip the cleanup below (tray icon,
             # log file) — a failed save used to leave the tray icon behind
             try:
+                # window size/position travels with the settings: the next
+                # launch reopens the SAME shape instead of the default
+                # (remember=off forgets it, like everything else)
+                self.cfg.win_geometry = self.root.winfo_geometry()
                 self.cfg.minimize_to_tray = self.tray_var.get()
                 if self.cfg.remember:
                     self._cfg_save("exit")
@@ -4495,6 +5168,56 @@ class App:
                 pass
         finally:
             self.root.destroy()
+
+
+def _upstream_self_loop(field, own_port):
+    """Error message when a typed upstream points at HOOKIP itself, or
+    None when it is usable. A user pasting '127.0.0.1:<this port>' (or
+    any loopback spelling of it) makes every connection chain into our
+    own listener — an infinite proxy recursion that burns CPU and
+    sockets with zero traffic flowing. Loopback at OTHER ports (a local
+    Clash/V2Ray) is legitimate. Pure so the guard is testable.
+    """
+    field = str(field or "").strip()
+    if not field:
+        return None
+    # '::ffff:127.0.0.1:8890' is the IPv6-mapped loopback WITH port — but
+    # _upstream_target treats an unbracketed multi-colon host as a bare
+    # IPv6 (default port), so the mapped spelling must be pre-stripped
+    # here or the guard lets the self-loop through
+    probe = field
+    if probe.lower().startswith("::ffff:") and probe.count(":") > 2:
+        probe = probe[len("::ffff:"):]
+    try:
+        uh, up_ = _upstream_target(probe)
+    except Exception:
+        uh, up_ = probe, 0
+    uh_l = uh.lower().replace("::ffff:", "")   # IPv6-mapped loopback form
+    if up_ == int(own_port) and uh_l in (
+            "127.0.0.1", "localhost", "::1", "::", "0.0.0.0"):
+        return (f"Upstream proxy {field} points at HookIP itself (this "
+                f"proxy listens on 127.0.0.1:{own_port}) — that would "
+                "chain every connection into an infinite loop. Point it "
+                "at the OTHER proxy (e.g. a local Clash on its own port) "
+                "or leave it empty.")
+    return None
+
+
+def _uninstall_waiter_lines(targets, dir_target, pid):
+    """PowerShell for the detached uninstall waiter (pure function —
+    unit-testable): wait for the HookIP process to fully exit, then
+    delete the program file(s) and, when one was given, the whole data
+    folder. -LiteralPath everywhere: paths with apostrophes (O'Neil)
+    must not break the command the way the old unquoted waiter did."""
+    q = lambda s: str(s).replace("'", "''")
+    return ("Wait-Process -Id %d -ErrorAction SilentlyContinue; " % pid
+            + "Start-Sleep -Milliseconds 800; "
+            + "".join("Remove-Item -LiteralPath '%s' -Recurse -Force "
+                      "-ErrorAction SilentlyContinue; " % q(t)
+                      for t in targets if t)
+            + ("Remove-Item -LiteralPath '%s' -Recurse -Force "
+               "-ErrorAction SilentlyContinue" % q(dir_target)
+               if dir_target else ""))
 
 
 def _crash_log_dir_hint():

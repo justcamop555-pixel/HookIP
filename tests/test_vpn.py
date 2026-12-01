@@ -715,6 +715,143 @@ st = reg_detect(("tailscaled.exe",),
 check("tailscale trailing offline token still reads as disconnected",
       st is not None and st["connected"] is False, str(st))
 
+# ---- installed(): registry-based, sees CLOSED-and-stopped VPNs ---------
+def make_fake_winreg(uninstall, services):
+    """A fake winreg module. `uninstall` maps hive->list of uninstall
+    entries: (key_name, display_name) pairs; `services` maps
+    hive->list of service-key name strings. Note OpenKey's first arg is
+    the PARENT key object for subkey opens (not a hive) — the fake
+    tracks the parent context on each key."""
+    class FakeKey:
+        def __init__(self, subs, display=None, pairs=None):
+            self._subs = subs           # names for EnumKey
+            self._display = display     # DisplayName value (or None)
+            self._pairs = pairs or []   # (name, display) for subkey opens
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+    import collections
+    counts = collections.Counter()
+    reg = types.SimpleNamespace()
+    reg.HKEY_LOCAL_MACHINE = 0x80000002
+    reg.HKEY_CURRENT_USER = 0x80000001
+
+    def open_key(hive, path, *a, **k):
+        counts["open"] += 1
+        if isinstance(hive, FakeKey):
+            # subkey open (the code opens EnumKey results by bare name)
+            for n, d in hive._pairs:
+                if path == n:
+                    return FakeKey([], display=d)
+            return FakeKey([])
+        if path.endswith("Uninstall"):
+            return FakeKey([n for n, _ in uninstall.get(hive, [])],
+                           pairs=uninstall.get(hive, []))
+        if "Services" in path:
+            return FakeKey(services.get(hive, []))
+        return FakeKey([])
+
+    reg.OpenKey = open_key
+    reg.EnumKey = lambda k, i: k._subs[i]
+    reg.QueryInfoKey = lambda k: (len(k._subs), 0, 0)
+
+    def query(sub, name):
+        counts["query"] += 1
+        if sub._display is None:
+            raise OSError("no value")
+        return (sub._display, "REG_SZ")
+    reg.QueryValueEx = query
+    reg.call_counts = counts
+    return reg
+
+
+UNINSTALL_HKLM = 0x80000002
+with mock.patch.dict(sys.modules, {"winreg": make_fake_winreg(
+        {UNINSTALL_HKLM: [("WireGuard", "WireGuard")]}, {})}) as _m:
+    found = vpndetect.installed(force=True)
+check("installed(): uninstall DisplayName 'WireGuard' -> WireGuard",
+      found == ["WireGuard"], str(found))
+with mock.patch.dict(sys.modules, {"winreg": make_fake_winreg(
+        {}, {UNINSTALL_HKLM: ["WireGuardTunnel$home", "CloudflareWARP"]})}) \
+        as _m:
+    found = vpndetect.installed(force=True)
+check("installed(): service keys count (tunnel + CloudflareWARP)",
+      found == ["Cloudflare WARP", "WireGuard"], str(found))
+with mock.patch.dict(sys.modules, {"winreg": make_fake_winreg(
+        {UNINSTALL_HKLM: [("oly", "Olympia graphics tool"),
+                          ("noti", "Notifier")]},
+        {UNINSTALL_HKLM: ["NetHarness"]})}) as _m:
+    found = vpndetect.installed(force=True)
+check("installed(): unrelated software does NOT match the markers",
+      found == [], str(found))
+
+class _BrokenWinreg:
+    HKEY_LOCAL_MACHINE = 0x80000002
+    HKEY_CURRENT_USER = 0x80000001
+    @staticmethod
+    def OpenKey(*a, **k):
+        raise OSError("registry locked")
+with mock.patch.dict(sys.modules, {"winreg": _BrokenWinreg()}):
+    found = vpndetect.installed(force=True)
+check("installed(): unreadable registry -> [] (never raises)",
+      found == [], str(found))
+
+# ---- transition_note(): the ON/OFF watcher's rules ---------------------
+WARP_ON = {"kind": "cloudflare-warp", "name": "Cloudflare WARP",
+           "mode": "full", "detail": "full tunnel", "connected": True}
+WARP_OFF = {"kind": "cloudflare-warp", "name": "Cloudflare WARP",
+            "mode": "off", "detail": "installed, not connected",
+            "connected": False}
+UNKNOWN = {"kind": "nordvpn", "name": "NordVPN", "mode": None,
+           "detail": "running, state unknown", "connected": None}
+
+check("transition: first observation is the BASELINE (no event)",
+      vpndetect.transition_note(None, WARP_ON) is None, "")
+check("transition: nothing detected twice -> nothing",
+      vpndetect.transition_note(None, None) is None, "")
+n = vpndetect.transition_note(WARP_ON, WARP_OFF)
+check("transition: VPN turned OFF -> ok-level note saying HookIP works",
+      n is not None and n[0] == "ok" and "doing the real work" in n[2]
+      and "Cloudflare WARP" in n[1], str(n))
+n = vpndetect.transition_note(WARP_OFF, WARP_ON)
+check("transition: VPN turned ON -> info-level note with the WHY",
+      n is not None and n[0] == "info" and "already encrypted" in n[2],
+      str(n))
+check("transition: unknown-state flapping changes NOTHING",
+      vpndetect.transition_note(UNKNOWN, dict(UNKNOWN)) is None, "")
+n = vpndetect.transition_note(UNKNOWN, dict(WARP_ON))
+check("transition: unknown -> connected fires once the CLI answers",
+      n is not None and n[0] == "info", str(n))
+check("transition: connected -> unreadable is still an OFF event",
+      vpndetect.transition_note(WARP_ON, UNKNOWN) is not None, "")
+n = vpndetect.transition_note(
+    {"kind": "mullvad", "name": "Mullvad VPN", "mode": "full",
+     "detail": "full tunnel", "connected": True},
+    dict(WARP_ON))
+check("transition: swapping VPNs is reported with the switch named",
+      n is not None and "Switched from Mullvad" in n[2], str(n))
+check("transition: same VPN twice -> nothing",
+      vpndetect.transition_note(WARP_ON, dict(WARP_ON)) is None, "")
+check("transition: empty dicts are safe",
+      vpndetect.transition_note({}, {}) is None, "")
+
+# ---- warp-cli status fix: a live 'Status: Connecting' must not be
+# overruled by an error line mentioning 'disconnected' -------------------
+with mock.patch.object(
+        vpndetect.subprocess, "run",
+        fake_run(images=("warp-svc.exe",), warp_status=(
+            "Status: Connecting\n"
+            "Error: the last session was disconnected unexpectedly\n"))):
+    check("'Status: Connecting' stays UNKNOWN despite error noise",
+          vpndetect._warp_status() is None, "")
+with mock.patch.object(
+        vpndetect.subprocess, "run",
+        fake_run(images=("warp-svc.exe",), warp_status=(
+            "Error: the last session was disconnected unexpectedly\n"))):
+    check("bare 'disconnected' (no status line) still reads OFF",
+          vpndetect._warp_status() == "disconnected", "")
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

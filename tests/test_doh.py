@@ -10,6 +10,8 @@ from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import ssl as _ssl  # noqa: E402
+
 from hookip import doh as dohmod  # noqa: E402
 from hookip.doh import Resolver, ResolveError, VerifiedNegative  # noqa: E402
 
@@ -336,9 +338,14 @@ def test_sni_less_and_fallback():
         r._pool_max = 2
         return r
 
-    # bundled resolvers unchanged (vote math across suites assumes 4)
+    # bundled resolvers unchanged (vote math across suites assumes 5;
+    # DNS.SB added as a 5th SNI-less resolver — verified live: answers
+    # HTTP/1.1 DoH AND its cert carries IP SANs for both anycast IPs.
+    # Quad9 was considered first and REJECTED live: its endpoint answers
+    # HTTP 505 to HTTP/1.1 (RFC 8484 §5.2 — it requires HTTP/2), so it
+    # could never serve a single lookup here)
     names = [n for (n, _h, _i) in dohmod.RESOLVERS]
-    check("bundled DoH resolvers intact", len(names) == 4, str(names))
+    check("bundled DoH resolvers intact", len(names) == 5, str(names))
 
     captured = {}
     class RecordingConn(dohmod._DoHConn):
@@ -906,7 +913,7 @@ def test_circuit_breaker():
     check("breaker opened on every resolver",
           set(r._cb_open) == names, str(r._cb_open))
     pauses = [m for (lvl, m) in r.log.lines if lvl == "warn" and "paused" in m]
-    check("one pause warn per resolver (no spam)", len(pauses) == 4,
+    check("one pause warn per resolver (no spam)", len(pauses) == 5,
           f"{len(pauses)} pause warns")
     check("total outage: nobody is skipped",
           not any(r._cb_skip(n) for n in names), str(r._cb_open))
@@ -1241,6 +1248,122 @@ def test_doh_bypass_recorded_on_plaintext_success():
           str(snap))
 
 
+def test_resolver_alt_ip_on_connect_failure():
+    """Managed/filtered networks (Cisco Umbrella deployments) block the
+    WELL-KNOWN resolver IPs at the firewall while the providers' alternate
+    anycast IPs stay reachable. A connect-phase failure must try the
+    resolver's alternate IP before the resolver is declared failed — and
+    an ANSWERING resolver (NXDOMAIN etc.) must NOT hop IPs."""
+    r = make_resolver()
+    tried = []
+    name, dns_host, ip = dohmod.RESOLVERS[0]   # Cloudflare / 1.1.1.1
+
+    def session(name, dns_host, ip):
+        tried.append(ip)
+        if ip == "1.1.1.1":
+            raise OSError("connect timeout (firewall-blocked)")
+        c = FakeConn(ip, name)
+        c.default = {"rcode": 0, "answers": [("alt.test", 1, 300, "198.51.100.5")]}
+        assert c._reqlock.acquire(blocking=False)
+        return c
+
+    r._doh_session = session
+    with mock.patch.object(dohmod, "dnsmsg", StubDns):
+        out = r._doh_attempt(name, dns_host, ip, "alt.test", 1, b"q")
+    check("primary IP failed → alternate IP of the SAME resolver tried",
+          out[0] == "pos" and out[1] == ["198.51.100.5"], repr(out))
+    check("both the primary and the alternate IP were attempted",
+          tried == ["1.1.1.1"] + dohmod.RESOLVER_ALTS["Cloudflare"],
+          str(tried))
+
+    # mid-request reconnects follow the endpoint that WORKED, never the
+    # original (possibly blocked) argument
+    r_w = make_resolver()
+    tried_w = []
+
+    def session_w(name, dns_host, ip):
+        tried_w.append(ip)
+        if ip == "1.1.1.1":
+            raise OSError("connect timeout (firewall-blocked)")
+        c = FakeConn(ip, name)
+        c.default = {"rcode": 0, "answers": [("alt.test", 1, 300, "198.51.100.5")]}
+        assert c._reqlock.acquire(blocking=False)
+        if len(tried_w) == 2:
+            # the FIRST alternate-connection request dies mid-flight —
+            # triggers the fresh-session reconnect path
+            def die_first(host, payload, timeout=5.0):
+                raise OSError("pooled session died")
+
+            c.request = die_first
+        return c
+
+    r_w._doh_session = session_w
+    with mock.patch.object(dohmod, "dnsmsg", StubDns):
+        out3 = r_w._doh_attempt("Cloudflare", "cloudflare-dns.com", "1.1.1.1",
+                                "alt.test", 1, b"q")
+    check("reconnect after a session death still succeeds on the alternate",
+          out3[0] == "pos", f"{out3} tried={tried_w}")
+    check("the reconnect used the WORKING endpoint, not the blocked primary",
+          tried_w == ["1.1.1.1", "1.0.0.1", "1.0.0.1"], str(tried_w))
+
+    # an ANSWERING resolver must not hop IPs (its answer is evidence)
+    r2 = make_resolver()
+    tried2 = []
+
+    def session2(name, dns_host, ip):
+        tried2.append(ip)
+        c = FakeConn(ip, name)
+        c.default = {"rcode": 3, "answers": []}
+        assert c._reqlock.acquire(blocking=False)
+        return c
+
+    r2._doh_session = session2
+    with mock.patch.object(dohmod, "dnsmsg", StubDns):
+        out2 = r2._doh_attempt(name, dns_host, ip, "nx.test", 1, b"q")
+    check("answering resolver: no alternate-IP hop", out2[0] == "nx"
+          and tried2 == ["1.1.1.1"], f"{out2} tried={tried2}")
+
+
+def test_filter_blockpage_detected():
+    """Cisco Umbrella / OpenDNS answer every blocked name with their OWN
+    web-server IP — the 'destination' resolves and the app then fails TLS
+    against the filter's block page with a confusing error. Those answers
+    must be dropped with an HONEST verdict instead of being cached."""
+    r = make_resolver()
+    r._via_doh = lambda *a, **k: ([], 120, None)
+    r._via_tcp_dns = lambda *a, **k: ([], 0)
+    r._via_udp_dns = lambda *a, **k: ([], 0)
+    r._via_system = lambda *a, **k: (["146.112.61.104"], 60)
+    try:
+        r.resolve("blocked-by-umbrella.test")
+        check("Umbrella block-page answer is refused, not served", False,
+              "no raise")
+    except ResolveError as exc:
+        check("Umbrella block-page answer is refused, not served",
+              "Cisco Umbrella/OpenDNS" in str(exc), str(exc))
+    with r._lock:
+        neg = r._neg_cache.get(("blocked-by-umbrella.test", 1))
+    check("block-page verdict is cached as a negative, not a fake answer",
+          neg is not None and "block page" in neg[1], repr(neg))
+
+    # a MIXED answer keeps the real address(es)
+    r2 = make_resolver()
+    r2._via_doh = lambda *a, **k: ([], 120, None)
+    r2._via_tcp_dns = lambda *a, **k: (["146.112.61.104", "198.51.100.9"], 60)
+    r2._via_udp_dns = lambda *a, **k: ([], 0)
+    r2._via_system = lambda *a, **k: ([], 0)
+    ips = r2.resolve("mixed.test")
+    check("block-page IP dropped, real IP kept from a mixed answer",
+          ips == ["198.51.100.9"], repr(ips))
+
+    check("block-page detector: Umbrella range matches",
+          dohmod.is_filter_blockpage("146.112.255.155"))
+    check("block-page detector: OpenDNS redirect matches",
+          dohmod.is_filter_blockpage("208.67.222.222"))
+    check("block-page detector: real address does NOT match",
+          not dohmod.is_filter_blockpage("93.184.216.34"))
+
+
 def test_doh_bypass_skips_doh_attempt():
     """A force-ignored domain resolves WITHOUT touching DoH; once the
     bypass expires, DoH is asked again."""
@@ -1408,6 +1531,165 @@ def test_cache_trim_keeps_freshest():
           ("mid.test", 1) not in r._cache, str(keys))
 
 
+def test_cname_follow_zero_ttl_honored():
+    """Regression: the CNAME follow-up TTL was `ttl = _min_ttl(ans2) or ttl`
+    — a LEGIT 0-TTL ('do not cache') follow-up answer was conflated with
+    'no TTL found' and kept the OUTER query's TTL. Same 0-TTL fidelity
+    rule as the direct DoH / TCP / UDP paths."""
+    r = make_resolver()
+
+    def session(name, dns_host, ip):
+        c = FakeConn(ip, name)
+        c.default = {"rcode": 0,
+                     "answers": [("alias.test", 5, 300, "target.test")]}
+        c.script = [{"rcode": 0,
+                     "answers": [("target.test", 1, 0, "198.51.100.7")]}]
+        assert c._reqlock.acquire(blocking=False)
+        return c
+
+    r._doh_session = session
+    with mock.patch.object(dohmod, "dnsmsg", StubDns):
+        ips, ttl, _note = r._via_doh("alias.test", 1)
+    check("CNAME follow-up: 0-TTL answer keeps its own TTL (not the "
+          "outer query's)", ips == ["198.51.100.7"] and ttl == 0,
+          f"ips={ips} ttl={ttl}")
+
+
+def test_tcp_length_prefix_split():
+    """The 2-byte DNS length prefix over TCP is a byte STREAM: a server
+    that delivers it in two segments (recv(2) returning 1 byte) used to
+    be abandoned as failed and the NEXT server tried — a needless extra
+    hop on lossy networks."""
+    class FakeTcpSock:
+        def __init__(self):
+            self.sent = []
+            self._chunks = [b"\x00", b"\x04", b"BODY"]
+
+        def sendall(self, b):
+            self.sent.append(b)
+
+        def recv(self, n):
+            return self._chunks.pop(0) if self._chunks else b""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    opened = []
+
+    def fake_create(addrport, timeout=0):
+        opened.append(addrport)
+        return FakeTcpSock()
+
+    class StubTcpDns:
+        TYPE_A = 1
+        TYPE_AAAA = 28
+
+        @staticmethod
+        def encode_query(h, q):
+            return b"Q"
+
+        @staticmethod
+        def parse_response(data, qname=None):
+            return 0, [("x", 1, 120, "203.0.113.9")]
+
+        @staticmethod
+        def extract_ips(answers, q):
+            return [v for (_n, t, _ttl, v) in answers if t == 1]
+
+    r = make_resolver()
+    with mock.patch.object(dohmod.socket, "create_connection", fake_create), \
+            mock.patch.object(dohmod, "dnsmsg", StubTcpDns):
+        ips, ttl = r._via_tcp_dns("split.test", 1)
+    check("TCP length prefix split across segments is assembled",
+          ips == ["203.0.113.9"], str(ips))
+    check("TCP fallback connected the resolver", opened == [("1.1.1.1", 53)],
+          str(opened))
+
+
+def test_cert_verify_failure_warns_once():
+    """Managed laptops with trimmed certificate stores fail CERTIFICATE
+    verification for one resolver while the others work (the school log
+    showed Cloudflare failing with 'unable to get local issuer
+    certificate' at DEBUG — invisible). Warn ONCE per resolver per
+    session with the explanation; verification is never disabled."""
+    import ssl as _ssl
+    r = make_resolver()
+
+    def session(name, dns_host, ip):
+        raise _ssl.SSLCertVerificationError(
+            "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: "
+            "unable to get local issuer certificate (_ssl.c:1147)")
+
+    r._doh_session = session
+    with mock.patch.object(dohmod, "dnsmsg", StubDns):
+        out1 = r._doh_attempt("Cloudflare", "cloudflare-dns.com", "1.1.1.1",
+                              "cert.test", 1, b"q")
+        out2 = r._doh_attempt("Cloudflare", "cloudflare-dns.com", "1.1.1.1",
+                              "cert.test", 1, b"q")
+    check("cert-verify failure is an attempt error, not a crash",
+          out1[0] == "err" and out2[0] == "err", f"{out1} {out2}")
+    warns = [l for (lvl, l) in r.log.lines
+             if lvl == "warn" and "certificate store" in l]
+    dupes = [l for (lvl, l) in r.log.lines
+             if lvl == "warn" and "DoH Cloudflare" in l]
+    check("cert-verify failure produces an explained WARN",
+          len(warns) == 1 and "never disabled" in warns[0], str(warns))
+    check("the WARN fires once per resolver (second attempt is DEBUG)",
+          len(dupes) == 1, str(dupes))
+
+
+def test_cert_verify_not_swallowed_by_alt_ip():
+    """The alternate-IP connect retry must NOT swallow a certificate
+    failure: the chain is identical on every IP of a resolver, so hopping
+    IPs cannot help and would mask the local-trust-store warn."""
+    import ssl as _ssl
+    r = make_resolver()
+    tried = []
+
+    def session(name, dns_host, ip):
+        tried.append(ip)
+        raise _ssl.SSLCertVerificationError("certificate verify failed")
+
+    r._doh_session = session
+    with mock.patch.object(dohmod, "dnsmsg", StubDns):
+        out = r._doh_attempt("Cloudflare", "cloudflare-dns.com", "1.1.1.1",
+                             "cert2.test", 1, b"q")
+    check("cert failure propagates instead of trying alternates",
+          out[0] == "err" and tried == ["1.1.1.1"], f"{out} tried={tried}")
+
+
+def test_trailing_dot_canonicalized():
+    """'example.com.' is a legal FQDN form (encode_query strips the dot
+    before encoding, parse_response ignores it when matching) — but the
+    CACHE KEYS used to keep it, so the same domain got two entries and a
+    cached negative for 'example.com' did not serve 'example.com.'."""
+    r = make_resolver()
+    calls = []
+
+    def fake_lookup(host, qtype, now):
+        # stand in for the REAL _lookup_uncached: it is the one that
+        # writes the cache — the fake mirrors that so the second call
+        # exercises the cache-hit path
+        calls.append(host)
+        with r._lock:
+            r._cache[(host, qtype)] = (now + 120, ["198.51.100.1"])
+        return ["198.51.100.1"]
+
+    r._lookup_uncached = fake_lookup
+    ips1 = r.resolve("TRAILING.test.")
+    check("trailing-dot host resolves",
+          ips1 == ["198.51.100.1"], str(ips1))
+    check("trailing-dot form canonicalized for cache keys",
+          calls == ["trailing.test"], repr(calls))
+    ips2 = r.resolve("trailing.test")
+    check("dotless form HITS the canonicalized cache entry",
+          ips2 == ["198.51.100.1"] and calls == ["trailing.test"],
+          f"ips={ips2} calls={calls}")
+
+
 def test_cache_keys_include_qtype():
     """Regression: the cache used to key by HOST only — an AAAA lookup of
     a name whose A answer was cached got the A records back (and an AAAA
@@ -1427,6 +1709,618 @@ def test_cache_keys_include_qtype():
           ("dual.test", dohmod.dnsmsg.TYPE_AAAA) in r._cache,
           str(sorted(r._cache)))
 
+
+# ---- in-flight coalescing keyed by (host, qtype) -----------------------
+def test_inflight_keyed_by_qtype():
+    """Regression: the in-flight map used to be keyed by HOST only — an
+    AAAA lookup waited behind (then took over after re-looping) an
+    unrelated in-flight A lookup for the same name, paying the full
+    rotation twice for AAAA-only names."""
+    r = make_resolver()
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_doh(host, qtype):
+        if not started.is_set():
+            started.set()          # the FIRST (A) lookup begins
+        release.wait(5)            # leader stays in flight
+        return ([f"ip-{qtype}"], 120, None)
+    r._via_doh = slow_doh
+    r._via_tcp_dns = lambda *a, **k: ([], 0)
+    r._via_udp_dns = lambda *a, **k: ([], 0)
+    r._via_system = lambda *a, **k: ([], 0)
+
+    out = {}
+    def leader():
+        out["a"] = r.resolve("co.test", dohmod.dnsmsg.TYPE_A)
+    t1 = threading.Thread(target=leader, daemon=True)
+    t1.start()
+    started.wait(5)
+    # the AAAA lookup must run its OWN in-flight leader while the A
+    # leader is still blocked: with the old host-only key the AAAA call
+    # joined the A event and waited (then re-looped into a second full
+    # rotation after the A lookup finished)
+    out6 = {}
+    def follower():
+        out6["aaaa"] = r.resolve("co.test", dohmod.dnsmsg.TYPE_AAAA)
+    t2 = threading.Thread(target=follower, daemon=True)
+    t2.start()
+    deadline = time.time() + 3
+    both = False
+    while time.time() < deadline:
+        keys = set(r._inflight)
+        if ("co.test", dohmod.dnsmsg.TYPE_A) in keys and \
+                ("co.test", dohmod.dnsmsg.TYPE_AAAA) in keys:
+            both = True
+            break
+        time.sleep(0.02)
+    check("A and AAAA run as SEPARATE in-flight leaders",
+          both, str(sorted(r._inflight)))
+    release.set()
+    t1.join(5); t2.join(5)
+    check("both lookups answer correctly",
+          out.get("a") == ["ip-1"] and out6.get("aaaa") == ["ip-28"],
+          f"{out} {out6}")
+    check("inflight map drained", not r._inflight, str(r._inflight))
+
+
+# ---- cross-type VerifiedNegative is a verdict, not noise ---------------
+def test_cross_type_verified_neg_not_swallowed():
+    """Regression: the cross-type block caught bare (ResolveError, ...)
+    — VerifiedNegative IS a ResolveError, so the TCP second opinion
+    confirming NXDOMAIN was silently degraded to 'no answer': the entry
+    kept the brief 60-s unconfirmed ttl instead of the verified 300-s
+    verdict."""
+    from hookip.doh import VerifiedNegative
+    r = make_resolver()
+    # primary type: DoH answers with a VERIFIED NODATA (A has no records) —
+    # an NXDOMAIN primary would skip the cross-type block entirely (the
+    # name does not exist at all), which is correct behavior, not this bug
+    def doh_primary(host, qtype):
+        return [], 120, "no A records (NODATA, verified via DoH AdGuard)"
+    # cross-type: DoH confirms via the CNAME path → VerifiedNegative
+    def doh_cross(host, qtype):
+        raise VerifiedNegative(
+            f"{host}: NXDOMAIN (verified via DoH AdGuard + ControlD)")
+    def doh(host, qtype):
+        if qtype == dohmod.dnsmsg.TYPE_AAAA:
+            return doh_cross(host, qtype)   # raises VerifiedNegative
+        return doh_primary(host, qtype)
+    r._via_doh = doh
+    r._via_tcp_dns = lambda *a, **k: ([], 0)
+    r._via_udp_dns = lambda *a, **k: ([], 0)
+    r._via_system = lambda *a, **k: ([], 0)
+    try:
+        r.resolve("goner.test")
+        check("cross-type verified NX raises ResolveError", False, "no raise")
+    except dohmod.ResolveError as exc:
+        msg = str(exc)
+        check("verified verdict reaches the caller",
+              "verified via DoH" in msg, msg)
+    key = ("goner.test", 1)
+    entry = r._neg_cache.get(key)
+    check("negative cached with the VERIFIED ttl (300 s)",
+          entry is not None and entry[1].startswith("NXDOMAIN")
+          and "verified" in entry[1], str(entry))
+    check("verified ttl beats the old 60-s unconfirmed ttl",
+          entry is not None and entry[0] - time.time() > 250, str(entry))
+
+
+# ---- 0 is a real TTL, not 'no TTL' -------------------------------------
+def test_zero_ttl_is_not_treated_as_missing():
+    """Regression: `(_min_ttl(answers) or 120)` conflated a legit 0-TTL
+    answer ('do not cache') with 'no TTL field' and cached it for 120 s."""
+    r = make_resolver()
+    r._via_doh = lambda host, qtype: ([], 120, None)
+    r._via_tcp_dns = lambda *a, **k: ([], 0)
+    r._via_udp_dns = lambda *a, **k: (["192.0.2.77"], 0)   # REAL 0-TTL
+    r._via_system = lambda *a, **k: ([], 0)
+    ips = r.resolve("fast.test")
+    check("0-TTL answer is served", ips == ["192.0.2.77"], repr(ips))
+    entry = r._cache.get(("fast.test", 1))
+    # the 10 s floor applies (a 10-s cache is harmless), NOT 120
+    check("0-TTL answer cached ~10 s, not 120 s",
+          entry is not None and 0 < entry[0] - time.time() <= 10.5,
+          str(entry))
+
+
+# ---- neg-cache compaction keeps the freshest half ----------------------
+def test_neg_cache_trim_keeps_freshest():
+    """The expired-only compaction kept EVERY alive negative — a burst of
+    unique dead domains blew past the cap for the lifetime of their ttl."""
+    r = make_resolver()
+    now = time.time()
+    far = [(f"dead{i}.test", (now + 300, "NXDOMAIN (cached)"))
+           for i in range(600)]
+    near = [(f"dying{i}.test", (now + 60, "NXDOMAIN (cached)"))
+            for i in range(600)]
+    r._neg_cache = dict(far + near)   # 1200 entries, all alive, cap 512
+    r._cache = {}
+    # trigger compaction through the real path: a successful resolve
+    r._via_doh = lambda host, qtype: (["192.0.2.5"], 120, None)
+    r._via_tcp_dns = lambda *a, **k: ([], 0)
+    r._via_udp_dns = lambda *a, **k: ([], 0)
+    r._via_system = lambda *a, **k: ([], 0)
+
+    class TinyNegProfile:
+        cache_cap = 4096
+        neg_cache_cap = 512
+
+    import unittest.mock as _mock
+    with _mock.patch.object(dohmod, "profile", lambda: TinyNegProfile()):
+        r.resolve("trigger.test")
+    check("neg cache compacted under the cap", len(r._neg_cache) <= 512,
+          str(len(r._neg_cache)))
+    # the freshest half survived: far entries (300 s) dominate over near
+    far_kept = sum(1 for h, _ in far if h in r._neg_cache)
+    near_kept = sum(1 for h, _ in near if h in r._neg_cache)
+    check("freshest negatives kept, not arbitrary", far_kept > near_kept,
+          f"far={far_kept} near={near_kept}")
+
+
+# ---- stale_since compaction is bounded ----------------------------------
+def test_stale_since_compaction():
+    """The staleness bookkeeping only popped entries when the SAME host
+    was served again — an outage storm left entries for hosts that never
+    returned, forever."""
+    r = make_resolver()
+    now = time.time()
+    r._stale_since = {f"gone{i}.test": now - 999999 for i in range(400)}
+    r._stale_since["fresh.test"] = now
+    r._cache = {}
+    r._via_doh = lambda host, qtype: (["192.0.2.9"], 120, None)
+    r._via_tcp_dns = lambda *a, **k: ([], 0)
+    r._via_udp_dns = lambda *a, **k: ([], 0)
+    r._via_system = lambda *a, **k: ([], 0)
+    # the compaction fires when the map exceeds 256 entries — no cap
+    # monkeypatch needed, the bound is hardcoded
+    r.resolve("trigger2.test")
+    check("stale_since compacted of dead entries",
+          "gone0.test" not in r._stale_since, str(len(r._stale_since)))
+    check("live stale_since entry survives",
+          "fresh.test" in r._stale_since, str(len(r._stale_since)))
+
+
+
+
+# ---- tamper-resistance: stale-before-forged-plaintext + 2-vote TCP + ----
+# ---- sudden-NX heuristic --------------------------------------------
+class _WireDns:
+    """dnsmsg stub that decodes a tiny text wire format so the REAL
+    _via_tcp_dns socket loop can be driven end-to-end: payload bytes are
+    [rcode][ip,ip,...] (answers typed A, ttl 300)."""
+    TYPE_A = 1
+    TYPE_AAAA = 28
+
+    @staticmethod
+    def encode_query(h, q):
+        return b"Q" + h.encode()
+
+    @staticmethod
+    def parse_response(resp, qname=None):
+        rcode = resp[0]
+        rest = resp[1:].decode()
+        answers = [(("n"), _WireDns.TYPE_A, 300, ip)
+                   for ip in rest.split(",") if ip]
+        return rcode, answers
+
+    @staticmethod
+    def extract_ips(answers, q):
+        return [v for (_n, t, _ttl, v) in answers
+                if t in (_WireDns.TYPE_A, _WireDns.TYPE_AAAA)]
+
+
+def _tcp_dns_script(script):
+    """script: list per TCP_DNS_FALLBACKS server of (rcode, [ips]) or None
+    (= connection reset). Returns (fake_create_connection, dialed_ips)."""
+    import socket as _socket
+    import struct as _struct
+    dialed = []
+
+    class FakeTCPSock:
+        def __init__(self, steps):
+            # steps is ONE (rcode, ips) tuple — or None for instant reset
+            self._steps = [steps]
+            self._buf = b""
+
+        def _load(self):
+            step = self._steps.pop(0) if self._steps else None
+            if step is None:
+                raise OSError("connection reset (injected)")
+            rcode, ips = step
+            payload = bytes([rcode]) + ",".join(ips).encode()
+            self._buf = _struct.pack(">H", len(payload)) + payload
+
+        def sendall(self, data):
+            return None
+
+        def recv(self, n):
+            if not self._buf:
+                self._load()
+            out, self._buf = self._buf[:n], self._buf[n:]
+            return out
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_create(addr, timeout=None):
+        idx = len(dialed)
+        dialed.append(addr[0])
+        steps = script[idx] if idx < len(script) else None
+        return FakeTCPSock(steps if steps is not None else [])
+
+    return fake_create, dialed
+
+
+def test_tcp_confirm_needs_two_votes():
+    """TAMPER FIX: ONE injected TCP NXDOMAIN must not upgrade an
+    unconfirmed DoH NX vote into a hard refusal — two DIFFERENT TCP
+    servers must agree (the plaintext port is the channel a middlebox
+    can inject into)."""
+    import socket as _socket
+    r = make_resolver()
+    r._via_doh = lambda host, qtype: (
+        [], 120, "NXDOMAIN (unconfirmed, single resolver)")
+    fake_create, dialed = _tcp_dns_script(
+        [(3, []), None, None])   # one NX, then two dead/reset servers
+    with mock.patch.object(dohmod, "dnsmsg", _WireDns),          mock.patch.object(_socket, "create_connection", fake_create):
+        out = r._via_tcp_dns("tamper.test", 1, doh_nx_vote=True)
+    check("one TCP NX + one dead server = NO confirmation",
+          out == ([], 120), str(out))
+    check("all three TCP servers were consulted",
+          len(dialed) == 3, str(dialed))
+
+    fake_create2, dialed2 = _tcp_dns_script([(3, []), (3, [])])
+    with mock.patch.object(dohmod, "dnsmsg", _WireDns),          mock.patch.object(_socket, "create_connection", fake_create2):
+        try:
+            r._via_tcp_dns("tamper2.test", 1, doh_nx_vote=True)
+            check("two agreeing TCP NX confirm the DoH vote", False, "no raise")
+        except VerifiedNegative as e:
+            check("two agreeing TCP NX confirm the DoH vote",
+                  "DoH + TCP DNS" in str(e) and "+" in str(e), str(e)[:100])
+
+
+def test_stale_served_before_forged_plaintext():
+    """TAMPER FIX: DoH unreachable (no verdict) + a recently-expired
+    TLS-authenticated answer -> the STALE answer is served and plaintext
+    DNS is never consulted. A network that blocks DoH and forges port-53
+    DNS cannot point a recently-visited site at a dead IP anymore."""
+    r = make_resolver()
+    r._via_doh = lambda host, qtype: ([], 120, None)   # outage: no note
+    plaintext_calls = []
+    r._via_udp_dns = lambda *a, **k: (plaintext_calls.append("udp") or ([], 0))
+    r._via_system = lambda *a, **k: (plaintext_calls.append("sys") or ([], 0))
+    now = time.time()
+    with r._lock:
+        r._cache[("hot.stalecheck.com", 1)] = (now - 60, ["198.51.100.7"])
+    ips = r._lookup_uncached("hot.stalecheck.com", 1, now)
+    check("stale answer served instead of plaintext",
+          ips == ["198.51.100.7"], str(ips))
+    check("plaintext DNS was NOT consulted at all",
+          plaintext_calls == [], str(plaintext_calls))
+    with r._lock:
+        hit = r._cache.get(("hot.stalecheck.com", 1))
+    check("stale serve re-cached at ttl 30",
+          hit is not None and 0 < hit[0] - now <= 30.5, str(hit))
+
+    # without a stale answer the plaintext chain still runs (and warns)
+    r2 = make_resolver()
+    r2._via_doh = lambda host, qtype: ([], 120, None)
+    r2._via_tcp_dns = lambda *a, **k: ([], 0)
+    r2._via_udp_dns = lambda *a, **k: (["93.184.216.34"], 60)
+    r2._via_system = lambda *a, **k: ([], 0)
+    ips2 = r2._lookup_uncached("cold.stalecheck.com", 1, time.time())
+    warns = [m for (lvl, m) in r2.log.lines if lvl == "warn"]
+    check("without a stale answer, plaintext still resolves",
+          ips2 == ["93.184.216.34"], str(ips2))
+    check("the plaintext degradation WARN still fires",
+          any("plaintext" in w for w in warns), str(warns[:1]))
+
+
+def test_sudden_nx_gets_short_ttl_and_warn():
+    """TAMPER-EVIDENT NEGATIVES: NXDOMAIN for a host that had a working
+    answer within the last hour -> 60 s negative (self-heals) + one WARN
+    naming the possible tampering; repeats within 10 min stay silent."""
+    r = make_resolver()
+    r._via_doh = lambda host, qtype: (
+        [], 120, "NXDOMAIN (verified via DoH Cloudflare, Google)")
+    r._via_udp_dns = lambda *a, **k: ([], 0)
+    r._via_system = lambda *a, **k: ([], 0)
+    now = time.time()
+    with r._lock:
+        r._cache[("takedown-study.com", 1)] = (now - 1800, ["198.51.100.3"])
+    try:
+        r._lookup_uncached("takedown-study.com", 1, now)
+        check("sudden NX raises", False, "no raise")
+    except ResolveError:
+        pass
+    with r._lock:
+        neg = r._neg_cache.get(("takedown-study.com", 1))
+    check("sudden NX cached briefly (60 s), not the full 300 s",
+          neg is not None and 0 < neg[0] - now <= 61, str(neg))
+    warns = [m for (lvl, m) in r.log.lines if lvl == "warn"]
+    check("tamper-evidence WARN fired",
+          any("tampering with secure" in w for w in warns), str(warns[:1]))
+
+    # a genuinely never-seen dead domain keeps the normal verified ttl
+    r2 = make_resolver()
+    r2._via_doh = lambda host, qtype: (
+        [], 120, "NXDOMAIN (verified via DoH Cloudflare, Google)")
+    r2._via_udp_dns = lambda *a, **k: ([], 0)
+    r2._via_system = lambda *a, **k: ([], 0)
+    try:
+        r2._lookup_uncached("genuinelydead-study.com", 1, time.time())
+        check("dead domain raises", False, "no raise")
+    except ResolveError:
+        pass
+    with r2._lock:
+        neg2 = r2._neg_cache.get(("genuinelydead-study.com", 1))
+    check("never-seen dead domain keeps the 300 s verified ttl",
+          neg2 is not None and neg2[0] - time.time() > 200, str(neg2))
+    warns2 = [m for (lvl, m) in r2.log.lines if lvl == "warn"]
+    check("no tamper WARN for a domain never seen before",
+          not any("tampering with secure" in w for w in warns2), str(warns2[:1]))
+
+
+
+
+# ---- Secure-DNS health tracking (dashboard badge + recovery log) ------
+def test_secure_dns_health_and_recovery():
+    """NEW LOG ACTION: DoH degradation was always WARNed, but the RECOVERY
+    (DoH answering again after plaintext fallbacks) was silent — the user
+    never saw secure DNS come back. Degradation now marks the resolver,
+    the first DoH answer logs ok exactly once, and secure_dns_status()
+    feeds the dashboard badge."""
+    r = make_resolver()
+    r._via_doh = lambda host, qtype: ([], 120, None)          # outage
+    r._via_tcp_dns = lambda *a, **k: ([], 0)
+    r._via_udp_dns = lambda *a, **k: (["93.184.216.34"], 60)
+    r._via_system = lambda *a, **k: ([], 0)
+    st0 = r.secure_dns_status()
+    check("healthy at start: not degraded",
+          st0["doh_enabled"] and not st0["degraded"]
+          and st0["plaintext_fallbacks"] == 0, str(st0))
+    r._lookup_uncached("down1.stalecheck.com", 1, time.time())
+    st1 = r.secure_dns_status()
+    check("plaintext fallback marks degraded + counts",
+          st1["degraded"] and st1["plaintext_fallbacks"] == 1
+          and st1["last_source"] == "udp", str(st1))
+    # DoH comes back
+    r._via_doh = lambda host, qtype: (["198.51.100.5"], 300, None)
+    r._cache.clear(); r._neg_cache.clear()
+    ips = r._lookup_uncached("back.stalecheck.com", 1, time.time())
+    oks = [m for (lvl, m) in r.log.lines if lvl == "ok"]
+    check("DoH answer resolves again", ips == ["198.51.100.5"], str(ips))
+    check("RECOVERY is logged once (new log action)",
+          len(oks) == 1 and "answering again" in oks[0], str(oks[:1]))
+    st2 = r.secure_dns_status()
+    check("recovery clears degraded + resets the counter",
+          not st2["degraded"] and st2["plaintext_fallbacks"] == 0, str(st2))
+    # a second DoH answer logs nothing more
+    r._cache.clear(); r._neg_cache.clear()
+    r._lookup_uncached("back2.stalecheck.com", 1, time.time())
+    oks2 = [m for (lvl, m) in r.log.lines if lvl == "ok"]
+    check("no duplicate recovery logs", len(oks2) == 1, str(oks2))
+
+    # tamper events surface in the status
+    r3 = make_resolver()
+    r3._via_doh = lambda host, qtype: (
+        [], 120, "NXDOMAIN (verified via DoH Cloudflare, Google)")
+    r3._via_udp_dns = lambda *a, **k: ([], 0)
+    r3._via_system = lambda *a, **k: ([], 0)
+    now = time.time()
+    with r3._lock:
+        r3._cache[("flip-tamper.com", 1)] = (now - 1800, ["198.51.100.3"])
+    try:
+        r3._lookup_uncached("flip-tamper.com", 1, now)
+    except ResolveError:
+        pass
+    st3 = r3.secure_dns_status()
+    check("tamper-evidence event counted",
+          st3["tamper_events"] == 1, str(st3))
+
+class _FakeBIO:
+    def read(self, n=-1):
+        return b""
+    def write(self, data):
+        return len(data)
+
+
+# ---- response-pipeline hardening ----------------------------------------
+def test_http_status_checked():
+    CRLF = "\r\n"
+    """A filtering middlebox answering 403 (or a resolver erroring) used to
+    fall into body validation and surface as a generic 'response is not a
+    DNS message' retry loop with no honest reason. Non-200 is now named."""
+    conn = object.__new__(dohmod._DoHConn)
+    conn.ip = "1.1.1.1"
+    conn.host = "cloudflare-dns.com"
+    conn.alive = True
+    conn.keepalive = True
+    conn.used = 0.0
+    conn._timeout = 3.5
+
+    class FakeSSL:
+        def __init__(self, resp):
+            self.resp = resp
+            self.sent = []
+        def write(self, data):
+            self.sent.append(data)
+            return len(data)
+        def read(self, n):
+            out = self.resp
+            self.resp = b""
+            return out
+
+    class FakeSock:
+        def settimeout(self, t):
+            pass
+        def sendall(self, d):
+            pass
+
+    body = b"blocked"
+    conn._bio_out = _FakeBIO()
+    conn.ssl = FakeSSL((b"HTTP/1.1 403 Forbidden" + CRLF.encode() + CRLF.encode()
+                        + b"Content-Length: 7" + CRLF.encode() + CRLF.encode()
+                        + body))
+    conn.sock = FakeSock()
+    raised = None
+    try:
+        conn.request("cloudflare-dns.com", b"\x12\x34abcd")
+    except dohmod.ResolveError as e:
+        raised = e
+    check("non-200 DoH response named and refused",
+          raised is not None and "DoH HTTP 403" in str(raised), repr(raised))
+    check("conn marked dead after a refused response", conn.alive is False, "")
+
+    # 200 with a garbage body still fails validation (unchanged behavior)
+    conn2 = object.__new__(dohmod._DoHConn)
+    conn2.ip, conn2.host, conn2.alive, conn2.used = "1.1.1.1", "h", True, 0.0
+    conn2.keepalive = True
+    conn2._timeout = 3.5
+    conn2.sock = FakeSock()
+    conn2._bio_out = _FakeBIO()
+    conn2.ssl = FakeSSL((b"HTTP/1.1 200 OK" + CRLF.encode() + CRLF.encode()
+                         + b"Content-Length: 7" + CRLF.encode() + CRLF.encode()
+                         + body))
+    raised2 = None
+    try:
+        conn2.request("h", b"\x12\x34abcd")
+    except dohmod.ResolveError as e:
+        raised2 = e
+    check("200 with a non-DNS body still fails validation",
+          raised2 is not None and "not a DNS message" in str(raised2),
+          repr(raised2))
+
+
+def test_request_deadline_stall():
+    """A network dribbling bytes kept every recv under the socket timeout
+    and the read loop alive FOREVER (both hedge workers hang, resolve()
+    blocks). A total deadline now cuts a stalled response off."""
+    conn = object.__new__(dohmod._DoHConn)
+    conn.ip, conn.host, conn.alive, conn.used = "1.1.1.1", "h", True, 0.0
+    conn._timeout = 3.5
+    conn.keepalive = True
+
+    class DripSSL:
+        def write(self, data):
+            return len(data)
+        def read(self, n):
+            raise _ssl.SSLWantReadError()
+
+    class DripSock:
+        def settimeout(self, t):
+            pass
+        def sendall(self, d):
+            pass
+        def recv(self, n):
+            return b"x"          # 1 byte 'progress' every read — never closes
+
+    conn._bio_out = _FakeBIO()
+    conn._bio_in = _FakeBIO()
+    conn.ssl = DripSSL()
+    conn.sock = DripSock()
+    fake_now = [1000.0]
+    real_time_mod = dohmod.time          # the MODULE — restore the module,
+    real_sleep = dohmod.time.sleep       # not a bound function (the flap
+                                         # tests patch it the same way)
+
+    class FakeTime:
+        @staticmethod
+        def time():
+            fake_now[0] += 1.0
+            return fake_now[0]
+        sleep = staticmethod(lambda s: None)
+
+    dohmod.time = FakeTime
+    raised = None
+    try:
+        conn.request("h", b"\x12\x34abcd", timeout=5.0)
+    except dohmod.ResolveError as e:
+        raised = e
+    finally:
+        dohmod.time = real_time_mod
+    check("slow-drip DoH response cut off by the total deadline",
+          raised is not None and "stalled" in str(raised), repr(raised))
+    check("deadline marked the connection dead", conn.alive is False, "")
+
+
+def test_min_ttl_includes_cname():
+    """The alias's own TTL was ignored: CNAME ttl 30 + A ttl 300 was cached
+    for 300 s, serving a renamed host's OLD destination."""
+    answers = [("x.test", 5, 30, "real.test"),
+               ("real.test", 1, 300, "1.2.3.4")]
+    check("CNAME TTL bounds the cached answer", dohmod._min_ttl(answers) == 30,
+          str(dohmod._min_ttl(answers)))
+    check("plain A answer unchanged", dohmod._min_ttl(
+        [("real.test", 1, 300, "1.2.3.4")]) == 300, "")
+
+
+def test_clear_cache_spares_checked_out_conns():
+    """'Clear DNS cache' closed every pooled socket INCLUDING ones
+    mid-request — an in-flight lookup failed for no reason. Idle conns
+    close; checked-out ones are marked dead (fail fast, never reused)."""
+    r = make_resolver()
+    closelog = {"idle": [], "busy": []}
+    idle = object.__new__(dohmod._DoHConn)
+    idle.ip, idle.host, idle.alive, idle.used = "1.1.1.1", "h", True, 0.0
+    idle._reqlock = threading.Lock()
+    idle.close = lambda: closelog["idle"].append(True)
+    busy = object.__new__(dohmod._DoHConn)
+    busy.ip, busy.host, busy.alive, busy.used = "8.8.8.8", "h", True, 0.0
+    busy._reqlock = threading.Lock()
+    busy._reqlock.acquire()
+    busy.close = lambda: closelog["busy"].append(True)
+    with r._pool_lock:
+        r._pool["Cloudflare"] = [idle, busy]
+    r.clear_cache()
+    check("idle conn closed by clear_cache", closelog["idle"] == [True], "")
+    check("checked-out conn NOT closed mid-request", closelog["busy"] == [], "")
+    check("checked-out conn marked dead (fail fast)", busy.alive is False, "")
+    busy._reqlock.release()
+
+
+def test_reconnect_dials_actual_endpoint():
+    """The session-death retry re-dialed the CANDIDATE IP, but the checked
+    out conn may have been a POOLED one created for a different anycast IP
+    (an earlier lookup's live session). The reconnect must dial conn.ip."""
+    r = make_resolver()
+    dialed = []
+
+    closed = []
+
+    class FakePoolConn:
+        def __init__(self):
+            self.ip = "1.0.0.1"        # created for the ALTERNATE IP
+            self.alive = True
+            self.used = time.time()
+            self._reqlock = threading.Lock()
+            self._reqlock.acquire()
+
+        def close(self):
+            closed.append(True)
+
+        def request(self, host, payload, timeout=5.0):
+            raise OSError("connection reset")   # session died
+
+    def fake_session(name, dns_host, ip):
+        dialed.append(ip)
+        if len(dialed) == 1:
+            return FakePoolConn()       # checkout: pooled conn (ip != cand)
+        raise dohmod.ResolveError("no reachable endpoint")
+
+    r._doh_session = fake_session
+    res = r._doh_attempt("Cloudflare", "cloudflare-dns.com", "1.1.1.1",
+                         "example.com", 1, b"\x12\x34abcd")
+    check("death retry re-dials the endpoint the conn was built for",
+          dialed == ["1.1.1.1", "1.0.0.1"], str(dialed))
+    check("attempt reports the transport error",
+          res[0] == "err" and "no reachable endpoint" in res[1], str(res))
+
+    print()
 
 if __name__ == "__main__":
 
@@ -1459,13 +2353,35 @@ if __name__ == "__main__":
     test_dohconn_handshake_failure_closes_socket()
     test_doh_bypass_recorded_on_plaintext_success()
     test_doh_bypass_skips_doh_attempt()
+    test_resolver_alt_ip_on_connect_failure()
+    test_filter_blockpage_detected()
     test_doh_bypass_dropped_when_plaintext_dies()
     test_split_horizon_system_rescue()
     test_cache_keys_include_qtype()
+    test_inflight_keyed_by_qtype()
+    test_cross_type_verified_neg_not_swallowed()
+    test_zero_ttl_is_not_treated_as_missing()
+    test_neg_cache_trim_keeps_freshest()
+    test_stale_since_compaction()
     test_cname_followup_double_release()
     test_cache_hosts_returns_names()
     test_cache_trim_keeps_freshest()
+    test_cname_follow_zero_ttl_honored()
+    test_tcp_length_prefix_split()
+    test_trailing_dot_canonicalized()
+    test_cert_verify_failure_warns_once()
+    test_cert_verify_not_swallowed_by_alt_ip()
+    test_tcp_confirm_needs_two_votes()
+    test_stale_served_before_forged_plaintext()
+    test_sudden_nx_gets_short_ttl_and_warn()
+    test_secure_dns_health_and_recovery()
 
-    print()
+    test_http_status_checked()
+    test_request_deadline_stall()
+    test_min_ttl_includes_cname()
+    test_clear_cache_spares_checked_out_conns()
+    test_reconnect_dials_actual_endpoint()
+
+
     print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
     sys.exit(0 if all(c for _, c in RESULTS) else 1)

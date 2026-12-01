@@ -50,6 +50,14 @@ class FakeLog:
     warn = property(lambda self: self._w("warn"))
     error = property(lambda self: self._w("error"))
 
+    # the real close path (on_close) touches these — no-ops in the fake
+    def session_end(self):
+        self.lines.append(("end", ""))
+
+    def close_file(self):
+        self.lines.append(("close", ""))
+
+
 
 class FakeBtn:
     def __init__(self):
@@ -95,7 +103,10 @@ def make_app(**extra) -> Any:   # test fake, deliberately not a real App
         _downloaded_path=None, _save_failed_warned=False,
         pac_token="tok123", _dl_progress=lambda *a, **k: None,
         root=types.SimpleNamespace(after=lambda *a, **k: None),
-        on_close=lambda *a, **k: None)
+        on_close=lambda *a, **k: None,
+        # the Windows session-end watcher handle (falsy = unavailable);
+        # _uninstall reads it to stop the watcher
+        _end_watch=None, _close_done=False)
     for k, v in extra.items():
         setattr(a, k, v)
     return a
@@ -303,6 +314,69 @@ with mock.patch.object(appmod.winproxy, "apply_manual",
     appmod.App._reapply_system_proxy(app4)
     check("reapply: applies WITHOUT bypass entries (restricted network)",
           applied == [None], str(applied))
+
+# ---- 4b. sleep/resume drift: notice + self-repair -----------------------
+# The reported bug: laptop sleeps while HookIP runs; on resume the
+# watchdog's suspension consumed its wait timeouts and it restored the
+# proxy under the LIVE app — internet went away and HookIP never noticed.
+# The watchdog is now suspension-aware, and the app ALSO self-heals: the
+# network-watch loop checks engagement and re-applies (full Start
+# sequence: backup, proxy, RunOnce, fresh watchdog twins).
+app4b = make_app()
+app4b.cfg = types.SimpleNamespace(port=9401, proxy_mode="manual",
+                                  excluded=["a.test"], upstream_proxy="")
+app4b.running = True
+app4b.proxy = FakeProxy()
+app4b._live_port = 9401
+app4b._net_sig = "sig"
+app4b._NETCHECK_INTERVAL = 0.05
+app4b._apply_proxy_settings = types.MethodType(
+    appmod.App._apply_proxy_settings, app4b)
+app4b.watchdog = types.SimpleNamespace(
+    start=lambda port: repaired.append(("watchdogs", port)))
+
+def fake_read_current_drifted():
+    return {"ProxyEnable": 0, "ProxyServer": None,
+            "AutoConfigURL": None}          # watchdog restored / tool took it
+
+repaired = []
+with mock.patch.object(appmod.winproxy, "read_current",
+                       fake_read_current_drifted), \
+        mock.patch.object(appmod.winproxy, "network_signature",
+                          lambda: "sig"), \
+        mock.patch.object(appmod.winproxy, "apply_manual",
+                          lambda port, bypass=None:
+                          repaired.append(("apply", bypass))), \
+        mock.patch.object(appmod.winproxy, "clear_wpad_bit",
+                          lambda: False), \
+        mock.patch.object(appmod.winproxy, "set_runonce",
+                          lambda: repaired.append(("runonce",))):
+    # the watcher loop queues the drift repair, then the stop flag ends it
+    app4b._closing = threading.Event()
+    threading.Timer(0.4, app4b._closing.set).start()
+    th_loop = threading.Thread(target=appmod.App._network_watch_loop,
+                               args=(app4b,), daemon=True)
+    th_loop.start()
+    th_loop.join(10)
+    check("drift: the network loop QUEUED a repair while running",
+          any(k == "reapply_drift" for k, _a in app4b._ui_queue),
+          str(app4b._ui_queue))
+    # ...and the main-thread repair runs the FULL Start sequence
+    appmod.App._repair_proxy_drift(app4b)
+    kinds = [e[0] for e in repaired]
+    check("drift repair: re-applies the proxy",
+          "apply" in kinds, str(repaired))
+    check("drift repair: restores the user's bypass list (normal network)",
+          ([e[1] for e in repaired if e[0] == "apply"][0] == ["a.test"]),
+          str(repaired))
+    check("drift repair: re-arms RunOnce + fresh watchdog twins",
+          "runonce" in kinds and "watchdogs" in kinds, str(repaired))
+    # no-op when the proxy is not running
+    app4b.running = False
+    before = len(repaired)
+    appmod.App._repair_proxy_drift(app4b)
+    check("drift repair: no-op when the proxy is stopped",
+          len(repaired) == before, str(repaired))
 
 # ---- 5. the install waiter: no fixed timeout race ----------------------
 app5 = make_app()
@@ -610,6 +684,74 @@ finally:
     _t._thread.join(timeout=5)
 check("tray thread stops cleanly (no leaked message loop)",
       not _t._thread.is_alive())
+
+
+# ---- tray hardening: two instances, failed registration, dying _add ----
+def test_two_tray_instances_coexist():
+    """Two TrayIcon objects in ONE process used to collide on the fixed
+    window-class name 'HookIPTrayWnd': the second RegisterClassW failed
+    and CreateWindowExW silently created the second window with the FIRST
+    instance's wndproc — its menu clicks routed to the other instance's
+    event queue. Class names are now unique per instance."""
+    a = _traymod.TrayIcon("A")
+    b = _traymod.TrayIcon("B")
+    try:
+        a.start(); b.start()
+        check("both tray instances come up",
+              a.available and b.available and a._hwnd and b._hwnd)
+        check("windows are distinct (no class-name collision)",
+              a._hwnd != b._hwnd)
+    finally:
+        a.stop(); b.stop()
+
+
+test_two_tray_instances_coexist()
+
+
+def test_tray_failed_registration_marks_failed():
+    """A RegisterWindowMessageW failure returns 0 == WM_NULL: without the
+    guard, _show_menu's posted WM_NULL (the dismissal fix) would be
+    misread as 'taskbar restarted' on every menu dismissal."""
+    t = _traymod.TrayIcon("regfail")
+    created = []
+    with mock.patch.object(_traymod._user32, "RegisterWindowMessageW",
+                           lambda *a, **k: 0), \
+         mock.patch.object(_traymod._user32, "CreateWindowExW",
+                           lambda *a, **k: created.append(1) or 0x99):
+        t._run()
+    check("failed registration marks the tray failed, no window created",
+          t._failed and t._ready.is_set() and not created, str(created))
+
+
+test_tray_failed_registration_marks_failed()
+
+
+def test_tray_add_failure_does_not_abandon_loop():
+    """An exception inside the pre-loop _add used to escape _run and
+    abandon the message loop with the window alive — every later click
+    would queue forever. It must be caught: failed mark, clean loop exit."""
+    t = _traymod.TrayIcon("addfail")
+
+    def boom():
+        raise RuntimeError("ctypes fault")
+    msg = _traymod.wintypes.MSG()
+    with mock.patch.object(_traymod._kernel32, "GetModuleHandleW",
+                           lambda *a, **k: 0x1000), \
+         mock.patch.object(_traymod._user32, "RegisterWindowMessageW",
+                           lambda *a, **k: 49324), \
+         mock.patch.object(_traymod._user32, "RegisterClassW",
+                           lambda *a, **k: 1), \
+         mock.patch.object(_traymod._user32, "CreateWindowExW",
+                           lambda *a, **k: 0x99), \
+         mock.patch.object(t, "_add", boom), \
+         mock.patch.object(_traymod._user32, "GetMessageW",
+                           lambda *a, **k: 0):
+        t._run()
+    check("_add failure caught: failed mark, no abandon",
+          t._failed and t._ready.is_set(), "")
+
+
+test_tray_add_failure_does_not_abandon_loop()
 
 
 
@@ -1322,6 +1464,293 @@ try:
 except Exception as exc:            # noqa: BLE001 — headless CI safety
     check("toast-click activation: skipped when Tk unavailable",
           "Tk unavailable" in str(exc), str(exc))
+
+
+# ---- Settings → Uninstall: one-click removal in the safe order ---------
+def test_uninstall_sequence():
+    """The uninstall must, IN ORDER: freeze self-heal loops, stop the
+    proxy (silent), sweep any HookIP state still in the registry, remove
+    autostart + RunOnce + env entries, spawn a DETACHED file-deletion
+    waiter for the exe + data dir, and close WITHOUT saving settings."""
+    import tempfile as _tf
+    import types as _t
+    d = _tf.mkdtemp()
+    calls = []
+    spawned = []
+    destroyed = []
+    a = make_app()
+    a.running = True
+    # stop_proxy itself is covered by its own tests; stub it so the
+    # uninstall test pins the ORDER without dragging the real restore
+    # chain (registry reads/writes) into a unit test
+    a.stop_proxy = lambda tell_user=True: calls.append("proxy-stop")
+    a.cfg = _t.SimpleNamespace(port=8890, proxy_mode="manual",
+                               env_proxy=False)
+    a.tray = _t.SimpleNamespace(stop=lambda: calls.append("tray-stop"))
+    a.root = _t.SimpleNamespace(destroy=lambda: destroyed.append(True))
+    a._closing = threading.Event()
+    a.log.close_file = lambda: calls.append("log-close")
+    a.log.session_end = lambda: calls.append("log-end")
+
+    fake_wpx = _t.SimpleNamespace(
+        read_current=lambda: {"ProxyServer": "127.0.0.1:8890"},
+        looks_like_ours=lambda cur: True,
+        remove_proxy=lambda: calls.append("remove-proxy"),
+        set_autostart=lambda e: calls.append(("autostart", e)),
+        clear_runonce=lambda: calls.append("runonce"),
+        clear_user_env_proxy=lambda port: (True, "removed 2"))
+    import subprocess as _sp
+    wpx = appmod.winproxy
+    with mock.patch.object(wpx, "read_current",
+                           fake_wpx.read_current),          mock.patch.object(wpx, "looks_like_ours",
+                           fake_wpx.looks_like_ours),          mock.patch.object(wpx, "remove_proxy", fake_wpx.remove_proxy),          mock.patch.object(wpx, "set_autostart", fake_wpx.set_autostart),          mock.patch.object(wpx, "clear_runonce", fake_wpx.clear_runonce),          mock.patch.object(wpx, "clear_user_env_proxy",
+                           fake_wpx.clear_user_env_proxy),          mock.patch.object(appmod.messagebox, "askokcancel",
+                           lambda *a, **k: True),          mock.patch.object(appmod.messagebox, "showwarning",
+                           lambda *a, **k: None),          mock.patch.object(appmod.notify, "notify", lambda *a, **k: None),          mock.patch.object(appmod, "_APP_DIR", d),          mock.patch.object(_sp, "Popen",
+                           lambda args, **k: spawned.append(args) or
+                           _t.SimpleNamespace()):
+        types.MethodType(appmod.App._uninstall, a)()
+    order = [c if isinstance(c, str) else c[0] for c in calls]
+    check("uninstall: proxy stopped first",
+          "proxy-stop" in order and
+          order.index("proxy-stop") < order.index("remove-proxy"),
+          str(order))
+    check("uninstall: stale proxy swept when the registry is ours",
+          "remove-proxy" in order, str(order))
+    check("uninstall: autostart entry removed",
+          ("autostart", False) in calls, str(order))
+    check("uninstall: RunOnce entry removed", "runonce" in order, str(order))
+    check("uninstall: CLI env variables removed",
+          any(lvl == "ok" and "env" in m
+              for lvl, m in a.log.lines), str(a.log.lines[:4]))
+    check("uninstall: deletion waiter spawned (CREATE_NO_WINDOW)",
+          len(spawned) == 1 and "powershell" in spawned[0][0]
+          and "Wait-Process" in spawned[0][-1], str(spawned))
+    ps = spawned[0][-1]
+    check("waiter waits for THIS process, then deletes exe + .old + data",
+          "-Id" in ps and "HookIP.exe" in ps
+          and "HookIP.exe.old" in ps and d.replace("\\", "\\") in ps
+          or d in ps, ps[:200])
+    check("uninstall: window destroyed at the end", destroyed == [True], "")
+    check("uninstall: self-heal loops frozen first",
+          a._closing.is_set() and "proxy-stop" in order, "")
+    check("uninstall: close latch set (a session-end broadcast during "
+          "the removal must not run the normal close path)",
+          a._close_done is True, str(a._close_done))
+
+    # user cancels -> nothing happens
+    calls.clear(); spawned.clear(); destroyed.clear()
+    a2 = make_app()
+    a2.running = True
+    a2.stop_proxy = lambda tell_user=True: calls.append("proxy-stop")
+    a2.cfg = _t.SimpleNamespace(port=8890, proxy_mode="manual")
+    a2.tray = _t.SimpleNamespace(stop=lambda: calls.append("tray-stop"))
+    a2.root = _t.SimpleNamespace(destroy=lambda: destroyed.append(True))
+    a2._closing = threading.Event()
+    wpx = appmod.winproxy
+    with mock.patch.object(wpx, "read_current",
+                           fake_wpx.read_current),          mock.patch.object(wpx, "looks_like_ours",
+                           fake_wpx.looks_like_ours),          mock.patch.object(wpx, "remove_proxy", fake_wpx.remove_proxy),          mock.patch.object(wpx, "set_autostart", fake_wpx.set_autostart),          mock.patch.object(wpx, "clear_runonce", fake_wpx.clear_runonce),          mock.patch.object(wpx, "clear_user_env_proxy",
+                           fake_wpx.clear_user_env_proxy),          mock.patch.object(appmod.messagebox, "askokcancel",
+                           lambda *a, **k: False),          mock.patch.object(_sp, "Popen", lambda args, **k: spawned.append(args)):
+        types.MethodType(appmod.App._uninstall, a2)()
+    check("cancel keeps everything running (no stop, no spawn, no destroy)",
+          not calls and not spawned and not destroyed and not a2._closing.is_set(),
+          f"calls={calls} spawned={len(spawned)}")
+
+
+test_uninstall_sequence()
+
+
+# ---- Windows session end: the close latch ------------------------------
+def test_session_end_close_latch():
+    """WM_QUERYENDSESSION/WM_ENDSESSION broadcasts arrive as a 'session_end'
+    UI event. _handle_session_end must run the real close exactly once:
+    a second broadcast (Windows sends QUERYENDSESSION then ENDSESSION) or
+    a racing X click would destroy an already destroyed window and close
+    the log twice. And the latch must be respected by the handler itself
+    after uninstall (which closes WITHOUT saving)."""
+    import types as _t
+    closes = []
+    a = make_app(_close_done=False,
+                 on_close=lambda *a2, **k: closes.append("close"))
+    handler = types.MethodType(appmod.App._handle_session_end, a)
+    handler()                       # first broadcast -> the real close
+    check("session end: the real close runs once", closes == ["close"],
+          str(closes))
+    a2 = make_app(_close_done=True,
+                  on_close=lambda *a2b, **k: closes.append("second"))
+    handler2 = types.MethodType(appmod.App._handle_session_end, a2)
+    handler2()                      # late duplicate broadcast
+    check("session end: duplicate broadcast is a no-op after the latch",
+          closes == ["close"], str(closes))
+    # on_close itself must be latching: on the REAL app a second call
+    # would destroy the window twice; verify via a fake that mirrors the
+    # latch state machine rather than dragging Tk in
+    class FakeCloseApp:
+        _close_done = False
+        _end_watch = None
+        _closing = threading.Event()
+        running = False
+        proxy = None
+        cfg = types.SimpleNamespace(minimize_to_tray=True, remember=False)
+        tray = types.SimpleNamespace(stop=lambda: None)
+        log = FakeLog()
+        root = types.SimpleNamespace(
+            destroy=lambda: destroys.append(True))
+    destroys = []
+    fc = FakeCloseApp()
+    on_close = types.MethodType(appmod.App.on_close, fc)
+    on_close()
+    on_close()
+    check("on_close: double invocation destroys the window exactly once",
+          destroys == [True], str(destroys))
+    check("on_close: latch set on the first run", fc._close_done is True,
+          str(fc._close_done))
+
+
+test_session_end_close_latch()
+
+
+# ---- window geometry restore ------------------------------------------
+def test_restore_geometry():
+    """The saved window shape is restored on launch; bad/off-screen/tiny
+    leftovers must never strand the window (a tray-hidden app with a
+    geometry off the desktop is LOST — you cannot drag a window you
+    cannot see)."""
+    import types as _t
+    fake_root = _t.SimpleNamespace(
+        winfo_screenwidth=lambda: 1920, winfo_screenheight=lambda: 1080)
+
+    def with_cfg(saved):
+        a = make_app()
+        a.root = fake_root
+        a.cfg = _t.SimpleNamespace(win_geometry=saved)
+        return types.MethodType(appmod.App._restore_geometry, a)()
+
+    d = with_cfg("")
+    check("no saved geometry -> the 880x default", d.startswith("880x"), d)
+    check("default height fits the Settings tab (>= 700)",
+          int(d.split("x")[1]) >= 700, d)
+    check("saved geometry applied verbatim",
+          with_cfg("1000x700+40+20") == "1000x700+40+20", "")
+    check("tiny saved size clamped to the minsize",
+          with_cfg("400x300").startswith("760x560"), "")
+    check("garbage saved geometry -> default",
+          with_cfg("nonsense").startswith("880x"), "")
+    check("numeric saved geometry -> default",
+          with_cfg(880).startswith("880x"), "")
+    check("position far off the right edge -> default",
+          with_cfg("900x700+9999+100").startswith("880x"), "")
+    check("position far below the desktop -> default",
+          with_cfg("900x700+100+9999").startswith("880x"), "")
+    check("normal position kept",
+          with_cfg("900x700+100+100") == "900x700+100+100", "")
+
+
+test_restore_geometry()
+
+
+# ---- VPN watcher: baseline vs transition in _refresh_vpn_pill ----------
+def test_vpn_watcher_baseline():
+    """The 30 s watcher worker must: (1) treat its FIRST COMPLETED probe
+    as the baseline (no toast at startup), (2) toast+log only REAL
+    transitions afterwards, (3) still queue the pill event every time.
+    Run synchronously against a fake app — the worker method itself is
+    called via MethodType."""
+    import types as _t
+    toasts = []
+    queued = []
+    a = make_app()
+    a.log = FakeLog()
+    a._closing = threading.Event()   # the worker checks it first
+    a._ui_queue = types.SimpleNamespace(put=lambda item: queued.append(item[0]))
+    states = iter([
+        {"kind": "cloudflare-warp", "name": "Cloudflare WARP",
+         "mode": "full", "detail": "full tunnel", "connected": True},
+        {"kind": "cloudflare-warp", "name": "Cloudflare WARP",
+         "mode": "off", "detail": "installed, not connected",
+         "connected": False},
+        None])
+    worker = types.MethodType(appmod.App._refresh_vpn_pill, a)
+    detect_calls = []
+
+    def spy_detect(force=False):
+        detect_calls.append(force)
+        return next(states)
+    with mock.patch.object(appmod.vpndetect, "detect", spy_detect), \
+         mock.patch.object(appmod.notify, "notify",
+                           lambda *a2, **k: toasts.append((a2, k))):
+        worker()   # 1st probe: VPN up at startup -> BASELINE, no toast
+        check("watcher: probes are FORCED (a 5-min 'no VPN' cache would "
+              "delay a turned-on VPN by minutes)",
+              detect_calls == [True], str(detect_calls))
+        check("watcher: startup VPN is the baseline (no toast)",
+              toasts == [], str(toasts))
+        check("watcher: baseline probe still queues the pill event",
+              queued == ["vpn"], str(queued))
+        worker()   # 2nd probe: VPN turned OFF -> toast + log
+        check("watcher: VPN-off transition toasts", len(toasts) == 1
+              and "disconnected" in toasts[0][0][0], str(toasts))
+        check("watcher: VPN-off transition logged ok",
+              any(lvl == "ok" and "VPN:" in m for lvl, m in a.log.lines),
+              str(a.log.lines))
+        check("watcher: pill event queued on the transition",
+              queued == ["vpn", "vpn"], str(queued))
+        worker()   # 3rd probe: nothing detected -> no further toast
+        check("watcher: connected -> none is NOT a toast event",
+              len(toasts) == 1, str(toasts))
+        check("watcher: baseline flag survives, events keep flowing",
+              queued == ["vpn", "vpn", "vpn"], str(queued))
+
+
+test_vpn_watcher_baseline()
+
+
+# ---- exclusions: WinINET truncation warning ---------------------------
+def test_report_exclusions_length_guard():
+    """WinINET silently truncates the manual ProxyOverride around 2 KB;
+    a huge exclusion list loses bypass entries in manual mode (the
+    tunnel still excludes them, PAC has no limit). The Start report
+    must WARN when the merged bypass list approaches the cap."""
+    import types as _t
+    a = make_app()
+    a.log = FakeLog()
+    # bound methods the report calls on the app (fakes here)
+    a._unusable_in_pac = appmod.App._unusable_in_pac   # plain function
+    report = types.MethodType(appmod.App._report_exclusions, a)
+    report([])
+    check("exclusion report: empty list is a plain info line",
+          any("No domain exclusions" in m for _, m in a.log.lines)
+          and not any("truncat" in m for _, m in a.log.lines),
+          str(a.log.lines))
+    a.log = FakeLog()
+    report([f"sub{i}.example.com" for i in range(8)])
+    check("exclusion report: a normal list does NOT warn",
+          not any("truncat" in m for _, m in a.log.lines), str(a.log.lines))
+    a.log = FakeLog()
+    big = [f"subdomain-{i}.example.com" for i in range(120)]
+    report(big)
+    check("exclusion report: an oversized list warns about truncation",
+          any("truncat" in m and "warn" == lvl for lvl, m in a.log.lines),
+          str(a.log.lines)[:300])
+
+
+test_report_exclusions_length_guard()
+
+# ---- resource_path: bundled data files, frozen AND from source ---------
+check("resource_path (source): resolves relative to the project root",
+      appmod.resource_path("assets/hookip.ico") == os.path.join(
+          os.path.dirname(os.path.dirname(os.path.abspath(appmod.__file__))),
+          "assets/hookip.ico"),
+      appmod.resource_path("assets/hookip.ico"))
+check("resource_path (source): the resolved asset EXISTS",
+      os.path.isfile(appmod.resource_path("assets/hookip.ico")))
+with mock.patch.object(appmod.sys, "_MEIPASS", "C:\\frozen-bundle", create=True):
+    check("resource_path (frozen): uses _MEIPASS when set",
+          appmod.resource_path("assets/x.png")
+          == os.path.join("C:\\frozen-bundle", "assets/x.png"),
+          appmod.resource_path("assets/x.png"))
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

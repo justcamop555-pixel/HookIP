@@ -241,7 +241,10 @@ class TrayIcon:
                     return 0
                 if msg == taskbar_created:
                     # taskbar came back — re-add the icon (an add failure
-                    # here must also mark the tray failed, same rule)
+                    # here must also mark the tray failed, same rule).
+                    # The id is guaranteed nonzero (checked in _run), so
+                    # the menu-dismissal WM_NULL posted by _show_menu can
+                    # never be misread as a taskbar restart.
                     self._after_add(self._add())
                     return 0
                 if msg == WM_APP_SHUTDOWN:
@@ -271,22 +274,41 @@ class TrayIcon:
             # broadcasts this message after restarting — re-add on it or
             # the icon never comes back
             taskbar_created = _user32.RegisterWindowMessageW("TaskbarCreated")
+            if not taskbar_created:
+                # 0 == WM_NULL: without an id, the wndproc would misread
+                # every menu-dismissal WM_NULL as a taskbar restart —
+                # mark the tray failed instead of guessing
+                self._failed = True
+                self._ready.set()
+                return
             hinst = _kernel32.GetModuleHandleW(None)
             wc = WNDCLASSW()
             wc.lpfnWndProc = self._proc_ref
             wc.hInstance = hinst
-            wc.lpszClassName = "HookIPTrayWnd"
+            # UNIQUE per instance: window classes are process-local, so
+            # two TrayIcon objects in ONE process would collide on a fixed
+            # name — RegisterClassW would fail and the second window would
+            # silently be created with the FIRST instance's wndproc (its
+            # menu clicks routed to the other instance's event queue)
+            wc.lpszClassName = f"HookIPTrayWnd_{id(self):x}"
             _user32.RegisterClassW(ctypes.byref(wc))
             # never-visible top-level window (message-only windows are not
             # reliably delivered tray callbacks by all shells)
             self._hwnd = _user32.CreateWindowExW(
-                0, "HookIPTrayWnd", "HookIP tray", 0, 0, 0, 0, 0,
+                0, wc.lpszClassName, "HookIP tray", 0, 0, 0, 0, 0,
                 None, None, hinst, None)
             if not self._hwnd:
                 self._failed = True
                 self._ready.set()
                 return
-            self._after_add(self._add())
+            # a failure INSIDE _add (a ctypes argument fault) must not
+            # abandon the message loop — with the window alive but no
+            # loop, every later click would queue forever and _failed
+            # would never be revisited by the TaskbarCreated recovery
+            try:
+                self._after_add(self._add())
+            except Exception:
+                self._failed = True
             self._ready.set()
             msg = wintypes.MSG()
             while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:

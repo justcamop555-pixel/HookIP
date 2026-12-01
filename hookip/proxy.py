@@ -1,8 +1,8 @@
 """HookIP local proxy: CONNECT tunnelling with fragmented TLS ClientHello,
 plain-HTTP forwarding, PAC serving and live statistics."""
 import errno
-import fnmatch
 import functools
+import re
 import select
 import socket
 import threading
@@ -115,6 +115,15 @@ class Stats:
             items = sorted(self.domains.items(), key=lambda kv: -(kv[1][1] + kv[1][2]))
             return [(h, c, u, d) for h, (c, u, d) in items[:k]]
 
+    def snapshot_samples(self):
+        """Thread-safe copy of the throughput samples. The dashboard used
+        to do list(self.samples) straight off the deque while the ticker
+        thread appended — CPython deques may raise RuntimeError('deque
+        mutated during iteration') mid-copy, which the dashboard's catch-all
+        then logged as a spurious 'dashboard refresh error'."""
+        with self.lock:
+            return list(self.samples)
+
     def totals(self):
         with self.lock:
             return (self.total_conns, self.active, self.up, self.down,
@@ -144,6 +153,24 @@ def _norm_domain(s):
     for patterns that never change. Pure function of the string; the
     cache is bounded."""
     s = (s or "").strip().lower().rstrip(".")
+    # pasted-URL and userinfo forms in a hand-edited pattern: the UI
+    # parser strips these, but a settings.json written by hand (or an
+    # old config) could still carry them — every side must normalize
+    # the same way or a pattern works on one side and dead on another
+    had_scheme = bool(re.match(r"^[a-z0-9+.-]+://", s))
+    if had_scheme:
+        s = re.sub(r"^[a-z0-9+.-]+://", "", s)
+    # cut path/userinfo — but NOT the '?' on a scheme-less pattern: '?'
+    # is a legitimate shExpMatch WILDCARD ('exam?le.com' matches one
+    # char); only a real URL's query string may be cut (the old
+    # unconditional split('?') truncated the wildcard pattern to 'exam')
+    s = (s.split("/")[0].split("?")[0] if had_scheme
+         else s.split("/")[0]).split("@")[-1].strip(".")
+    # '.strip(.)' also fixes the '.example.com' idiom (other tools write
+    # subdomains like this): the old form matched NOTHING on the tunnel
+    # side (a glob starting with a literal dot) and left the bare domain
+    # unexcluded on the PAC — while 'example.com' (which already covers
+    # subdomains) was what the user meant
     if s.startswith("[") and "]" in s:
         s = s[1:].split("]")[0]
     elif s.count(":") == 1 and s.split(":", 1)[1].isdigit():
@@ -159,19 +186,50 @@ def _norm_domain(s):
     return s
 
 
+def _shexp_rx(pat):
+    """Compiled shExpMatch-semantics glob for ONE exclusion pattern.
+
+    The tunnel side used to match with fnmatch — whose [seq] character
+    classes made a pattern like 'staging[1-3].example.com' exclude
+    staging1…3 on the TUNNEL while the served PAC (shExpMatch: '* and
+    ? are wildcards, everything else LITERAL') and the WinINET
+    ProxyOverride treated it as a literal string. One pattern, three
+    different behaviors — the [seq] divergence is gone now: * and ? are
+    wildcards, every other character (including [ and ]) is literal,
+    exactly like shExpMatch. lru_cached: compiled once per pattern."""
+    parts = []
+    for ch in pat:
+        if ch == "*":
+            parts.append(".*")
+        elif ch == "?":
+            parts.append(".")
+        else:
+            parts.append(re.escape(ch))
+    return re.compile("^" + "".join(parts) + "$", re.DOTALL)
+
+
+def _shexp_match(pat, host):
+    return _shexp_rx(pat).match(host) is not None
+
+
 def is_excluded(host, patterns):
     """User exclusions — the tunnel-side match, ALIGNED with the served PAC
-    (which emits both the bare domain and a subdomain rule):
+    (which emits both the bare domain and a subdomain rule) AND the
+    WinINET ProxyOverride (manual mode):
 
       'example.com'    -> the domain itself AND every subdomain. The old
                           fnmatch-only check caught ONLY the bare domain,
                           so one exclusion behaved differently in manual
                           vs PAC mode (the tunnel ignored what the PAC
                           bypassed, and vice versa).
-      '*.example.com'  -> subdomains AND the bare domain (fnmatch's '*.x'
-                          cannot match the bare form — the PAC emits both;
-                          now the tunnel does too).
-      wildcard patterns-> fnmatch semantics as before.
+      '*.example.com'  -> subdomains AND the bare domain ('*.x' cannot
+                          match the bare form in a glob — the PAC emits
+                          both; now the tunnel does too).
+      wildcard patterns-> shExpMatch semantics (* and ? only), same as
+                          the PAC and WinINET.
+      '127.0.0.1'      -> EXACT only (the PAC and ProxyOverride never
+                          match 'subdomains' of a dotted-IP pattern; the
+                          tunnel used to also match 'foo.127.0.0.1').
 
     'notexample.com' still never matches 'example.com'. Case and trailing
     dots are normalized; IDN patterns are compared in punycode."""
@@ -180,17 +238,51 @@ def is_excluded(host, patterns):
         p = _norm_domain(pat)
         if not p:
             continue
-        if fnmatch.fnmatch(h, p):
+        # junk filter — the SAME one the served PAC and the WinINET
+        # ProxyOverride apply (control chars, quotes, backslash, ';'):
+        # an invalid pattern must be dead EVERYWHERE or nowhere, not
+        # excluded through the tunnel while the PAC silently ignores it
+        if any(ord(c) < 0x20 or ord(c) == 0x7f for c in p) \
+                or '"' in p or "'" in p or "\\" in p or ";" in p:
+            continue
+        if _shexp_match(p, h):
             return True
         if p.startswith("*."):
             base = p[2:]
             if h == base or h.endswith("." + base):
                 return True
-        elif "." in p and "*" not in p and "?" not in p:
-            # bare dotted domain: every subdomain too (PAC parity)
+        elif ("." in p and "*" not in p and "?" not in p
+                and not p.replace(".", "").isdigit()):
+            # bare dotted domain: every subdomain too (PAC parity).
+            # All-digit patterns are IP literals — the PAC and WinINET
+            # treat them as exact-only, so the tunnel does the same
+            # (a host like 'foo.127.0.0.1' is not a subdomain of the
+            # machine's loopback, it is a crafted lookalike name).
             if h.endswith("." + p):
                 return True
     return False
+
+
+# HUMAN-VERIFICATION hosts: their anti-bot engines (Arkose Labs 'press and
+# hold', hCaptcha, Cloudflare Turnstile) fingerprint the TLS handshake. A
+# fragmented ClientHello makes the segments arrive split across TCP
+# boundaries — the risk engine flags the session and the verification
+# loops forever ('Please try again', Roblox reference IDs) even though the
+# tunnel itself is up. These hosts get the UNFRAGMENTED handshake first,
+# with the fragmented strategies kept as fallback (a filtered network can
+# still reach them when raw is DPI-killed).
+_VERIFY_SUFFIXES = (
+    "roblox.com",                 # auth/captcha: Arkose press-and-hold
+    "arkoselabs.com",             # Arkose endpoint host itself
+    "funcaptcha.com",
+    "hcaptcha.com",
+    "challenges.cloudflare.com",  # Turnstile
+)
+
+
+def _is_verify_host(host):
+    h = (host or "").strip("[]").lower()
+    return any(h == s or h.endswith("." + s) for s in _VERIFY_SUFFIXES)
 
 
 def _set_keepalive(sock, idle=30, interval=5):
@@ -423,7 +515,9 @@ class ProxyServer:
         self._tunnel_detail = {}              # host -> (strategy, dns_ms, conn_ms, segs, total_ms)
         self._detail_lock = threading.Lock()
         self._cut_seen = {}                   # host -> ts (mid-transfer cut dedupe)
+        self._cut_n = {}                      # host -> session-wide cut count
         self._failnote_seen = {}              # host -> ts (repeat-failure note dedupe)
+        self._malformed_seen = {}             # msg -> ts (malformed-request warn dedupe)
         # ADAPTIVE DPI-RETRY memory: host -> [kill timestamps] (bounded).
         # A host the filter keeps killing gets the stealthiest setup from
         # the first attempt of the NEXT connection, instead of replaying
@@ -719,6 +813,7 @@ class ProxyServer:
             # rebinding, so a writer holding a reference stays coherent
             self._failnote_seen.clear()
             self._cut_seen.clear()
+            self._malformed_seen.clear()
         with self._fails_lock:
             self._fails = {}
             self._dpi_hist = {}
@@ -858,6 +953,8 @@ class ProxyServer:
     def _handle(self, csock):
         ssock = None
         host = ""
+        port = 0               # bound before try: the attribution fix in
+        # the except reads it (a parse failure reaches there too)
         failed = False
         blocked = False
         opened = False
@@ -924,6 +1021,17 @@ class ProxyServer:
                     self._fails.pop(host, None)
             elif method in ("GET", "POST", "HEAD", "OPTIONS",
                             "PUT", "PATCH", "DELETE"):
+                # the target is an absolute URI — give the except block the
+                # same host:port attribution the CONNECT branch has (bare
+                # relay errors from _plain_http would otherwise log with
+                # no host at all). Parse EXACTLY like _plain_http does:
+                # _parse_hostport on the full URI mis-parses (two colons →
+                # the whole URI as 'host') and the prefix would be garbage.
+                _hp = target.split("://", 1)
+                if len(_hp) == 2:
+                    host, port = _parse_hostport(
+                        _hp[1].split("/", 1)[0], 80)
+                    host = host.strip("[]").lower()
                 opened = True
                 ssock = self._plain_http(csock, head, method, target, headers)
             else:
@@ -933,6 +1041,17 @@ class ProxyServer:
             self.log.info(f"{exc}")
         except (OSError, ResolveError, ValueError) as exc:
             msg = f"{exc}"
+            # a bare socket error that escaped every wrapper would log as
+            # just '[WinError 10054] …' with NO attribution — the user's
+            # exported log showed dozens of unattributable 10054s (the
+            # relay's mid-transfer deaths raise bare OSErrors). Tag the
+            # connection target on when the message does not already
+            # carry it, so every warn stays host:port-complete by design.
+            # host empty (e.g. 'non-absolute URI target') → no prefix: the
+            # ValueError branch already names the target verbatim
+            if opened and host and msg and \
+                    not msg.startswith((f"{host}:{port}", f"{host} ")):
+                msg = f"{host}:{port} {msg}"
             # "unconfirmed" NXDOMAIN is deliberately NOT here: a single-vote
             # NXDOMAIN is exactly the case the vote exists for — it must fall
             # through to the 'DNS could not resolve' branch (a network/DNS
@@ -969,7 +1088,20 @@ class ProxyServer:
                               "(network or DNS problem, or a very new domain)")
             elif isinstance(exc, ValueError):
                 failed = True
-                self.log.warn(f"Malformed request from client: {exc or 'unparseable target'}")
+                mmsg = str(exc or "unparseable target")[:120]
+                mnow = time.time()
+                # a broken client (sends origin-form 'GET /' to a proxy)
+                # retries in a storm — one WARN instead of one per attempt
+                with self._state_lock:
+                    if len(self._malformed_seen) > 200:
+                        self._malformed_seen.clear()
+                    m_recent = mnow - self._malformed_seen.get(mmsg, 0) <= 60
+                    self._malformed_seen[mmsg] = mnow
+                if m_recent:
+                    self.log.debug(f"Malformed request from client: {mmsg} "
+                                   "(repeat within 60s, suppressed)")
+                else:
+                    self.log.warn(f"Malformed request from client: {mmsg}")
             else:
                 failed = True
                 self.log.warn(msg)   # messages are host:port-complete by design
@@ -1086,13 +1218,17 @@ class ProxyServer:
         net_up = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
         for pat in (() if net_up else (self.cfg.excluded or [])):
             raw = str(pat).strip().lower()
-            # a control character, a double quote, a single quote or a
-            # backslash in a hand-edited pattern BREAKS the PAC script —
-            # the browser then goes DIRECT silently for everything. Skip
-            # those patterns (the single quote sits inside a JS single-
-            # quoted string; a backslash can escape it).
+            # a control character, a double quote, a single quote, a
+            # backslash or a ';' in a hand-edited pattern breaks or
+            # corrupts the PAC script — the browser then goes DIRECT
+            # silently for everything. Skip those patterns (the single
+            # quote sits inside a JS single-quoted string; a backslash
+            # can escape it). ';' matches the WinINET override side,
+            # where it IS the entry separator: one pattern, one verdict
+            # on every side.
             if any(ord(c) < 0x20 or ord(c) == 0x7f for c in raw) \
-                    or '"' in raw or "'" in raw or "\\" in raw:
+                    or '"' in raw or "'" in raw or "\\" in raw \
+                    or ";" in raw:
                 continue
             # punycode IDN patterns like the tunnel side (is_excluded uses
             # _norm_domain too — both sides must compare the same form)
@@ -1106,10 +1242,11 @@ class ProxyServer:
                 rules.append(f"shExpMatch(host, '*.{host}')")
                 rules.append(f"host == '{host}'")   # bare domain too
             elif "*" in pat or "?" in pat:
-                # wildcards other than a leading '*.' are fnmatch on the
-                # tunnel side — emit shExpMatch so the PAC matches the same
-                # (the old code emitted an exact host == 'a*.com' that
-                # never matched anything)
+                # wildcards other than a leading '*.' are the same glob
+                # on the tunnel side (_shexp_match: * and ? only) — emit
+                # shExpMatch so the PAC matches the same (the old code
+                # emitted an exact host == 'a*.com' that never matched
+                # anything)
                 rules.append(f"shExpMatch(host, '{pat}')")
             elif "." in pat and not pat.replace(".", "").isdigit():
                 rules.append(f"host == '{pat}'")
@@ -1132,6 +1269,21 @@ class ProxyServer:
     def _tunnel(self, csock, host, port):
         self.stats.conn_open(host)
         excl = is_excluded(host, self.cfg.excluded)
+        # ADAPTIVE START (computed early — the verify-host raw placement
+        # below depends on it): a host the filter DPI-killed RECENTLY
+        # (memory across connections) begins with the stealthiest
+        # fragmentation — 2-byte pieces — instead of replaying the
+        # handshake that just died. NEVER coarser than the user's
+        # configured size (a user on 1-byte fragments must not be
+        # 'escalated' to 2). Excluded hosts keep their single plain
+        # attempt.
+        stealth = min(2, max(1, self.cfg.fragment_size))
+        hot_kills = 0 if excl else self._recent_dpi(host)
+        frag_now = stealth if hot_kills >= 2 else None
+        if hot_kills >= 2:
+            self.log.debug(
+                f"{host}: DPI killed {hot_kills} recent handshakes — "
+                f"starting with {stealth}-byte fragments (adaptive)")
         # order: remembered winner for this host first, then the configured
         # default, then the rest — connections after a DPI fight start with
         # what actually worked last time
@@ -1149,6 +1301,30 @@ class ProxyServer:
         for alt in ("smart", "chunk", "random"):
             if alt not in strategies:
                 strategies.append(alt)
+        # HUMAN-VERIFICATION host: unfragmented FIRST (see _VERIFY_SUFFIXES).
+        # The strategies loop normally never runs raw (it is filtered out
+        # above and only reached via the pref=='raw' fast path); verify
+        # hosts need it as the OPENING attempt or the challenge engine
+        # sees a fragmented handshake and keeps failing the check.
+        # WEAK-SPOT GUARD: on a network that just killed this host's
+        # UNfragmented handshakes (hot DPI memory), raw-first hands the
+        # filter a free kill on every roblox connection — put raw LAST so
+        # the fragmented (SNI-hidden) attempts go first. A capped verify
+        # host keeps raw first regardless (its 2-attempt budget must
+        # include the challenge-compatible attempt).
+        if not excl and _is_verify_host(host) and "raw" not in strategies:
+            if hot_kills >= 2 and not self._recent_fail(host):
+                strategies.append("raw")
+                self.log.debug(
+                    f"{host}: human-verification host, but the network is "
+                    "currently killing unfragmented handshakes — fragmented "
+                    "attempts first, raw tried last")
+            else:
+                strategies.insert(0, "raw")
+                self.log.debug(
+                    f"{host}: human-verification host — unfragmented handshake "
+                    "first (anti-bot engines flag fragmented TLS; Roblox/Arkose "
+                    "'Please try again' loops)")
         if excl:
             # excluded hosts: single attempt, no retry noise (strategies is
             # never empty — cfg.strategy is validated — but slicing keeps
@@ -1157,7 +1333,12 @@ class ProxyServer:
         elif self._recent_fail(host):
             # this host failed everything moments ago — one attempt instead of
             # re-burning 3 full strategy cycles on every new connection
-            strategies = strategies[:1]
+            # (a capped VERIFY host keeps TWO: if the network DPI-kills the
+            # raw opening, one fragmented fallback must still run, or the
+            # challenge host would be unreachable for the whole cap window
+            # — every connection during the cap would replay only raw)
+            strategies = strategies[:2] if _is_verify_host(host) \
+                else strategies[:1]
         # was this host ALREADY repeat-failure-capped BEFORE this connection?
         # (captured here: _note_fail below caps non-DPI failures immediately,
         # so reading it after the loop would be always-true)
@@ -1166,19 +1347,7 @@ class ProxyServer:
         # attempt so a DPI kill THERE also escalates and backs off)
         dpi_kills = 0
         need_backoff = False
-        # ADAPTIVE START: a host the filter DPI-killed RECENTLY (memory
-        # across connections) begins with the stealthiest fragmentation —
-        # 2-byte pieces — instead of replaying the handshake that just
-        # died. NEVER coarser than the user's configured size (a user on
-        # 1-byte fragments must not be 'escalated' to 2). Excluded hosts
-        # keep their single plain attempt.
-        stealth = min(2, max(1, self.cfg.fragment_size))
-        hot_kills = 0 if excl else self._recent_dpi(host)
-        frag_now = stealth if hot_kills >= 2 else None
-        if hot_kills >= 2:
-            self.log.debug(
-                f"{host}: DPI killed {hot_kills} recent handshakes — "
-                f"starting with {stealth}-byte fragments (adaptive)")
+        cache_busted = False        # one fresh-resolution retry per connection
 
         last_err = None
         attempt_errors = []
@@ -1231,53 +1400,100 @@ class ProxyServer:
             return self._tunnel_once(csock, host, port, "raw", b"", excl,
                                      force_no_frag=True)
         # a host whose memory says "raw" only accepts unfragmented handshakes
-        # — go straight there (fragmented attempts would all fail)
-        if pref == "raw":
-            try:
-                ssock = self._tunnel_once(csock, host, port, "raw", first,
-                                          excl, force_no_frag=True,
-                                          count_first=count_first)
-                return ssock
-            except ResolveError:
-                raise
-            except OSError as exc:
-                if isinstance(exc, UpstreamDied):
-                    count_first = False    # its first flight was counted
-                    # an upstream death mid-connection CAN be a DPI kill
-                    # through the tunnel (strategies still retry), but it
-                    # is NOT evidence about THIS host's DPI behaviour:
-                    # no cross-connection DPI memory, no saw_dpi, no raw
-                    # last resort (the old isinstance chain hit the
-                    # DpiReset branch too — UpstreamDied subclasses it —
-                    # and poisoned the host's DPI memory)
-                    if frag_now != stealth:
-                        # SAME escalation as the in-loop UpstreamDied branch:
-                        # the raw-pref path used to keep the default size,
-                        # so the first fragmented retry replayed a coarser
-                        # split than the equivalent non-raw-pref flow
-                        frag_now = stealth
-                    need_backoff = True
-                elif isinstance(exc, DpiReset):
-                    saw_dpi = True
-                    dpi_kills += 1
-                    if not excl:
-                        # excluded hosts never fragment and never use the
-                        # hot-start memory — recording kills for them only
-                        # polluted the bounded map (their fake 'kills' could
-                        # evict a REAL host's adaptive memory)
-                        self._note_dpi(host)
-                    need_backoff = True    # the strategies loop backs off
-                last_err = exc
-                attempt_errors.append(f"raw: {exc}")
-                self.log.debug(f"{host}: raw attempt failed: {exc}")
-                if excl:
-                    raise OSError(f"{host}:{port} failed (raw): {exc}")
-                if isinstance(exc, ConnectDead):
-                    # the TCP connect itself died — fragmentation cannot
-                    # fix a dead route, so skip the strategies loop (the
-                    # old flow still burned one more connect attempt on
-                    # a host that had just refused)
-                    strategies = []
+        # — go straight there (fragmented attempts would all fail).
+        # WEAK-SPOT CONSISTENCY: NOT when the network is hot-killing
+        # unfragmented handshakes right now (and the host is not capped —
+        # a capped verify host keeps raw first: its 2-attempt budget must
+        # include the challenge-compatible attempt). The strategies loop's
+        # hot-aware ordering exists for exactly this situation, but the
+        # fast path used to bypass it and hand the filter a free kill on
+        # every connection of a raw-pref host — the same hole the
+        # verify-host guard closed for non-pref hosts.
+        fast_raw = pref == "raw" and not (
+            hot_kills >= 2 and not self._recent_fail(host))
+        if pref == "raw" and not fast_raw:
+            self.log.debug(
+                f"{host}: raw is remembered, but the network is currently "
+                "killing unfragmented handshakes — fragmented attempts "
+                "first (raw kept for last)")
+        if fast_raw:
+            # raw_shots: a ConnectDead with a cached IP can drop the dead
+            # IP(s) and re-resolve fresh — the remembered winner deserves
+            # ONE shot on the new addresses (the strategies loop still
+            # never re-runs raw, so the re-shot belongs here; cache_busted
+            # is set FIRST so the loop's own ConnectDead branch cannot
+            # re-bust a second time). The old flow re-resolved and then
+            # ran only fragmented strategies against a host whose memory
+            # says ONLY unfragmented handshakes work — all of them failed
+            # and the fresh resolution was wasted.
+            raw_shots = 0
+            while True:
+                try:
+                    ssock = self._tunnel_once(csock, host, port, "raw", first,
+                                              excl, force_no_frag=True,
+                                              count_first=count_first)
+                    return ssock
+                except ResolveError:
+                    raise
+                except OSError as exc:
+                    if isinstance(exc, UpstreamDied):
+                        count_first = False    # its first flight was counted
+                        # an upstream death mid-connection CAN be a DPI kill
+                        # through the tunnel (strategies still retry), but
+                        # it is NOT evidence about THIS host's DPI behaviour:
+                        # no cross-connection DPI memory, no saw_dpi, no raw
+                        # last resort (the old isinstance chain hit the
+                        # DpiReset branch too — UpstreamDied subclasses it —
+                        # and poisoned the host's DPI memory)
+                        if frag_now != stealth:
+                            # SAME escalation as the in-loop UpstreamDied
+                            # branch: the raw-pref path used to keep the
+                            # default size, so the first fragmented retry
+                            # replayed a coarser split than the equivalent
+                            # non-raw-pref flow
+                            frag_now = stealth
+                        need_backoff = True
+                    elif isinstance(exc, DpiReset):
+                        saw_dpi = True
+                        dpi_kills += 1
+                        if not excl:
+                            # excluded hosts never fragment and never use
+                            # the hot-start memory — recording kills for
+                            # them only polluted the bounded map (their
+                            # fake 'kills' could evict a REAL host's
+                            # adaptive memory)
+                            self._note_dpi(host)
+                        need_backoff = True    # the strategies loop backs off
+                    last_err = exc
+                    attempt_errors.append(f"raw: {exc}")
+                    self.log.debug(f"{host}: raw attempt failed: {exc}")
+                    if excl:
+                        raise OSError(f"{host}:{port} failed (raw): {exc}")
+                    # The fast path JUST ran the unfragmented handshake.
+                    # The strategies loop never re-runs raw (raw is
+                    # dropped from the list), so a raw death must always
+                    # fall through to the fragmented fallbacks — never
+                    # replay the identical losing handshake (worst on a
+                    # capped verify host: the replay consumed the whole
+                    # 2-attempt budget with no fragmented try).
+                    if "raw" in strategies:
+                        strategies = [s for s in strategies if s != "raw"]
+                    if isinstance(exc, ConnectDead):
+                        # the TCP connect itself died — fragmentation
+                        # cannot fix a dead route. A cached IP is not the
+                        # same as a dead resolution: drop the cached
+                        # IP(s) and give the remembered winner ONE more
+                        # shot on the fresh addresses.
+                        if not cache_busted and self.resolver.pop_positive(host):
+                            cache_busted = True
+                            self.log.debug(
+                                f"{host}: connect died — cached IP(s) "
+                                "dropped, re-resolving fresh")
+                            if raw_shots == 0:
+                                raw_shots = 1
+                                continue     # one more raw attempt, fresh IPs
+                        break
+                    break
 
         for attempt, strategy in enumerate(strategies):
             if need_backoff:
@@ -1290,7 +1506,8 @@ class ProxyServer:
             try:
                 ssock = self._tunnel_once(csock, host, port, strategy, first,
                                           excl, count_first=count_first,
-                                          frag_size=frag_now)
+                                          frag_size=frag_now,
+                                          force_no_frag=(strategy == "raw"))
                 self._remember_strat(host, strategy)
                 return ssock
             except ResolveError as exc:
@@ -1304,12 +1521,27 @@ class ProxyServer:
             except ConnectDead as exc:
                 # the TCP connect itself died (timeout / unreachable network /
                 # refused) — that happens BEFORE any ClientHello byte, so a
-                # different fragmentation strategy cannot help; stop after
-                # one attempt instead of burning ~9 s re-dialing a dead host
+                # different fragmentation strategy cannot help. But a DEAD
+                # IP is not the same as a DEAD RESOLUTION: silver.roblox.com
+                # and pulsar.roblox.com on a managed network each resolved
+                # (via one resolver) to a SINGLE address that timed out, and
+                # the cached answer was then replayed verbatim by every
+                # retry for the rest of its ttl. ONE cache-busted re-resolve
+                # per connection gives the rotation a chance at a different
+                # IP before giving up; a resolver that genuinely answers the
+                # same IP twice just fails twice (~3 s extra, once).
                 saw_dpi = False
                 last_err = exc
                 attempt_errors.append(f"{strategy}: {exc}")
                 self.log.debug(f"{host}: attempt {attempt+1} ({strategy}) failed: {exc}")
+                if cache_busted or excl:
+                    break
+                if self.resolver.pop_positive(host):
+                    cache_busted = True
+                    self.log.debug(
+                        f"{host}: connect died for every resolved address — "
+                        "dropping the cached IP(s) and re-resolving fresh")
+                    continue
                 break
             except OSError as exc:
                 if isinstance(exc, UpstreamDied):
@@ -1410,8 +1642,12 @@ class ProxyServer:
         # A host ALREADY repeat-failure-capped keeps its fast-fail contract
         # for the DPI second round (the raw last resort above was its extra
         # chance). Hosts with remembered history keep the flap-retry round
-        # they always had.
-        if not excl and (host in self._strat_pref or
+        # they always had. (The pref membership check runs under the same
+        # lock every other reader uses — a bare `in` against a dict other
+        # threads are re-binding was the one unlocked read in the flow.)
+        with self._state_lock:
+            has_pref = host in self._strat_pref
+        if not excl and (has_pref or
                          (saw_dpi and not was_capped)) and \
                 (time.time() - t_start) < 6.0:
             # pace the second round as well (see the last resort above):
@@ -1440,14 +1676,27 @@ class ProxyServer:
                         f"{host}:{port} recovered on a second round after all "
                         "strategies failed — the host is flapping (intermittent "
                         "upstream), not blocked.")
-                self._remember_strat(host, "smart")
+                # Do NOT overwrite a verify host's remembered 'raw' with
+                # 'smart': the challenge engine needs the unfragmented
+                # handshake, and one fluke fragmented recovery would
+                # forget that (the strategies loop re-inserts raw first
+                # anyway, but the raw-wins knowledge itself would be gone
+                # and the last resort would have to re-learn it the hard
+                # way on every connection).
+                with self._state_lock:
+                    keep_raw = self._strat_pref.get(host) == "raw"
+                if not (_is_verify_host(host) and keep_raw):
+                    self._remember_strat(host, "smart")
                 return ssock
             except (OSError, ResolveError) as exc3:
                 attempt_errors.append(f"flap-retry: {exc3}")
                 last_err = exc3
         raise OSError(
-            f"{host}:{port} failed — all {len(strategies)} strategies tried "
-            f"({'; '.join(attempt_errors)})")
+            f"{host}:{port} failed — "
+            + (f"all {len(strategies)} strategies tried "
+               if len(strategies) > 1 else
+               "the retry budget ran out after 1 strategy ")
+            + f"({'; '.join(attempt_errors)})")
 
     def _connect_parallel(self, ips, port, timeout=3.0):
         """Happy Eyeballs (RFC 8305-style) with STAGGERED attempts: the first
@@ -1580,6 +1829,14 @@ class ProxyServer:
                 if not part:
                     raise OSError("network proxy closed during CONNECT")
                 resp += part
+            if b"\r\n\r\n" not in resp:
+                # header cap hit without a terminator: the old code fell
+                # through to resp.split(b'\r\n\r\n', 1)[1] — an IndexError
+                # (not an OSError) that escaped the connection error types
+                # and surfaced as 'internal handler error'
+                raise UpRefused(
+                    f"network proxy sent an oversized/malformed CONNECT "
+                    f"response to {host}:{port}")
             line = resp.split(b"\r\n", 1)[0]
             if b" 200 " not in line:
                 if b" 407 " in line:
@@ -1686,8 +1943,19 @@ class ProxyServer:
                 server = self._connect_parallel(ips, port, timeout=3.0)
             except OSError as exc:
                 kind = "timed out" if "timed out" in str(exc) else "refused/unreachable"
+                extra = ""
+                if _net_unreachable(exc):
+                    # a network-unreachable DIRECT connect on a machine with
+                    # no upstream configured is the signature of a restricted
+                    # network whose proxy HookIP never detected (network
+                    # changed while running: the re-detection reads OUR OWN
+                    # registry values and can only ever find them gone)
+                    extra = (" — this network may REQUIRE its own proxy; "
+                             "stop and start HookIP to re-detect it, or "
+                             "enter it in Settings → Upstream proxy")
                 raise ConnectDead(
-                    f"{host}:{port} could not connect ({len(ips)} address(es) tried, {kind})") from exc
+                    f"{host}:{port} could not connect ({len(ips)} address(es) "
+                    f"tried, {kind}){extra}") from exc
         if server is None:
             # unreachable today (each branch binds or raises) — but a
             # future edit that skips both must fail HERE, not on a send
@@ -1862,9 +2130,25 @@ class ProxyServer:
                 cut_recent = now_s - self._cut_seen.get(key, 0) <= 30
                 if not cut_recent:
                     self._cut_seen[key] = now_s
+                # session-wide repeat count per host: the user's exported
+                # log showed the SAME host (Teams/webroot) cut every few
+                # minutes for hours — 17 identical warns with no hint what
+                # is doing the cutting. Every cut is still logged (each is
+                # a real event), but from the 3rd one the message names
+                # the actual suspect: the network or security software
+                # resetting long-lived connections.
+                if len(self._cut_n) > 2000:      # marathon-session bound:
+                    self._cut_n.clear()          # counts restart, the hint
+                                                 # re-learns after 3 more
+                self._cut_n[key] = self._cut_n.get(key, 0) + 1
+                cut_n = self._cut_n[key]
+            hint = (f" — cut {cut_n}× this session; the network or a "
+                    "security product is resetting long connections "
+                    "(antivirus HTTPS scanning, captive/filtered Wi-Fi)"
+                    if cut_n >= 3 else "")
             if not cut_recent:
                 self.log.warn(f"{host} upstream cut the connection mid-transfer "
-                              f"({down} B received before the cut)")
+                              f"({down} B received before the cut){hint}")
             else:
                 self.log.debug(f"{host} upstream cut mid-transfer "
                                f"({down} B) — repeat within 30s, suppressed")

@@ -353,8 +353,8 @@ def network_signature():
                 i += 1
                 try:
                     with winreg.OpenKey(root, guid) as k:
-                        for vname, kind in (("DhcpNameServer", winreg.REG_SZ),
-                                            ("NameServer", winreg.REG_SZ)):
+                        for vname, _kind in (("DhcpNameServer", winreg.REG_SZ),
+                                             ("NameServer", winreg.REG_SZ)):
                             try:
                                 val, _t = winreg.QueryValueEx(k, vname)
                             except OSError:
@@ -537,6 +537,30 @@ def clear_wpad_bit():
     return True
 
 
+def winhttp_proxy_string():
+    """The WinHTTP (SERVICE-level) proxy as a short string, or None when
+    direct or undeterminable. HookIP sets the per-USER WinINET proxy —
+    apps that use the WinHTTP service proxy instead (some games,
+    launchers, background services) bypass HookIP entirely and go
+    straight into the network's filter. Best-effort: never raises.
+    Only POSITIVE matches warn (a localized 'direct access' output stays
+    silent rather than warn falsely)."""
+    try:
+        r = subprocess.run(
+            ["netsh", "winhttp", "show", "proxy"],
+            capture_output=True, text=True, timeout=10,
+            creationflags=0x08000000)   # CREATE_NO_WINDOW
+        if r.returncode != 0:
+            return None
+        for line in r.stdout.splitlines():
+            if "Proxy Server" in line and ":" in line:
+                val = line.split(":", 1)[1].strip()
+                return val or "configured"
+        return None
+    except Exception:  # noqa: BLE001 — diagnostics are best-effort
+        return None
+
+
 def proxy_port_listening(port):
     """Is anything accepting TCP connections on 127.0.0.1:<port>?
 
@@ -676,6 +700,147 @@ def mask_proxy(proxy):
         return prefix + rest
 
     return ";".join(_seg(seg) for seg in str(proxy or "").split(";"))
+
+
+# ---- Windows session end (logoff / shutdown / restart) -----------------
+WM_QUERYENDSESSION = 0x0011
+WM_ENDSESSION = 0x0016
+WM_DESTROY = 0x0002
+WM_QUIT_MSG = 0x0012  # WM_QUIT
+
+
+class SessionEndWatcher:
+    """Detect that the Windows SESSION is ending and fire a callback.
+
+    Why this exists: HookIP is a WINDOWED process (no console — console
+    CTRL handlers never fire) and WM_QUERYENDSESSION/WM_ENDSESSION are
+    sent as BROADCASTS to top-level windows, not as WM_PROTOCOLS atoms —
+    so a Tk `root.protocol("WM_DELETE_WINDOW", …)`-style binding can
+    never see them. Without this watcher, closing the lid / signing out
+    / shutting down while the proxy is engaged terminates BOTH HookIP
+    processes (app + watchdog) with no restore: after the reboot the
+    registry still points every app at 127.0.0.1:<port> where nothing
+    listens — the machine has no internet until HookIP happens to run
+    again. (The RunOnce restore set at Start is the last-resort belt; a
+    clean in-session restore is strictly better.)
+
+    A hidden TOP-LEVEL window on its own thread receives the broadcasts
+    (message-only HWND_MESSAGE windows do NOT — that was the first
+    attempt and it silently saw nothing). The callback runs on the
+    watcher thread; marshal to your UI thread yourself.
+    """
+
+    def __init__(self, on_session_end):
+        self._on_end = on_session_end
+        self._thread = None
+        self._wndproc_ref = None   # keep the WNDPROC callback object alive
+        self._hwnd = 0
+        self._tid = 0
+        self._fired = False
+
+    # -- internals (run on the watcher thread) ---------------------------
+    def _proc(self):
+        import ctypes
+        import ctypes.wintypes as wt
+        user32 = ctypes.windll.user32
+        # 64-bit correctness: without an explicit restype ctypes returns
+        # c_int (32-bit) — the returned HMODULE/HWND would be TRUNCATED,
+        # and a window whose low 32 bits are zero would read as failure
+        _k32.GetModuleHandleW.restype = wt.HMODULE   # kernel32, not user32
+        user32.CreateWindowExW.argtypes = [
+            wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID]
+        user32.CreateWindowExW.restype = wt.HWND
+        # wparam/lparam are pointer-sized: without argtypes ctypes would
+        # pass them as 32-bit c_int and an lparam over 2^31 overflows
+        user32.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM,
+                                          wt.LPARAM]
+        user32.DefWindowProcW.restype = ctypes.c_ssize_t   # LRESULT
+        user32.UnregisterClassW.argtypes = [wt.LPCWSTR, wt.HINSTANCE]
+        user32.UnregisterClassW.restype = wt.BOOL
+
+        WNDPROC = ctypes.WINFUNCTYPE(
+            ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+        def wnd_proc(hwnd, msg, wparam, lparam):
+            if msg in (WM_QUERYENDSESSION, WM_ENDSESSION) and not self._fired:
+                self._fired = True
+                try:
+                    self._on_end()
+                except Exception:
+                    pass
+            if msg == WM_DESTROY:
+                user32.PostQuitMessage(0)
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+        # ctypes callback objects are freed when unreferenced — a GC'd
+        # WNDPROC inside a live message loop is a hard crash
+        self._wndproc_ref = WNDPROC(wnd_proc)
+
+        class_name = "HookIPEndWatch"
+        class WNDCLASSW(ctypes.Structure):
+            _fields_ = [("style", wt.UINT),
+                        ("lpfnWndProc", WNDPROC),
+                        ("cbClsExtra", ctypes.c_int),
+                        ("cbWndExtra", ctypes.c_int),
+                        ("hInstance", wt.HINSTANCE),
+                        ("hIcon", wt.HANDLE),
+                        ("hCursor", wt.HANDLE),
+                        ("hbrBackground", wt.HANDLE),
+                        ("lpszMenuName", wt.LPCWSTR),
+                        ("lpszClassName", wt.LPCWSTR)]
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = self._wndproc_ref
+        wc.lpszClassName = class_name
+        hinst = _k32.GetModuleHandleW(None)
+        wc.hInstance = hinst
+        if not user32.RegisterClassW(ctypes.byref(wc)):
+            return
+        # WS_OVERLAPPED (no WS_VISIBLE): a real top-level window that
+        # stays invisible but still receives the session-end broadcasts
+        self._hwnd = user32.CreateWindowExW(
+            0, class_name, "HookIP session watch", 0,   # WS_OVERLAPPED
+            0, 0, 0, 0, None, None, hinst, None)
+        if not self._hwnd:
+            return
+        msg = wt.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+        user32.DestroyWindow(self._hwnd)
+        user32.UnregisterClassW(class_name, hinst)
+
+    # -- API (any thread) -------------------------------------------------
+    def start(self):
+        """Start watching; True when the watcher thread is running."""
+        try:
+            self._thread = threading.Thread(target=self._proc, daemon=True,
+                                            name="hookip-endwatch")
+            self._thread.start()
+            # the window must exist BEFORE the app reports 'watching' —
+            # a watcher without a window is a lie
+            import time as _time
+            deadline = _time.time() + 3.0
+            while not self._hwnd and _time.time() < deadline:
+                _time.sleep(0.05)
+            self._tid = self._thread.ident or 0
+            return bool(self._hwnd)
+        except Exception:
+            self._thread = None
+            return False
+
+    def stop(self):
+        """End the watcher (the message loop breaks on WM_QUIT)."""
+        t, tid = self._thread, self._tid
+        self._thread = None
+        if not (t and t.is_alive() and tid):
+            return
+        try:
+            import ctypes
+            ctypes.windll.user32.PostThreadMessageW(tid, WM_QUIT_MSG, 0, 0)
+            t.join(timeout=2.0)
+        except Exception:
+            pass
 
 
 def strip_creds(proxy):
@@ -983,9 +1148,18 @@ def _norm_override_pattern(p):
       - [::1]:8080 bracket form -> ::1 (the built-in local rules cover it)
     """
     p = str(p).strip().lower()
-    if re.match(r"^[a-z0-9+.-]+://", p):
+    # '?' is only a query separator in a REAL URL — on a scheme-less
+    # pattern it is a legitimate shExpMatch WILDCARD ('exam?le.com');
+    # the old unconditional split('?') truncated it to 'exam'
+    had_scheme = bool(re.match(r"^[a-z0-9+.-]+://", p))
+    if had_scheme:
         p = re.sub(r"^[a-z0-9+.-]+://", "", p)   # pasted URL -> its host
-    p = p.split("/")[0].split("?")[0].split("@")[-1].rstrip(".")
+    # .strip('.') covers BOTH a trailing dot (already stripped before) and
+    # the '.example.com' idiom: a leading dot used to survive into the
+    # ProxyOverride as a dead '.example.com' entry plus a malformed
+    # '*..example.com' (the override never matched it — PAC/tunnel did)
+    p = (p.split("?")[0] if had_scheme else p).split("/")[0] \
+        .split("@")[-1].strip(".")
     if not p:
         return p
     if p.startswith("[") and "]" in p:
@@ -1008,12 +1182,22 @@ def bypass_patterns(excluded):
     entries: bare dotted domains match both the domain and its subdomains;
     '*.example.com' ALSO emits the bare domain (the PAC and the tunnel
     side both match it — the ProxyOverride did not, so manual mode sent
-    the bare domain through HookIP while PAC mode bypassed it)."""
+    the bare domain through HookIP while PAC mode bypassed it).
+
+    Patterns the served PAC refuses (control chars, quotes, backslash —
+    they break the PAC script) are skipped here TOO: all three exclusion
+    sides must agree on what is junk, and ';' has WinINET-specific
+danger — it IS the ProxyOverride separator, so a pattern containing it
+    would silently inject extra bypass entries."""
     parts = []
     seen = set()
     for p in (excluded or []):
         p = _norm_override_pattern(p)
         if not p or p.startswith("#") or "/" in p:
+            continue
+        # PAC-parity junk filter (proxy._serve_pac skips exactly these)
+        if any(ord(c) < 0x20 or ord(c) == 0x7f for c in p) \
+                or '"' in p or "'" in p or "\\" in p or ";" in p:
             continue
         if p in seen:
             continue        # 'example.com' and 'example.com:8080' normalize
@@ -1142,11 +1326,25 @@ def detect_network_proxy(vals, pac=True):
             req = urllib.request.Request(acu, headers={"User-Agent": "HookIP"})
             with urllib.request.urlopen(req, timeout=4) as r:
                 pac_text = r.read(65536).decode("latin1", "replace")
+            # PAC entries separate with ',' ("PROXY a:1, PROXY b:2") —
+            # the [^;\s]+ match swallows the trailing comma, which made
+            # getaddrinfo fail on 'proxy:8080,' (host with a comma) and
+            # silently broke every chain on such PACs. Strip it first.
             for cand in re.findall(r"PROXY\s+([^;\s]+:\d+)", pac_text,
                                    re.IGNORECASE):
-                cand = _clean_upstream(cand)
+                cand = _clean_upstream(cand.rstrip(",;"))
                 if cand and _lan_address(cand):
                     return cand
+            # a PAC may also say 'PROXY proxy.corp.local' with NO port —
+            # per the PAC spec that means port 80; the old regex needed a
+            # :port and simply missed such networks (HookIP then detected
+            # NO proxy and every direct connect failed). Only taken when
+            # nothing with an explicit port matched (explicit wins).
+            for cand in re.findall(r"PROXY\s+([^;\s]+)", pac_text,
+                                   re.IGNORECASE):
+                cand = _clean_upstream(cand.rstrip(",;"))
+                if cand and ":" not in cand and _lan_address(cand):
+                    return cand + ":80"
     except Exception:  # noqa: BLE001 — detection is best-effort, never fatal
         pass
     return ""
@@ -1350,6 +1548,62 @@ class Watchdog:
             for h in beats:
                 _k32.SetEvent(h)
 
+    def _child_base_args(self):
+        """Full command line for ONE watchdog child (the caller appends the
+        per-child beat name) plus spawn flags/env. Shared by start() and
+        ensure_pair() — the frozen/non-frozen branches used to live only
+        in start(), which would have made a twin-only respawn a copy of
+        this whole selection logic."""
+        backup, ppid = BACKUP_PATH, str(os.getpid())
+        if getattr(sys, "frozen", False):
+            # packaged exe: the exe itself understands --hookip-watchdog
+            return ([sys.executable, WATCHDOG_FLAG, backup, ppid,
+                     self.event_name], 0x08000000, None)
+        pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        launcher = os.path.join(pkg_parent, "run_hookip.py")
+        if os.path.isfile(launcher):
+            return ([sys.executable, launcher, WATCHDOG_FLAG, backup, ppid,
+                     self.event_name], 0x08000000, None)
+        return ([sys.executable, "-c",
+                 "import sys; from hookip.watchdog import main; main(*sys.argv[1:])",
+                 backup, ppid, self.event_name],
+                0x08000000, dict(os.environ, PYTHONPATH=pkg_parent))
+
+    def ensure_pair(self):
+        """Respawn only the DEAD watchdog twin(s), keeping any survivor
+        running — the dashboard's re-arm used to call start(), whose
+        stop() FIRST KILLS the healthy twin before respawning the pair,
+        leaving a 1-2 s unprotected window and churning the stop/beat
+        event names on every re-arm (a watchdog killed by an AV heuristic
+        once per minute would mean the proxy was crash-unprotected for
+        most of the session). Returns the number of children respawned;
+        0 means 'run a full start() instead' (both dead, pair absent, or
+        the beat loop already stopped). Identity-guarded against a
+        concurrent stop()/start() like the birth verifier."""
+        snapshot = list(getattr(self, "_procs", None) or [])
+        beat = getattr(self, "_beat", None) or []
+        beat_stop = getattr(self, "_beat_stop", None)
+        if (len(snapshot) != 2 or len(beat) != 2 or beat_stop is None
+                or beat_stop.is_set() or not self.event_name):
+            return 0
+        alive = [p is not None and p.poll() is None for p in snapshot]
+        if all(alive) or not any(alive):
+            return 0
+        base_args, flags, env = self._child_base_args()
+        fresh = []
+        respawned = 0
+        for i, (p, is_alive) in enumerate(zip(snapshot, alive)):
+            if is_alive:
+                fresh.append(p)
+            else:
+                fresh.append(self._spawn(
+                    base_args + [f"{self.beat_name}_{i}"], flags, env))
+                respawned += 1
+        if self._procs is snapshot:
+            self._procs = fresh
+            self._proc = next((p for p in fresh if p is not None), None)
+        return respawned
+
     def start(self, port):
         self.stop()
         pid = os.getpid()
@@ -1377,24 +1631,8 @@ class Watchdog:
             if h:
                 self._beat.append(h)
                 beat_names.append(name)
-        backup, ppid = BACKUP_PATH, str(pid)
-        if getattr(sys, "frozen", False):
-            # packaged exe: the exe itself understands --hookip-watchdog
-            base_args = [sys.executable, WATCHDOG_FLAG, backup, ppid, self.event_name]
-            env = None
-        else:
-            pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            launcher = os.path.join(pkg_parent, "run_hookip.py")
-            if os.path.isfile(launcher):
-                base_args = [sys.executable, launcher, WATCHDOG_FLAG, backup, ppid,
-                             self.event_name]
-                env = None
-            else:
-                base_args = [sys.executable, "-c",
-                             "import sys; from hookip.watchdog import main; main(*sys.argv[1:])",
-                             backup, ppid, self.event_name]
-                env = dict(os.environ, PYTHONPATH=pkg_parent)
-        flags = 0x08000000  # CREATE_NO_WINDOW
+        base_args, flags, env = self._child_base_args()
+        # flags = CREATE_NO_WINDOW
         # TWO children: killing one (Task Manager end-task on the wrong
         # HookIP.exe row, AV heuristic) must not leave the proxy unwatched
         procs = []

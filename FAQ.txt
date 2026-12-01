@@ -66,6 +66,22 @@ WHAT HAPPENS IF HookIP CRASHES OR FREEZES?
   the case "app deleted, PC rebooted". There is also a "Restore internet"
   button in the app.
 
+  SLEEP IS NOT A CRASH: the watchdog's waits are suspension-aware, so
+  closing the laptop lid while the proxy is running can never fire a
+  restore under the live app (older versions could make internet
+  "disconnect by itself" on wake - fixed). On top of that, HookIP
+  re-verifies every ~60 s that the system proxy still points at itself;
+  if anything took it away (a sleep/resume restore, a policy push,
+  another tool), it re-applies the proxy and re-arms crash protection
+  automatically within a minute and logs exactly what happened.
+
+  ONE THING TO CHECK ON MANAGED LAPTOPS: HookIP sets the per-user
+  proxy. If Windows ALSO has a service-level (WinHTTP) proxy configured
+  - common on school/corporate images - some games, launchers and
+  updaters use THAT instead and bypass HookIP entirely. HookIP warns at
+  start when it detects one; the fix is an admin terminal:
+  'netsh winhttp reset proxy'.
+
 WHERE ARE MY SETTINGS AND LOGS?
   Everything lives in %LOCALAPPDATA%\HookIP:
     settings.json      your settings (encrypted at rest, per-install key)
@@ -91,9 +107,12 @@ WHERE ARE MY SETTINGS AND LOGS?
   any restore succeeds.
 
 WHAT DOES "Secure DNS (DoH)" DO, AND WHAT IF A SITE DOESN'T RESOLVE?
-  HookIP asks four well-known DoH resolvers (Cloudflare, Google, AdGuard,
-  Control D) instead of your network's plain DNS. Verdicts are VERIFIED,
-  not guessed:
+  HookIP asks five well-known DoH resolvers (Cloudflare, Google, AdGuard,
+  Control D, DNS.SB) instead of your network's plain DNS - every one is
+  contacted SNI-LESS (validated by its IP SAN, so a filter cannot block
+  DoH by name), and an endpoint that answers with an HTTP error (403,
+  505, ...) is named honestly instead of failing as a generic parse
+  error. Verdicts are VERIFIED, not guessed:
     - NXDOMAIN is a vote: one filtering resolver NXing a domain does not
       kill it; two independent DoH resolvers agreeing (or DoH plus a
       TCP-DNS second opinion) confirm it.
@@ -107,6 +126,21 @@ WHAT DOES "Secure DNS (DoH)" DO, AND WHAT IF A SITE DOESN'T RESOLVE?
   for 15 minutes (listed in Diagnostics -> "DoH bypassed domains") so
   they resolve fast through the fallback instead of re-trying DoH on
   every connection.
+
+  Managed/filtered networks (a school or work laptop running a DNS
+  filter like Cisco Umbrella) often block the WELL-KNOWN resolver IPs
+  at the firewall so encrypted DNS cannot be reached at all. HookIP
+  counters this two ways:
+    - every resolver has an ALTERNATE IP (Cloudflare 1.0.0.1, Google
+      8.8.4.4, AdGuard 94.140.15.15, ControlD 76.76.10.11) that is
+      tried automatically when the primary IP cannot be connected to;
+    - if the filter answers instead (Cisco Umbrella / OpenDNS block
+      pages have their own IP ranges), HookIP detects the block-page
+      IP, refuses it, and says so plainly: "the network's DNS filter
+      answered with its block page" - instead of handing the app a
+      fake address that then fails TLS confusingly.
+  If every resolver is blocked at the IP layer, no DNS bypass can work
+  on that network - the log will say which is the case.
 
 WHAT ARE "EXCLUDED DOMAINS"?
   Domains HookIP leaves alone completely - the browser goes to them
@@ -143,6 +177,17 @@ HOW DO UPDATES WORK?
   the same file name. Nothing is installed system-wide; the exe replaces
   itself in its own folder (if that folder is not writable, the download
   lands in Downloads instead).
+
+THE APP ICON LOOKS WRONG / OLD (NOT THE BLUE ONE) AFTER UPDATING
+  Your HookIP.exe really does carry the blue icon - what you are seeing
+  is Windows' own icon cache. Explorer remembers icons per file path,
+  and very early releases (v1.0.x) shipped a different icon; updating
+  HookIP.exe in the same folder does not make Windows re-read it.
+  The one-line installer flushes this cache automatically. If you
+  copied HookIP.exe manually or still see the old icon:
+     ie4uinit -show
+  in a command prompt (or simply restart explorer.exe / sign out and
+  back in) makes the blue icon appear. Nothing is wrong with the exe.
 
 WHY IS MY ICON ORANGE AND THE TITLE SAYS "· TEST"?
   You are running a LOCAL TEST build (packaging\build_exe.bat test ->
@@ -268,3 +313,16 @@ PIECE?
   single TCP segment ever carries the WHOLE hostname, even when your
   configured size is larger than it. You may see coarser fragments
   elsewhere; the hostname itself is always split.
+
+WHY DOES ROBLOX (OR ANOTHER SITE) KEEP SAYING 'PLEASE TRY AGAIN' ON THE
+VERIFY-YOU'RE-HUMAN CHECK?
+  That press-and-hold check is an anti-bot engine (Arkose Labs) that
+  fingerprints your TLS handshake. HookIP splits every ClientHello into
+  fragments to hide the hostname from filters - and a fragmented
+  handshake is exactly what such an engine reads as tampering, so the
+  server quietly rejects every attempt even though the tunnel works.
+  HookIP now opens known human-verification hosts (roblox.com,
+  arkoselabs.com, funcaptcha.com, hcaptcha.com, challenges.cloudflare.com)
+  with an UNFRAGMENTED handshake first, so the challenge sees a normal
+  connection. If your network kills unfragmented handshakes, the usual
+  fragmented strategies still follow so the site stays reachable.

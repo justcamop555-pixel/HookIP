@@ -1169,6 +1169,27 @@ many_ok = sum(1 for i in range(8)
 check("memory: 8 sequential crypt calls all round-trip",
       many_ok == 8, f"{many_ok}/8")
 
+# ---- is_encrypted_file: plaintext-vs-encrypted sniff used by the app ---
+d = tempfile.mkdtemp()
+try:
+    enc = os.path.join(d, "settings.enc")
+    with open(enc, "w", encoding="ascii") as fh:
+        fh.write(dg.CFG_MAGIC + base64.b64encode(b"blob").decode("ascii"))
+    plain = os.path.join(d, "settings.json")
+    with open(plain, "w", encoding="utf-8") as fh:
+        fh.write("{\"theme\": \"dark\"}")
+    check("is_encrypted_file: HKCFG1:-prefixed file -> True",
+          dg.is_encrypted_file(enc, dg.CFG_MAGIC) is True)
+    check("is_encrypted_file: plaintext JSON -> False",
+          dg.is_encrypted_file(plain, dg.CFG_MAGIC) is False)
+    check("is_encrypted_file: missing file -> False (never raises)",
+          dg.is_encrypted_file(os.path.join(d, "nope"), dg.CFG_MAGIC)
+          is False)
+    check("is_encrypted_file: directory instead of file -> False",
+          dg.is_encrypted_file(d, dg.CFG_MAGIC) is False)
+finally:
+    shutil.rmtree(d, ignore_errors=True)
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

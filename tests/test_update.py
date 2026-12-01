@@ -81,10 +81,13 @@ def make_fake_app(frozen=False) -> Any:
         _update_running=True, _update_url=None, _update_body="",
         _downloaded_path=None,
         _download_update=lambda *a, **k: None,
+        _update_worker=lambda *a, **k: None,
+        _download_worker=lambda *a, **k: None,
         _ui_queue=q, _schedule_update_recheck=lambda ms: q.append(("recheck", ms)),
         log=types.SimpleNamespace(
             debug=lambda *a, **k: None, ok=lambda *a, **k: None,
-            warn=lambda *a, **k: None, error=lambda *a, **k: None))
+            warn=lambda *a, **k: None, error=lambda *a, **k: None,
+            info=lambda *a, **k: None))
 
 
 # 1. a running download OWNS the button: a concurrent check result must
@@ -96,6 +99,65 @@ appmod.App._update_result(app, None, None, offline=True, http_error=429)
 check("check-during-download leaves the button owned by the download",
       app._dl_btn.text == "downloading… 3.0 MB" and app._dl_btn.state == "disabled",
       f"text={app._dl_btn.text!r} state={app._dl_btn.state!r}")
+
+# 1b. a check DURING a download must not rebind the checksum sources:
+#     the in-flight file was verified against the NEW release's checksum
+#     and a good download was deleted as a false mismatch
+app1b = make_fake_app()
+app1b._downloading = True
+app1b._update_sha_url = "https://github.com/old/HookIP.exe.sha256"
+app1b._update_sha_pre = "a" * 64
+app1b._update_body = "old notes"
+app1b._update_asset_url = "https://github.com/old/HookIP.exe"
+app1b._ver_tuple = appmod.App._ver_tuple   # the REAL version parser
+with _mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
+    appmod.App._update_result(app1b, "v1.2.99", "u", asset="https://github.com/new/HookIP.exe",
+                              sha_asset="https://github.com/new/HookIP.exe.sha256",
+                              sha_pre="b" * 64, body="new notes")
+check("check-during-download does NOT rebind checksum sources",
+      app1b._update_sha_url == "https://github.com/old/HookIP.exe.sha256"
+      and app1b._update_sha_pre == "a" * 64
+      and app1b._update_asset_url == "https://github.com/old/HookIP.exe"
+      and app1b._update_body == "old notes"
+      and app1b._pending_ver == "v1.2.1",
+      f"{app1b._update_sha_url} {app1b._pending_ver}")
+# with NO download running the same result rebinds normally
+app1c = make_fake_app()
+app1c._ver_tuple = appmod.App._ver_tuple
+with _mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
+    appmod.App._update_result(app1c, "v1.2.99", "u", asset="https://github.com/new/HookIP.exe",
+                              sha_asset="https://github.com/new/HookIP.exe.sha256",
+                              sha_pre="b" * 64, body="new notes")
+check("without a download the new release state is adopted",
+      app1c._update_asset_url == "https://github.com/new/HookIP.exe"
+      and app1c._pending_ver == "v1.2.99", str(app1c._pending_ver))
+
+# 1d. a TEST build never offers the one-click download (the frozen
+#     install path would run the stable exe under the -Test file name,
+#     carrying the [TEST] title marker with the wrong icon story)
+app1d = make_fake_app()
+app1d._update_asset_url = "stale"
+app1d._ver_tuple = appmod.App._ver_tuple
+with _mock.patch.object(appmod, "_test_build", lambda: True), \
+     _mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
+    appmod.App._update_result(app1d, "v1.2.99", "u",
+                              asset="https://github.com/new/HookIP.exe",
+                              sha_asset="https://github.com/new/HookIP.exe.sha256",
+                              sha_pre="b" * 64, body="notes")
+check("test build: asset URL cleared, no self-update",
+      app1d._update_asset_url is None and app1d._pending_ver == "v1.2.1",
+      str(app1d._update_asset_url))
+# and a direct _download_update call on a test build is refused too
+app1e = make_fake_app()
+app1e._update_asset_url = "https://github.com/new/HookIP.exe"
+_dl_flags = []
+app1e.log = types.SimpleNamespace(
+    debug=lambda *a, **k: None, ok=lambda *a, **k: None,
+    warn=lambda *a, **k: _dl_flags.append("warn"), error=lambda *a, **k: None)
+with _mock.patch.object(appmod, "_test_build", lambda: True):
+    appmod.App._download_update(app1e)
+check("test build: direct download refused, flag untouched",
+      app1e._downloading is False, str(app1e._downloading))
 
 # 2. dl_done(False): download flag cleared, button back to Download
 app2 = make_fake_app()
@@ -290,6 +352,94 @@ def test_worker_redirect_populates_checksum_sources():
           f"pre={str(sha_pre)[:12]}… asset={_sha_asset}")
     check("exe asset derived from the .sha256 asset name",
           _asset and _asset.endswith("v1.2.0/HookIP.exe"), str(_asset))
+
+
+def test_worker_redirect_no_releases_not_a_bogus_tag():
+    """Regression: a repo with NO releases redirects /releases/latest to
+    the PLAIN releases page (no '/tag/' in the final URL) — the old rsplit
+    returned the WHOLE URL as the 'tag', so the verdict compared against a
+    URL string and said 'build ahead of GitHub' nonsense."""
+    def fake_urlopen(req, timeout=None):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if "api.github.com" in url:
+            raise OSError("api blocked")
+        class R:
+            def __init__(self, u): self._u = u
+            def geturl(self): return self._u
+            def read(self, n=-1): return b"{}"
+            def __enter__(self): return self
+            def __exit__(self, *a): return None
+        if url.endswith("/releases/latest"):
+            # the no-releases redirect: plain releases page
+            return R("https://github.com/justcamop555-pixel/HookIP/releases")
+        return R(url)
+
+    captured = []
+    app = make_fake_app()
+    app.UPDATE_REPO = appmod.App.UPDATE_REPO
+    app._ui_queue = types.SimpleNamespace(put=lambda item: captured.append(item))
+    with _mock.patch.object(_urlreq, "urlopen", fake_urlopen), \
+         _mock.patch.object(_urlreq, "build_opener",
+                            lambda *a, **k: (_ for _ in ()).throw(OSError("direct blocked"))):
+        appmod.App._update_worker(app)
+    (_latest, _url, _off, _a, _s, _p, _b, _herr, _pre) = captured[0][1]
+    check("no-releases redirect is NOT mistaken for a tag",
+          _latest is None and _off is True, f"latest={_latest!r} off={_off}")
+
+
+# the worker-death net: the finally in _update_worker clears the flag
+# even when the worker body raises (a fake-worker run can't exercise the
+# real body's finally, so the guard is pinned at source level)
+import inspect as _inspect
+def test_worker_has_finally_net():
+    src = _inspect.getsource(appmod.App._update_worker)
+    check("_update_worker clears _update_running in a finally",
+          "finally:" in src and "self._update_running = False" in src,
+          src[-400:])
+test_worker_has_finally_net()
+
+
+def test_check_updates_thread_start_failure_clears_flag():
+    """'can't start new thread' on a loaded machine left the check flag
+    stuck True forever too."""
+    app = make_fake_app()
+    app._update_running = False
+    app.log = types.SimpleNamespace(
+        debug=lambda *a, **k: None, ok=lambda *a, **k: None,
+        warn=lambda *a, **k: None, error=lambda *a, **k: None,
+        info=lambda *a, **k: None)
+    real_thread = appmod.threading.Thread
+    def dead_thread(*a, **k):
+        raise RuntimeError("can't start new thread")
+    with _mock.patch.object(appmod.threading, "Thread", dead_thread):
+        appmod.App.check_updates(app, manual=True)
+    check("thread-start failure clears the check flag",
+          app._update_running is False, str(app._update_running))
+
+
+test_check_updates_thread_start_failure_clears_flag()
+
+
+def test_download_update_thread_start_failure_clears_flag():
+    """Same trap on the download side: the button used to stick on
+    'downloading…' forever with no dl_done ever arriving."""
+    app = make_fake_app()
+    app._update_asset_url = "https://github.com/r/HookIP.exe"
+    app._downloading = False
+    app.log = types.SimpleNamespace(
+        debug=lambda *a, **k: None, ok=lambda *a, **k: None,
+        warn=lambda *a, **k: None, error=lambda *a, **k: None,
+        info=lambda *a, **k: None)
+    def dead_thread(*a, **k):
+        raise RuntimeError("can't start new thread")
+    with _mock.patch.object(appmod.threading, "Thread", dead_thread):
+        appmod.App._download_update(app)
+    check("download thread-start failure clears _downloading",
+          app._downloading is False and app._dl_btn.state == "normal",
+          f"{app._downloading} {app._dl_btn.state}")
+
+
+test_download_update_thread_start_failure_clears_flag()
 
 
 

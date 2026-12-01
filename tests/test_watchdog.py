@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest.mock as mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -438,8 +439,140 @@ test_parent_child_cycle()
 test_parent_death_restore()
 test_heartbeat_wedge_detection()
 test_heartbeat_alive_keeps_watching()
+
+
+# ---- 6b. sleep/resume: a suspended wait must not fire the restore ------
+def test_sleep_resume_no_restore():
+    """THE reported bug: close the laptop while HookIP runs, open it later
+    — the watchdog's wait timeouts were consumed by the SUSPENSION (wall
+    clock kept advancing on modern standby), so on wake the 25 s
+    heartbeat wait AND the 15 s grace 'elapsed' instantly and the
+    watchdog restored the proxy under the LIVE app: internet 'went away
+    by itself' and HookIP never noticed. A wait that consumed more wall
+    time than it was granted means both processes were frozen together —
+    re-arm, never fire."""
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "backup.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write('{"ProxyEnable": 0}')
+    live = _k32.CreateEventW(None, True, False, None)     # parent: never signals
+    stop = _k32.CreateEventW(None, True, False, None)     # stop: never signals
+    beat = _k32.CreateEventW(None, False, False, None)    # beat: nobody beats
+    restored = []
+
+    class SuspendedClock:
+        """Every monotonic() read jumps 6 s — each wait 'consumes' far
+        more wall time than its timeout granted, exactly like resume
+        after standby."""
+
+        def __init__(self):
+            self.t = 1000.0
+
+        def monotonic(self):
+            self.t += 6.0
+            return self.t
+
+        def sleep(self, _s):
+            pass
+
+    fake_time = SuspendedClock()
+
+    def stop_later():
+        time.sleep(1.2)                 # several re-armed waits' worth
+        _k32.SetEvent(stop)
+
+    stopper = threading.Thread(target=stop_later, daemon=True)
+    stopper.start()
+    with mock.patch.object(wd._k32, "OpenProcess",
+                           lambda access, inh, pid: live), \
+            mock.patch.object(wd._k32, "OpenEventW",
+                              lambda access, inh, name:
+                              stop if "Stop" in name else beat), \
+            mock.patch.object(wd, "HEARTBEAT_TIMEOUT_MS", 300), \
+            mock.patch.object(wd, "HEARTBEAT_GRACE_MS", 200), \
+            mock.patch.object(wd, "time", fake_time), \
+            mock.patch.object(wd, "_restore_and_notify",
+                              lambda p, m, pid=0, reason=None, mem_vals=None:
+                              restored.append(reason) or True):
+        th = threading.Thread(
+            target=wd.main, args=(path, str(os.getpid()), "HookIP_Stop_x",
+                                  "HookIP_Beat_x"), daemon=True)
+        th.start()
+        th.join(15)
+    stopflag_set = True
+    _k32.CloseHandle(live); _k32.CloseHandle(stop); _k32.CloseHandle(beat)
+    check("sleep/resume: suspended waits NEVER restore under a live app",
+          not th.is_alive() and restored == [], str(restored))
+
+
+# ---- 10. retry pacing: every failed attempt pauses, not just the ones ----
+# ---- without a rewritable backup --------------------------------------
+def test_do_restore_paces_retries():
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "backup.json")
+    calls = []
+    with mock.patch.object(wd, "restore_from_file",
+                           lambda p: calls.append(p) or False):
+        t0 = time.time()
+        ok = wd._do_restore(path, '{"ProxyEnable": 0}')   # rewritable memory
+        elapsed = time.time() - t0
+    check("rewritable backup: 3 attempts made", len(calls) == 3, str(calls))
+    # old bug: rewrite success skipped the pause -> 3 attempts in <100 ms
+    check("every failed attempt is paced (transient locks are outlasted)",
+          elapsed >= 1.0, f"elapsed={elapsed:.2f}s")
+
+
+# ---- 11. twin stand-down cleans up the mutex/handles it acquired -------
+def test_twin_standdown_cleans_handles():
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "backup.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write('{"ProxyEnable": 0}')
+    pid = os.getpid()
+    done_name = f"HookIP_Restored_{pid}"
+    h_done = _k32.CreateEventW(None, True, False, done_name)
+    _k32.SetEvent(h_done)                    # twin already restored
+    released, closed = [], []
+    real_release = _k32.ReleaseMutex
+    real_close = _k32.CloseHandle
+
+    def counting_release(h):
+        released.append(h)
+        return real_release(h)
+
+    def counting_close(h):
+        closed.append(h)
+        return real_close(h)
+
+    try:
+        with mock.patch.object(wd, "_k32",
+                               types.SimpleNamespace(
+                                   CreateMutexW=_k32.CreateMutexW,
+                                   CreateEventW=_k32.CreateEventW,
+                                   WaitForSingleObject=_k32.WaitForSingleObject,
+                                   ReleaseMutex=counting_release,
+                                   CloseHandle=counting_close)),              mock.patch.object(wd, "restore_from_file",
+                               lambda p: (_ for _ in ()).throw(AssertionError(
+                                   "must NOT restore when standing down"))),              mock.patch.object(wd.notify, "notify", lambda *a, **k: None):
+            ok = wd._restore_and_notify(path, None, parent_pid=pid)
+    finally:
+        _k32.CloseHandle(h_done)
+        try:
+            _k32.ResetEvent(h_done)
+        except OSError:
+            pass
+    check("stand-down returns True without restoring", ok is True, str(ok))
+    check("stand-down releases the restore mutex",
+          len(released) == 1, str(released))
+    check("stand-down closes BOTH handles (done + mutex)",
+          len(closed) >= 2, str(closed))
+
+
+test_sleep_resume_no_restore()
 test_restore_dedupe()
 test_twin_children()
+test_do_restore_paces_retries()
+test_twin_standdown_cleans_handles()
 
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")

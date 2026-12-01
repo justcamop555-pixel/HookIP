@@ -260,6 +260,17 @@ check("non-bool env_proxy is reset to default", cfg_ep.env_proxy is False,
 cfg_ep2 = Config({"env_proxy": True})
 check("bool env_proxy survives load", cfg_ep2.env_proxy is True)
 
+# win_geometry: the saved window shape must survive the round-trip and a
+# corrupt value must fall back to "" (the app then uses its own default)
+cfg_wg = Config({"win_geometry": "1000x700+40+20"})
+check("string win_geometry survives load",
+      cfg_wg.win_geometry == "1000x700+40+20", str(cfg_wg.win_geometry))
+cfg_wg2 = Config({"win_geometry": 880})
+check("non-string win_geometry reset to empty",
+      cfg_wg2.win_geometry == "", repr(cfg_wg2.win_geometry))
+check("win_geometry is a known default (setattr routes to the dict)",
+      "win_geometry" in cfgmod.DEFAULTS, "")
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

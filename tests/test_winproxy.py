@@ -5,11 +5,14 @@ The real registry is never touched: read_current/_write (and, where
 needed, the k32 event calls) are monkeypatched, and BACKUP_PATH /
 RESTORE_CMD point into a temp directory.
 """
+import ctypes
 import io
 import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest.mock as mock
 
@@ -396,6 +399,26 @@ check("no duplicate entries after *.x expansion",
       len(_bp) == len(set(_bp)), str(_bp))
 check("non-string entries coerced safely",
       "192.168" in _bp)
+
+# PAC-parity junk filter: patterns the served PAC refuses (control
+# chars, quotes, backslash) must not reach ProxyOverride either — and
+# ';' is WinINET's own separator, so a ';' inside a pattern would
+# silently inject extra bypass entries
+_bp_junk = wpx.bypass_patterns([
+    "semicolon.com;evil.com",        # ';' would inject 'evil.com'
+    "it's.bad.test",                  # quote — PAC refuses it
+    'say"hi.com',                     # double quote
+    "back\\slash.com",               # backslash
+    "ctl\x1fchar.com",               # control char
+    "clean.example.com"])
+check("';' inside a pattern is refused (WinINET separator)",
+      not any(";" in x or "evil" in x for x in _bp_junk), str(_bp_junk))
+check("quotes, backslash and control chars refused (PAC parity)",
+      not any("'" in x or '"' in x or "\\" in x for x in _bp_junk)
+      and "ctl" not in str(_bp_junk), str(_bp_junk))
+check("clean patterns still pass the filter",
+      "clean.example.com" in _bp_junk and "*.clean.example.com" in _bp_junk,
+      str(_bp_junk))
 
 # FINAL CANARY: the machine's real proxy settings must be byte-identical
 # to the baseline taken at import. If any test (present or FUTURE) leaks a
@@ -955,6 +978,404 @@ try:
     _srv.close()
 except Exception as exc:            # noqa: BLE001 — sandboxed CI safety
     check("port probe: skipped", "skipped" in str(exc), str(exc))
+
+# ---- WinHTTP (service-level) proxy detection ---------------------
+def test_winhttp_proxy_detection():
+    """The weak-spot check: apps that use the SERVICE-level WinHTTP proxy
+    bypass HookIP (which sets the per-user WinINET proxy) and connect
+    straight into the network's filter. The helper must positively detect
+    a configured WinHTTP proxy, stay silent on 'Direct access', and never
+    raise on netsh failure."""
+    def mkproc(stdout, rc=0):
+        return types.SimpleNamespace(stdout=stdout, stderr="", returncode=rc)
+
+    with mock.patch.object(wpx.subprocess, "run",
+                           lambda *a, **k: mkproc(
+                               "Current WinHTTP proxy settings:\n\n"
+                               "    Direct access (no proxy server).\n")):
+        check("winhttp: direct access -> None (no false warn)",
+              wpx.winhttp_proxy_string() is None)
+    with mock.patch.object(wpx.subprocess, "run",
+                           lambda *a, **k: mkproc(
+                               "Current WinHTTP proxy settings:\n\n"
+                               "    Proxy Server(s) :  filter.school.edu:8080\n"
+                               "    Bypass List     :  <local>\n")):
+        check("winhttp: configured proxy is detected with its value",
+              wpx.winhttp_proxy_string() == "filter.school.edu:8080",
+              str(wpx.winhttp_proxy_string()))
+    with mock.patch.object(wpx.subprocess, "run",
+                           lambda *a, **k: mkproc("garbage", rc=1)):
+        check("winhttp: netsh failure -> None (never raises)",
+              wpx.winhttp_proxy_string() is None)
+
+    def boom(*a, **k):
+        raise OSError("netsh not available")
+
+    with mock.patch.object(wpx.subprocess, "run", boom):
+        check("winhttp: missing netsh -> None (never raises)",
+              wpx.winhttp_proxy_string() is None)
+
+
+test_winhttp_proxy_detection()
+
+
+# ---- drift signal: are the system settings still pointing at HookIP? ---
+def test_drift_signal_is_ours():
+    """Sleep/resume self-repair needs a cheap yes/no: do the CURRENT
+    settings still point at HookIP? The drift check uses the EXISTING
+    strict _is_ours (exact port match + .pac-suffixed token URL) — an
+    early draft used startswith, which counted a NEIGHBORING port
+    (127.0.0.1:88901) as ours and would have let the drift repair
+    overwrite another tool's proxy."""
+    check("ours: manual proxy up (exact port)",
+          wpx._is_ours({"ProxyServer": "127.0.0.1:8890",
+                        "AutoConfigURL": None}, 8890, "tok123"))
+    check("ours: NEIGHBORING port is NOT ours (startswith trap)",
+          not wpx._is_ours({"ProxyServer": "127.0.0.1:88901",
+                            "AutoConfigURL": None}, 8890, "tok123"))
+    check("ours: wrong port is drift",
+          not wpx._is_ours({"ProxyServer": "127.0.0.1:9000",
+                            "AutoConfigURL": None}, 8890, "tok123"))
+    check("ours: foreign ProxyServer is drift (GPO/tool)",
+          not wpx._is_ours({"ProxyServer": "filter.school.edu:8080",
+                            "AutoConfigURL": None}, 8890, "tok123"))
+    check("ours: HookIP PAC URL (token + .pac suffix)",
+          wpx._is_ours({"ProxyServer": None,
+                        "AutoConfigURL": "http://127.0.0.1:8890/tok123.pac"},
+                       8890, "tok123"))
+    check("ours: token without .pac suffix is NOT ours",
+          not wpx._is_ours({"ProxyServer": None,
+                            "AutoConfigURL": "http://127.0.0.1:8890/tok123"},
+                           8890, "tok123"))
+    check("ours: foreign PAC URL is drift",
+          not wpx._is_ours({"ProxyServer": None,
+                            "AutoConfigURL": "http://wpad.school.edu/wpad.dat"},
+                           8890, "tok123"))
+    check("ours: empty settings dict is drift, not a crash",
+          not wpx._is_ours({}, 8890, "tok123"))
+
+
+# ---- ensure_pair: respawn only the dead twin, survivor untouched -------
+def test_watchdog_ensure_pair():
+    """The dashboard's re-arm used to call start(), whose stop() FIRST
+    KILLS the healthy twin before respawning both — a 1-2 s window with
+    NO crash protection on every re-arm. ensure_pair() respawns only the
+    dead child(ren) with their OWN beat names and returns how many."""
+    d = tempfile.mkdtemp()
+    try:
+        survivor = types.SimpleNamespace(poll=lambda: None)   # alive
+        dead = types.SimpleNamespace(poll=lambda: 0)          # dead
+        wd = wpx.Watchdog()
+        wd.event_name = "HookIP_Stop_x"
+        wd.beat_name = "HookIP_Beat_x"
+        wd._beat = [0x2001, 0x2002]                           # both events live
+        wd._beat_stop = types.SimpleNamespace(wait=lambda t: False,
+                                              is_set=lambda: False)
+        spawned_args = []
+        with mock.patch.object(wpx.Watchdog, "_spawn",
+                               lambda self, a, f, e:
+                               spawned_args.append(list(a)) or
+                               types.SimpleNamespace(poll=lambda: None)):
+            wd._procs = [survivor, dead]
+            n = wd.ensure_pair()
+            check("one dead twin -> exactly one respawn", n == 1, str(n))
+            check("the survivor object is untouched",
+                  wd._procs[0] is survivor, str(wd._procs[:1]))
+            check("respawned child got the DEAD twin's own beat name",
+                  spawned_args and spawned_args[0][-1] == "HookIP_Beat_x_1",
+                  str(spawned_args))
+            check("respawned child carries the stop event name",
+                  wd.event_name in spawned_args[0], str(spawned_args[0]))
+
+            wd._procs = [survivor, types.SimpleNamespace(poll=lambda: None)]
+            check("both alive -> nothing spawned",
+                  wd.ensure_pair() == 0 and not spawned_args[1:], "")
+
+            wd._procs = [dead, dead]
+            check("both dead -> 0 (full start() is the caller's job)",
+                  wd.ensure_pair() == 0, "")
+
+            wd._procs = []
+            check("pair absent -> 0", wd.ensure_pair() == 0, "")
+
+            wd._procs = [survivor, dead]
+            wd._beat_stop = types.SimpleNamespace(wait=lambda t: False,
+                                                  is_set=lambda: True)
+            check("beat loop stopped (stopping) -> 0", wd.ensure_pair() == 0, "")
+    finally:
+        import shutil as _sh
+        _sh.rmtree(d, ignore_errors=True)
+
+
+test_watchdog_ensure_pair()
+# ---- apply_pac / apply_both: the two non-manual proxy modes -------------
+def test_apply_pac_and_both():
+    """apply_pac and apply_both were never directly pinned: PAC mode must
+    DISABLE the manual proxy (ProxyEnable 0, ProxyServer removed) and set
+    ONLY the self-identifying PAC URL; both-mode must set BOTH mechanisms
+    pointing at the same listener, with the bypass list merged into the
+    override and deduped."""
+    d = tempfile.mkdtemp()
+    try:
+        calls = []
+        p1, p2 = (mock.patch.object(wpx, "_write_restore_cmd",
+                                    lambda vals, port=None: None),
+                  mock.patch.object(wpx, "read_current",
+                                    lambda: dict(NON_OURS)))
+        # backup() itself is pinned by the apply_manual tests (failure
+        # ordering); stub it here — these tests pin the REGISTRY WRITE
+        # SHAPE of the two non-manual modes
+        with p1, p2,              mock.patch.object(wpx, "backup",
+                               lambda *a, **k: calls.append(("backup", a))):
+            writes = []
+            with mock.patch.object(wpx, "_write",
+                                   lambda v: writes.append(dict(v))):
+                wpx.apply_pac(8891, "tok1")
+            check("pac mode: exactly one registry write", len(writes) == 1,
+                  str(writes))
+            v = writes[0]
+            check("pac mode: manual proxy disabled and cleared",
+                  v.get("ProxyEnable") == 0 and v.get("ProxyServer") is None
+                  and v.get("ProxyOverride") is None, str(v))
+            check("pac mode: self-identifying PAC URL with token",
+                  v.get("AutoConfigURL") ==
+                  "http://127.0.0.1:8891/tok1.pac", str(v))
+
+            writes.clear()
+            with mock.patch.object(wpx, "_write",
+                                   lambda v: writes.append(dict(v))):
+                wpx.apply_both(8892, "tok2", ["bank.example", "*.cdn.example"])
+            check("both mode: ProxyEnable 1 AND the manual ProxyServer",
+                  writes[0].get("ProxyEnable") == 1
+                  and writes[0].get("ProxyServer") == "127.0.0.1:8892",
+                  str(writes[0]))
+            check("both mode: PAC URL set to the SAME port/token",
+                  writes[0].get("AutoConfigURL") ==
+                  "http://127.0.0.1:8892/tok2.pac", str(writes[0]))
+            check("both mode: bypass patterns merged into the override",
+                  "bank.example" in str(writes[0].get("ProxyOverride"))
+                  and "*.cdn.example" in str(writes[0].get("ProxyOverride")),
+                  str(writes[0]))
+            check("both mode: local-host override kept",
+                  "localhost" in str(writes[0].get("ProxyOverride")),
+                  str(writes[0].get("ProxyOverride"))[:120])
+    finally:
+        import shutil as _sh
+        _sh.rmtree(d, ignore_errors=True)
+
+
+# ---- autostart: the Run-key read/write helpers -------------------------
+def test_autostart_helpers():
+    """get_autostart / get_autostart_command / autostart_command were
+    never pinned. Registry reads are mocked; autostart_command's frozen
+    branch is exercised via the sys.frozen patch used elsewhere."""
+    import types as _t
+
+    def fake_registry(values):
+        """winreg fake: OpenKey -> context manager, QueryValueEx -> values."""
+
+        class Key:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def open_key(key, path, *a, **k):
+            if path not in values:
+                raise OSError("key not found")
+            return Key()
+
+        def query(k, name):
+            if name not in values[pathholder[0]]:
+                raise OSError("value not found")
+            return values[pathholder[0]][name], 1
+        reg = _t.SimpleNamespace(OpenKey=open_key, QueryValueEx=query,
+                                 HKEY_CURRENT_USER=0x80000001,
+                                 KEY_READ=0x20019, KEY_SET_VALUE=0x0002)
+        pathholder = [None]
+        real_open = open_key
+        def open_key_capture(key, path, *a, **k):
+            pathholder[0] = path
+            return real_open(key, path, *a, **k)
+        reg.OpenKey = open_key_capture
+        return reg
+
+    values = {wpx.AUTOSTART_RUN_KEY: {"HookIP": '"C:\\x\\HookIP.exe"'}}
+    with mock.patch.object(wpx, "winreg", fake_registry(values)):
+        check("get_autostart: entry present -> True",
+              wpx.get_autostart() is True, "")
+        check("get_autostart_command: returns the stored value",
+              wpx.get_autostart_command() == '"' + r'C:\x\HookIP.exe' + '"',
+              wpx.get_autostart_command())
+    with mock.patch.object(wpx, "winreg", fake_registry({})):
+        check("get_autostart: missing key -> False (never raises)",
+              wpx.get_autostart() is False, "")
+        check("get_autostart_command: missing key -> empty string",
+              wpx.get_autostart_command() == "", "")
+
+    # autostart_command: source run -> pythonw (or the interpreter) + the
+    # launcher script, both quoted; frozen -> the exe, quoted
+    cmd = wpx.autostart_command()
+    check("autostart_command (source): quotes every element",
+          cmd.startswith('"') and "run_hookip.py" in cmd, cmd)
+    check("autostart_command (source): points at THIS checkout",
+          os.path.join("HookIP", "run_hookip.py") in cmd
+          or os.path.join("SNIper", "HookIP", "run_hookip.py") in cmd, cmd)
+    with mock.patch.object(wpx.sys, "frozen", True, create=True):
+        cmd2 = wpx.autostart_command()
+    check("autostart_command (frozen): the exe alone, quoted",
+          cmd2.startswith('"') and cmd2.endswith('"')
+          and cmd2.count('"') == 2, cmd2)
+
+
+# ---- notify_shell: BOTH change-signaling mechanisms fire ---------------
+def test_notify_shell():
+    """notify_shell signals WinINET (SETTINGS_CHANGED + REFRESH) and a
+    WM_SETTINGCHANGE broadcast. A regression once considered dropping the
+    broadcast: apps that ignore WinINET would then keep a stale proxy."""
+    import types as _t
+    inet_calls = []
+    send_calls = []
+
+    class FakeWininet:
+        def InternetSetOptionW(self, a, opt, b, c):
+            inet_calls.append(opt)
+            return 1
+
+    class FakeUser32:
+        def SendMessageTimeoutW(self, *a):
+            send_calls.append(a[3] if len(a) > 3 else None)
+            return 1
+
+    fake_ctypes = _t.SimpleNamespace(
+        windll=_t.SimpleNamespace(wininet=_t.SimpleNamespace(
+            InternetSetOptionW=FakeWininet().InternetSetOptionW),
+            user32=FakeUser32()))
+    # EVERYTHING happens inside the mock: the broadcast runs on a daemon
+    # thread that starts inside notify_shell — polling it OUTSIDE the with
+    # would (a) flake when the thread loses the scheduling race and (b)
+    # let a late thread fire the REAL SendMessageTimeoutW broadcast.
+    with mock.patch.object(wpx, "ctypes", fake_ctypes):
+        wpx.notify_shell()
+        check("WinINET signaled with SETTINGS_CHANGED (39)",
+              39 in inet_calls, str(inet_calls))
+        check("WinINET signaled with REFRESH (37)",
+              37 in inet_calls, str(inet_calls))
+        deadline = time.time() + 2.0
+        while not send_calls and time.time() < deadline:
+            time.sleep(0.02)
+        check("WM_SETTINGCHANGE broadcast fired ('Internet Settings')",
+              send_calls and send_calls[0] == "Internet Settings",
+              str(send_calls))
+
+
+test_apply_pac_and_both()
+test_autostart_helpers()
+test_notify_shell()
+test_drift_signal_is_ours()
+
+
+# ---- SessionEndWatcher: logoff/shutdown detection ----------------------
+def test_session_end_watcher():
+    """The watcher is the reason a Windows shutdown can't strand an
+    engaged proxy: WM_QUERYENDSESSION broadcasts are invisible to Tk
+    (not WM_PROTOCOLS) and windowed processes get no console CTRL
+    handlers. LIVE test: the hidden top-level window is real (SendMessage
+    to our own window — no actual shutdown ever happens). Pinned: start
+    succeeds fast, the callback fires, fires ONCE despite both
+    QUERYENDSESSION and ENDSESSION arriving (Windows sends both), and
+    stop() tears the message loop down cleanly."""
+    fired = threading.Event()
+    kinds = []
+    watch = wpx.SessionEndWatcher(
+        lambda: kinds.append("end") or fired.set())
+    t0 = time.time()
+    started = watch.start()
+    check("watcher: hidden window up within 3 s", started
+          and time.time() - t0 < 3.0, f"{time.time() - t0:.2f}s")
+    if started:
+        try:
+            user32 = ctypes.windll.user32
+            WM_QUERYENDSESSION, WM_ENDSESSION = 0x0011, 0x0016
+            r1 = user32.SendMessageW(watch._hwnd, WM_QUERYENDSESSION, 0, 0)
+            # big lParam: 64-bit argtype correctness (pointer-sized)
+            user32.SendMessageW(watch._hwnd, WM_ENDSESSION, 0, 0x80000000)
+            check("watcher: callback fired on the broadcast",
+                  fired.wait(2.0), str(kinds))
+            check("watcher: QUERYENDSESSION returned TRUE (shutdown allowed)",
+                  r1 != 0, str(r1))
+            # second broadcast (ENDSESSION after QUERYENDSESSION) must
+            # NOT run the callback again — the app close must be once
+            user32.SendMessageW(watch._hwnd, WM_ENDSESSION, 0, 1)
+            time.sleep(0.3)
+            check("watcher: broadcast fires the callback exactly once",
+                  kinds == ["end"], str(kinds))
+            t0 = time.time()
+            watch.stop()
+            check("watcher: stop() ends the thread cleanly",
+                  (watch._thread is None or not watch._thread.is_alive())
+                  and time.time() - t0 < 2.5,
+                  f"{time.time() - t0:.2f}s")
+        finally:
+            watch.stop()
+    else:
+        check("watcher: start failed cleanly (no hang, no crash)", True)
+test_session_end_watcher()
+
+
+# ---- detect_network_proxy: PAC fetch parsing ---------------------------
+def test_detect_pac_parsing():
+    """The PAC fetch is best-effort but its parsing had two real bugs:
+    the [^;\s]+ match swallowed the ',' that separates PAC entries
+    (getaddrinfo then failed on 'proxy:8080,' and the chain silently
+    broke), and a no-port 'PROXY host' entry (PAC-spec port 80) was
+    missed entirely. Both are pinned here with a mocked urlopen."""
+    import urllib.request as _ur
+    import urllib.error as _ue
+
+    def with_pac(pac_text, vals=None):
+        vals = vals or {"AutoConfigURL": "http://wpad.corp/wpad.dat",
+                        "ProxyEnable": 0, "ProxyServer": None}
+        class Resp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self, n=-1):
+                return pac_text.encode("latin1", "replace")
+        captured = {}
+        def fake_urlopen(req, timeout=None):
+            captured["url"] = getattr(req, "full_url", req)
+            return Resp()
+        with mock.patch.object(_ur, "urlopen", fake_urlopen):
+            return wpx.detect_network_proxy(vals), captured
+
+    st, _c = with_pac("return \"PROXY proxy.corp.local:8080, DIRECT\";")
+    check("PAC: comma after the entry is stripped",
+          st == "proxy.corp.local:8080", str(st))
+    st, _c = with_pac("return \"PROXY proxy.corp.local, DIRECT\";")
+    check("PAC: no-port PROXY entry defaults to :80 (spec)",
+          st == "proxy.corp.local:80", str(st))
+    st, _c = with_pac("return \"PROXY 10.0.0.5:3128; PROXY backup.corp:8080\";")
+    check("PAC: first usable entry wins",
+          st == "10.0.0.5:3128", str(st))
+    st, _c = with_pac("return \"DIRECT\";")
+    check("PAC: DIRECT-only answer -> '' (no proxy required)",
+          st == "", str(st))
+    st, _c = with_pac("return \"PROXY 127.0.0.1:8890\";")
+    check("PAC: HookIP itself is never the network's proxy",
+          st == "", str(st))
+    st, _c = with_pac("", {"ProxyEnable": 1, "ProxyServer": "10.1.2.3:8080",
+                            "AutoConfigURL": None})
+    check("manual ProxyServer (no PAC) detected",
+          st == "10.1.2.3:8080", str(st))
+    st, _c = with_pac("", {"ProxyEnable": 1, "ProxyServer": "127.0.0.1:8890",
+                            "AutoConfigURL": None})
+    check("manual loopback (HookIP's own) NOT detected as the network's",
+          st == "", str(st))
+
+
+test_detect_pac_parsing()
 
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")

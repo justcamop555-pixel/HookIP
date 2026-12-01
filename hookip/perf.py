@@ -28,11 +28,17 @@ def _physical_cores():
         # mirrors SYSTEM_LOGICAL_PROCESSOR_INFORMATION: the anonymous
         # union is at most 16 bytes (ULONGLONG[2]) — ctypes aligns it
         # exactly as the C compiler does, so sizeof is right on x86/x64
+        # (32 bytes x64) and on ARM64 (same ABI as x64 here)
         class _SLPI(ctypes.Structure):
             _fields_ = [("ProcessorMask", ctypes.c_size_t),
                         ("Relationship", ctypes.c_uint),
                         ("Data", ctypes.c_uint64 * 2)]
         k32 = ctypes.windll.kernel32
+        # declared prototypes: without them the pointer/c_ulong arguments
+        # rely on byref inference — correct today, fragile to edit
+        k32.GetLogicalProcessorInformation.restype = ctypes.c_int
+        k32.GetLogicalProcessorInformation.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
         ret = ctypes.c_ulong(0)
         # NULL buffer = size probe (function returns FALSE with
         # ERROR_INSUFFICIENT_BUFFER and fills ReturnLength)
@@ -49,6 +55,14 @@ def _physical_cores():
                    if e.Relationship == 0 and e.ProcessorMask)
     except Exception:
         return 0
+    # KNOWN LIMIT (deliberate): this legacy API only reports the FIRST
+    # processor group — on machines with MORE THAN 64 logical processors
+    # (workstations, big VMs) the count understates the physical cores
+    # and the tier errs DOWN (mid budgets on a high-tier machine). That
+    # is the safe direction for a proxy: a smaller budget degrades
+    # gracefully, an oversized one can exhaust a weak machine. The
+    # group-aware replacement (GetLogicalProcessorInformationEx) needs a
+    # variable-length union not worth the risk for this gain.
 
 
 def _ram_gb():
@@ -65,9 +79,15 @@ def _ram_gb():
                         ("ullAvailVirtual", ctypes.c_uint64),
                         ("ullAvailExtendedVirtual", ctypes.c_uint64)]
 
+        k32 = ctypes.windll.kernel32
+        # declared prototype: BOOL(GlobalMemoryStatusEx*) — without it a
+        # future edit passing a wrong argument type fails silently
+        k32.GlobalMemoryStatusEx.restype = ctypes.c_int
+        k32.GlobalMemoryStatusEx.argtypes = [
+            ctypes.POINTER(MEMORYSTATUSEX)]
         st = MEMORYSTATUSEX()
         st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+        if k32.GlobalMemoryStatusEx(ctypes.byref(st)):
             return round(st.ullTotalPhys / (1024 ** 3), 1)
     except Exception:
         pass

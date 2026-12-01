@@ -12,7 +12,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from hookip import proxy as proxymod  # noqa: E402
 from hookip.proxy import (ProxyServer, Stats, DpiReset, UpstreamDied,  # noqa: E402
-                          ClientAbortError, ConnectDead, is_excluded)
+                          UpRefused,  # noqa: E402
+                          ClientAbortError, ConnectDead, is_excluded,
+                          _is_verify_host)
 from hookip.doh import ResolveError  # noqa: E402
 
 RESULTS = []
@@ -488,6 +490,284 @@ def test_dpi_flag_and_raw_last_resort():
         pass
 
 
+# ---- human-verification hosts open with the UNFRAGMENTED handshake -----
+# anti-bot engines (Arkose press-and-hold — Roblox 'Verify you're human',
+# hCaptcha, Turnstile) fingerprint the TLS handshake; a fragmented
+# ClientHello is flagged and the challenge loops 'Please try again'.
+# Verify hosts must OPEN with raw (force_no_frag) and keep the fragmented
+# strategies as fallback (a filtered network can still reach them).
+def test_verify_host_raw_first():
+    # host matching: exact, subdomain, and NO false hits
+    check("verify: bare roblox.com matches", _is_verify_host("roblox.com"))
+    check("verify: captcha.roblox.com matches",
+          _is_verify_host("captcha.roblox.com"))
+    check("verify: client-api.arkoselabs.com matches",
+          _is_verify_host("client-api.arkoselabs.com"))
+    check("verify: challenges.cloudflare.com matches",
+          _is_verify_host("challenges.cloudflare.com"))
+    check("verify: no false hit on fakeroblox.com",
+          not _is_verify_host("fakeroblox.com"))
+    check("verify: no false hit on www.cloudflare.com",
+          not _is_verify_host("www.cloudflare.com"))
+    check("verify: no false hit on teams.microsoft.com",
+          not _is_verify_host("teams.microsoft.com"))
+
+    # the OPENING attempt for a verify host is raw + force_no_frag
+    ps = make_server()
+    calls = []
+
+    def fake_ok(csock, host, port, strategy, first, excl=False,
+                force_no_frag=False, count_first=True, frag_size=None):
+        calls.append((strategy, force_no_frag))
+        s1, s2 = socketpair()
+        return s1
+    ps._tunnel_once = fake_ok
+    client, client_peer = socketpair()
+    result = {}
+    th = run_tunnel_async(ps, client, client_peer, "captcha.roblox.com",
+                          443, result)
+    th.join(10)
+    check("verify host: first (and only) attempt is raw, unfragmented",
+          result.get("ok") and calls == [("raw", True)], str(calls))
+    client.close(); client_peer.close()
+
+    # DPI fallback: raw killed → fragmented strategies still follow
+    ps2 = make_server()
+    calls2 = []
+
+    def raw_dies(csock, host, port, strategy, first, excl=False,
+                 force_no_frag=False, count_first=True, frag_size=None):
+        calls2.append((strategy, force_no_frag))
+        if strategy == "raw" and force_no_frag:
+            raise DpiReset(f"{host}:{port} connection reset during "
+                           "ClientHello (possible DPI reset)")
+        s1, s2 = socketpair()
+        return s1
+    ps2._tunnel_once = raw_dies
+    client2, peer2 = socketpair()
+    result2 = {}
+    th2 = run_tunnel_async(ps2, client2, peer2, "auth.roblox.com", 443,
+                           result2)
+    th2.join(10)
+    check("verify host: raw killed → fragmented fallback follows",
+          result2.get("ok") and calls2[0] == ("raw", True)
+          and calls2[1] == ("smart", False), str(calls2))
+    client2.close(); peer2.close()
+
+    # an ordinary host must NOT open with raw
+    ps3 = make_server()
+    calls3 = []
+
+    def rec(csock, host, port, strategy, first, excl=False,
+            force_no_frag=False, count_first=True, frag_size=None):
+        calls3.append((strategy, force_no_frag))
+        s1, s2 = socketpair()
+        return s1
+    ps3._tunnel_once = rec
+    client3, peer3 = socketpair()
+    result3 = {}
+    th3 = run_tunnel_async(ps3, client3, peer3, "google.com", 443, result3)
+    th3.join(10)
+    check("ordinary host: opens with smart, NOT raw",
+          result3.get("ok") and calls3[0] == ("smart", False), str(calls3))
+    client3.close(); peer3.close()
+
+    # a CAPPED verify host keeps raw + one fragmented fallback: on a
+    # DPI-filtered network the cap window must not make the challenge
+    # host unreachable (raw-only replay for 60 s)
+    ps4 = make_server()
+    ps4._note_fail("captcha.roblox.com", dpi=False)
+    check("precondition: verify host capped", ps4._recent_fail("captcha.roblox.com"))
+    calls4 = []
+
+    def rec4(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        calls4.append((strategy, force_no_frag))
+        if strategy == "raw" and force_no_frag:
+            raise DpiReset(f"{host}:{port} connection reset during "
+                           "ClientHello (possible DPI reset)")
+        s1, s2 = socketpair()
+        return s1
+    ps4._tunnel_once = rec4
+    client4, peer4 = socketpair()
+    result4 = {}
+    th4 = run_tunnel_async(ps4, client4, peer4, "captcha.roblox.com", 443,
+                           result4)
+    th4.join(10)
+    check("capped verify host: raw + fragmented fallback (2 attempts)",
+          result4.get("ok") and calls4 == [("raw", True), ("smart", False)],
+          str(calls4))
+    client4.close(); peer4.close()
+
+    # CONFLICT FIX regression: a verify host whose REMEMBERED strategy is
+    # 'raw' runs the raw attempt via the raw-pref FAST PATH — the
+    # verify-host insert put "raw" back at index 0, so the strategies
+    # loop then replayed the IDENTICAL losing handshake before the
+    # fragmented fallback (worst on a capped verify host: the replay
+    # consumed the whole 2-attempt budget with no fragmented try).
+    # The loop must skip raw after the fast path already ran it.
+    ps5 = make_server()
+    ps5._strat_pref["captcha.roblox.com"] = "raw"
+    ps5._strat_ts["captcha.roblox.com"] = time.time()
+    ps5._note_fail("captcha.roblox.com", dpi=False)   # capped → 2 attempts
+    calls5 = []
+
+    def rec5(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        calls5.append((strategy, force_no_frag))
+        if strategy == "raw" and force_no_frag:
+            raise DpiReset(f"{host}:{port} connection reset during "
+                           "ClientHello (possible DPI reset)")
+        s1, s2 = socketpair()
+        return s1
+
+    # WEAK-SPOT GUARD: a verify host the network is HOT-KILLING (recent
+    # DPI kills) must NOT hand the filter a free kill as its opening
+    # attempt — fragmented attempts go first, raw last (the challenge-
+    # compatible attempt still runs, just not as a free kill)
+    ps7 = make_server()
+    ps7._note_dpi("login.roblox.com")
+    ps7._note_dpi("login.roblox.com")
+    calls7 = []
+
+    def rec7(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        calls7.append((strategy, force_no_frag))
+        if strategy == "raw":
+            s1, _s2 = socketpair()
+            return s1
+        raise DpiReset(f"{host}:{port} connection reset during "
+                       "ClientHello (possible DPI reset)")
+
+    ps7._tunnel_once = rec7
+    client7, peer7 = socketpair()
+    result7 = {}
+    th7 = run_tunnel_async(ps7, client7, peer7, "login.roblox.com", 443,
+                           result7)
+    th7.join(10)
+    check("hot-killed verify host: fragmented FIRST, raw last",
+          result7.get("ok") and calls7[0] == ("smart", False)
+          and calls7[-1] == ("raw", True), str(calls7))
+    client7.close(); peer7.close()
+
+    ps5._tunnel_once = rec5
+    client5, peer5 = socketpair()
+    result5 = {}
+    th5 = run_tunnel_async(ps5, client5, peer5, "captcha.roblox.com", 443,
+                           result5)
+    th5.join(10)
+    check("raw-pref verify host: fast-path raw is NOT replayed in the "
+          "strategies loop",
+          result5.get("ok") and calls5 == [("raw", True), ("smart", False)],
+          str(calls5))
+    client5.close(); peer5.close()
+
+    # same host, NOT capped: after the fast-path raw dies, the loop must
+    # go straight to fragmented strategies — raw appears exactly once
+    ps6 = make_server()
+    ps6._strat_pref["auth.roblox.com"] = "raw"
+    ps6._strat_ts["auth.roblox.com"] = time.time()
+    calls6 = []
+
+    def rec6(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        calls6.append((strategy, force_no_frag))
+        if strategy == "raw" and force_no_frag:
+            raise DpiReset(f"{host}:{port} connection reset during "
+                           "ClientHello (possible DPI reset)")
+        if len(calls6) >= 2:
+            s1, s2 = socketpair()
+            return s1
+        raise DpiReset(f"{host}:{port} connection reset during "
+                       "ClientHello (possible DPI reset)")
+
+    ps6._tunnel_once = rec6
+    client6, peer6 = socketpair()
+    result6 = {}
+    th6 = run_tunnel_async(ps6, client6, peer6, "auth.roblox.com", 443,
+                           result6)
+    th6.join(10)
+    check("raw-pref verify host (uncapped): raw runs once, then "
+          "fragmented fallback recovers",
+          result6.get("ok") and calls6[0] == ("raw", True)
+          and ("raw", True) not in calls6[1:], str(calls6))
+    client6.close(); peer6.close()
+
+
+    # WEAK-SPOT CONSISTENCY: a raw-pref verify host on a network that is
+    # HOT-KILLING unfragmented handshakes must NOT take the raw fast path
+    # (the old flow bypassed the hot-aware ordering and handed the filter
+    # a free unfragmented kill on every connection). Fragmented first,
+    # raw last — same rule the non-pref verify insert follows.
+    ps8 = make_server()
+    ps8._strat_pref["vault.roblox.com"] = "raw"
+    ps8._strat_ts["vault.roblox.com"] = time.time()
+    ps8._note_dpi("vault.roblox.com")
+    ps8._note_dpi("vault.roblox.com")   # hot (2 recent kills)
+    calls8 = []
+
+    def rec8(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        calls8.append((strategy, force_no_frag))
+        if strategy == "raw" and force_no_frag:
+            s1, _s2 = socketpair()
+            return s1
+        raise DpiReset(f"{host}:{port} connection reset during "
+                       "ClientHello (possible DPI reset)")
+
+    ps8._tunnel_once = rec8
+    client8, peer8 = socketpair()
+    result8 = {}
+    th8 = run_tunnel_async(ps8, client8, peer8, "vault.roblox.com", 443,
+                           result8)
+    th8.join(10)
+    check("hot raw-pref verify host: fast path SKIPPED, fragmented first",
+          result8.get("ok") and calls8[0] != ("raw", True)
+          and calls8[-1] == ("raw", True), str(calls8))
+    check("hot raw-pref verify host: raw runs exactly once (last)",
+          sum(1 for s2, _ in calls8 if s2 == "raw") == 1, str(calls8))
+    client8.close(); peer8.close()
+
+
+def test_raw_pref_connect_dead_re_shot():
+    """A raw-pref host whose cached IP is DEAD: the fast path must drop
+    the cached IP(s), re-resolve FRESH, and give the remembered raw
+    winner ONE more shot on the new addresses (the old flow re-resolved
+    and then ran only fragmented strategies — against a host whose
+    memory says ONLY unfragmented works — all of them failed and the
+    fresh resolution was wasted)."""
+    ps = make_server()
+    ps._strat_pref["rawonly.flap.test"] = "raw"
+    ps._strat_ts["rawonly.flap.test"] = time.time()
+    resolutions = {"n": 0}
+
+    def fake_pop(host, qtype=1):
+        resolutions["n"] += 1
+        return True
+
+    ps.resolver.pop_positive = fake_pop
+    calls = []
+
+    def rec(csock, host, port, strategy, first, excl=False,
+            force_no_frag=False, count_first=True, frag_size=None):
+        calls.append(strategy)
+        if strategy == "raw" and len(calls) == 1:
+            raise ConnectDead(f"{host}:{port} connect timeout (dead cached IP)")
+        if strategy == "raw":
+            s1, _s2 = socketpair()
+            return s1
+        raise ConnectDead(f"{host}:{port} connect timeout")
+
+    ps._tunnel_once = rec
+    client, peer = socketpair()
+    result = {}
+    th = run_tunnel_async(ps, client, peer, "rawonly.flap.test", 443, result)
+    th.join(10)
+    check("cache-busted re-resolve gives raw ONE more shot",
+          result.get("ok") and calls == ["raw", "raw"], str(calls))
+    check("exactly one cache bust (no resolve-die loop)",
+          resolutions["n"] == 1, str(resolutions))
+
 def test_always_resets_falls_through_raw():
     ps = make_server()
     calls = []
@@ -537,7 +817,6 @@ def test_always_resets_falls_through_raw():
           entry2 is not None and entry2[2] is True, str(entry2))
     client.close(); client_peer.close()
 
-
 def test_no_string_matching():
     # a NON-DPI OSError (plain timeout) must NOT trigger the raw attempt
     ps = make_server()
@@ -560,6 +839,7 @@ def test_no_string_matching():
 
 
 # ---- 6. server socket closed when _relay raises ------------------------
+
 def test_relay_raise_closes_server():
     ps = make_server()
     port = free_port()
@@ -598,8 +878,6 @@ def test_relay_raise_closes_server():
     client.close(); client_peer.close()
     srv.close()
 
-
-# ---- 7. server-first protocols -----------------------------------------
 def banner_server(port):
     srv = socket.socket()
     srv.bind(("127.0.0.1", port))
@@ -623,7 +901,6 @@ def banner_server(port):
     threading.Thread(target=serve, daemon=True).start()
     return srv
 
-
 def test_server_first():
     port = free_port()
     srv = banner_server(port)
@@ -646,7 +923,6 @@ def test_server_first():
     client.close(); client_peer.close()
     srv.close()
 
-
 def test_443_no_data_still_aborts():
     ps = make_server()
     client, client_peer = socketpair()
@@ -664,8 +940,6 @@ def test_443_no_data_still_aborts():
           isinstance(result.get("err"), ClientAbortError), str(result))
     client.close(); client_peer.close()
 
-
-# ---- 8. state dict thread safety ---------------------------------------
 def test_state_dict_threads():
     ps = make_server()
     errs = []
@@ -688,8 +962,6 @@ def test_state_dict_threads():
     check("_strat_pref stays bounded", len(ps._strat_pref) <= 32,
           str(len(ps._strat_pref)))
 
-
-# ---- 9. failed thread start releases the slot --------------------------
 def test_thread_start_failure_releases_slot():
     ps = make_server()
     port = free_port()
@@ -747,6 +1019,7 @@ def test_thread_start_failure_releases_slot():
 
 
 # ---- 10. accept error budget -> on_accept_death ------------------------
+
 def test_accept_death():
     ps = make_server()
     class BadListener:
@@ -767,6 +1040,7 @@ def test_accept_death():
 
 
 # ---- 11. PAC correctness -----------------------------------------------
+
 def get_pac(ps, excluded):
     ps.cfg.excluded = excluded
     a, b = socketpair()
@@ -790,7 +1064,6 @@ def get_pac(ps, excluded):
         pass
     a.close(); b.close()
     return data.split(b"\r\n\r\n", 1)[1].decode()
-
 
 def test_pac():
     ps = make_server(port=9410)
@@ -816,6 +1089,7 @@ def test_pac():
 
 
 # ---- 12. PUT/PATCH/DELETE forwarded ------------------------------------
+
 def test_put_patch_delete():
     for method in ("PUT", "PATCH", "DELETE"):
         got, done, _srv, port = origin_server(
@@ -838,6 +1112,7 @@ def test_put_patch_delete():
 
 
 # ---- 13. upstream mode skips DNS ---------------------------------------
+
 def test_upstream_skips_dns():
     # fake network proxy: answers CONNECT 200, then echoes bytes back
     up_port = free_port()
@@ -903,6 +1178,7 @@ def test_upstream_skips_dns():
 
 
 # ---- 14. cached negative classification --------------------------------
+
 def test_cached_negative_blocked():
     ps = make_server()
     client, client_peer = socketpair()
@@ -932,7 +1208,7 @@ def test_cached_negative_blocked():
     client.close(); client_peer.close()
 
 
-# ---- 15. connect-dead fail-fast ----------------------------------------
+
 def test_flap_retry_recovers_known_good():
     """A host that tunneled before and now fails every strategy gets ONE
     extra round — and that round wins (flapping upstream, e.g. gnu.org)."""
@@ -961,12 +1237,11 @@ def test_flap_retry_recovers_known_good():
     check("flap-retry: loop attempt + one extra fresh round",
           calls == ["smart", "smart"], str(calls))
     client.close(); client_peer.close()
-    try:
-        if s:
+    if s is not None:
+        try:
             s.close()
-    except OSError:
-        pass
-
+        except OSError:
+            pass
 
 def test_flap_retry_skips_never_worked():
     """A host that NEVER tunneled successfully gets no extra round —
@@ -989,7 +1264,6 @@ def test_flap_retry_skips_never_worked():
           isinstance(result.get("err"), OSError) and len(calls) == 1,
           f"calls={calls} err={result.get('err')}")
     client.close(); client_peer.close()
-
 
 def test_flap_retry_time_budget():
     """When the strategy rounds already burned >= 6 s (slow dead routing),
@@ -1027,11 +1301,10 @@ def test_flap_retry_time_budget():
         th.join(10)
         client.close(); client_peer.close()
     finally:
-        proxymod.time = getattr(real_time, "__self__", time)
+        proxymod.time = getattr(real_time, "__self__", None) or time
     check("time budget: no flap-retry after >= 6 s of attempts",
           isinstance(result.get("err"), OSError)
           and calls == ["smart"], f"calls={calls} err={result.get('err')}")
-
 
 def test_exclusion_matching():
     """Exclusions must behave the SAME in the tunnel as the served PAC does:
@@ -1062,6 +1335,200 @@ def test_exclusion_matching():
     check("empty/whitespace patterns ignored",
           not is_excluded("example.com", ["", "  "]))
     check("case normalized", is_excluded("EXAMPLE.COM", ex))
+
+
+# ---- three-side parity: tunnel == served PAC == WinINET override -------
+
+def test_exclusion_three_side_parity():
+    """One pattern must behave the SAME on all three exclusion sides:
+    the tunnel (is_excluded), the served PAC (shExpMatch) and the
+    WinINET ProxyOverride. Two divergences existed:
+      - fnmatch's [seq] char classes were tunnel-only (shExpMatch and
+        WinINET treat [ and ] as literal) — a 'staging[1-3].example.com'
+        pattern excluded staging1-3 through the tunnel but NOT via PAC;
+      - a dotted-IP pattern ('127.0.0.1') matched 'foo.127.0.0.1'
+        subdomains tunnel-only; the PAC and ProxyOverride are
+        exact-only for IP literals."""
+    import re as _re
+    ps = make_server(port=9412)
+    pac = get_pac(ps, ["staging[1-3].example.com", "127.0.0.1"])
+
+    # [seq] is now LITERAL everywhere: no tunnel subdomain match
+    check("char-class pattern no longer matches staging1 (PAC parity)",
+          not is_excluded("staging1.example.com",
+                          ["staging[1-3].example.com"]))
+    check("char-class pattern matches its literal host",
+          is_excluded("staging[1-3].example.com",
+                      ["staging[1-3].example.com"]))
+    check("PAC treats [seq] literally too (dotted form: exact + subdomain)",
+          "staging[1-3].example.com" in pac and
+          "host == 'staging[1-3].example.com'" in pac and
+          "shExpMatch(host, '*.staging[1-3].example.com')" in pac,
+          pac[:400])
+
+    # dotted-IP pattern: exact-only on the tunnel side now
+    check("IP pattern exact match", is_excluded("127.0.0.1", ["127.0.0.1"]))
+    check("IP pattern no longer matches crafted subdomains",
+          not is_excluded("foo.127.0.0.1", ["127.0.0.1"]))
+    check("normal domains still cover subdomains",
+          is_excluded("sub.example.com", ["example.com"]))
+
+    # ? wildcard parity (fnmatch and shExpMatch agree here — pin it)
+    check("? wildcard matches one char",
+          is_excluded("example.com", ["exam?le.com"]))
+    check("? wildcard does not match two chars",
+          not is_excluded("exampxxle.com", ["exam?le.com"]))
+    check("* wildcard still works",
+          is_excluded("wildcat.com", ["wild*.com"]) and
+          not is_excluded("xwildcat.com", ["wild*.com"]))
+
+    # the PAC script carries the same wildcard forms
+    check("PAC carries the ?-wildcard as shExpMatch",
+          "exam?le.com" in get_pac(ps, ["exam?le.com"]), pac[:0])
+
+
+test_exclusion_three_side_parity()
+
+test_exclusion_three_side_parity()
+
+def test_upstream_hardening():
+    """Two upstream bugs: a CONNECT response that hit the 16 KB header
+    cap WITHOUT a terminator raised an IndexError (not an OSError — it
+    escaped every connection error types and surfaced as "internal
+    handler error"), and a DIRECT connect failing with network-
+    unreachable (the signature of a proxy-required network whose
+    proxy was never detected) gave the user no way to know why."""
+    # 2. network-unreachable DIRECT failure carries the actionable hint
+    ps2 = make_server()               # no upstream configured
+
+    def unreachable(ips, port, timeout=3.0):
+        exc = OSError(10051, "network unreachable")
+        raise exc
+    ps2._connect_parallel = unreachable
+    client, peer = socketpair()   # peer: writes readable by _tunnel
+    head = (f"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n").encode()
+    peer.sendall(head)
+    result = {}
+
+    def call_tunnel():
+        try:
+            ps2._tunnel(client, "example.com", 443)
+        except Exception as e:      # noqa: BLE001
+            result["err"] = e
+
+    th = threading.Thread(target=call_tunnel, daemon=True)
+    th.start()
+    # a TLS-looking first flight, sent only AFTER the 200-OK arrives:
+    # data buffered before the tunnel reads would be eaten by the
+    # CONNECT-head reader, and the sniff would see nothing
+    peer.settimeout(5)
+    ok = b""
+    while b"\r\n\r\n" not in ok:
+        ok += peer.recv(4096)
+    peer.sendall(b"\x16\x03\x01\x00\x05hello")
+    th.join(8)
+    err = result.get("err")
+    check("direct failure with network-unreachable advises the "
+          "restricted-network fix",
+          err is not None and "may REQUIRE its own proxy" in str(err)
+          and "stop and start" in str(err), repr(err))
+
+    # a plain refusal must NOT carry the hint (it is only for
+    # network-unreachable, the proxy-required-network signature)
+    def refused(ips, port, timeout=3.0):
+        raise OSError(10061, "connection refused")
+    ps2._connect_parallel = refused
+    client2, peer2 = socketpair()
+    result2 = {}
+
+    def call_tunnel2():
+        try:
+            ps2._tunnel(client2, "example.com", 443)
+        except Exception as e:      # noqa: BLE001
+            result2["err"] = e
+
+    th2 = threading.Thread(target=call_tunnel2, daemon=True)
+    th2.start()
+    peer2.settimeout(5)
+    ok2 = b""
+    while b"\r\n\r\n" not in ok2:
+        ok2 += peer2.recv(4096)
+    peer2.sendall(b"\x16\x03\x01\x00\x05hello")
+    th2.join(8)
+    err2 = result2.get("err")
+    check("the hint does NOT fire for plain refusals",
+          err2 is not None and "may REQUIRE its own proxy" not in str(err2),
+          repr(err2))
+
+test_upstream_hardening()
+
+def test_exclusion_adaptation():
+    """Patterns users actually WRITE (copied from other tools) must work
+    on ALL THREE sides without relying on the UI parser:
+      - the '.example.com' idiom used to match NOTHING on the tunnel and
+        produced a malformed '*..example.com' override entry;
+      - pasted-URL and user@host patterns were dead in hand-edited
+        settings (the UI parser normalized, the match level did not);
+      - the unconditional '?'-query cut TRUNCATED the legitimate
+        'exam?le.com' wildcard pattern to 'exam';
+      - junk patterns (';'/quotes) were excluded tunnel-side while PAC
+        and the override skipped them — one pattern, three verdicts."""
+    import unittest.mock as _mock
+    # 1. leading-dot idiom ≡ bare domain (which covers subdomains)
+    check(".example.com matches the bare domain",
+          is_excluded("example.com", [".example.com"]))
+    check(".example.com matches subdomains",
+          is_excluded("sub.example.com", [".example.com"]))
+    check(".example.com does not match lookalikes",
+          not is_excluded("xexample.com", [".example.com"]))
+    ps = make_server(port=9413)
+    pac = get_pac(ps, [".example.com"])
+    check("PAC: .example.com emits bare + subdomain rules",
+          "host == 'example.com'" in pac
+          and "shExpMatch(host, '*.example.com')" in pac, pac[:300])
+    from hookip import winproxy as _wpx
+    parts = _wpx.bypass_patterns([".example.com"])
+    check("override: .example.com -> bare + wildcard (no '*..')",
+          parts == ["example.com", "*.example.com"], str(parts))
+
+    # 2. pasted-URL / userinfo patterns normalize at the MATCH level
+    check("URL pattern matches its host",
+          is_excluded("example.com", ["https://example.com/some/path?x=1"]))
+    check("URL pattern matches subdomains too",
+          is_excluded("sub.example.com",
+                      ["https://example.com/some/path"]))
+    check("user@host pattern matches the host",
+          is_excluded("example.com", ["user@example.com"]))
+    parts = _wpx.bypass_patterns(["https://x.com/p", "user@y.com"])
+    check("override: URL/userinfo patterns normalize",
+          parts == ["x.com", "*.x.com", "y.com", "*.y.com"], str(parts))
+
+    # 3. '?' is a WILDCARD in a scheme-less pattern, a query cut in a URL
+    check("? wildcard survives normalization",
+          is_excluded("example.com", ["exam?le.com"]))
+    check("? wildcard still one char",
+          not is_excluded("exampxxle.com", ["exam?le.com"]))
+    check("URL query still cut",
+          is_excluded("example.com", ["https://example.com/x?y=1"]))
+    parts = _wpx.bypass_patterns(["exam?le.com"])
+    check("override keeps the ? wildcard",
+          parts == ["exam?le.com", "*.exam?le.com"], str(parts))
+
+    # 4. junk parity: ';'/quote patterns are dead on ALL THREE sides
+    check("';' pattern excluded NOWHERE (tunnel)",
+          not is_excluded("a;b.com", ["a;b.com"]))
+    check("quote pattern excluded NOWHERE (tunnel)",
+          not is_excluded("it's.bad.test", ["it's.bad.test"]))
+    pac = get_pac(ps, ["a;b.com", "it's.bad.test"])
+    check("';'/quote patterns absent from the PAC",
+          "a;b.com" not in pac and "it's.bad.test" not in pac, pac[:200])
+    check("';'/quote patterns absent from the override",
+          _wpx.bypass_patterns(["a;b.com", "it's.bad.test"]) == [], "")
+    check("normal patterns unaffected by the junk filter",
+          is_excluded("sub.example.com", ["example.com"]))
+
+
+test_exclusion_adaptation()
 
 
 def test_exclusion_port_and_injection():
@@ -2489,6 +2956,7 @@ if __name__ == "__main__":
     test_relay_initial_up()
     test_dpi_flag_and_raw_last_resort()
     test_always_resets_falls_through_raw()
+    test_raw_pref_connect_dead_re_shot()
     test_no_string_matching()
     test_relay_raise_closes_server()
     test_server_first()
@@ -2646,6 +3114,201 @@ if __name__ == "__main__":
 
     test_upstream_breaker()
 
-    print()
-    print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
-    sys.exit(0 if all(c for _, c in RESULTS) else 1)
+
+# ---- bare socket errors are attributed to host:port -------------------
+# the user's exported log showed dozens of UNATTRIBUTABLE warns: a bare
+# '[WinError 10054] …' with no host — a socket error that escaped every
+# wrapper reached _handle's except and was logged verbatim. Every warn
+# must stay host:port-complete by design.
+def test_bare_error_attribution():
+    class FakeLog:
+        def __init__(self): self.lines = []
+        def debug(self, m, *a): pass
+        def info(self, m, *a): self.lines.append(m)
+        def warn(self, m, *a): self.lines.append(m)
+        def error(self, m, *a): self.lines.append(m)
+        def ok(self, m, *a): self.lines.append(m)
+    class Cfg1:
+        fragment_size = 2; strategy = "smart"; mode = "system"
+        excluded = set(); secure_dns = False; env_proxy = False
+        upstream_proxy = ""; upstream_failover = True; verbose = False
+    ps = ProxyServer(Cfg1(), FakeLog(), Stats(), "tok")
+    class FakeResolver:
+        def resolve(self, host): return ["127.0.0.1"]
+    # patch the METHOD, not the attribute (the attribute is typed
+    # 'Resolver' — the same pattern the other tests use)
+    ps.resolver.resolve = lambda host, qtype=1: ["127.0.0.1"]
+
+    def bare_tunnel(csock, host, port):
+        raise OSError("[WinError 10054] An existing connection was "
+                      "forcibly closed by the remote host")
+    ps._tunnel = bare_tunnel
+    cl, peer = socket.socketpair()
+    th = threading.Thread(target=ps._handle, args=(cl,), daemon=True)
+    th.start()
+    peer.sendall(b"CONNECT attribution.test:443 HTTP/1.1\r\n\r\n")
+    th.join(5)
+    peer.close(); cl.close()
+    hits = [l for l in ps.log.lines if "10054" in l]
+    check("bare socket error is attributed to host:port",
+          bool(hits) and all(h.startswith("attribution.test:443")
+                             for h in hits), str(hits))
+    check("no unattributable WinError warns remain",
+          not [l for l in ps.log.lines
+               if l.strip().startswith("[WinError")], str(ps.log.lines))
+
+    # the plain-HTTP (GET) branch: bare errors from _plain_http's relay
+    # must be attributed to the ABSOLUTE-URI authority — parsed the same
+    # way _plain_http parses it (the first draft passed the whole URI to
+    # _parse_hostport and produced garbage like 'http://h:8080/p:80 …')
+    ps2 = ProxyServer(Cfg1(), FakeLog(), Stats(), "tok")
+
+    def bare_plain(csock, head, method, target, headers):
+        raise OSError("[WinError 10054] An existing connection was "
+                      "forcibly closed by the remote host")
+    ps2._plain_http = bare_plain
+    cl2, peer2 = socket.socketpair()
+    th2 = threading.Thread(target=ps2._handle, args=(cl2,), daemon=True)
+    th2.start()
+    peer2.sendall(b"GET http://gettest.example:8080/x HTTP/1.1\r\n\r\n")
+    th2.join(5)
+    peer2.close(); cl2.close()
+    hits2 = [l for l in ps2.log.lines if "10054" in l]
+    check("GET path: bare socket error attributed to the URI authority",
+          bool(hits2) and all(h.startswith("gettest.example:8080")
+                              for h in hits2), str(hits2))
+    # a malformed (non-absolute) target: no garbage ':0' prefix — the
+    # ValueError branch names the target verbatim
+    ps3 = ProxyServer(Cfg1(), FakeLog(), Stats(), "tok")
+
+    def bad_plain(csock, head, method, target, headers):
+        raise ValueError("non-absolute URI target: /just-a-path")
+    ps3._plain_http = bad_plain
+    cl3, peer3 = socket.socketpair()
+    th3 = threading.Thread(target=ps3._handle, args=(cl3,), daemon=True)
+    th3.start()
+    peer3.sendall(b"GET /just-a-path HTTP/1.1\r\n\r\n")
+    th3.join(5)
+    peer3.close(); cl3.close()
+    bad = [l for l in ps3.log.lines if "non-absolute" in l]
+    check("malformed target: no ':0' garbage prefix",
+          bool(bad) and not any(l.startswith(":0") for l in bad), str(bad))
+
+    # a broken client that sends origin-form 'GET /' to a proxy retries
+    # in a storm — one WARN, then 60-s-deduped DEBUG notes
+    ps4 = ProxyServer(Cfg1(), FakeLog(), Stats(), "tok")
+
+    def bad_plain4(csock, head, method, target, headers):
+        raise ValueError("non-absolute URI target: /")
+
+    ps4._plain_http = bad_plain4
+    for _i in range(2):
+        cl4, peer4 = socket.socketpair()
+        th4 = threading.Thread(target=ps4._handle, args=(cl4,), daemon=True)
+        th4.start()
+        peer4.sendall(b"GET / HTTP/1.1\r\n\r\n")
+        th4.join(5)
+        peer4.close(); cl4.close()
+    # NOTE: this test's inner FakeLog appends plain strings and records
+    # no debug lines — the observable contract is that the SECOND request
+    # produces NO second WARN (it is suppressed to a debug note)
+    mwarns = [m for m in ps4.log.lines if "Malformed request" in m]
+    check("malformed-request warn is deduped (no second WARN)",
+          len(mwarns) == 1, f"warns={mwarns}")
+
+
+def test_connect_dead_fresh_resolution():
+    """A single dead IP cached by the resolver used to be replayed
+    verbatim by every retry for the rest of its ttl (silver.roblox.com /
+    pulsar.roblox.com on the school log: one address, connect timeout,
+    'all 3 strategies tried' with the same IP each time). ONE cache-busted
+    re-resolve per connection now gives the rotation a chance at a
+    different IP — and a host with nothing cached keeps its fast-fail."""
+    # 1) cached single dead IP: attempt 1 fails, cache is busted, the
+    #    FRESH resolution feeds attempt 2
+    ps = make_server()
+    resolve_calls = []
+
+    def counting_resolve(host, qtype=1):
+        resolve_calls.append(host)
+        return ["128.116.114.3"]
+
+    ps.resolver.resolve = counting_resolve
+    with ps.resolver._lock:
+        ps.resolver._cache[("silver.test", 1)] = (
+            time.time() + 120, ["128.116.114.3"])
+    calls = []
+
+    def dies_then_lives(csock, host, port, strategy, first, excl=False,
+                        force_no_frag=False, count_first=True, frag_size=None):
+        calls.append(strategy)
+        if len(calls) == 1:
+            raise proxymod.ConnectDead(
+                f"{host}:{port} could not connect (1 address(es) tried, "
+                "timed out)")
+        s1, _s2 = socketpair()
+        return s1
+
+    ps._tunnel_once = dies_then_lives
+    client, client_peer = socketpair()
+    result = {}
+    th = run_tunnel_async(ps, client, client_peer, "silver.test", 443, result)
+    th.join(10)
+    check("cached dead IP: attempt 2 runs after the cache bust",
+          result.get("ok") and calls == ["smart", "chunk"], str(calls))
+    with ps.resolver._lock:
+        cache_after = dict(ps.resolver._cache)
+    check("the dead IP's cache entry was dropped (fresh resolution next)",
+          ("silver.test", 1) not in cache_after, str(sorted(cache_after)))
+    client.close(); client_peer.close()
+
+    # 2) the bust is once per connection: a SECOND ConnectDead stops
+    #    immediately instead of looping resolve→die
+    ps2 = make_server()
+    ps2.resolver.resolve = lambda host, qtype=1: ["128.116.114.3"]
+    with ps2.resolver._lock:
+        ps2.resolver._cache[("pulsar.test", 1)] = (
+            time.time() + 120, ["128.116.101.3"])
+    calls2 = []
+
+    def dying_rec(lst):
+        def f(csock, host, port, strategy, first, excl=False,
+              force_no_frag=False, count_first=True, frag_size=None):
+            lst.append(strategy)
+            raise proxymod.ConnectDead(
+                f"{host}:{port} could not connect (1 address(es) tried, "
+                "timed out)")
+        return f
+
+    ps2._tunnel_once = dying_rec(calls2)
+    client2, peer2 = socketpair()
+    result2 = {}
+    th2 = run_tunnel_async(ps2, client2, peer2, "pulsar.test", 443, result2)
+    th2.join(10)
+    check("fresh-resolution retry happens once (no resolve→die loop)",
+          isinstance(result2.get("err"), OSError)
+          and len(calls2) == 2, f"calls={calls2} err={result2.get('err')}")
+    client2.close(); peer2.close()
+
+    # 3) nothing cached: single fast attempt, no resolve waste (the
+    #    never-worked-host contract keeps its shape)
+    ps3 = make_server()
+    ps3.resolver.resolve = lambda host, qtype=1: ["203.0.113.1"]
+    calls3 = []
+    ps3._tunnel_once = dying_rec(calls3)
+    client3, peer3 = socketpair()
+    result3 = {}
+    th3 = run_tunnel_async(ps3, client3, peer3, "dead.test", 443, result3)
+    th3.join(10)
+    check("no cache: single attempt, no cache-bust retry",
+          isinstance(result3.get("err"), OSError) and len(calls3) == 1,
+          f"calls={calls3} err={result3.get('err')}")
+    client3.close(); peer3.close()
+
+
+test_connect_dead_fresh_resolution()
+test_bare_error_attribution()
+
+print()
+print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
+sys.exit(0 if all(c for _, c in RESULTS) else 1)

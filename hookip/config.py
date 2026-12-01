@@ -2,7 +2,6 @@
 import json
 import os
 import threading
-import os
 import sys
 import time
 
@@ -50,7 +49,8 @@ DEFAULTS = {
     "upstream_failover": True,    # when the network's proxy is DEAD (not refusing): try direct so the outage does not kill the whole session
     "strat_memory": {},           # host -> ClientHello strategy that last worked (persisted)
     "log_retention_days": 14,     # session logs older than this are purged; 0 = keep forever
-}
+    "win_geometry": "",           # last window size/position, restored on launch (remember=on)
+}                                  # "" = first run / forgotten: use the built-in default
 
 
 class Config:
@@ -121,6 +121,8 @@ class Config:
             clean["excluded"] = norm
         if not isinstance(clean.get("pac_token"), str):
             clean["pac_token"] = DEFAULTS["pac_token"]
+        if not isinstance(clean.get("win_geometry"), str):
+            clean["win_geometry"] = DEFAULTS["win_geometry"]
         if not isinstance(clean.get("upstream_proxy"), str):
             clean["upstream_proxy"] = DEFAULTS["upstream_proxy"]
         sm = clean.get("strat_memory")

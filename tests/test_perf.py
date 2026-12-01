@@ -60,7 +60,8 @@ def test_physical_cores():
           tier_for(12, 16.0, physical=6).tier == "high")
     check("10 physical/16 logical/32 GB -> high",
           tier_for(16, 32.0, physical=10).tier == "high")
-    check("2 physical/16 GB -> low", tier_for(4, 16.0, physical=2).tier == "low")
+    check("2 physical/16 GB -> low (4 logical/2 physical)",
+          tier_for(4, 16.0, physical=2).tier == "low")
     check("4 physical/3.5 GB -> low (RAM still binds)",
           tier_for(8, 3.5, physical=4).tier == "low")
     check("1 physical E-core alone -> low",
@@ -152,6 +153,25 @@ def test_log_uses_profile():
               lg._buf.maxlen == 1234, f"maxlen={lg._buf.maxlen}")
         lg2 = Log(maxlen=77)
         check("explicit maxlen still wins", lg2._buf.maxlen == 77)
+
+
+def test_real_machine_smoke():
+    """On THIS machine (whatever it is) the detectors must answer sanely:
+    tier is one of the three, physical never exceeds logical, RAM ≥ 0.
+    Catches a broken ctypes call (bad struct layout, failed prototype)
+    the moment the battery runs on a new machine."""
+    p = perf.profile()
+    check("tier is valid", p.tier in ("low", "mid", "high"), p.tier)
+    check("physical never exceeds logical",
+          p.physical == 0 or p.physical <= p.cores,
+          f"{p.physical}/{p.cores}")
+    check("cores at least 1", p.cores >= 1, str(p.cores))
+    check("ram non-negative", p.ram_gb >= 0, str(p.ram_gb))
+    check("describe() parses into a full sentence",
+          p.describe().startswith(p.tier) and "connections" in p.describe())
+
+
+test_real_machine_smoke()
 
 
 for fn in (test_tiers, test_physical_cores, test_per_tier_limits,

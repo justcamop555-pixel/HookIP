@@ -172,9 +172,29 @@ def main(argv=None):
                 cwd=ROOT, timeout=600)
             dt = time.time() - t0
             tail = (proc.stdout or "").strip().splitlines()
-            summary = next((ln for ln in reversed(tail) if "Summary:" in ln),
-                           "Summary: 0/0 (no summary — crashed?)")
+            found = next((ln for ln in reversed(tail) if "Summary:" in ln),
+                         None)
+            summary = found or "Summary: 0/0 (no summary — suite bug?)"
             ok = proc.returncode == 0
+            if ok:
+                # FALSE-POSITIVE GUARD: the exit code alone is not proof —
+                # a suite whose sys.exit(1) was lost (or which never prints
+                # a summary) would previously be reported PASS while its
+                # own output said 0/3. Exit 0 requires a summary whose
+                # passed/total agree.
+                passed, wanted = _nums(summary)
+                if found is None or passed != wanted:
+                    ok = False
+                    summary += " [exit 0 but summary inconsistent — suite bug]"
+                elif passed == 0:
+                    # 0/0 is either a legitimate SKIP (test_types without
+                    # node) or a suite whose runner block never called its
+                    # test functions — the latter is the classic silent
+                    # false positive. Skips SAY 'SKIP' in their output.
+                    if "SKIP" not in (proc.stdout or ""):
+                        ok = False
+                        summary += " [0/0 without a SKIP label — " \
+                                   "suite ran nothing]"
         except subprocess.TimeoutExpired:
             # a hung suite used to crash the WHOLE runner here (the
             # TimeoutExpired was uncaught) — every later suite was never
