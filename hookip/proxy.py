@@ -10,7 +10,7 @@ import time
 from collections import deque
 from typing import Any, Callable
 
-from . import tlsfrag
+from . import directlist, tlsfrag
 from .perf import profile
 from .doh import Resolver, ResolveError
 
@@ -65,6 +65,9 @@ class Stats:
         self.up = 0
         self.down = 0
         self.domains = {}          # host -> [conns, up, down]
+        self._dom_rev = 0          # bumped on every visible-domain change
+        self._top_rev = -1         # revision the cached top slice describes
+        self._top_cache = []       # [(host, conns, up, down)] for _top_rev
         self.samples = deque(maxlen=180)   # (up/s, down/s)
         self._last_up = 0
         self._last_down = 0
@@ -76,6 +79,7 @@ class Stats:
             self.active += 1
             d = self.domains.setdefault(host, [0, 0, 0])
             d[0] += 1
+            self._dom_rev += 1
 
     def conn_close(self, failed=False, blocked=False):
         with self.lock:
@@ -93,6 +97,7 @@ class Stats:
             if d:
                 d[1] += up
                 d[2] += down
+                self._dom_rev += 1
 
     def tick(self):
         now = time.time()
@@ -104,23 +109,33 @@ class Stats:
 
     def top_domains(self, k=15):
         with self.lock:
+            if self._top_rev == self._dom_rev:
+                # no domain/byte change since the last dashboard tick:
+                # re-sorting thousands of entries 2x/s bought nothing
+                return [tuple(row) for row in self._top_cache]
             cap = profile().domain_cap
             if len(self.domains) > cap:
                 # long sessions meet thousands of unique hosts; keeping every
-                # one grows memory and makes this sort (2×/s) grind. Drop the
+                # one grows memory and makes this sort (2x/s) grind. Drop the
                 # least-trafficked half when the table gets fat (hardware-scaled).
                 keep = sorted(self.domains.items(),
                               key=lambda kv: -(kv[1][1] + kv[1][2]))[:cap // 2]
                 self.domains = dict(keep)
-                # the eviction sort just ranked EVERY entry: reuse it for
-                # the display slice instead of sorting the whole table a
+                # the eviction sort just ranked EVERY entry: reuse it for the
+                # display slice instead of sorting the whole table a
                 # SECOND time on the same key (the old double sort paid
-                # 2× the O(n log n) per dashboard tick while fat)
-                items = keep
+                # 2x the O(n log n) per dashboard tick while fat)
+                items = keep[:k]
             else:
-                items = sorted(self.domains.items(),
-                               key=lambda kv: -(kv[1][1] + kv[1][2]))
-            return [(h, c, u, d) for h, (c, u, d) in items[:k]]
+                # only the top k are needed — O(n log k), not a full sort
+                import heapq
+                items = heapq.nlargest(
+                    k, self.domains.items(),
+                    key=lambda kv: kv[1][1] + kv[1][2])
+            result = [(h, c, u, d) for h, (c, u, d) in items]
+            self._top_rev = self._dom_rev
+            self._top_cache = [tuple(row) for row in result]
+            return list(result)
 
     def snapshot_samples(self):
         """Thread-safe copy of the throughput samples. The dashboard used
@@ -141,6 +156,9 @@ class Stats:
             self.total_conns = self.active = self.failed = self.blocked = 0
             self.up = self.down = 0
             self.domains.clear()
+            self._dom_rev += 1
+            self._top_rev = -1
+            self._top_cache = []
             self.samples.clear()
             self._last_up = self._last_down = 0
             self._t = time.time()
@@ -240,6 +258,13 @@ def is_excluded(host, patterns):
 
     'notexample.com' still never matches 'example.com'. Case and trailing
     dots are normalized; IDN patterns are compared in punycode."""
+    if directlist.matches(host):
+        # DeepAI Code's API/auth/download hosts: the local fragmented
+        # proxy interrupted their long-lived HTTPS flows, which looked
+        # like "internet off" while DeepAI was running. They never enter
+        # the tunnel (see directlist.py); the PAC/Windows bypass list
+        # carry the same hosts so all three sides agree.
+        return True
     h = _norm_domain(host)
     for pat in patterns:
         p = _norm_domain(pat)
@@ -286,11 +311,13 @@ _VERIFY_SUFFIXES = (
     "challenges.cloudflare.com",  # Turnstile
     "recaptcha.net",              # reCAPTCHA's own domain (served when
                                   # google.com is unavailable/blocked)
+        "robloxlabs.com",       # Roblox client/auth infrastructure
+        "recaptcha.com",        # legacy reCAPTCHA redirect host
 )
 
 
 def _is_verify_host(host):
-    h = (host or "").strip("[]").lower()
+    h = (host or "").strip("[]").strip().lower().rstrip(".")
     return any(h == s or h.endswith("." + s) for s in _VERIFY_SUFFIXES)
 
 
@@ -325,8 +352,74 @@ def _upstream_target(up):
         host, _, port = a.rpartition(":")
         if not port.isdigit() or ":" in host:
             host, port = a, ""          # no port (or bare IPv6) -> default
-    return host.strip("[]"), (int(port) if port.isdigit() else 8080)
+    # A hand-edited/typo'd port must never reach socket.create_connection:
+    # 99999 raises OverflowError (not OSError), which escaped the attempt
+    # threads as an unhandled exception. Invalid/out-of-range falls back
+    # to the upstream default port, same as a no-port host.
+    try:
+        pnum = int(port) if port.isdigit() else 8080
+    except ValueError:
+        pnum = 8080
+    if not 1 <= pnum <= 65535:
+        pnum = 8080
+    return host.strip("[]"), pnum
 
+
+def upstream_field_error(field):
+    """Human-readable error for an unusable Upstream-proxy setting,
+    or None. The proxy only speaks plain HTTP CONNECT: reject schemes
+    (SOCKS/HTTPS), paths, non-numeric/out-of-range ports and malformed
+    hosts BEFORE they turn into an unexplained ConnectDead per request.
+    Credentials (user:pass@) and IPv6 brackets are accepted."""
+    raw = str(field or "").strip()
+    if not raw:
+        return None
+    a = raw
+    if "://" in a:
+        scheme, a = a.split("://", 1)
+        if scheme.lower() != "http":
+            return ("Upstream proxy must be an HTTP proxy "
+                    "(http://host:port); HookIP cannot chain through "
+                    f"{scheme}://.")
+    if "@" in a:
+        creds, a = a.rsplit("@", 1)
+        if not creds:
+            return "Upstream proxy credentials are empty."
+    a = a.strip().rstrip("/")
+    if "/" in a or "?" in a or "#" in a:
+        return "Upstream proxy must be host[:port] only (no path/query)."
+    if any(ord(c) < 0x21 or c.isspace() for c in a):
+        return "Upstream proxy contains spaces or control characters."
+    if a.startswith("["):
+        host, sep, rest = a[1:].partition("]")
+        if not sep:
+            return "Upstream IPv6 proxy is missing its closing ']'."
+        if rest and not rest.startswith(":"):
+            return "Upstream proxy has trailing text after the IPv6 host."
+        ps = rest[1:] if rest.startswith(":") else ""
+        if ps and not ps.isdigit():
+            return "Upstream proxy port must be a number."
+    elif a.count(":") > 1:
+        # bare IPv6, no port; validate it rather than passing junk to DNS
+        import ipaddress
+        try:
+            ipaddress.IPv6Address(a)
+        except ValueError:
+            return "Upstream proxy is not a valid IPv6 address."
+        host, ps = a, ""
+    elif ":" in a:
+        host, ps = a.rsplit(":", 1)
+        if ps and not ps.isdigit():
+            return "Upstream proxy port must be a number."
+    else:
+        host, ps = a, ""
+    if not host:
+        return "Upstream proxy host is empty."
+    if ps and not 1 <= int(ps) <= 65535:
+        return "Upstream proxy port must be between 1 and 65535."
+    if not all(c.isalnum() or c in ".-_:" for c in host):
+        return "Upstream proxy host contains invalid characters."
+    return None
 
 def _upstream_creds(up):
     """(user, password) of the configured upstream proxy, or None.
@@ -387,6 +480,30 @@ def _net_unreachable(exc):
         getattr(errno, "ENETUNREACH", None),
         getattr(errno, "EHOSTUNREACH", None),
     )
+
+
+def _host_header(host, port):
+    """Host header value for an absolute-URI request (IPv6 bracketed)."""
+    h = f"[{host}]" if ":" in host else host
+    return h if port == 80 else f"{h}:{port}"
+
+
+def _link_local(host):
+    """169.254.0.0/16 (APIPA / cloud metadata 169.254.169.254) and the
+    AWS IMDS IPv6 address: a machine probing link-local metadata is not a
+    proxy failure and must not produce a WARN on every poll."""
+    h = str(host or "").strip("[]").lower()
+    return h.startswith("169.254.") or h == "fd00:ec2::254"
+
+
+def _refused(exc):
+    """True when a connect error is an immediate REFUSAL (WSAECONNREFUSED
+    10061 / POSIX ECONNREFUSED or a reset on the SYN) — the case users
+    call 'refused to connect', distinct from a timeout."""
+    win = getattr(exc, "winerror", None)
+    if win is not None:
+        return win in (10061, 10054)
+    return getattr(exc, "errno", None) == getattr(errno, "ECONNREFUSED", None)
 
 
 def _parse_hostport(s, default_port):
@@ -521,6 +638,17 @@ class ProxyServer:
         self._conns = set()
         self._fails = {}                      # host -> expiry (recent full-failure)
         self._fails_lock = threading.Lock()
+        # host -> consecutive "first flight sent, NOTHING came back" counts
+        # (bounded). Steam's own log shows the pattern this exists for —
+        # 'failed talking to cm (timeout/neterror)' on every CM at once is
+        # an app whose handshake never got an answer, not a per-host
+        # filter kill. Once a host is in this state its retries skip the
+        # 1.5 s hello probe (THAT wait is what the app was timing out on)
+        # and only fail fast after repeated silence, so a retry storm
+        # cannot burn 1.5 s per attempt. The app's own automatic exclusion
+        # suggestion needs the same evidence (see _handle).
+        self._no_reply = {}
+        self._no_reply_seen = {} # host -> ts of the last suggestion
         self._tunnel_detail = {}              # host -> (strategy, dns_ms, conn_ms, segs, total_ms)
         self._detail_lock = threading.Lock()
         self._cut_seen = {}                   # host -> ts (mid-transfer cut dedupe)
@@ -604,6 +732,9 @@ class ProxyServer:
             self._up_fail_n = 0
             self._up_open_until = 0.0
             self._up_failover_noted = False
+            # the proxy's address from the OLD network must not be reused
+            # for up to its 60 s TTL after a Wi-Fi/VPN switch
+            self._up_addr_cache.clear()
 
     def _upstream_ips(self, phost, ttl=60):
         """Addresses of the network's own proxy, cached ttl seconds
@@ -615,7 +746,11 @@ class ProxyServer:
         if hit and hit[0] > now:
             return list(hit[1])
         try:
-            infos = socket.getaddrinfo(phost, None, socket.AF_INET,
+            # BOTH families: an IPv6-only corporate proxy used to fail
+            # here (AF_INET returned nothing, the fallback tried the bare
+            # NAME as an address). create_connection accepts the IPv6
+            # tuples the same way.
+            infos = socket.getaddrinfo(phost, None, socket.AF_UNSPEC,
                                        socket.SOCK_STREAM)
             ips = list(dict.fromkeys(i[4][0] for i in infos))[:4]
         except OSError:
@@ -841,9 +976,11 @@ class ProxyServer:
             self._malformed_seen.clear()
             self._connfail_seen.clear()
             self._dead_edge.clear()
+            self._no_reply_seen.clear() # silence evidence is stale too
         with self._fails_lock:
             self._fails = {}
             self._dpi_hist = {}
+            self._no_reply.clear()
         self._strat_dirty = True            # persisted history forgets too
         r = self.resolver
         with r._lock:
@@ -997,6 +1134,33 @@ class ProxyServer:
             hist = self._dpi_hist.get(host)
             return sum(1 for t in (hist or []) if now - t < window)
 
+    def _note_reply(self, host):
+        """The host answered - clear its 'silent' history."""
+        if not host:
+            return
+        with self._fails_lock:
+            self._no_reply.pop(host, None)
+
+    def _bump_silent(self, host):
+        """Count one 'accepted, then nothing back' connection (bounded)."""
+        if not host:
+            return
+        with self._fails_lock:
+            if len(self._no_reply) > 256 and host not in self._no_reply:
+                self._no_reply.pop(next(iter(self._no_reply)), None)
+            self._no_reply[host] = min(self._no_reply.get(host, 0) + 1, 99)
+
+    def _silent_reason(self, host):
+        """Short human explanation for a silent connection (for logs)."""
+        n = self._silent_streak(host)
+        return f"{n} silent connection(s) in a row"
+
+    def _silent_streak(self, host):
+        """Consecutive 'first flight sent, nothing came back'
+        connections for this host (0 when none)."""
+        with self._fails_lock:
+            return self._no_reply.get(host, 0)
+
     def _recent_fail(self, host):
         with self._fails_lock:
             entry = self._fails.get(host)
@@ -1066,8 +1230,19 @@ class ProxyServer:
                 if not 1 <= port <= 65535:
                     raise ValueError("invalid port")
                 host = host.strip("[]").lower()
+                # COALESCED FIRST FLIGHT: some clients (game/launcher and
+                # media apps that pipeline their handshake rather than
+                # wait for a 200) write the CONNECT head and the
+                # protocol's first bytes in the SAME send. _read_head
+                # consumes them with the head; the tunnel then waited for
+                # a first flight the client had already sent, and the
+                # connection hung until the hello timeout — the app
+                # reported 'refused/unreachable'. Hand the buffered tail
+                # to the tunnel as its opening bytes.
+                _sep = head.find(b"\r\n\r\n")
+                _tail = head[_sep + 4:] if _sep >= 0 else b""
                 opened = True
-                ssock = self._tunnel(csock, host, port)
+                ssock = self._tunnel(csock, host, port, _tail)
                 # a SUCCESSFUL connection clears the repeat-failure cap
                 # (this runs after the connection ends, not instantly): a
                 # host that flapped once used to stay capped for its full
@@ -1107,7 +1282,8 @@ class ProxyServer:
             # host empty (e.g. 'non-absolute URI target') → no prefix: the
             # ValueError branch already names the target verbatim
             if opened and host and msg and \
-                    not msg.startswith((f"{host}:{port}", f"{host} ")):
+                    not msg.startswith((f"{host}:{port}",
+                                f"{host} ", f"{host}:")):
                 msg = f"{host}:{port} {msg}"
             # "unconfirmed" NXDOMAIN is deliberately NOT here: a single-vote
             # NXDOMAIN is exactly the case the vote exists for — it must fall
@@ -1128,14 +1304,43 @@ class ProxyServer:
                 with self._state_lock:
                     if len(self._blocked_seen) > 500:
                         self._blocked_seen.clear()
-                    note_recent = now_s - self._blocked_seen.get(key, 0) <= 10
+                    # 300 s: an ad SDK polling a permanently dead/
+                    # NODATA host every ~30 s must not re-warn at
+                    # INFO forever (real btlr.sharethrough.com
+                    # session: an INFO every ~30 s for 4 minutes)
+                    note_recent = now_s - self._blocked_seen.get(key, 0) <= 300
                     if not note_recent:
                         self._blocked_seen[key] = now_s
                 if not note_recent:
                     self.log.info(f"{msg} — blocked/dead upstream, not a HookIP failure")
                 else:
                     # parallel connections to the same dead host: log once
-                    self.log.debug(f"{msg} — blocked/dead upstream (repeat within 10s, suppressed)")
+                    self.log.debug(f"{msg} — blocked/dead upstream (repeat within 5 min, suppressed)")
+            elif "sent nothing back" in msg and (
+                    self._silent_streak(host) >= 3):
+                blocked = True
+                key2 = host or msg[:80]
+                now2 = time.time()
+                noted = (now2
+                         - self._no_reply_seen.get(key2, 0)) <= 600
+                with self._state_lock:
+                    if len(self._no_reply_seen) > 500:
+                        self._no_reply_seen.clear()
+                    if not noted:
+                        self._no_reply_seen[key2] = now2
+                if not noted:
+                    self.log.info(
+                        f"{host}: connection accepted, but the "
+                        f"server never answers ({self._silent_reason(host)})"
+                        "; apps report this as 'refused to connect'. "
+                        "Right-click the host's line in the Log tab "
+                        "and choose 'Exclude this site (goes direct)' "
+                        "to test whether HookIP's path is the cause.")
+            elif _link_local(host):
+                # cloud metadata / APIPA probes: unreachable by design from
+                # this machine, expected, and NOT a proxy failure
+                blocked = True
+                self.log.debug(f"{msg} - link-local metadata address, ignored")
             elif "no addresses" in msg:
                 # UNVERIFIED: no resolver even answered NXDOMAIN — this is a
                 # network/DNS outage, not a dead domain. Never dress it up
@@ -1300,6 +1505,9 @@ class ProxyServer:
             "host == '::1'",
             "host == '[::1]'",
         ]
+        # built-in direct services (DeepAI Code) — exact + subdomains,
+        # same match the tunnel side applies
+        rules.extend(directlist.pac_rules())
 
         # On restricted networks (network proxy required) DIRECT is blocked,
         # so user exclusions are deliberately NOT served as DIRECT —
@@ -1380,9 +1588,17 @@ class ProxyServer:
         )
 
     # ------------------------------------------------------------------
-    def _tunnel(self, csock, host, port):
+    _TUNNEL_BUDGET = 6.0   # total strategy-retry time for ONE connection
+
+    def _tunnel(self, csock, host, port, first=b""):
         self.stats.conn_open(host)
-        excl = is_excluded(host, self.cfg.excluded)
+        # Exclusions are honored ONLY when the app is not chaining
+        # through a required upstream. On such a network the PAC/
+        # ProxyOverride intentionally send these hosts to HookIP, so a
+        # user-excluded verification host must still get the raw-first
+        # anti-bot handshake (and the full fallback budget).
+        _upstream = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
+        excl = bool(is_excluded(host, self.cfg.excluded)) and not _upstream
         # ADAPTIVE START (computed early — the verify-host raw placement
         # below depends on it): a host the filter DPI-killed RECENTLY
         # (memory across connections) begins with the stealthiest
@@ -1495,8 +1711,14 @@ class ProxyServer:
         # Strategy retries reuse this captured data — the client cannot resend.
         csock.settimeout(self.HELLO_TIMEOUT_443 if port == 443
                          else self.HELLO_TIMEOUT_PLAIN)
-        first = b""
+        # `first` arrives NON-EMPTY when the client coalesced its
+        # opening bytes with the CONNECT head (see _handle). Those bytes
+        # are the flight the loop below would otherwise wait for — and
+        # had already been sent. A complete one is used as-is; a partial
+        # one continues collecting under the tail timeout.
         wait_timed_out = False
+        if first:
+            csock.settimeout(self.HELLO_TAIL_TIMEOUT)
         # TOTAL budget on the whole first flight: a slow-drip client (1
         # byte every few seconds) never trips the per-recv timeout above —
         # the SAME unbounded-stall class the DoH recv loops had (fixed
@@ -1508,6 +1730,12 @@ class ProxyServer:
                                               if port == 443 else
                                               self.HELLO_TIMEOUT_PLAIN)
         while True:
+            if first and tlsfrag.hello_needed(first) == 0:
+                # a COMPLETE first flight arrived with the CONNECT head —
+                # nothing left to sniff (the old code always read again,
+                # waiting out the timeout for bytes that were already in
+                # hand)
+                break
             if time.time() >= hello_deadline:
                 # same semantics as a per-recv timeout: the partial-record
                 # path (partial parse / emergency split) handles what came
@@ -1604,6 +1832,15 @@ class ProxyServer:
                             # fake 'kills' could evict a REAL host's
                             # adaptive memory)
                             self._note_dpi(host)
+                        if frag_now != stealth:
+                            # SAME ESCALATION as the in-loop path: the raw
+                            # opening was killed, so the fragmented fallbacks
+                            # must use the stealthiest split immediately, not
+                            # replay the default size the filter just saw.
+                            frag_now = stealth
+                            self.log.debug(
+                            f"{host}: raw opening killed - retrying "
+                            f"fragmented at {stealth} bytes")
                         need_backoff = True    # the strategies loop backs off
                     last_err = exc
                     attempt_errors.append(f"raw: {exc}")
@@ -1637,6 +1874,15 @@ class ProxyServer:
                     break
 
         for attempt, strategy in enumerate(strategies):
+            if (time.time() - t_start) >= self._TUNNEL_BUDGET:
+                # HARD BUDGET: the comment above promises ~6 s across ALL
+                # attempts, but only the second round enforced it. With
+                # three 3.5 s connect timeouts a DPI-blocked host spent
+                # ~10.5 s in strategies (plus the raw last resort) before
+                # the caller ever saw a fallback. Stop launching once the
+                # budget is spent; the in-flight attempt still lands.
+                attempt_errors.append("strategy budget exhausted")
+                break
             if need_backoff:
                 # DPI middleboxes commonly kill IMMEDIATE reconnects (the
                 # retry looks like the same flow). A short escalating
@@ -1651,15 +1897,20 @@ class ProxyServer:
                                           frag_size=frag_now,
                                           force_no_frag=(strategy == "raw"))
                 self._remember_strat(host, strategy)
+                self._note_reply(host) # the host answers — forget the silence
                 return ssock
             except ResolveError as exc:
-                # DNS-level failure (NXDOMAIN / SERVFAIL / sinkhole-only):
-                # re-fragmenting the ClientHello cannot make a name resolve,
-                # so retrying strategies is pure waste — stop after one
-                last_err = exc
-                attempt_errors.append(f"{strategy}: {exc}")
-                self.log.debug(f"{host}: attempt {attempt+1} ({strategy}) failed: {exc}")
-                break
+                # DNS-level failure (NXDOMAIN / SERVFAIL / sinkhole-only /
+                # verified NODATA): re-fragmenting the ClientHello cannot
+                # make a name resolve, so retrying strategies is pure waste
+                # — AND the adaptive-retry memory must not record it: a
+                # real btlr.sharethrough.com session (NODATA on 4
+                # resolvers) logged 'marked as repeat-failure' and an INFO
+                # blocked-upstream warning every ~30 s forever, all for a
+                # name that simply has no address records. Raise past the
+                # _note_fail machinery; the connection handler's own
+                # longer dedupe keeps the log honest.
+                raise
             except ConnectDead as exc:
                 # the TCP connect itself died (timeout / unreachable network /
                 # refused) — that happens BEFORE any ClientHello byte, so a
@@ -1738,7 +1989,12 @@ class ProxyServer:
         # unfragmented ClientHello. On a filtered network it may be blocked,
         # but the fragmented attempts have already failed — connectivity
         # beats silence.
-        if saw_dpi and not excl:
+        # NOT when raw was ALREADY tried this connection (a raw-pref or
+        # verify host opens with it): replaying the identical losing
+        # handshake is exactly the waste the dedupe exists for.
+        if (saw_dpi and not excl
+                and (time.time() - t_start) < self._TUNNEL_BUDGET
+                and not any(s == "raw" for s, _f in tried_combos)):
             # honor the pending backoff here too: the last resort IS another
             # reconnect, and the middlebox that killed three fragmented
             # handshakes kills immediate reconnects just the same (the loop
@@ -1758,6 +2014,7 @@ class ProxyServer:
                     "tiny segments); protection was still active for the "
                     "handshake attempt itself.")
                 self._remember_strat(host, "raw")
+                self._note_reply(host) # the host answers — forget the silence
                 return ssock
             except (OSError, ResolveError) as exc2:
                 attempt_errors.append(f"unfragmented: {exc2}")
@@ -1795,15 +2052,37 @@ class ProxyServer:
         # — replaying one that died is a pure repeat (the middlebox kills
         # the same handshake again); for a flapping host a repeat of
         # 'smart' IS the tool (another SYN in the lottery).
+        # saw_dpi is reset to False by a ConnectDead attempt (the TCP
+        # connect died before any hello) — but this connection DID send
+        # fragmented handshakes that outlived their probe, which is the
+        # 'host went silent' signature this round exists for.
+        silent_round = dpi_kills == 0 and self._silent_streak(host) > 0
         second_strategy = "smart"
-        if saw_dpi:
+        if silent_round and not saw_dpi:
+            # SILENCE after a fragmented handshake has a second reading:
+            # the server/middlebox drops tiny segments rather than RSTing
+            # (classic for some load balancers and hardened stacks). The
+            # retry that can answer is the PLAIN handshake — the same
+            # last-resort weapon the DPI path uses — not another split.
+            # A raw-pref host already SENT raw this connection: repeat
+            # the split combo only if it was not tried, never raw again.
+            if not any(s == "raw" for s, _f in tried_combos):
+                second_strategy = "raw"
+            else:
+                for cand in ("smart", "chunk", "random"):
+                    if (cand, stealth) not in tried_combos:
+                        second_strategy = cand
+                        break
+                else:
+                    second_strategy = None
+        elif saw_dpi:
             for cand in ("smart", "chunk", "random"):
                 if (cand, stealth) not in tried_combos:
                     second_strategy = cand
                     break
             else:
                 second_strategy = None   # every combination already died
-        if not excl and second_strategy and (has_pref or
+        if not excl and second_strategy and (has_pref or silent_round or
                          (saw_dpi and not was_capped)) and \
                 (time.time() - t_start) < 6.0:
             # pace the second round as well (see the last resort above):
@@ -1815,8 +2094,9 @@ class ProxyServer:
             try:
                 ssock = self._tunnel_once(csock, host, port, second_strategy,
                                           first, excl, count_first=count_first,
-                                          frag_size=stealth if saw_dpi else None)
-                if saw_dpi:
+                                          frag_size=stealth if saw_dpi else None,
+                                         force_no_frag=(second_strategy == "raw"))
+                if saw_dpi or silent_round:
                     # saw_dpi is THIS connection's evidence; the old
                     # `and host not in self._strat_pref` mislabeled a real
                     # DPI recovery as 'flapping' whenever a stale pref
@@ -1828,8 +2108,8 @@ class ProxyServer:
                         "got through where the earlier handshakes died.")
                 else:
                     self.log.info(
-                        f"{host}:{port} recovered on a second round after all "
-                        "strategies failed — the host is flapping (intermittent "
+                        f"{host}:{port} ANSWERED on a second round after "
+                        "strategies failed — the host was silent or flapping "
                         "upstream), not blocked.")
                 # Do NOT overwrite a verify host's remembered 'raw' with
                 # 'smart': the challenge engine needs the unfragmented
@@ -1846,15 +2126,18 @@ class ProxyServer:
                     # memory the wrong winner whenever chunk/random was
                     # picked by the dedupe above)
                     self._remember_strat(host, second_strategy)
+                self._note_reply(host) # the host answers
                 return ssock
             except (OSError, ResolveError) as exc3:
                 attempt_errors.append(f"second-round({second_strategy}): {exc3}")
                 last_err = exc3
+        _launched = len(tried_combos)
         raise OSError(
             f"{host}:{port} failed — "
             + (f"all {len(strategies)} strategies tried "
-               if len(strategies) > 1 else
-               "the retry budget ran out after 1 strategy ")
+               if _launched >= len(strategies) and len(strategies) > 1
+               else f"the retry budget ran out after {_launched} "
+               + ("attempt " if _launched == 1 else "attempts "))
             + f"({'; '.join(attempt_errors)})")
 
     def _connect_parallel(self, ips, port, timeout=3.0):
@@ -1991,7 +2274,9 @@ class ProxyServer:
                         return
                     socks.append(s)
                     won.set()
-            except OSError as exc:
+            except (OSError, OverflowError, ValueError) as exc:
+                # OverflowError is what an out-of-range port raises; it is
+                # not an OSError and used to kill the attempt thread.
                 with lock:
                     errors.append(exc)
 
@@ -2070,8 +2355,12 @@ class ProxyServer:
         server = self._connect_parallel(ips, pport_i, timeout=timeout)
         try:
             server.settimeout(timeout)
+            # IPv6 targets need brackets in the CONNECT authority/Host;
+            # an unbracketed 'a:b:c:443' is parsed by the next proxy as
+            # a bad host and refused.
+            th = f"[{host}]" if ":" in host else host
             server.sendall(
-                f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n".encode()
+                f"CONNECT {th}:{port} HTTP/1.1\r\nHost: {th}:{port}\r\n".encode()
                 + auth + b"\r\n")
             resp = b""
             # TOTAL deadline for the CONNECT response, not just per-recv: a
@@ -2099,8 +2388,13 @@ class ProxyServer:
                     f"network proxy sent an oversized/malformed CONNECT "
                     f"response to {host}:{port}")
             line = resp.split(b"\r\n", 1)[0]
-            if b" 200 " not in line:
-                if b" 407 " in line:
+            # Parse the STATUS CODE, not a substring: 'HTTP/1.1 200' with
+            # no reason phrase is valid, and ' 407 ' can appear in a
+            # reason/header-like line. parts[1] is the numeric code.
+            _parts = line.split()
+            _code = _parts[1] if len(_parts) >= 2 else b""
+            if _code != b"200":
+                if _code == b"407":
                     _note_upstream_407(self.log, up)
                 raise UpRefused(f"network proxy refused CONNECT to {host}:{port} "
                                 f"({line.decode(errors='replace')[:80]})")
@@ -2214,6 +2508,16 @@ class ProxyServer:
                     extra = (" — this network may REQUIRE its own proxy; "
                              "stop and start HookIP to re-detect it, or "
                              "enter it in Settings → Upstream proxy")
+                if _refused(exc):
+                    # a REFUSAL is the app-visible "refused to connect"
+                    # wording, not a timeout: name the cause precisely
+                    # (server RST on the SYN — a firewall/middlebox or a
+                    # closed port) so a log reader stops guessing.
+                    raise ConnectDead(
+                        f"{host}:{port} REFUSED the connection (server "
+                        f"reset on {len(ips)} address(es)) — usually a "
+                        "firewall/middlebox or a closed port on the "
+                        f"server; {exc}{extra}") from exc
                 raise ConnectDead(
                     f"{host}:{port} could not connect ({len(ips)} address(es) "
                     f"tried, {kind}){extra}") from exc
@@ -2258,14 +2562,37 @@ class ProxyServer:
                 # (Any error here propagates — swallowing it would relay on a
                 # dead socket instead of retrying.)
                 try:
-                    r, _, _ = select.select([server], [], [], 1.5)
+                    # adaptive probe wait: the full 1.5 s only while the
+                    # host still answers; a host that has been silent
+                    # for several connections gets 0.5 s (see
+                    # _silent_streak).
+                    quiet = self._silent_streak(host) >= 4
+                    wait_s = 0.5 if quiet else 1.5
+                    r, _, _ = select.select([server], [], [], wait_s)
                     probe_ms = (time.time() - t2) * 1000
                     if r:
+                        self._note_reply(host)
                         probe = server.recv(1, socket.MSG_PEEK)
                         if probe == b"":
                             raise DpiReset(
                                 f"{host}:{port} server closed right after "
                                 f"ClientHello (possible DPI reset)")
+                    else:
+                        self._bump_silent(host)
+                        if quiet:
+                            # REPEATED silence: fail fast instead of
+                            # paying 1.5 s on every retry of a host that
+                            # never answers (Steam's 'failed talking to
+                            # cm (timeout/neterror)' storm). The
+                            # strategies loop still re-tries - with a
+                            # shorter wait.
+                            raise ConnectDead(
+                                f"{host}:{port} accepted the connection "
+                                "but sent nothing back (the app's own "
+                                "connect timeout is what reports this "
+                                "as refused/unreachable) "
+                                f"({self._silent_streak(host)} silent "
+                                "connections in a row)")
                 except (ConnectionResetError, ConnectionAbortedError,
                         BrokenPipeError) as exc:
                     raise DpiReset(
@@ -2381,6 +2708,20 @@ class ProxyServer:
                 f"{host} upstream died mid-connection "
                 f"({up} B sent, {down} B received back)")
         if outcome == "server":
+            # ESTABLISHED KEEP-ALIVE CLOSES ARE NOT FAILURES: Edge/Teams/
+            # Live HTTP/2 servers RST their idle sockets after ~2 minutes
+            # (the new log showed exactly that: 124-127 s, data both ways,
+            # then a reset). Treating each as a WARN made the app look
+            # broken while the browser had already reconnected. Only
+            # short/early server deaths — the actual mid-transfer aborts —
+            # stay WARN.
+            age = max(0.0, time.time() - started)
+            if age >= 30.0 and down >= 4096 and up >= 1024:
+                self.log.debug(
+                    f"{host} upstream closed an established connection "
+                    f"after {age:.0f}s ({down} B down) - normal "
+                    "keep-alive/HTTP2 close")
+                return outcome
             key = host
             now_s = time.time()
             # shared dict mutated from many handler threads — under
@@ -2388,7 +2729,12 @@ class ProxyServer:
             with self._state_lock:
                 if len(self._cut_seen) > 500:
                     self._cut_seen.clear()
-                cut_recent = now_s - self._cut_seen.get(key, 0) <= 30
+                # ONE warning per host per 10 min, not per 30 s: the
+                # user's log showed 66 'upstream cut' WARNs in 40 min
+                # (Teams/Edge HTTP/2 servers resetting idle sockets) —
+                # the repeated ones stayed scary long after the first.
+                # Every cut still appears at DEBUG (with the byte count).
+                cut_recent = now_s - self._cut_seen.get(key, 0) <= 600
                 if not cut_recent:
                     self._cut_seen[key] = now_s
                 # session-wide repeat count per host: the user's exported
@@ -2412,7 +2758,7 @@ class ProxyServer:
                               f"({down} B received before the cut){hint}")
             else:
                 self.log.debug(f"{host} upstream cut mid-transfer "
-                               f"({down} B) — repeat within 30s, suppressed")
+                               f"({down} B) — repeat within 10 min, suppressed")
         return outcome
 
     # ------------------------------------------------------------------
@@ -2436,7 +2782,18 @@ class ProxyServer:
             raise ValueError("invalid port")
         host = host.strip("[]").lower()
         self.stats.conn_open(host)
-        path = "/" + (rest[1].split("/", 1)[1] if "/" in rest[1] else "")
+        # path AND query: 'http://host?x=1' (no slash before the query)
+        # used to be rebuilt as '/' — the query vanished and the origin
+        # served a different (or 400) response than the one requested.
+        _tail = rest[1]
+        _slash = _tail.find("/")
+        _q = _tail.find("?")
+        if _slash >= 0:
+            path = _tail[_slash:]
+        elif _q >= 0:
+            path = "/" + _tail[_q:]
+        else:
+            path = "/"
         upstream = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
         # ADAPTATION: same dead-upstream circuit as the CONNECT path —
         # when the network's proxy is down, plain HTTP falls back to a
@@ -2491,6 +2848,12 @@ class ProxyServer:
                    if l and not l.lower().startswith((b"proxy-connection:",
                                                       b"proxy-authorization:"))]
             payload = b"\r\n".join(out)
+            # same Host rule as the direct rebuild: an HTTP/1.1
+            # absolute-URI request without Host must not reach the
+            # upstream proxy bare
+            if not any(l.lower().startswith(b"host:") for l in out):
+                payload += b"\r\nHost: " + _host_header(
+                    host, port).encode("latin1")
             # upstream credentials: injected as Proxy-Authorization (the
             # client's own proxy-auth header was stripped above — the
             # request now carries HookIP's configured credentials, which
@@ -2528,13 +2891,30 @@ class ProxyServer:
             server.settimeout(30)
             # rebuild request without proxy headers
             out = [f"{method} {path} HTTP/1.1"]
+            # HTTP/1.1 requires Host even on an absolute-URI proxy request:
+            # game/launcher downloaders sometimes omit it and expect the
+            # proxy to supply it (RFC 7230 5.4) — the origin then answered
+            # 400 and the download looked refused.
+            if "host" not in headers:
+                out.append("Host: " + _host_header(host, port))
+            # WEBSOCKET / PROTOCOL UPGRADE: a client that asked for an
+            # upgrade (Steam CM's plain ws, many app websockets) MUST
+            # reach the server with its Connection header intact. The old
+            # rebuild dropped it and appended 'Connection: close', so the
+            # server saw 'Upgrade: websocket' WITHOUT 'Connection:
+            # Upgrade' and answered 4xx / closed — Steam logged
+            # 'connected - Bad Gateway' and online play failed.
+            upgrade = bool(str(headers.get("upgrade") or "").strip())
             for k, v in headers.items():
                 if k in ("proxy-connection", "proxy-authorization"):
                     continue
                 if k == "connection":
                     continue
                 out.append(f"{k}: {v}")
-            out.append("Connection: close")
+            if upgrade:
+                out.append("Connection: Upgrade")
+            else:
+                out.append("Connection: close")
             # forward whatever body bytes are already buffered; the
             # relay loop below streams the rest (a client that sent
             # 'Expect: 100-continue' withholds its body until it sees an
@@ -2549,14 +2929,23 @@ class ProxyServer:
             raise OSError(f"{host}:{port} no connection to relay on")
         # relay response until close
         up = down = 0
+        client_eof = False
+        client_eof_at = 0.0
         try:
             while True:
-                r, _, _ = select.select([server, csock], [], [], 30)
+                watch = [server] if client_eof else [server, csock]
+                r, _, _ = select.select(watch, [], [], 30)
                 if not r:
                     # 30 s of complete silence on BOTH ends: keep waiting
                     # (same policy as _relay) — a slow server pausing mid-
                     # response used to be answered with a silent close and
                     # an 'empty reply' on the client
+                    if client_eof and \
+                            time.time() - client_eof_at >= 20.0:
+                        # a client that HALF-CLOSED still reads the
+                        # response — give the server a bounded window to
+                        # finish before giving up on it
+                        return server
                     continue
                 for s in r:
                     try:
@@ -2568,6 +2957,21 @@ class ProxyServer:
                             return server
                         raise            # server-side: as before
                     if not data:
+                        if s is csock:
+                            # HALF-CLOSE: some clients shutdown their
+                            # write side after the request and still read
+                            # the response. Tearing both sides down here
+                            # dropped that response (a game downloader saw
+                            # an 'empty reply' / refused transfer). Forward
+                            # the FIN and keep relaying answers (bounded by
+                            # the 20 s grace above).
+                            client_eof = True
+                            client_eof_at = time.time()
+                            try:
+                                server.shutdown(socket.SHUT_WR)
+                            except OSError:
+                                pass
+                            continue
                         return server
                     other = csock if s is server else server
                     try:

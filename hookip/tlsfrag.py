@@ -172,6 +172,12 @@ def _ensure_sni_split(parts, head, info):
     return [p for p in out if p]
 
 
+# Max sendall calls for ONE first flight: beyond this the effective
+# size grows (outside the SNI) instead of flooding the network with
+# hundreds of tiny TCP pushes (post-quantum ClientHellos are ~3x
+# larger than pre-2024 ones).
+_FRAG_SEND_CAP = 128
+
 def fragment(data, strategy="smart", chunk_size=2):
     """Split *data* (the sniffed ClientHello + any extra bytes) into TCP
     segments so that a DPI filter cannot reassemble the SNI in one piece.
@@ -237,7 +243,37 @@ def fragment(data, strategy="smart", chunk_size=2):
         # into hundreds of tiny segments only adds latency
         parts = [head]
     elif strategy == "chunk":
-        parts = [head[i:i + n] for i in range(0, len(head), n)]
+        # POST-QUANTUM HELLO BOUND: Chrome/Edge/Firefox enabled
+        # X25519+ML-KEM-768 key shares in 2024 — the ClientHello grew
+        # from ~600 B to ~1700+ B. Uniform configured-size pieces over
+        # that mean ~900 sendall calls per handshake (a real diagnostics
+        # session showed 759 fragments on gnu.org): hundreds of tiny TCP
+        # pushes stress small-reassembly middleboxes and low-end
+        # machines. Keep the SNI hostname split at the CONFIGURED size
+        # (stealth where the DPI needs it) and send the rest in coarse
+        # segments — the same shape/bound the DoH first-flight cap uses.
+        # (Nothing coarser ever carries the SNI: _ensure_sni_split below
+        # still guarantees no segment carries the hostname whole.)
+        if len(head) // n > _FRAG_SEND_CAP and has_sni:
+            s, e = info["sni_start"], info["sni_end"]
+            parts = []
+            i = 0
+            while i < s:                       # pre-SNI: coarse
+                size = min(1400, s - i)
+                parts.append(head[i:i + size])
+                i += size
+            i = s
+            while i < e:                       # SNI hostname: configured size
+                size = min(n, e - i)
+                parts.append(head[i:i + size])
+                i += size
+            i = e
+            while i < len(head):               # post-SNI: coarse
+                size = min(1400, len(head) - i)
+                parts.append(head[i:i + size])
+                i += size
+        else:
+            parts = [head[i:i + n] for i in range(0, len(head), n)]
     elif strategy == "random":
         # random small sizes from offset 0 THROUGH the whole SNI (the
         # hostname can sit in the second half of the record — Chrome

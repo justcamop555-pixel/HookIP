@@ -29,6 +29,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hookip import vpn as vpndetect   # noqa: E402
 from hookip import notify             # noqa: E402
 
+# The suite stubs subprocess (tasklist/warp-cli): force the fallback
+# path so the real native snapshot does not decide test outcomes.
+vpndetect._NATIVE_ENUM = False
+
 
 def fake_run(images=(), warp_status=None, settings_out=None, fail=False):
     """vpn.subprocess.run stub. warp_status is the REAL wording of
@@ -236,14 +240,14 @@ check("why_text(None) empty", vpndetect.why_text(None) == "")
 
 # ---- 4. notify cooldown --------------------------------------------------
 fired = []
-real_popen = notify.subprocess.Popen
 with mock.patch.object(notify.subprocess, "Popen",
-                       lambda *a, **k: fired.append(a) or real_popen(
-                           ["cmd", "/c", "exit"], creationflags=0)), \
+                       lambda *a, **k: fired.append(a)), \
        mock.patch.object(notify.os, "remove", lambda p: None), \
        mock.patch.object(notify.threading, "Thread",
                          lambda **k: types.SimpleNamespace(
                              start=lambda: None)):
+    notify._live_ps.clear() # a test must never count real children
+    notify.reset_cooldown()
     notify.reset_cooldown()
     ok1 = notify.notify("T", "same message")
     ok2 = notify.notify("T", "same message")
@@ -861,5 +865,110 @@ with mock.patch.object(
           vpndetect._warp_status() == "disconnected", "")
 
 print()
+
+# ---- running-vs-installed: adapter evidence + PIA registry guard ------
+UP_NORD = """Windows IP Configuration
+
+Ethernet adapter NordLynx:
+
+   Connection-specific DNS Suffix  . :
+   IPv4 Address. . . . . . . . . . . : 10.5.0.2
+   Subnet Mask . . . . . . . . . . . : 255.255.255.0
+   Default Gateway . . . . . . . . . : 0.0.0.0
+"""
+DOWN_NORD = """Windows IP Configuration
+
+Ethernet adapter NordLynx:
+
+   Media State . . . . . . . . . . . : Media disconnected
+"""
+UP_WARP = """Windows IP Configuration
+
+Ethernet adapter Cloudflare WARP:
+
+   IPv4 Address. . . . . . . . . . . : 172.16.0.2
+   Subnet Mask . . . . . . . . . . . : 255.255.255.0
+"""
+
+def fake_vpn_run(images=(), ipconfig="", cli_missing=True):
+    def run(cmd, **kw):
+        if cmd and cmd[0] == "tasklist":
+            rows = "".join(f'"{img}","1","Console","1","1 K"\n'
+                           for img in images)
+            return types.SimpleNamespace(returncode=0, stdout=rows)
+        if cmd and cmd[0] == "ipconfig":
+            return types.SimpleNamespace(returncode=0, stdout=ipconfig)
+        if cli_missing:
+            raise OSError("no CLI")
+        return types.SimpleNamespace(returncode=0, stdout="")
+    return run
+
+# presence-only VPN: a branded adapter WITH an address = tunnel up
+with mock.patch.object(vpndetect.subprocess, "run",
+                       fake_vpn_run(("nordvpn.exe",), UP_NORD)):
+    st = vpndetect.detect(force=True)
+check("presence-only VPN: an UP branded adapter is detected as running",
+      st is not None and st.get("connected") is True
+      and "adapter" in str(st.get("detail")), str(st))
+
+# same process, adapter present but media disconnected = installed/off
+with mock.patch.object(vpndetect.subprocess, "run",
+                       fake_vpn_run(("nordvpn.exe",), DOWN_NORD)):
+    st = vpndetect.detect(force=True)
+check("presence-only VPN: an idle branded adapter is NOT reported running",
+      st is not None and st.get("connected") is False
+      and st.get("mode") == "off", str(st))
+
+# no branded adapter evidence at all: stay honestly unknown
+with mock.patch.object(vpndetect.subprocess, "run",
+                       fake_vpn_run(("nordvpn.exe",), "")):
+    st = vpndetect.detect(force=True)
+check("presence-only VPN: no adapter evidence -> state unknown",
+      st is not None and st.get("connected") is None, str(st))
+
+# a confirmable VPN whose CLI is missing can still use its adapter
+with mock.patch.object(vpndetect.subprocess, "run",
+                       fake_vpn_run(("warp-svc.exe",), UP_WARP)):
+    st = vpndetect.detect(force=True)
+check("confirmable VPN: adapter evidence survives a missing CLI",
+      st is not None and st.get("connected") is True
+      and st.get("kind") == "cloudflare-warp", str(st))
+
+# installed(): the old PIA marker matched 'Olympia-...' by substring
+with mock.patch.object(vpndetect, "_registry_strings",
+                       lambda: ({"olympia tools"}, set())):
+    names = vpndetect.installed(force=True)
+check("installed: PIA does not match an Olympia DisplayName",
+      "Private Internet Access" not in names, str(names))
+with mock.patch.object(vpndetect, "_registry_strings",
+                       lambda: ({"olympia tools"}, {"pia"})):
+    names = vpndetect.installed(force=True)
+check("installed: the exact PIA service name IS detected",
+      "Private Internet Access" in names, str(names))
+
+
+
+# ---- native process snapshot: no tasklist process, same image names ----
+def test_native_process_enum():
+    """The production path uses Toolhelp instead of spawning tasklist
+    every probe. It must see THIS process (and be a clean no-op off
+    Windows, so the subprocess fallback stays the only path there)."""
+    old = vpndetect._NATIVE_ENUM
+    vpndetect._NATIVE_ENUM = True
+    try:
+        names = vpndetect._native_tasklist_images()
+    finally:
+        vpndetect._NATIVE_ENUM = old
+    if os.name == "nt":
+        check("native process snapshot sees this Python process",
+              bool(names) and any(n.endswith("python.exe") for n in names),
+              f"{None if names is None else len(names)} names")
+    else:
+        check("native process snapshot is a no-op off Windows",
+              names is None, str(names))
+
+
+test_native_process_enum()
+
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

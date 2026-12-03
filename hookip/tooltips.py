@@ -76,6 +76,10 @@ class Tooltip:
         self.width = width
         self._after = None
         self._tip = None
+        # introspection hook for the pre-publish coverage audit:
+        # every interactive widget must carry a Tooltip (or a
+        # TreeviewTips/NotebookTips equivalent)
+        widget._hookip_tooltip = self
         widget.bind("<Enter>", self._schedule, add="+")
         widget.bind("<Leave>", self._hide, add="+")
         widget.bind("<ButtonPress>", self._hide, add="+")
@@ -209,6 +213,7 @@ class TreeviewTips:
         self._after = None
         self._tip = None
         self._iid = None
+        tree._hookip_treeview_tips = self
         tree.bind("<Motion>", self._motion, add="+")
         tree.bind("<Leave>", self._hide, add="+")
         tree.bind("<ButtonPress>", self._hide, add="+")
@@ -299,6 +304,7 @@ class NotebookTips:
         self._after = None
         self._tip = None
         self._index = -1
+        notebook._hookip_notebook_tips = self
         notebook.bind("<Motion>", self._motion, add="+")
         notebook.bind("<Leave>", self._hide, add="+")
         notebook.bind("<ButtonPress>", self._hide, add="+")

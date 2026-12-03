@@ -183,11 +183,15 @@ class Config:
         base = SETTINGS_PATH + ".bad"
         target = base
         if os.path.exists(target):
-            target = base + "." + time.strftime("%Y%m%d-%H%M%S")
-            n = 0
-            while os.path.exists(target + (f".{n}" if n else "")):
+            # timestamped stem; the old loop appended the counter to the
+            # PREVIOUS target on every collision, so the third quarantine
+            # became ".bad.<stamp>.1.2" instead of ".bad.<stamp>.2"
+            stem = base + "." + time.strftime("%Y%m%d-%H%M%S")
+            target = stem
+            n = 1
+            while os.path.exists(target):
+                target = f"{stem}.{n}"
                 n += 1
-            target = target + (f".{n}" if n else "")
         try:
             os.replace(SETTINGS_PATH, target)
             self.quarantine_path = target

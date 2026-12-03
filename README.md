@@ -46,6 +46,7 @@ no-admin, user-space idea and pushes it much further.
 | VPN-aware | ❌ | ✅ a **registry of ten VPNs** — Cloudflare WARP, WireGuard, Mullvad, Tailscale and Private Internet Access confirmed **by their own CLIs**, NordVPN, Proton VPN, ExpressVPN, Surfshark and OpenVPN reported as *running, state unknown* (never a guess); three honesty levels: confirmed up / installed-and-off / state unknown; a **30 s watcher notices the user switching a VPN on or off** (log + toast, the first probe is only a baseline); **installed-but-closed VPNs are found in the registry** (uninstall entries + service keys — a GUI that isn't running is still an installed VPN, shown in Diagnostics); **Tailscale is explained as a mesh VPN** (HookIP still does the real work unless an exit node is on) and an honest **why** pill says what HookIP adds while a full-tunnel VPN is up (nothing — and it admits it) |
 | DNS cache | ❌ | ✅ **TTL cache + negative caching + in-flight coalescing** (10 parallel browser connections cause one lookup, not ten) |
 | Per-domain exclusions | ❌ | ✅ wildcard list — bypassed in **every** proxy mode (Windows bypass list / PAC `DIRECT`), with **one verdict per pattern on all three sides** (tunnel, served PAC, Windows bypass list — the same junk filter, the same wildcard semantics); `.example.com` and `user@host`/pasted-URL patterns normalized everywhere, a too-long list **warns** that Windows truncates the manual bypass list (~2 KB; PAC has no limit) |
+| DeepAI Code keep-online | ❌ | ✅ `deepai.org` (web/API/auth/API2/downloads) and the desktop updater host are **always DIRECT** in the tunnel, PAC and Windows override — long-lived DeepAI API/download flows are not fragmented through the local proxy, so they stay up while DeepAI is running (those hosts are deliberately not DPI-protected) |
 | Live dashboard | activity log | ✅ **connections, active, data up/down, failed, blocked + live traffic graph + top-domains table** |
 | Activity log | basic | ✅ color-coded, importance filter **+ live 🔍 text find**, horizontal scroll (nothing clipped), **↓ latest** jump when you scroll up, crash records, per-session encrypted file |
 | Diagnostics | ❌ | ✅ **one-click checks**: system/antivirus, every DoH resolver, port availability (**reserved-range detection** — Hyper-V/WSL blocks are named as such), end-to-end tunnel test — with **Copy report** |
@@ -85,7 +86,7 @@ toasts**. Updating is a thing *you* do, in one click:
 
 | Version | Download | Notes |
 |---|---|---|
-| **v1.2.20** | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/latest) | portable, ~14 MB, no Python needed |
+| **v1.2.20.150** | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/latest) | portable, ~14 MB, no Python needed |
 
 Every version lives under [**Releases**](https://github.com/justcamop555-pixel/HookIP/releases) —
 each release ships its built `HookIP.exe`, a `HookIP.exe.sha256` checksum, the
@@ -299,7 +300,10 @@ per 10 minutes, then an honest pause warning) instead of an endless fight.
 
 ## 🚧 Limitations
 
-HookIP only defeats SNI-based filtering; it does not encrypt traffic or hide your IP
+HookIP only defeats SNI-based filtering; it does not encrypt traffic or hide your IP.
+**DeepAI Code's own hosts are always direct** (see the feature table) because its long-lived
+API/download flows were interrupted by the fragmented proxy; that service is online but not
+DPI-protected by HookIP.
 (that is a VPN's job — and while a full-tunnel VPN is up, HookIP's core trick is
 redundant, which the app tells you honestly; with a mesh VPN like Tailscale it keeps
 doing the real work unless an exit node is on). Firefox must be set to *Use system

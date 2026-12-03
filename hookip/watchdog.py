@@ -169,6 +169,51 @@ def _log_marker(backup_path, reason):
         pass
 
 
+def _registry_still_needs_restore(backup_path, mem_backup=None):
+    """Only a registry that still points at HookIP needs a crash
+    restore. This prevents a LATE watchdog child (started after a clean
+    Stop, when the backup file was already deleted) from restoring old
+    settings over a good direct/manual configuration, and stops a crash
+    restore from clobbering a fix the user made after the crash.
+    Unknown/failed reads return True — restoring is the safer default."""
+    try:
+        if not os.path.isfile(backup_path):
+            # clean Stop removes the backup; a missing file alone is not
+            # enough (AV may have deleted it during a real crash), so
+            # only skip when the registry is clearly NOT HookIP below.
+            pass
+        from .winproxy import (read_current, backup_meta, is_stale_hookip,
+                               looks_like_ours, _parse_backup_text)
+        cur = read_current()
+        if looks_like_ours(cur):
+            return True
+        mp, mt = backup_meta()
+        if mp is None and mem_backup:
+            # the file may already be gone (clean Stop) while the in-memory
+            # copy still carries the session metadata
+            vals = _parse_backup_text(mem_backup)
+            meta = vals.get("_hookip") if isinstance(vals, dict) else None
+            if isinstance(meta, dict):
+                p, t = meta.get("port"), meta.get("token")
+                if isinstance(p, int) and not isinstance(p, bool) \
+                        and 1 <= p <= 65535:
+                    mp, mt = p, str(t or "")
+        if mp is not None:
+            return is_stale_hookip(cur, mp, mt)
+        if os.path.isfile(backup_path):
+            # legacy backup with no metadata: restore conservatively
+            return True
+        # backup file already gone (clean Stop) and its metadata could not
+        # be decrypted from the in-memory copy. A registry still pointing
+        # at a LOOPBACK proxy is far more likely HookIP's dead port than a
+        # user's direct connection; a direct/foreign setting is left alone.
+        ps = str(cur.get("ProxyServer") or "")
+        return bool(cur.get("ProxyEnable")
+                    and (ps.startswith("127.0.0.1:")
+                         or ps.startswith("localhost:")))
+    except Exception:
+        return True
+
 def _restore_and_notify(backup_path, mem_backup, parent_pid=0, reason=None,
                         mem_vals=None):
     """Restore + user feedback. Never raises. Twin-safe: a named mutex
@@ -208,6 +253,22 @@ def _restore_and_notify(backup_path, mem_backup, parent_pid=0, reason=None,
                     return True
         if not owned:
             return False                    # twin is doing it; not ours
+        if parent_pid and not _registry_still_needs_restore(
+                backup_path, mem_backup):
+            # clean Stop already restored (a late child), or the user
+            # fixed Windows manually after a crash — never clobber that
+            if h_mutex:
+                try:
+                    _k32.ReleaseMutex(h_mutex)
+                except OSError:
+                    pass
+            for h in (h_done, h_mutex):
+                if h:
+                    try:
+                        _k32.CloseHandle(h)
+                    except OSError:
+                        pass
+            return False
     except OSError:
         owned = True                        # dedupe is an optimization —
         h_mutex = h_done = None             # restoring is the critical action

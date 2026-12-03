@@ -141,7 +141,8 @@ class Profile:
             self.dash_interval_ms = 500
             self.idle_dash_interval_ms = 2000
             self.log_buffer = 3000
-            self.log_screen_lines = 2500
+            self.log_screen_lines = 1200
+            self.log_render_batch = 240
             self.accept_backlog = 256
         else:  # mid
             self.max_connections = 256
@@ -152,7 +153,8 @@ class Profile:
             self.dash_interval_ms = 700
             self.idle_dash_interval_ms = 2500
             self.log_buffer = 2500
-            self.log_screen_lines = 2000
+            self.log_screen_lines = 900
+            self.log_render_batch = 120
             self.accept_backlog = 128
 
     def describe(self):

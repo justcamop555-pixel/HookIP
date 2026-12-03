@@ -53,6 +53,9 @@ import threading
 import time
 
 CREATE_NO_WINDOW = 0x08000000
+# Use the Toolhelp snapshot instead of spawning tasklist every probe.
+# Tests switch this off so their subprocess stub controls the image list.
+_NATIVE_ENUM = True
 
 _CACHE_OK = 300.0            # a CONFIDENT answer is trusted for 5 minutes
 _CACHE_FAIL = 20.0           # a transient failure is retried quickly
@@ -87,16 +90,20 @@ _VPNS = (
      "images": ("tailscaled.exe", "tailscale-ipn.exe", "tailscale.exe"),
      "confirm": "tailscale"},
     {"kind": "pia", "name": "Private Internet Access",
-     "images": ("piactl.exe", "piad.exe", "pia-client.exe"),
+     "images": ("piactl.exe", "piad.exe", "pia-client.exe",
+                "pia-service.exe"),
      "confirm": "pia"},
     # no usable CLI on Windows for these — presence-only, honest
     # "state unknown" answers
     {"kind": "nordvpn", "name": "NordVPN",
-     "images": ("nordvpn.exe", "nordvpn-service.exe", "nordvpnd.exe")},
+     "images": ("nordvpn.exe", "nordvpn-service.exe", "nordvpnd.exe",
+                "nordvpnservice.exe")},
     {"kind": "protonvpn", "name": "Proton VPN",
-     "images": ("protonvpn.exe", "protonvpn-service.exe")},
+     "images": ("protonvpn.exe", "protonvpn-service.exe",
+                "protonvpnservice.exe")},
     {"kind": "expressvpn", "name": "ExpressVPN",
-     "images": ("expressvpn.exe", "expressvpn-daemon.exe")},
+     "images": ("expressvpn.exe", "expressvpn-daemon.exe",
+                "expressvpnd.exe", "expressvpnservice.exe")},
     {"kind": "surfshark", "name": "Surfshark",
      "images": ("surfshark.exe", "surfshark.service.exe")},
     # openvpn.exe runs only while a config is being used — decent
@@ -106,9 +113,74 @@ _VPNS = (
 )
 
 
+def _native_tasklist_images():
+    """Running image names via the Windows Toolhelp API, or None.
+
+    tasklist /FO CSV /NH spawns a console process and costs ~0.5 s of
+    CPU every VPN probe (once a minute). The Toolhelp snapshot is a few
+    syscalls, needs no admin, and returns the same lowercased image
+    names. Any failure returns None so the caller can fall back.
+    """
+    if not _NATIVE_ENUM or os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        TH32CS_SNAPPROCESS = 0x00000002
+
+        class _PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD,
+                                                 wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Process32FirstW.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        invalid = wintypes.HANDLE(-1).value
+        if not snap or snap == invalid:
+            return None
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(entry)
+            names = set()
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                name = str(entry.szExeFile or "").strip().lower()
+                if name:
+                    names.add(name)
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+            return names
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:  # noqa: BLE001 — fall back to tasklist
+        return None
+
+
 def _tasklist_images():
     """Set of running image names (lowercased), or None on any failure.
-    tasklist with 8 s of headroom; decoding never raises (errors=replace)."""
+    Native Toolhelp first (cheap); tasklist remains the fallback and
+    the 8 s headroom/decoding guarantee."""
+    native = _native_tasklist_images()
+    if native is not None:
+        return native
     try:
         out = subprocess.run(
             ["tasklist", "/FO", "CSV", "/NH"],
@@ -358,6 +430,77 @@ _CONFIRMS = {
 }
 
 
+# Branded network adapters: when a VPN's UI/daemon is ALWAYS running
+# (NordVPN/Proton/ExpressVPN/Surfshark), process presence alone cannot
+# tell a live tunnel from an idle app. `ipconfig /all` is one cheap
+# pass; an adapter block with a usable IPv4 address means the tunnel
+# interface is UP, a branded block with none means installed but idle.
+# (169.254 APIPA media-disconnected addresses do not count.)
+_ADAPTER_MARKERS = {
+    "cloudflare-warp": ("cloudflare warp",),
+    "wireguard": ("wireguard",),
+    "mullvad": ("mullvad",),
+    "tailscale": ("tailscale",),
+    "pia": ("private internet access", "tap-pia"),
+    "nordvpn": ("nordlynx", "nordvpn"),
+    "protonvpn": ("protonvpn", "proton vpn"),
+    "expressvpn": ("expressvpn",),
+    "surfshark": ("surfshark",),
+    "openvpn": ("openvpn", "tap-windows"),
+}
+
+
+def _adapter_states():
+    """kind -> True/False from ONE `ipconfig /all` pass, or {} when
+    the adapters cannot be read. True = a branded adapter has a usable
+    IPv4 address (tunnel interface up); False = branded adapter exists
+    but has none (installed/idle). Absent = no evidence either way."""
+    try:
+        out = subprocess.run(
+            ["ipconfig", "/all"], capture_output=True, text=True,
+            timeout=6, errors="replace",
+            creationflags=CREATE_NO_WINDOW)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return {}
+    if out.returncode != 0:
+        return {}
+    txt = out.stdout or ""
+    if not txt.strip():
+        return {}
+    lines = txt.splitlines()
+    states = {}
+    for kind, markers in _ADAPTER_MARKERS.items():
+        found = False
+        up = False
+        for i, line in enumerate(lines):
+            low = line.lower()
+            if not any(m in low for m in markers):
+                continue
+            # only an adapter HEADER starts a block (column 0, ends
+            # with ':'); detail lines are indented. Splitting on blank
+            # lines was wrong: ipconfig puts a blank line between the
+            # header and its addresses.
+            if line[:1].isspace() or not line.rstrip().endswith(":"):
+                continue
+            found = True
+            for nxt in lines[i + 1:i + 40]:
+                if nxt.strip() and not nxt[:1].isspace():
+                    break
+                for ip in re.findall(
+                        r"\b\d{1,3}(?:\.\d{1,3}){3}\b", nxt):
+                    if ip == "0.0.0.0" or ip.startswith("169.254.") \
+                            or ip.startswith("255."):
+                        continue
+                    up = True
+                    break
+                if up:
+                    break
+            if up:
+                break
+        if found:
+            states[kind] = up
+    return states
+
 def _probe():
     """One detection round. Returns (state, confident):
     confident=True means detection produced a REAL answer; an EMPTY or
@@ -378,6 +521,14 @@ def _probe():
     off_answer = None                 # first confirmed-OFF state (fallback)
     weak = None                       # first presence-only 'state unknown'
     unresolved = False                # a present-but-unreadable CLI state
+    adapters = None # lazy: one ipconfig pass, only if a weak case needs it
+
+    def _adapters():
+        nonlocal adapters
+        if adapters is None:
+            adapters = _adapter_states()
+        return adapters
+
     for spec in _VPNS:
         # images are matched lowercased against the lowercased table
         # (_WARP_IMAGES keeps its historical mixed-case spelling)
@@ -398,6 +549,20 @@ def _probe():
                         off_answer = state
                     continue
                 return state, True
+            # CLI missing/unreadable: the branded network adapter can
+            # still tell a live tunnel from an idle daemon.
+            ad = _adapters().get(spec["kind"])
+            if ad is True:
+                return {"kind": spec["kind"], "name": spec["name"],
+                        "mode": None, "connected": True,
+                        "detail": "tunnel interface up (adapter)"}, True
+            if ad is False:
+                if off_answer is None:
+                    off_answer = {"kind": spec["kind"],
+                                  "name": spec["name"], "mode": "off",
+                                  "connected": False,
+                                  "detail": "installed, not connected"}
+                continue
             if not spec.get("presence_fallback", True):
                 # e.g. WARP: the service runs whenever it is INSTALLED,
                 # so presence alone proves nothing — do not guess, but
@@ -405,6 +570,18 @@ def _probe():
                 # does, (None, False) keeps the 20 s retry alive
                 unresolved = True
                 continue
+        ad = _adapters().get(spec["kind"])
+        if ad is True:
+            return {"kind": spec["kind"], "name": spec["name"],
+                    "mode": None, "connected": True,
+                    "detail": "tunnel interface up (adapter)"}, True
+        if ad is False:
+            if off_answer is None:
+                off_answer = {"kind": spec["kind"],
+                              "name": spec["name"], "mode": "off",
+                              "connected": False,
+                              "detail": "installed, not connected"}
+            continue
         if weak is None:
             weak = {"kind": spec["kind"], "name": spec["name"],
                     "mode": None, "connected": None,
@@ -493,7 +670,7 @@ _INSTALL_MARKERS = (
     ("wireguard", "WireGuard", ("wireguard",)),
     ("mullvad", "Mullvad VPN", ("mullvad",)),
     ("tailscale", "Tailscale", ("tailscale",)),
-    ("pia", "Private Internet Access", ("private internet access", "pia-")),
+    ("pia", "Private Internet Access", ("private internet access",)),
     ("nordvpn", "NordVPN", ("nordvpn",)),
     ("protonvpn", "Proton VPN", ("proton vpn", "protonvpn")),
     ("expressvpn", "ExpressVPN", ("expressvpn",)),
@@ -581,6 +758,12 @@ def installed(force=False):
     for kind, display, markers in _INSTALL_MARKERS:
         hit = (any(m in dn for dn in displaynames for m in markers)
                or any(m in sn for sn in service_names for m in markers))
+        if kind == "pia":
+            # EXACT service names: the old 'pia-' marker also matched
+            # unrelated DisplayNames such as 'Olympia-…' (substring),
+            # reporting PIA as installed on machines without it.
+            hit = hit or any(s in service_names
+                             for s in ("pia", "pia-service", "piaservice"))
         if hit:
             found.append(display)
     with _installed_cache_lock:

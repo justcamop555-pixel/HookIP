@@ -454,7 +454,8 @@ def test_frag_send():
     conn.sock = FakeSock()
     data = b"x" * 130
     conn._frag_send(data, 1)
-    check("chunk=1 fragments (capped ~64)", 1 < len(sends) <= 64
+    check("chunk=1 really sends ONE byte per segment", len(sends) == 130
+          and all(len(p) == 1 for p in sends)
           and b"".join(sends) == data, f"{len(sends)} sends")
     sends.clear()
     conn._frag_send(data, 0)
@@ -462,7 +463,8 @@ def test_frag_send():
     sends.clear()
     big = b"y" * 20000
     conn._frag_send(big, 1)
-    check("huge data capped at ~64 sends", len(sends) <= 64
+    check("huge data keeps the configured 1-byte split", len(sends) == 20000
+          and all(len(p) == 1 for p in sends)
           and b"".join(sends) == big, f"{len(sends)} sends")
 
 
@@ -2512,6 +2514,43 @@ def test_alt_addrs_recorded_and_bounded():
           r.alt_positive("edge.test") == [], "")
 
 
+# ---- TOTAL DoH-phase budget --------------------------------------------
+def test_via_doh_total_budget():
+    """On a DoH-blocked network every candidate connect eats its full
+    3.5 s timeout: primary + alternate, 5 resolvers, 2 hedge slots —
+    ~17 s BEFORE the plaintext fallbacks started, paid by the first
+    lookup of every domain. The budget stops new launches; in-flight
+    attempts get a 1 s grace to land."""
+    import time as _t
+    r = make_resolver()
+    r._VIA_DOH_BUDGET = 0.6 # shrink for the test
+    def fake_attempt(name, dns_host, ip, host, qtype, query):
+        _t.sleep(1.2) # every attempt outlives the budget
+        return ("err", f"{name}: blocked", None)
+    with mock.patch.object(r, "_doh_attempt", fake_attempt):
+        t0 = _t.perf_counter()
+        ips, ttl, note = r._via_doh("budget.test", dohmod.dnsmsg.TYPE_A)
+        dt = _t.perf_counter() - t0
+    check("doh budget: the phase returns within budget + 1 s grace",
+          dt < 3.0, f"{dt:.2f}s")
+    check("doh budget: no verdict after a spent budget (notes only)",
+          ips == [] and note is None, f"ips={ips} note={note}")
+
+# ---- malformed chunked response: refuse, never a truncated body --------
+def test_dechunk_malformed_refuses():
+    """_dechunk returning the PARTIAL body on a malformed chunk header
+    would pass the transaction-id check (the id sits in the first
+    chunk) and be parsed as a truncated DNS message."""
+    try:
+        dohmod._dechunk(b"zzzz\r\n\r\n")
+        raised = False
+    except ResolveError as exc:
+        raised = "malformed chunked" in str(exc)
+    except Exception:  # noqa: BLE001 — wrong exception type also fails
+        raised = False
+    check("dechunk: a malformed chunk header raises ResolveError",
+          raised, "no raise or wrong type")
+
 def test_hedged_loser_recorded_as_alternate():
     """The hedge thread's positive answer must be recorded even after the
     caller left with the fast winner: Roblox geo-DNS answers different
@@ -2714,7 +2753,435 @@ if __name__ == "__main__":
     test_doh_attempt_error_prefix_not_doubled()
     test_alt_addrs_recorded_and_bounded()
     test_hedged_loser_recorded_as_alternate()
+    test_via_doh_total_budget()
+    test_dechunk_malformed_refuses()
 
 
-    print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
-    sys.exit(0 if all(c for _, c in RESULTS) else 1)
+    
+def test_system_dns_bounded():
+    """getaddrinfo has NO timeout: on a blackholed network Windows kept
+    a real api.spotify.com lookup blocked for 251.8 s while the app had
+    long given up (and the handler thread was still waiting). The
+    resolver now abandons the OS call after a few seconds and fails
+    fast enough for the application to retry."""
+    r = make_resolver()
+    r._SYSTEM_DNS_TIMEOUT = 0.2
+    release = threading.Event()
+
+    def stuck(*_a, **_k):
+        release.wait(3)
+        return []
+
+    with mock.patch.object(dohmod.socket, "getaddrinfo", stuck):
+        t0 = time.time()
+        ips, ttl = r._via_system("slow.test", dohmod.dnsmsg.TYPE_A)
+        dt = time.time() - t0
+    release.set()
+    check("system DNS: a blocked getaddrinfo is abandoned quickly",
+          ips == [] and dt < 1.0, f"{ips} {dt:.2f}s")
+    check("system DNS: bounded failure uses the short negative budget",
+          ttl == 120, str(ttl))
+
+
+test_system_dns_bounded()
+
+
+# ---- Secure DNS false positives: one NODATA vote is not a verdict ----
+def test_single_nodata_is_not_a_verdict():
+    """AdGuard/ControlD answer NODATA for names on their blocklists.
+    A lone NODATA used to be called "verified", skipping the plaintext
+    second opinion and caching a false dead domain for five minutes."""
+    r = make_resolver()
+    single = "no A records (NODATA, single resolver Google)"
+
+    def fake_attempt(name, dns_host, ip, host, qtype, query):
+        if name == "Cloudflare":
+            return ("nodata", "Cloudflare")
+        return ("err", "down")
+
+    r._doh_attempt = fake_attempt
+    ips, ttl, note = r._via_doh("one-vote.test", 1)
+    check("one DoH NODATA vote is not marked verified",
+          ips == [] and note is not None
+          and "single resolver" in note and "verified via DoH" not in note,
+          str(note))
+
+    # and it must let the TCP second opinion answer instead of caching
+    r2 = make_resolver()
+    r2._via_doh = lambda host, qtype: ([], 120, single)
+    r2._via_tcp_dns = lambda *a, **k: (["93.184.216.34"], 60)
+    r2._via_udp_dns = lambda *a, **k: ([], 0)
+    r2._via_system = lambda *a, **k: ([], 0)
+    ips2 = r2._lookup_uncached("one-vote.test", 1, time.time())
+    check("a single NODATA lets plaintext DNS answer",
+          ips2 == ["93.184.216.34"], str(ips2))
+    st = r2.secure_dns_status()
+    check("that second opinion is NOT a secure-DNS degradation",
+          not st["degraded"], str(st))
+    with r2._lock:
+        neg = r2._neg_cache.get(("one-vote.test", 1))
+    check("a single NODATA is not cached as a long dead-domain verdict",
+          neg is None, str(neg))
+
+
+test_single_nodata_is_not_a_verdict()
+
+
+def test_split_horizon_does_not_flag_secure_dns():
+    """DoH answered NODATA and the corporate/system resolver supplied
+    the split-horizon address. That is a working DoH answer, not
+    "Secure DNS unreachable" — it used to mark the badge degraded and
+    warn on every such domain (throttled)."""
+    r = make_resolver()
+    r._via_doh = lambda host, qtype: (
+        [], 120, "no A records (NODATA, verified via DoH Google, Cloudflare)")
+    r._via_tcp_dns = lambda *a, **k: ([], 0)
+    r._via_udp_dns = lambda *a, **k: ([], 0)
+    r._via_system = lambda *a, **k: (["10.7.0.6"], 60)
+    ips = r._lookup_uncached("wiki.corp.internal", 1, time.time())
+    check("split-horizon private answer is accepted",
+          ips == ["10.7.0.6"], str(ips))
+    st = r.secure_dns_status()
+    check("split horizon does not mark Secure DNS degraded",
+          not st["degraded"] and st["plaintext_fallbacks"] == 0, str(st))
+    warns = [m for (lvl, m) in r.log.lines if lvl == "warn"]
+    check("split horizon does not claim DoH is unreachable",
+          not any("Secure DNS (DoH) unreachable" in w for w in warns),
+          str(warns[:1]))
+
+    # a per-domain bypass is intentional too: no DoH attempt, no
+    # degradation warning
+    r2 = make_resolver()
+    r2._force_ignore_doh("bypass.test", "split horizon test")
+    r2._via_doh = lambda host, qtype: (_ for _ in ()).throw(
+        AssertionError("DoH must be skipped for a bypassed host"))
+    r2._via_tcp_dns = lambda *a, **k: (["93.184.216.34"], 60)
+    r2._via_udp_dns = lambda *a, **k: ([], 0)
+    r2._via_system = lambda *a, **k: ([], 0)
+    ips2 = r2._lookup_uncached("bypass.test", 1, time.time())
+    st2 = r2.secure_dns_status()
+    check("per-domain DoH bypass resolves without a degradation flag",
+          ips2 == ["93.184.216.34"] and not st2["degraded"],
+          f"{ips2} {st2}")
+
+
+test_split_horizon_does_not_flag_secure_dns()
+
+
+# ---- fallback failover: a dead FIRST server must not end the chain ----
+def test_fallback_failover_uses_later_servers():
+    """The TCP/UDP fallback loops used to return from INSIDE the first
+    iteration. A blocked 1.1.1.1:53 hid 8.8.8.8:53 and 9.9.9.9:53, and
+    one bad UDP reply hid the second last-resort server."""
+    import socket as _socket
+    r = make_resolver()
+
+    fake, dialed = _tcp_dns_script([None, (0, ["9.9.9.9"])])
+    with mock.patch.object(dohmod, "dnsmsg", _WireDns), \
+            mock.patch.object(_socket, "create_connection", fake):
+        out = r._via_tcp_dns("failover.test", 1)
+    check("TCP fallback: a reset first server does not end the chain",
+          out == (["9.9.9.9"], 300) and len(dialed) == 2,
+          f"out={out} dialed={dialed}")
+
+    fake2, dialed2 = _tcp_dns_script([(0, []), (0, ["8.8.4.4"])])
+    with mock.patch.object(dohmod, "dnsmsg", _WireDns), \
+            mock.patch.object(_socket, "create_connection", fake2):
+        out2 = r._via_tcp_dns("failover2.test", 1)
+    check("TCP fallback: a NO-DATA first server does not end the chain",
+          out2 == (["8.8.4.4"], 300) and len(dialed2) == 2,
+          f"out={out2} dialed={dialed2}")
+
+    # UDP: first correctly-IDed but unparseable reply, second good
+    class _SeqUdp:
+        replies = [b"\xab\xcdbad", b"\xab\xcdgood"]
+        connects = []
+
+        def __init__(self, *a):
+            self.closed = False
+
+        def settimeout(self, t):
+            pass
+
+        def connect(self, addr):
+            _SeqUdp.connects.append(addr)
+
+        def send(self, b):
+            pass
+
+        def recv(self, n):
+            return _SeqUdp.replies.pop(0)
+
+        def close(self):
+            self.closed = True
+
+    class _SeqDns:
+        TYPE_A = 1
+        TYPE_AAAA = 28
+
+        @staticmethod
+        def encode_query(host, qtype):
+            return b"\xab\xcdquery"
+
+        @staticmethod
+        def parse_response(resp, qname=None):
+            if resp.endswith(b"bad"):
+                raise ValueError("bad payload")
+            return 0, [(("n"), 1, 60, "2.2.2.2")]
+
+        @staticmethod
+        def extract_ips(answers, q):
+            return [v for (_n, _t, _ttl, v) in answers]
+
+    r2 = make_resolver()
+    with mock.patch.object(dohmod.socket, "socket", _SeqUdp), \
+            mock.patch.object(dohmod, "dnsmsg", _SeqDns):
+        ips, ttl = r2._via_udp_dns("udp-failover.test", 1)
+    check("UDP fallback: one unparseable reply does not end the chain",
+          ips == ["2.2.2.2"] and ttl == 60, f"{ips} {ttl}")
+    check("UDP fallback: the second server was actually dialed",
+          len(_SeqUdp.connects) == 2, str(_SeqUdp.connects))
+
+
+test_fallback_failover_uses_later_servers()
+
+
+def test_cross_type_plaintext_rescue():
+    """A name whose primary type is NODATA can have live addresses in
+    the other type. The cross-type attempt used TCP only; when port 53
+    TCP is blocked but UDP works, HookIP used to report a dead domain."""
+    r = make_resolver()
+
+    def via_doh(host, qtype):
+        if qtype == 1:
+            return [], 120, "no A records (NODATA, single resolver Google)"
+        return [], 120, None  # AAAA DoH outage
+
+    def via_tcp(host, qtype, doh_nx_vote=False):
+        return [], 120
+
+    def via_udp(host, qtype):
+        if qtype == 28:
+            return ["2606:4700::1234"], 60
+        return [], 120
+
+    r._via_doh = via_doh
+    r._via_tcp_dns = via_tcp
+    r._via_udp_dns = via_udp
+    r._via_system = lambda *a, **k: ([], 120)
+    ips = r._lookup_uncached("cross-type-udp.test", 1, time.time())
+    check("cross-type fallback: UDP rescues an AAAA-only name",
+          ips == ["2606:4700::1234"], str(ips))
+
+
+test_cross_type_plaintext_rescue()
+
+
+# ---- cache conflict/cap hardening --------------------------------------
+def test_cache_conflicts_and_negative_cap():
+    """A positive and negative entry for the same key used to coexist:
+    cache_stats counted both, the negative won the lookup, and the old
+    positive could resurrect after the negative expired. Negative writes
+    also bypassed the cap entirely (a dead-domain storm grew forever)."""
+    r = make_resolver()
+    now = time.time()
+    with r._lock:
+        r._neg_cache[("flip.test", 1)] = (now + 300, "NXDOMAIN")
+    r._store_positive("flip.test", 1, now + 60, ["1.2.3.4"])
+    with r._lock:
+        pos = ("flip.test", 1) in r._cache
+        neg = ("flip.test", 1) in r._neg_cache
+    check("positive store clears the stale negative", pos and not neg,
+          f"pos={pos} neg={neg}")
+    r._store_negative("flip.test", 1, now + 300, "NXDOMAIN")
+    with r._lock:
+        pos2 = ("flip.test", 1) in r._cache
+        neg2 = ("flip.test", 1) in r._neg_cache
+    check("verified negative store clears the positive",
+          neg2 and not pos2, f"pos={pos2} neg={neg2}")
+
+    # a transient outage keeps the positive so stale serving can use it
+    r._store_positive("stale-keep.test", 1, now - 30, ["5.5.5.5"])
+    r._store_negative("stale-keep.test", 1, now + 5, "error: all failed",
+                      drop_positive=False)
+    with r._lock:
+        kept = ("stale-keep.test", 1) in r._cache
+    check("transient negative does NOT delete the stale positive",
+          kept, "positive was dropped")
+
+    class TinyNeg:
+        cache_cap = 100
+        neg_cache_cap = 4
+
+    r2 = make_resolver()
+    with mock.patch.object(dohmod, "profile", lambda: TinyNeg()):
+        for i in range(24):
+            r2._store_negative(f"dead{i}.test", 1, now + 300, "NXDOMAIN")
+    with r2._lock:
+        n = len(r2._neg_cache)
+    check("negative-only storm obeys the negative cap", n <= 4, f"n={n}")
+    # NXDOMAIN is name-level: an old AAAA positive must not survive an
+    # NXDOMAIN A verdict (and both negatives are stored).
+    r4 = make_resolver()
+    r4._store_positive("namelevel.test", 1, now + 300, ["8.8.8.8"])
+    r4._store_positive("namelevel.test", 28, now + 300, ["2606::8"])
+    r4._store_negative("namelevel.test", 1, now + 300, "NXDOMAIN",
+                       name_level=True)
+    with r4._lock:
+        both_pos = (("namelevel.test", 1) in r4._cache
+                    or ("namelevel.test", 28) in r4._cache)
+        both_neg = (("namelevel.test", 1) in r4._neg_cache
+                    and ("namelevel.test", 28) in r4._neg_cache)
+    check("NXDOMAIN clears positive records of BOTH types", not both_pos,
+          "a positive survived")
+    check("NXDOMAIN caches the verdict for BOTH types", both_neg,
+          "only one type cached")
+
+    r3 = make_resolver()
+    r3._store_positive("stats.test", 1, now + 300, ["7.7.7.7"])
+    p1, n1 = r3.cache_stats()
+    r3._store_negative("stats.test", 1, now + 300, "NXDOMAIN")
+    p2, n2 = r3.cache_stats()
+    check("cache_stats flips cleanly positive -> negative", 
+          p1 == 1 and n1 == 0 and p2 == 0 and n2 == 1,
+          f"{p1}/{n1} -> {p2}/{n2}")
+
+
+test_cache_conflicts_and_negative_cap()
+
+
+def test_cname_target_filter_bypass():
+    """A CNAME target can resolve to the DNS filter's block page or a
+    sinkhole. The direct answer was filtered, but the follow-up used to
+    bypass the guard and cache/serve the blocked address."""
+    r = make_resolver()
+
+    def session(name, dns_host, ip):
+        c = FakeConn(ip, name)
+        c.default = {"rcode": 0,
+                     "answers": [("target.test", 1, 60, "0.0.0.0")]}
+        c.script = [{"rcode": 0,
+                     "answers": [("chain.test", 5, 300, "target.test")]}]
+        assert c._reqlock.acquire(blocking=False)
+        return c
+
+    r._doh_session = session
+    with mock.patch.object(dohmod, "dnsmsg", StubDns):
+        out = r._doh_attempt("Cloudflare", "h", "1.1.1.1",
+                             "chain.test", 1, b"q")
+    check("CNAME target sinkhole is rejected", out[0] == "err", repr(out))
+
+
+test_cname_target_filter_bypass()
+
+
+def test_servfail_counts_toward_resolver_breaker():
+    """A resolver that answers SERVFAIL/REFUSED is reachable but NOT
+    healthy. It used to reset its breaker on every reply because
+    _cb_note(ok=True) ran before the rcode check, so a broken resolver
+    was retried forever and never demoted."""
+    scripts = {n: [servfail()] for n, _, _ in dohmod.RESOLVERS}
+    r = script_resolver(scripts, pool_max=2)
+    r._via_tcp_dns = lambda *a, **k: ([], 0)
+    r._via_udp_dns = lambda *a, **k: ([], 0)
+    r._via_system = lambda *a, **k: ([], 0)
+    with mock.patch.object(dohmod, "dnsmsg", StubDns):
+        for i in range(3):
+            try:
+                r.resolve(f"servfail{i}.test")
+            except ResolveError:
+                pass
+    check("SERVFAIL replies count as resolver failures",
+          r._cb_fail.get("Cloudflare", 0) >= 3, str(r._cb_fail))
+    check("SERVFAIL-only resolver is demoted by the breaker",
+          "Cloudflare" in r._cb_open, str(r._cb_open))
+
+
+test_servfail_counts_toward_resolver_breaker()
+
+
+def test_cname_multihop_follow():
+    """A resolver may return only the NEXT CNAME, not the whole chain;
+    following exactly one hop reported NODATA for a valid multi-hop name."""
+    r = make_resolver()
+
+    def session(name, dns_host, ip):
+        c = FakeConn(ip, name)
+        c.script = [{"rcode": 0,
+                     "answers": [("chain.test", 5, 300, "mid.test")]},
+                    {"rcode": 0,
+                     "answers": [("mid.test", 5, 300, "final.test")]}]
+        c.default = {"rcode": 0,
+                     "answers": [("final.test", 1, 60, "93.184.216.34")]}
+        assert c._reqlock.acquire(blocking=False)
+        return c
+
+    r._doh_session = session
+    with mock.patch.object(dohmod, "dnsmsg", StubDns):
+        out = r._doh_attempt("Cloudflare", "h", "1.1.1.1",
+                             "chain.test", 1, b"q")
+    check("multi-hop CNAME chain resolves to the final address",
+          out[0] == "pos" and out[1] == ["93.184.216.34"], repr(out))
+
+
+test_cname_multihop_follow()
+
+
+def test_doh_verdict_clears_degraded_badge():
+    """NXDOMAIN/NODATA from DoH is a HEALTHY encrypted answer: a stale
+    "Secure DNS degraded" badge used to stay up until a positive domain
+    happened to be looked up."""
+    scripts = {n: [nx()] for n, _, _ in dohmod.RESOLVERS}
+    r = script_resolver(scripts, pool_max=2)
+    r._doh_degraded = True
+    r._plain_fallback_count = 4
+    r._last_source = "udp"
+    with mock.patch.object(dohmod, "dnsmsg", StubDns):
+        try:
+            r._via_doh("nx-healthy.test", 1)
+            raised = False
+        except VerifiedNegative:
+            raised = True
+    st = r.secure_dns_status()
+    check("DoH NX verdict clears the degraded badge",
+          raised and not st["degraded"]
+          and st["plaintext_fallbacks"] == 0, str(st))
+
+
+test_doh_verdict_clears_degraded_badge()
+
+
+def test_doh_global_outage_backoff():
+    """Three complete DoH transport outages used to make EVERY new host
+    pay the full hedge budget again. A short global cooldown must skip
+    DoH outright (and still fall through to TCP/UDP/system) until the
+    probe after it re-checks recovery."""
+    real = dohmod.RESOLVERS
+    try:
+        with mock.patch.object(dohmod, "RESOLVERS", real[:1]):
+            r = make_resolver()
+            calls = []
+            def _fake_attempt(*a, **k):
+                calls.append(1)
+                return ("err", "connect timed out", None)
+            r._doh_attempt = _fake_attempt
+            for _i in range(3):
+                try:
+                    r._via_doh("outage.test", 1)
+                except ResolveError:
+                    pass
+            check("DoH outage: third complete outage arms the cooldown",
+                  r._doh_outage_until > time.time(),
+                  str(r._doh_outage_until))
+            before = len(calls)
+            out = r._via_doh("outage2.test", 1)
+            check("DoH outage: cooling lookup skips attempts entirely",
+                  out == ([], 120, None) and len(calls) == before, str(out))
+    finally:
+        pass
+
+
+test_doh_global_outage_backoff()
+
+print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
+sys.exit(0 if all(c for _, c in RESULTS) else 1)

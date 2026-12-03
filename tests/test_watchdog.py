@@ -233,6 +233,10 @@ def test_parent_death_restore():
          "wd.restore_from_file = lambda p: True; "
          "wd.notify.notify = lambda *a, **k: None; "
          "wd.set_runonce = lambda: None; "
+        # synthetic death: the live-registry guard is production logic,
+        # stubbed here so the test proves detection/marker, not cleanup
+        "wd._registry_still_needs_restore = "
+        "lambda *a, **k: True; "
          "sys.exit(wd.main(sys.argv[1], sys.argv[2], sys.argv[3]))",
          path, str(dummy.pid), ev],
         creationflags=0x08000000)
@@ -604,5 +608,62 @@ test_do_restore_paces_retries()
 test_twin_standdown_cleans_handles()
 
 print()
+
+# ---- late watchdog / manual fix must not clobber a good proxy ----------
+def test_restore_guard_skips_already_fixed_registry():
+    """A child spawned just after a clean Stop (backup deleted) used to
+    restore the in-memory original over a perfectly good direct/manual
+    config. A crash restore must also never clobber the user's own fix."""
+    import json as _json
+    mem = _json.dumps({"_hookip": {"port": 8931, "token": "old"},
+                       "ProxyEnable": 1,
+                       "ProxyServer": "proxy.corp.local:8080",
+                       "ProxyOverride": None, "AutoConfigURL": None})
+    with mock.patch.object(winproxy, "read_current",
+                           lambda: {"ProxyEnable": 0, "ProxyServer": None,
+                                    "ProxyOverride": None,
+                                    "AutoConfigURL": None}), \
+         mock.patch.object(winproxy, "backup_meta", lambda: (None, "")):
+        need = wd._registry_still_needs_restore(
+            os.path.join(tempfile.mkdtemp(), "missing.json"), mem)
+    check("late child after clean Stop: no restore", need is False)
+    with mock.patch.object(winproxy, "read_current",
+                           lambda: {"ProxyEnable": 0, "ProxyServer": None,
+                                    "ProxyOverride": None,
+                                    "AutoConfigURL":
+                                    "http://127.0.0.1:8931/hookip-old.pac"}), \
+         mock.patch.object(winproxy, "backup_meta", lambda: (None, "")):
+        need2 = wd._registry_still_needs_restore("ignored", mem)
+    check("watchdog restores when the registry is still HookIP",
+          need2 is True)
+    with mock.patch.object(winproxy, "read_current",
+                           lambda: {"ProxyEnable": 1,
+                                    "ProxyServer": "127.0.0.1:8931",
+                                    "ProxyOverride": None,
+                                    "AutoConfigURL": None}), \
+         mock.patch.object(winproxy, "backup_meta", lambda: (None, "")):
+        need3 = wd._registry_still_needs_restore(
+            os.path.join(tempfile.mkdtemp(), "missing.json"), "not-json")
+    check("missing backup + loopback proxy still restores defensively",
+          need3 is True)
+
+    # integration: the guard runs before _do_restore
+    calls = []
+    d = tempfile.mkdtemp()
+    with mock.patch.object(winproxy, "read_current",
+                           lambda: {"ProxyEnable": 0, "ProxyServer": None,
+                                    "ProxyOverride": None,
+                                    "AutoConfigURL": None}), \
+         mock.patch.object(winproxy, "backup_meta", lambda: (None, "")), \
+         mock.patch.object(wd, "_do_restore",
+                           lambda *a, **k: calls.append(1) or True):
+        ok = wd._restore_and_notify(os.path.join(d, "missing.json"), mem,
+                                    parent_pid=os.getpid())
+    check("guard prevents a late child from restoring",
+          ok is False and not calls, f"ok={ok} calls={calls}")
+
+
+test_restore_guard_skips_already_fixed_registry()
+
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

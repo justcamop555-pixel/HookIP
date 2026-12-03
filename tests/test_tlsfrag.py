@@ -435,6 +435,57 @@ bp2 = tf.fragment(big_hello, "chunk", 255)
 check("randomized split still keeps the whole-hostname guarantee",
       not any(big_hello[bs:be] in p for p in bp2))
 
+
+# ---- POST-QUANTUM HELLO: chunk strategy send-count bound ----------------
+def _pq_hello(host, pad):
+    """A structurally valid ClientHello with a ~1.8 KB record
+    (post-quantum sized: Chrome/Edge/Firefox enabled X25519+ML-KEM-768
+    key shares in 2024, growing the hello from ~600 B to ~1700+ B)."""
+    name = host.encode()
+    sni_ext = struct.pack(">HHH", 0, len(name) + 5,
+                          len(name) + 3) + struct.pack(">BH",
+                          0, len(name)) + name
+    body = (b"\x03\x03" + b"\x11" * 32 + b"\x00"
+            + struct.pack(">H", 2) + b"\x13\x01"
+            + b"\x01\x00"
+            + struct.pack(">H", len(sni_ext)) + sni_ext)
+    hs = b"\x01" + len(body).to_bytes(3, "big") + body
+    rec = b"\x16\x03\x01" + len(hs).to_bytes(2, "big") + hs
+    return rec + b"\x00" * pad
+
+def test_chunk_strategy_pq_bound():
+    """Uniform configured-size pieces over a 1.8 KB hello meant ~900
+    sendall calls per handshake (a real diagnostics session showed 759
+    fragments on gnu.org). The chunk strategy now keeps the SNI hostname
+    split at the CONFIGURED size and sends the rest coarse - bounded
+    sends, same stealth at the SNI (mirrors the DoH first-flight cap)."""
+    host = "example-for-pq.test"
+    hello = _pq_hello(host, 1700)
+    info = tf.parse_client_hello(hello)
+    check("pq hello parses (sni offsets found)",
+          hello[info["sni_start"]:info["sni_end"]] == host.encode(),
+          str(info))
+    parts = tf.fragment(hello, "chunk", 2)
+    check("pq chunk@2: sends bounded (< 128, was ~890)",
+          len(parts) < 128, str(len(parts)))
+    check("pq chunk@2: lossless tiling",
+          b"".join(parts) == hello, "")
+    check("pq chunk@2: no segment carries the SNI whole",
+          not [p for p in parts if host.encode() in p], "")
+    check("pq chunk@2: the SNI is still split at the configured size",
+          any(len(p) == 2 for p in parts), "")
+    small = _pq_hello(host, 0)
+    parts_small = tf.fragment(small, "chunk", 2)
+    check("small hello chunk@2: uniform as before (no bound triggered)",
+          len(parts_small) == (len(small) + 1) // 2,
+          f"{len(parts_small)} vs {(len(small) + 1) // 2}")
+    parts_smart = tf.fragment(hello, "smart", 2)
+    check("pq smart@2: still bounded and safe",
+          len(parts_smart) < 128
+          and not [p for p in parts_smart if host.encode() in p], "")
+
+test_chunk_strategy_pq_bound()
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

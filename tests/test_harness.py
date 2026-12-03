@@ -197,13 +197,16 @@ def test_types_evidence_guard():
     code, out = _run_module(
         "npm error code E404\nnpm error 404 Not Found\n", 1)
     check("npm download failure SKIPS (never a silent pass)",
-          code == 0 and "SKIP type check" in out and "npm/download failure" in out,
+          code == 0 and "SKIP type check" in out
+          and "npm could not fetch pyright" in out,
           f"code={code} out={out[:300]}")
 
-    # pyright's own failure-ish exit without a summary: still no verdict
+    # A checker crash WITHOUT a summary is a tool failure, not an npm
+    # download problem: it must FAIL the gate, never become a SKIP.
     code, out = _run_module("some garbage output\n", 1)
-    check("exit 1 WITHOUT a pyright summary SKIPS too",
-          code == 0 and "SKIP type check" in out, f"code={code} out={out[:300]}")
+    check("exit 1 WITHOUT a pyright summary FAILS the gate",
+          code == 1 and "type verdict was produced" in out,
+          f"code={code} out={out[:300]}")
 
     # a clean pyright run: summary present, exit 0 -> PASS
     code, out = _run_module(
@@ -220,6 +223,15 @@ def test_types_evidence_guard():
           code == 1 and "FAIL pyright" in out and "Cannot assign" in out,
           f"code={code} out={out[:300]}")
 
+    # A summary ERROR COUNT with no " - error:" line (config-level or
+    # truncated report) is still a failure - the old parser only looked
+    # at error lines and would have called this clean.
+    code, out = _run_module(
+        "1 error, 0 warnings, 0 informations\n", 0)
+    check("summary error count fails even without error lines",
+          code == 1 and "FAIL pyright" in out,
+          f"code={code} out={out[:300]}")
+
 
 if shutil.which("npx") or shutil.which("npx.cmd"):
     # the evidence-guard test imports test_types.py, whose npx-existence
@@ -227,7 +239,7 @@ if shutil.which("npx") or shutil.which("npx.cmd"):
     # anyway, so these checks only run where they can be meaningful
     test_types_evidence_guard()
 else:
-    check("test_types evidence guard: node present (checked)", True)
+    print("SKIP test_types evidence guard: no npx/node on PATH")
 
 for fn in (test_summary_parsing, test_timeout_path, test_no_match,
            test_suites_exist, test_wpad_restore_uses_wininet):

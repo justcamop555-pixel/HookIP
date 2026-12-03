@@ -71,6 +71,15 @@ with p1, p2:
               os.path.isfile(SETTINGS + ".bad") and
               bool(c2.quarantine_path) and os.path.isfile(c2.quarantine_path),
               str(os.listdir(d)))
+        # a THIRD bad file in the same second: the old collision loop
+        # appended to the previous name (.1.2 chain) instead of .2
+        with open(SETTINGS, "w", encoding="utf-8") as fh:
+            fh.write("HKCFG1:third-broken-blob%%%")
+        c3 = Config.load()
+        check("third quarantine gets a clean .1 counter",
+              c3.quarantined and bool(c3.quarantine_path)
+              and os.path.basename(c3.quarantine_path).endswith(".1"),
+              str(c3.quarantine_path))
     else:
         print("SKIP quarantine-of-encrypted checks (non-Windows)")
 

@@ -9,6 +9,7 @@ import os
 import queue
 import sys
 import threading
+import time
 from ctypes import wintypes
 from typing import Any
 
@@ -209,6 +210,21 @@ class TrayIcon:
         elif self._failed:
             self._failed = False       # TaskbarCreated recovery
 
+    _READD_RETRIES = 3
+    _READD_DELAY = 1.5 # s between attempts; explorer finishing startup
+
+    def _retry_readd(self):
+        """Bounded background retry after a failed TaskbarCreated re-add.
+        Runs OFF the tray thread (Shell_NotifyIconW is thread-agnostic);
+        every attempt records the same _after_add bookkeeping so a failed
+        retry keeps the tray honestly marked unavailable, and a successful
+        one clears the failed mark like the broadcast path does."""
+        for _ in range(self._READD_RETRIES):
+            time.sleep(self._READD_DELAY)
+            if self._after_add(self._add()):
+                return
+        # still no icon — _failed stays set (available() is honest)
+
     def set_menu_state(self, running, starting=False):
         """Reflect the proxy state in the next popup's Start/Stop label.
         starting=True grays the item out: the two-phase Start is already
@@ -258,7 +274,15 @@ class TrayIcon:
                     # The id is guaranteed nonzero (checked in _run), so
                     # the menu-dismissal WM_NULL posted by _show_menu can
                     # never be misread as a taskbar restart.
-                    self._after_add(self._add())
+                    # BOUNDED RETRY: explorer broadcasts TaskbarCreated the
+                    # moment its taskbar window exists — an immediate add
+                    # can still fail while the shell finishes coming up
+                    # (the icon then stayed missing until the NEXT
+                    # explorer restart). A few spaced retries heal it.
+                    ok = self._after_add(self._add())
+                    if not ok:
+                        threading.Thread(target=self._retry_readd,
+                                         daemon=True).start()
                     return 0
                 if msg == WM_APP_SHUTDOWN:
                     _user32.DestroyWindow(hwnd)

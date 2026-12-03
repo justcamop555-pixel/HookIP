@@ -1,0 +1,54 @@
+"""Built-in always-DIRECT hosts.
+
+WHY: the DeepAI Code desktop app keeps long-lived HTTPS calls to its API and
+download hosts. Routing those through the local fragmented proxy was observed
+to interrupt them (streamed responses and auth/download flows reset mid-flight),
+which looked like "internet off" while DeepAI was running. These hosts now
+NEVER enter the tunnel — they are direct in the Windows bypass list, the served
+PAC and the tunnel-side match alike.
+
+Matches are exact-or-subdomain, so a lookalike such as notdeepai.org or
+evil-deepai.org is NOT bypassed (the classic suffix trap). The list is
+deliberately small and service-scoped: user exclusions in Settings remain the
+user's own; this is not a general "AI sites direct" switch.
+"""
+
+ALWAYS_DIRECT_SUFFIXES = (
+    "deepai.org",          # web/API/auth/API2/downloads (all subdomains)
+    # the desktop updater/downloader — NOT under deepai.org
+    "deepai-code-downloads.kmbaragona.workers.dev",
+)
+
+
+def _host(host):
+    """Comparable host: lowercase, no trailing dot, no :port, no IPv6
+    brackets. CONNECT targets and PAC hosts arrive in these shapes."""
+    s = str(host or "").strip().lower().rstrip(".")
+    if s.startswith("[") and "]" in s:
+        s = s[1:].split("]", 1)[0]
+    elif s.count(":") == 1 and s.rsplit(":", 1)[1].isdigit():
+        s = s.rsplit(":", 1)[0]
+    return s.strip(".")
+
+
+def matches(host):
+    """True when `host` is a built-in always-DIRECT host or subdomain."""
+    h = _host(host)
+    if not h:
+        return False
+    return any(h == suffix or h.endswith("." + suffix)
+               for suffix in ALWAYS_DIRECT_SUFFIXES)
+
+
+def patterns():
+    """The suffixes in Settings/ProxyOverride pattern form."""
+    return list(ALWAYS_DIRECT_SUFFIXES)
+
+
+def pac_rules():
+    """FindProxyForURL rules for the built-in direct hosts. Exact host
+    AND subdomains, matching matches() on the tunnel side."""
+    out = []
+    for suffix in ALWAYS_DIRECT_SUFFIXES:
+        out.append(f"(host == '{suffix}' || shExpMatch(host, '*.{suffix}'))")
+    return out

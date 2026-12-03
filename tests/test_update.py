@@ -24,6 +24,8 @@ cases = [
     ("v1.2.0-beta.3+build.7", (1, 2, 0)),   # both suffixes at once
     ("1.2", (1, 2, 0)),                     # short tag padded
     ("V2.0", (2, 0, 0)),
+    ("v1.2.20.150", (1, 2, 20, 150)),  # 4-part build tag
+    ("1.2.20.150+build.7", (1, 2, 20, 150)),
     ("garbage", (0,)),                      # unparseable never claims newer
     ("", (0,)),
 ]
@@ -38,6 +40,20 @@ check("no downgrade offer for equal versions",
       not (vt("1.1.1") > vt("1.1.1+build.9")))
 check("real update still detected",
       vt("1.2.0") > vt("1.1.1+build.9"))
+check("four-part build tag compares newer than its base release",
+      vt("1.2.20.150") > vt("1.2.20"), "")
+
+# CHANNEL ORDERING: a -dev build must sort below its own stable release,
+# or the updater keeps offering (and one-click installing) a downgrade.
+vk = appmod.App._ver_key
+check("dev build sorts below its stable release",
+      vk("v1.2.21-dev") < vk("1.2.21"), f"{vk('v1.2.21-dev')} {vk('1.2.21')}")
+check("dev build above the previous stable release",
+      vk("1.2.22-dev") > vk("1.2.21"), "")
+check("stable build unaffected by the channel suffix",
+      vk("1.2.21") == vt("1.2.21") + (1,), "")
+check("unparseable version never claims newer through _ver_key",
+      vk("garbage") == (0,) and not vk("garbage") > vk("0.0.1"), "")
 
 # ---- update-flow: download ownership, same-name auto-install ----------
 import types
@@ -210,8 +226,12 @@ try:
         appmod.App._install_downloaded(app4, auto=True)
     check("same-name swap: running exe now holds the NEW bytes",
           open(exe, "rb").read() == b"NEW-BYTES")
-    check("previous version preserved as HookIP.exe.old",
-          open(exe + ".old", "rb").read() == b"OLD-BYTES")
+    _olds = [n for n in os.listdir(d)
+             if n.startswith("HookIP.exe.old")]
+    check("previous version preserved as a unique .old backup",
+          len(_olds) == 1
+          and open(os.path.join(d, _olds[0]), "rb").read()
+          == b"OLD-BYTES", str(_olds))
     check("download file consumed (no second copy)",
           not os.path.isfile(dest))
     check("waiter waits for the REAL pid then starts HookIP.exe",
@@ -330,7 +350,7 @@ def test_worker_redirect_populates_checksum_sources():
             def __exit__(self, *a): return None
         if url.endswith("/releases/latest"):
             return R("https://github.com/justcamop555-pixel/HookIP/"
-                     "releases/tag/v1.2.0")
+                     "releases/tag/v9.9.9")
         return R(url)
 
     captured = []
@@ -345,13 +365,13 @@ def test_worker_redirect_populates_checksum_sources():
     (_latest, _url, _off, _asset, _sha_asset, _pre, _body,
      _herr, sha_pre) = captured[0][1]
     check("rate-limited check still resolves the tag",
-          _latest == "v1.2.0" and _off is False, f"{_latest} off={_off}")
+          _latest == "v9.9.9" and _off is False, f"{_latest} off={_off}")
     check("tag .sha256 probed via github.com (not API)",
           sha_pre == "ab" * 32 and _sha_asset and _sha_asset.endswith(
-              "v1.2.0/HookIP.exe.sha256"),
+              "v9.9.9/HookIP.exe.sha256"),
           f"pre={str(sha_pre)[:12]}… asset={_sha_asset}")
     check("exe asset derived from the .sha256 asset name",
-          _asset and _asset.endswith("v1.2.0/HookIP.exe"), str(_asset))
+          _asset and _asset.endswith("v9.9.9/HookIP.exe"), str(_asset))
 
 
 def test_worker_redirect_no_releases_not_a_bogus_tag():
@@ -686,9 +706,10 @@ check("up-to-date check clears the stale binding too",
 _ws = " ".join(str(a) for a in (spawned[0] if spawned else []))
 check("waiter retries the launch (AV scan races clear on a fresh extract)",
       "for ($i = 1; $i -le 3; $i++)" in _ws, _ws[:200])
-check("waiter detects the bootloader's 'Error' dialog window "
-      "(the process stays ALIVE while it waits — HasExited can't see it)",
-      "$title -eq 'Error'" in _ws and "Stop-Process" in _ws, _ws[:200])
+check("waiter rejects ANY non-app launch window (bootloader error, "
+      "already-running dialog, SmartScreen) — HasExited alone cannot see it",
+      "($title -notlike 'HookIP v*')" in _ws
+      and "Stop-Process" in _ws, _ws[:200])
 check("waiter rolls back to HookIP.exe.old when the update cannot start",
       "Copy-Item $old $exe -Force" in _ws, _ws[:200])
 check("rollback writes the note for the next launch",
@@ -776,5 +797,216 @@ def test_update_url_trust():
 test_update_url_trust()
 
 print()
+
+# ---- update relaunch: arch-correct asset + no-write install fallback --
+def test_update_asset_and_install_fallback():
+    """The two relaunch failures from the field: (1) an ARM64 user got
+    the x64 asset because the code took the first .exe in the API list;
+    (2) a copy living in a non-writable folder was still swapped in
+    place, failed, and left no new app. The asset picker must be
+    arch-aware, and a non-writable install must relaunch the download
+    from where it landed (no admin) instead of attempting the swap."""
+    def u(n):
+        return f"https://github.com/o/r/releases/download/v9/{n}"
+    assets = [
+        {"name": "HookIP_x64.exe", "browser_download_url": u("HookIP_x64.exe")},
+        {"name": "HookIP_ARM64.exe", "browser_download_url": u("HookIP_ARM64.exe")},
+        {"name": "HookIP-Test_x64.exe", "browser_download_url": u("HookIP-Test_x64.exe")},
+        {"name": "HookIP.exe", "browser_download_url": u("HookIP.exe")},
+    ]
+    check("asset pick: x64 machine gets the x64 build",
+          appmod._pick_update_asset(assets, "AMD64") == u("HookIP_x64.exe"))
+    check("asset pick: ARM64 machine gets the ARM64 build",
+          appmod._pick_update_asset(assets, "ARM64") == u("HookIP_ARM64.exe"))
+    check("asset pick: a TEST build is never offered",
+          appmod._pick_update_asset(
+              [{"name": "HookIP-Test_x64.exe",
+                "browser_download_url": u("HookIP-Test_x64.exe")}],
+              "AMD64") is None)
+    check("asset pick: canonical HookIP.exe is the fallback",
+          appmod._pick_update_asset(
+              [{"name": "HookIP.exe",
+                "browser_download_url": u("HookIP.exe")}],
+              "ARM64") == u("HookIP.exe"))
+
+    exe_dir = tempfile.mkdtemp()
+    dest_dir = tempfile.mkdtemp()
+    try:
+        exe = os.path.join(exe_dir, "HookIP.exe")
+        dest = os.path.join(dest_dir, "HookIP.exe.new")
+        open(exe, "wb").write(b"OLD-RUNNING")
+        open(dest, "wb").write(b"NEW-ASSET")
+        a = make_fake_app()
+        a._downloaded_path = dest
+        spawned = []
+        after_calls = []
+        with _mock.patch.object(appmod.sys, "frozen", True, create=True), \
+                _mock.patch.object(appmod.sys, "executable", exe), \
+                _mock.patch.object(appmod.os, "getpid", lambda: 4242), \
+                _mock.patch.object(appmod.notify, "notify",
+                                   lambda *a, **k: None), \
+                _mock.patch.object(appmod.subprocess, "Popen",
+                                   lambda args, **k: spawned.append(args) or None), \
+                _mock.patch.object(appmod.tk, "TclError", RuntimeError):
+            a.root = types.SimpleNamespace(
+                after=lambda ms, fn: after_calls.append((ms, fn)))
+            appmod.App._install_downloaded(a, auto=True)
+        check("install fallback: the running exe is NOT renamed/replaced",
+              open(exe, "rb").read() == b"OLD-RUNNING")
+        new_exe = os.path.join(dest_dir, "HookIP_new.exe")
+        check("install fallback: the download is renamed to a real .exe "
+              "(ShellExecute will not start a .new file)",
+              os.path.isfile(new_exe)
+              and open(new_exe, "rb").read() == b"NEW-ASSET")
+        ps = " ".join(spawned[0]) if spawned else ""
+        check("install fallback: the waiter starts the renamed exe",
+              new_exe.replace("'", "''") in ps, ps[:200])
+        check("install fallback: it still waits for the old PID and has a",
+              "Wait-Process -Id 4242" in ps and "restart" in ps.lower())
+        check("install fallback: the app closes to let it start",
+              bool(after_calls))
+    finally:
+        shutil.rmtree(exe_dir, ignore_errors=True)
+        shutil.rmtree(dest_dir, ignore_errors=True)
+
+
+test_update_asset_and_install_fallback()
+
+
+# ---- update-check performance / state-conflict regressions -------------
+def test_update_check_performance_and_stale_state():
+    """An up-to-date check must not fetch the release checksum (one
+    HTTPS request, not two), and a non-update result must not leave a
+    download binding from a previous check behind."""
+    import json as _json
+    import urllib.error as _uerr
+    from unittest import mock as _mock2
+
+    sha_calls = []
+    api_calls = []
+
+    def fake_urlopen(req, timeout=None):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if "api.github.com" in url:
+            api_calls.append(url)
+            data = _json.dumps({
+                "tag_name": f"v{appmod.__version__}",
+                "html_url": "https://github.com/r/releases/tag/current",
+                "prerelease": False, "body": "notes",
+                "assets": [
+                    {"name": "HookIP.exe",
+                     "browser_download_url": "https://github.com/r/HookIP.exe"},
+                    {"name": "HookIP.exe.sha256",
+                     "browser_download_url": "https://github.com/r/HookIP.exe.sha256"},
+                ]}).encode()
+            class _R:
+                def read(self, n=-1): return data
+                def __enter__(self): return self
+                def __exit__(self, *a): return None
+            return _R()
+        if url.endswith(".sha256"):
+            sha_calls.append(url)
+            raise AssertionError("checksum fetched for an up-to-date release")
+        raise AssertionError("unexpected URL " + url)
+
+    captured = []
+    app = make_fake_app()
+    app.UPDATE_REPO = appmod.App.UPDATE_REPO
+    app._ui_queue = types.SimpleNamespace(put=lambda item: captured.append(item))
+    with _mock2.patch.object(_urlreq, "urlopen", fake_urlopen), \
+            _mock2.patch.object(_urlreq, "build_opener",
+                               lambda *a, **k: (_ for _ in ()).throw(OSError("x"))):
+        appmod.App._update_worker(app)
+    (l, u, off, a, sa, pre, b, e, sp) = captured[0][1]
+    check("up-to-date check skips the checksum round-trip",
+          not sha_calls and sp is None, f"sha_calls={sha_calls} sp={sp}")
+    check("up-to-date check still makes exactly one API request",
+          len(api_calls) == 1, str(api_calls))
+
+    class _Rate(Exception):
+        pass
+
+    api_403 = []
+    opener_calls = []
+
+    def fake_403(req, timeout=None):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if "api.github.com" in url:
+            api_403.append(url)
+            hdrs: Any = None
+            raise _uerr.HTTPError(url, 403, "rate limit", hdrs, None)
+        if url.endswith("/releases/latest"):
+            class _R2:
+                def geturl(self):
+                    return ("https://github.com/justcamop555-pixel/HookIP/"
+                            "releases/tag/v" + appmod.__version__)
+                def read(self, n=-1): return b""
+                def __enter__(self): return self
+                def __exit__(self, *a): return None
+            return _R2()
+        raise AssertionError("unexpected " + url)
+
+    def opener(*a, **k):
+        opener_calls.append(1)
+        raise OSError("direct blocked")
+
+    captured2 = []
+    app2 = make_fake_app()
+    app2.UPDATE_REPO = appmod.App.UPDATE_REPO
+    app2._ui_queue = types.SimpleNamespace(put=lambda item: captured2.append(item))
+    with _mock2.patch.object(_urlreq, "urlopen", fake_403), \
+            _mock2.patch.object(_urlreq, "build_opener", opener):
+        appmod.App._update_worker(app2)
+    check("HTTP 403 is not retried direct (double rate-limit burn)",
+          not opener_calls and len(api_403) == 1,
+          f"opener={opener_calls} api={len(api_403)}")
+
+    # stale binding from an older check must not survive build-ahead
+    stale = make_fake_app()
+    stale._update_asset_url = "https://github.com/old/HookIP.exe"
+    stale._update_sha_url = "https://github.com/old/HookIP.exe.sha256"
+    stale._update_body = "old"
+    stale._pending_ver = "v9.9.9"
+    appmod.App._update_result(stale, "v0.9.0", "u")
+    check("build-ahead result drops the old download binding",
+          stale._update_asset_url is None and stale._update_sha_url is None
+          and stale._update_body is None and stale._pending_ver is None)
+
+    # same for an unoffered pre-release
+    pre_app = make_fake_app()
+    pre_app._update_manual = False
+    pre_app._update_asset_url = "https://github.com/old/HookIP.exe"
+    pre_app._update_sha_url = "https://github.com/old/HookIP.exe.sha256"
+    pre_app._update_body = "old"
+    pre_app._pending_ver = "v9.9.9"
+    appmod.App._update_result(pre_app, "v9.0.0-beta", "u",
+                              asset="https://github.com/new/HookIP.exe",
+                              prerelease=True)
+    check("unoffered pre-release result drops the old binding",
+          pre_app._update_asset_url is None
+          and pre_app._pending_ver is None,
+          f"{pre_app._update_asset_url} {pre_app._pending_ver}")
+
+
+test_worker_redirect_no_releases_not_a_bogus_tag()
+test_update_check_performance_and_stale_state()
+
+
+
+# VERSION RESOURCE: the exe's embedded FileVersion must carry the
+# FULL release tag (v1.2.20.150, not a truncated 1.2.20.0) — a
+# stale/truncated stamp is what made Properties disagree with the
+# app title after a build-tag release.
+import subprocess as _sp_v
+_rv = _sp_v.run(
+    [sys.executable, os.path.join('packaging', 'gen_version_info.py'),
+     '--exe-name', 'HookIP.exe'],
+    capture_output=True, text=True, timeout=60)
+check('release resource: generator succeeds',
+      _rv.returncode == 0, _rv.stderr[-200:])
+check('release resource: full 4-part version stamped',
+      '1.2.20.150' in _rv.stdout
+      and 'ProductVersion' in _rv.stdout, _rv.stdout[:200])
+
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

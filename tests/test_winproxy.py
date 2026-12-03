@@ -648,7 +648,7 @@ try:
         check("env: HTTPS_PROXY written",
               _ENV.get("HTTPS_PROXY") == "http://127.0.0.1:8890", str(_ENV))
         check("env: NO_PROXY written",
-              _ENV.get("NO_PROXY") == "localhost,127.0.0.1", str(_ENV))
+              _ENV.get("NO_PROXY") == "localhost,127.0.0.1,deepai.org,deepai-code-downloads.kmbaragona.workers.dev", str(_ENV))
         with open(_envfile) as _f:
             _rec = json.load(_f)
         check("env: record file written",
@@ -703,7 +703,7 @@ try:
             with open(_envfile, "w") as _f:
                 json.dump({"HTTP_PROXY": "http://127.0.0.1:8890",
                            "HTTPS_PROXY": "http://127.0.0.1:8890",
-                           "NO_PROXY": "localhost,127.0.0.1"}, _f)
+                           "NO_PROXY": "localhost,127.0.0.1,deepai.org,deepai-code-downloads.kmbaragona.workers.dev"}, _f)
             ok1, _ = wpx.set_user_env_proxy(8890)   # leftovers match record
             ok2, _ = wpx.set_user_env_proxy(8890)   # now already ours
         check("env: re-set over stale leftovers works", ok1 and ok2)
@@ -790,6 +790,80 @@ finally:
     shutil.rmtree(_d_env, ignore_errors=True)
 
 
+# ---- CLI-routing round 2: idempotence, cross-port record, cache ---------
+def test_env_idempotent_and_crossport():
+    _ENV.clear(); _DELETED.clear()
+    try:
+        # the temp dir was removed by the previous block's finally
+        os.makedirs(_d_env, exist_ok=True)
+        with mock.patch.object(wpx, "ENV_PATH", _envfile),              _env_patch2(), _no_env_broadcast():
+            # 1. setting the SAME values twice: the second call is an
+            #    idempotent no-op (no registry writes, no broadcast).
+            #    The values STAY in the fake registry — that is exactly
+            #    the re-Start / re-assert case being simulated.
+            _ENV.clear(); _DELETED.clear()
+            wpx._ENV_RECORD_CACHE["key"] = None   # reset the record cache
+            ok1, d1 = wpx.set_user_env_proxy(8890)
+            _ENV_after_first = dict(_ENV)
+            _DELETED.clear()
+            ok2, d2 = wpx.set_user_env_proxy(8890)
+            check("env idem: second identical set reports 'nothing to do'",
+                  ok2 and "already set" in d2, f"{ok2} {d2}")
+            check("env idem: the second set wrote NOTHING to the registry",
+                  _ENV == _ENV_after_first and _DELETED == [],
+                  f"{_ENV} {_DELETED}")
+
+            # 2. the record-missing case refreshes the record silently
+            #    (it is the cleanup anchor) without touching the registry
+            os.remove(_envfile)
+            wpx._ENV_RECORD_CACHE["key"] = None
+            ok3, d3 = wpx.set_user_env_proxy(8890)
+            check("env idem: record silently refreshed",
+                  ok3 and "already set" in d3 and os.path.exists(_envfile),
+                  f"{ok3} {d3} exists={os.path.exists(_envfile)}")
+
+           
+ # 3. CROSS-PORT cleanup via the record: the launch self-heal
+            #    clears an OLD session's entries even after the port
+            #    changed (the port form alone would call them foreign and
+            #    a stale dead-port entry would survive forever)
+            _ENV.clear(); _DELETED.clear()
+            wpx._ENV_RECORD_CACHE["key"] = None
+            ok, _ = wpx.set_user_env_proxy(8890)
+            # simulate the next session on port 7000 with the record
+            # still describing the 8890 form
+            cleared, detail = wpx.clear_user_env_proxy(7000)
+            check("env crossport: the record clears the OLD port's values",
+                  cleared and _DELETED == ["HTTP_PROXY", "HTTPS_PROXY",
+                                           "NO_PROXY"],
+                  f"{cleared} {detail} {_DELETED}")
+
+            # 4. the record cache: unchanged file → cached (no re-read);
+            #    changed file → re-read (mtime/size key)
+            wpx._ENV_RECORD_CACHE["key"] = None
+            r1 = wpx._env_record()
+            key1 = dict(wpx._ENV_RECORD_CACHE)
+            r2 = wpx._env_record()
+            check("env cache: a second read is served from the cache",
+                  r1 == r2 and wpx._ENV_RECORD_CACHE["key"] == key1["key"],
+                  "")
+            import json as _json2
+            with open(_envfile, "w") as _f:
+                _json2.dump({"HTTP_PROXY": "http://127.0.0.1:7000"}, _f)
+            r3 = wpx._env_record()
+            check("env cache: a changed file is re-read",
+                  r3 == {"HTTP_PROXY": "http://127.0.0.1:7000"}, str(r3))
+            wpx._ENV_RECORD_CACHE["key"] = None
+            # 5. a patched ENV_PATH never sees the previous path's cache
+            check("env cache: key carries the path",
+                  wpx._ENV_RECORD_CACHE["key"] is None
+                  or wpx._ENV_RECORD_CACHE["key"][0] == _envfile, "")
+    finally:
+        wpx._ENV_RECORD_CACHE["key"] = None
+        _ENV.clear(); _DELETED.clear()
+
+test_env_idempotent_and_crossport()
+
 # ---- exclusions-aware NO_PROXY: CLI tools match the system proxy --------
 def test_env_no_proxy_exclusions():
     """CONFLICT: excluded domains went DIRECT for browsers (PAC/"
@@ -819,7 +893,7 @@ def test_env_no_proxy_exclusions():
           str(entries))
     np = wpx._env_no_proxy([])
     check("no_proxy value: empty exclusions = the exact bare form",
-          np == "localhost,127.0.0.1", np)
+          np == "localhost,127.0.0.1,deepai.org,deepai-code-downloads.kmbaragona.workers.dev", np)
     big = [f"sub{i}.example.com" for i in range(300)]
     check("no_proxy value: capped at ~1.6 KB (no multi-KB env var)",
           len(wpx._env_no_proxy(big)) <= 1700, str(len(wpx._env_no_proxy(big))))
@@ -1257,6 +1331,49 @@ def test_winhttp_proxy_detection():
 
 test_winhttp_proxy_detection()
 
+import socket # noqa: E402 — used only by the loopback stale check below
+
+def test_winhttp_stale_target_detection():
+    """A STALE WinHTTP entry (an old HookIP session, a removed VPN, a
+    closed Fiddler on 127.0.0.1:<port>) makes every WinHTTP client fail
+    with connection refused while the system proxy is fine — the classic
+    "an app refuses to connect while HookIP is on". The check must flag a
+    dead LOCAL target, stay quiet for a live one and for remote hosts
+    (not probed), and never raise."""
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    live_port = srv.getsockname()[1]
+    srv.close()
+    dead = socket.socket()
+    dead.bind(("127.0.0.1", 0))
+    dead_port = dead.getsockname()[1]
+    dead.close()  # nothing listens there any more
+    try:
+        check("winhttp stale: a dead loopback target is flagged",
+              wpx.winhttp_target_dead(f"127.0.0.1:{dead_port}") is True)
+        srv2 = socket.socket()
+        srv2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv2.bind(("127.0.0.1", 0))
+        srv2.listen(1)
+        lp = srv2.getsockname()[1]
+        check("winhttp stale: a LIVE loopback target is not flagged",
+              wpx.winhttp_target_dead(f"127.0.0.1:{lp}") is False)
+        srv2.close()
+    except OSError:
+        pass
+    check("winhttp stale: remote hosts are not probed",
+          wpx.winhttp_target_dead("filter.school.edu:8080") is False)
+    check("winhttp stale: the first entry of a list is used",
+          wpx.winhttp_target_dead(f"127.0.0.1:{dead_port};x.test:1") is True)
+    check("winhttp stale: direct/empty never flags",
+          wpx.winhttp_target_dead("") is False
+          and wpx.winhttp_target_dead("Direct") is False)
+
+
+test_winhttp_stale_target_detection()
+
 
 # ---- drift signal: are the system settings still pointing at HookIP? ---
 def test_drift_signal_is_ours():
@@ -1290,6 +1407,47 @@ def test_drift_signal_is_ours():
           not wpx._is_ours({"ProxyServer": None,
                             "AutoConfigURL": "http://wpad.school.edu/wpad.dat"},
                            8890, "tok123"))
+    check("ours: same token on a DIFFERENT port is NOT ours",
+          not wpx._is_ours({"ProxyServer": None,
+                            "AutoConfigURL":
+                            "http://127.0.0.1:9999/tok123.pac"},
+                           8890, "tok123"))
+    check("ours: token on a foreign host is NOT ours",
+          not wpx._is_ours({"ProxyServer": None,
+                            "AutoConfigURL":
+                            "http://evil.example/tok123.pac"},
+                           8890, "tok123"))
+    # a PAC OUTRANKS the manual proxy: ours manual + foreign PAC is a
+    # silent bypass, not "ours" (both/manual mode)
+    check("ours: ours manual + foreign PAC is drift (PAC outranks)",
+          not wpx._is_ours({"ProxyServer": "127.0.0.1:8890",
+                            "AutoConfigURL": "http://wpad.school.edu/wpad.dat"},
+                           8890, "tok123"))
+    check("ours: ours PAC + foreign manual is drift",
+          not wpx._is_ours({"ProxyServer": "filter.school.edu:8080",
+                            "AutoConfigURL":
+                            "http://127.0.0.1:8890/tok123.pac"},
+                           8890, "tok123"))
+    check("ours: both mechanisms ours is ours",
+          wpx._is_ours({"ProxyServer": "127.0.0.1:8890",
+                        "AutoConfigURL":
+                        "http://127.0.0.1:8890/tok123.pac"},
+                       8890, "tok123"))
+    check("ours: manual ProxyEnable=0 is a bypass, not 'ours'",
+          not wpx._is_ours({"ProxyEnable": 0,
+                            "ProxyServer": "127.0.0.1:8890",
+                            "AutoConfigURL": None}, 8890, "tok123"))
+    check("ours: PAC mode with ProxyEnable=0 is still ours",
+          wpx._is_ours({"ProxyEnable": 0, "ProxyServer": None,
+                        "AutoConfigURL":
+                        "http://127.0.0.1:8890/tok123.pac"},
+                       8890, "tok123"))
+    check("ours: both mode with ProxyEnable=0 stays protected by PAC",
+          wpx._is_ours({"ProxyEnable": 0,
+                        "ProxyServer": "127.0.0.1:8890",
+                        "AutoConfigURL":
+                        "http://127.0.0.1:8890/tok123.pac"},
+                       8890, "tok123"))
     check("ours: empty settings dict is drift, not a crash",
           not wpx._is_ours({}, 8890, "tok123"))
 
@@ -1633,5 +1791,103 @@ def test_detect_pac_parsing():
 test_detect_pac_parsing()
 
 print()
+
+def test_backup_does_not_overwrite_for_stale_session():
+    """A fresh Start while Windows still points at a PREVIOUS HookIP
+    session must keep the original backup — snapshotting that dead entry
+    as the 'original' loses the corporate/direct config."""
+    d = tempfile.mkdtemp()
+    try:
+        bp = os.path.join(d, "proxy_backup.json")
+        corp = {"ProxyEnable": 1, "ProxyServer": "proxy.corp.local:8080",
+                "ProxyOverride": "*.corp.local", "AutoConfigURL": None}
+        with mock.patch.object(wpx, "BACKUP_PATH", bp), \
+             mock.patch.object(wpx, "_write_restore_cmd",
+                               lambda vals, port=None: None), \
+             mock.patch.object(wpx, "_write", lambda v: None), \
+             mock.patch.object(wpx, "read_current", lambda: dict(corp)):
+            wpx.backup(8931, "old-token")
+        before = io.open(bp, encoding="utf-8").read()
+        old_hookip = {"ProxyEnable": 1,
+                      "ProxyServer": "127.0.0.1:8931",
+                      "ProxyOverride": None, "AutoConfigURL": None}
+        with mock.patch.object(wpx, "BACKUP_PATH", bp), \
+             mock.patch.object(wpx, "_write_restore_cmd",
+                               lambda vals, port=None: None), \
+             mock.patch.object(wpx, "_write", lambda v: None), \
+             mock.patch.object(wpx, "read_current", lambda: dict(old_hookip)):
+            wpx.backup(9440, "new-token")
+        with mock.patch.object(wpx, "BACKUP_PATH", bp):
+            meta = wpx.backup_meta()
+        check("stale HookIP registry does not overwrite the original backup",
+              io.open(bp, encoding="utf-8").read() == before
+              and meta == (8931, "old-token"), str(meta))
+    finally:
+        import shutil as _sh3
+        _sh3.rmtree(d, ignore_errors=True)
+
+
+test_backup_does_not_overwrite_for_stale_session()
+
+# ---- built-in DeepAI direct hosts (proxy interruption fix) -------------
+def test_directlist_deepai():
+    """DeepAI Code's long-lived API/auth/download HTTPS flows were
+    interrupted when every request entered the fragmented tunnel. These
+    hosts must go DIRECT on the tunnel side (is_excluded, tested in test_proxy), the served PAC and the Windows
+    ProxyOverride — and a LOOKALIKE domain must not be swept in."""
+    from hookip import directlist as _dl
+    check("DeepAI exact and subdomains are built-in direct",
+          _dl.matches("deepai.org")
+          and _dl.matches("api.deepai.org")
+          and _dl.matches("api2.deepai.org")
+          and _dl.matches("downloads.deepai.org"),
+          str(_dl.ALWAYS_DIRECT_SUFFIXES))
+    check("DeepAI lookalike suffix is NOT direct",
+          not _dl.matches("notdeepai.org")
+          and not _dl.matches("evil-deepai.org")
+          and not _dl.matches("deepai.org.evil.test"), "")
+    _bp_dai = wpx.bypass_patterns([])
+    check("Windows ProxyOverride carries the DeepAI hosts",
+          "deepai.org" in _bp_dai and "*.deepai.org" in _bp_dai,
+          str(_bp_dai))
+    _pac_dai = " || ".join(_dl.pac_rules())
+    check("PAC carries the same DeepAI hosts",
+          "deepai.org" in _pac_dai and "*.deepai.org" in _pac_dai,
+          _pac_dai)
+    _np_dai = wpx._env_no_proxy([])
+    check("NO_PROXY carries the DeepAI hosts for CLI/Node clients",
+          "deepai.org" in _np_dai
+          and "deepai-code-downloads.kmbaragona.workers.dev" in _np_dai,
+          _np_dai)
+
+
+test_directlist_deepai()
+
+
+# ---- NO_PROXY migration when built-in DeepAI hosts were added --------
+def test_env_no_proxy_migration():
+    """A previous HookIP session wrote the bare loopback NO_PROXY list.
+    That form is ours for cleanup, but the re-assert must still WRITE the
+    built-in direct hosts — otherwise DeepAI stays tunneled for CLI/Node
+    clients that honor HTTP_PROXY/HTTPS_PROXY."""
+    import os as _os
+    _ENV.clear(); _DELETED.clear()
+    _os.makedirs(_d_env, exist_ok=True)
+    _ENV["HTTP_PROXY"] = "http://127.0.0.1:8890"
+    _ENV["HTTPS_PROXY"] = "http://127.0.0.1:8890"
+    _ENV["NO_PROXY"] = "localhost,127.0.0.1"
+    if _os.path.exists(_envfile):
+        _os.remove(_envfile)
+    wpx._ENV_RECORD_CACHE["key"] = None
+    with mock.patch.object(wpx, "ENV_PATH", _envfile), _env_patch2(), \
+            _no_env_broadcast():
+        ok, detail = wpx.set_user_env_proxy(8890)
+    check("env idem: old bare NO_PROXY is migrated to the built-in list",
+          ok and "deepai.org" in _ENV.get("NO_PROXY", ""),
+          f"{ok} {detail} {_ENV.get('NO_PROXY')}")
+
+
+test_env_no_proxy_migration()
+
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

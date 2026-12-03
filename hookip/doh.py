@@ -197,14 +197,15 @@ class _DoHConn:
         if chunk < 1:
             self.sock.sendall(data)
             return
-        # cap the first flight at ~64 sendall calls: chunk=1 on a
-        # multi-KB ClientHello would otherwise mean thousands of tiny
-        # syscalls (each a separate TCP push). Raising the effective
-        # chunk size keeps the first record split across segments
-        # without hundreds of syscalls.
-        eff = chunk
-        if len(data) > 64 * eff:
-            eff = -(-len(data) // 64)          # ceil(len/64)
+        # HONOR the configured fragment size EXACTLY. The old cap
+        # raised the effective size to len/64 on a multi-KB
+        # ClientHello, so fragment_size=1 (the 'stealthiest'
+        # setting) actually sent 8-30-byte pieces - the SNI was
+        # no longer split every byte and a passive DPI could
+        # match the hostname in ONE segment. The cap traded the
+        # user's selected protection for syscall count; an
+        # explicit 1-byte setting now really means 1 byte.
+        eff = max(1, int(chunk))
         i = 0
         while i < len(data):
             size = min(eff, len(data) - i)
@@ -387,7 +388,12 @@ def _dechunk(data):
         try:
             size = int(data[i:nl].split(b";")[0], 16)
         except ValueError:
-            return bytes(out)
+            # a malformed chunk header returning the PARTIAL body
+            # would pass the transaction-id check (the id sits in
+            # the first chunk) and be parsed as a truncated DNS
+            # message — refuse instead; the caller retries on a
+            # fresh session
+            raise ResolveError("malformed chunked DoH response")
         if size == 0:
             return bytes(out)
         if len(data) < nl + 2 + size + 2:
@@ -419,6 +425,13 @@ class Resolver:
         self._start_idx = 0
         self._lat = {}                          # resolver name -> EMA latency (s)
         self._cb_fail = {}                      # resolver -> consecutive failures
+        # GLOBAL DoH-outage backoff: when ALL resolvers fail at the
+        # transport level three times in a row, every new domain used to
+        # burn the full 8 s hedge budget again before plaintext started.
+        # The cooldown makes those lookups fail over in milliseconds;
+        # the next probe after it re-checks recovery automatically.
+        self._doh_outage_until = 0.0
+        self._doh_outage_strikes = 0
         self._cb_open = {}                      # resolver -> cooldown-until (ts)
         self._inflight = {}                     # host -> Event (lookup coalescing)
         self._inflight_lock = threading.Lock()
@@ -754,6 +767,74 @@ class Resolver:
             self._record_alt_addrs(host, found)
         return found
 
+    def _compact_caches_locked(self, now):
+        """Enforce BOTH cache caps and prune bookkeeping. Caller holds
+        _lock. Used on every positive AND negative write — negative writes
+        used to bypass this entirely, so a dead-domain storm could grow
+        _neg_cache without bound."""
+        cap = profile().cache_cap
+        neg_cap = profile().neg_cache_cap
+        if len(self._cache) > cap:
+            alive = {(h, q): e for (h, q), e in self._cache.items()
+                     if e[0] > now}
+            if len(alive) > cap:
+                alive = dict(sorted(alive.items(), key=lambda kv: kv[1][0],
+                                    reverse=True)[:cap // 2])
+            self._cache = alive
+        if len(self._neg_cache) > neg_cap:
+            alive_neg = {h: e for h, e in self._neg_cache.items()
+                         if e[0] > now}
+            if len(alive_neg) > neg_cap:
+                alive_neg = dict(sorted(alive_neg.items(),
+                                        key=lambda kv: kv[1][0],
+                                        reverse=True)[:neg_cap // 2])
+            self._neg_cache = alive_neg
+        if len(self._stale_since) > 256:
+            self._stale_since = {h: t for h, t in self._stale_since.items()
+                                 if now - t <= self._STALE_MAX}
+        if len(self._nx_flip_warned) > 256:
+            self._nx_flip_warned = {h: t for h, t in
+                                    self._nx_flip_warned.items()
+                                    if now - t <= 600}
+
+    def _store_positive(self, host, qtype, expiry, ips, fresh=True):
+        """Insert a positive answer. A fresh answer CLEARS a conflicting
+        negative for the SAME (host, type): the negative-wins lookup order
+        made a stale NXDOMAIN shadow a newer working answer until its ttl
+        ended."""
+        with self._lock:
+            if fresh:
+                self._stale_since.pop(host, None)
+            self._neg_cache.pop((host, qtype), None)
+            # trim BEFORE inserting: the eviction rule keeps cap//2 of the
+            # freshest OLD entries, then the new answer makes it cap//2+1.
+            # Trimming after insert could drop a still-useful entry just
+            # because the new one made the table one over the cap.
+            self._compact_caches_locked(time.time())
+            self._cache[(host, qtype)] = (expiry, list(ips))
+
+    def _store_negative(self, host, qtype, expiry, reason,
+                        drop_positive=True, name_level=False):
+        """Insert a negative verdict. A VERIFIED verdict removes the
+        conflicting positive entry (otherwise cache_stats counts a dead
+        entry and the old address could resurrect when the negative
+        expires). A transient outage must KEEP the expired positive so
+        serve-stale can still use it.
+
+        NXDOMAIN is NAME-level: both A and AAAA positives/negatives for
+        the name are cleared/replaced, so a stale AAAA record cannot
+        outlive an NXDOMAIN A verdict (NODATA stays type-specific).
+        """
+        keys = [(host, qtype)]
+        if name_level and qtype in (dnsmsg.TYPE_A, dnsmsg.TYPE_AAAA):
+            keys = [(host, dnsmsg.TYPE_A), (host, dnsmsg.TYPE_AAAA)]
+        with self._lock:
+            if drop_positive:
+                for key in keys:
+                    self._cache.pop(key, None)
+            self._compact_caches_locked(time.time())
+            for key in keys:
+                self._neg_cache[key] = (expiry, reason)
     def _serve_stale(self, host, qtype, now):
         """Serve the recently-expired DoH answer for (host, qtype) when one
         is still inside the staleness window: re-cache it at ttl 30 and
@@ -888,7 +969,21 @@ class Resolver:
                 # a single unconfirmed DoH NXDOMAIN vote makes TCP DNS the
                 # second opinion (one agreeing server confirms it); with no
                 # DoH vote, two TCP servers must agree
-                if verified_neg is None:
+                # STALE BEFORE *ANY* PLAINTEXT: TCP DNS is plaintext too.
+                # DoH produced NO verdict (outage), and a recently-expired
+                # TLS-authenticated answer exists: serve THAT rather than
+                # letting a forged port-53 NXDOMAIN/answer preempt it.
+                if (not ips and verified_neg is None and self.cfg.doh_enabled
+                        and doh_note is None and not bypass_doh):
+                    stale_now = self._serve_stale(host, qtype, now)
+                    if stale_now:
+                        ips, ttl, source, stale_served = (stale_now, 30,
+                                                         "stale", True)
+                        self.log.warn(
+                            f"DoH unreachable — serving the STALE cached "
+                            f"answer for {host} (ttl 30s) instead of "
+                            "plaintext DNS, which this network could forge")
+                if verified_neg is None and not ips:
                     try:
                         ips, ttl = self._via_tcp_dns(
                             host, qtype,
@@ -904,30 +999,6 @@ class Resolver:
         except VerifiedNegative as exc:
             verified_neg = str(exc)
             ips, ttl = [], ttl
-        # STALE BEFORE PLAINTEXT (tamper resistance): DoH produced NO
-        # verdict at all — unreachable, RST'd, or dead — and a recently-
-        # expired TLS-authenticated answer exists. Serve THAT instead of
-        # asking the plaintext chain first: on a network that blocks DoH
-        # and forges port-53 DNS, a fresh plaintext answer is the one
-        # thing it fully controls (a real site's name pointed at a dead
-        # IP is invisible to every guard below — not private, not a
-        # known block page, not a sinkhole). The comment on the
-        # total-failure serve-stale below has always said "the last
-        # authenticated answer beats a fresh forged one" — the code now
-        # actually honors it BEFORE the plaintext attempt, not only after
-        # the forged answer has already failed to connect. User-bypassed
-        # hosts keep their plaintext-first policy (that is what bypass
-        # means), and a DoH VERDICT (NXDOMAIN/NODATA note) still refuses
-        # — a verdict is evidence, an outage is not.
-        if (not ips and verified_neg is None and self.cfg.doh_enabled
-                and doh_note is None and not bypass_doh):
-            stale_now = self._serve_stale(host, qtype, now)
-            if stale_now:
-                ips, ttl, source, stale_served = stale_now, 30, "stale", True
-                self.log.warn(
-                    f"DoH unreachable — serving the STALE cached answer "
-                    f"for {host} (ttl 30s) instead of plaintext DNS, which "
-                    "this network could forge")
         if not ips and verified_neg is None:
             ips, ttl = self._via_udp_dns(host, qtype)
             if ips:
@@ -975,7 +1046,12 @@ class Resolver:
             # confirmed negative (300 s).
             unconfirmed_nx = bool(verified_neg is None and doh_note
                                   and doh_note.startswith("NXDOMAIN (unconfirmed"))
-            if verified_neg is None and doh_note:
+            if (verified_neg is None and doh_note
+                    and not ("NODATA" in doh_note
+                             and "single resolver" in doh_note)):
+                # a lone NODATA is not a verdict (see _via_doh): it must
+                # not become a 300 s negative that hides a working site.
+                # A lone NXDOMAIN keeps its own 60 s unconfirmed path.
                 verified_neg = doh_note
             if verified_neg:
                 # store the reason WITHOUT the host (the cached-raise adds it)
@@ -1025,8 +1101,13 @@ class Resolver:
                             "— this network may be tampering with secure "
                             "DNS (or the domain was just taken down). The "
                             "refusal expires in 60 s and will be retried.")
-            with self._lock:
-                self._neg_cache[(host, qtype)] = (now + neg_ttl, reason)
+            self._store_negative(
+                host, qtype, now + neg_ttl, reason,
+                drop_positive=bool(
+                    verified_neg
+                    and not str(verified_neg).lower().startswith("error")
+                    and "unconfirmed" not in verified_neg),
+                name_level="NXDOMAIN" in str(verified_neg))
 
             # CROSS-TYPE last chance: a name can be AAAA-only
             # (brunhild.challenges.cloudflare.com: the A query is a verified
@@ -1055,12 +1136,18 @@ class Resolver:
                     # the primary's brief 60-s unconfirmed ttl.
                     ips, other_note = [], str(exc)
                     verified_neg = verified_neg or str(exc)
-                    with self._lock:
-                        self._neg_cache[(host, qtype)] = (
-                            now + 300, str(exc).split(": ", 1)[-1])
+                    self._store_negative(
+                        host, qtype, now + 300,
+                        str(exc).split(": ", 1)[-1],
+                        name_level="NXDOMAIN" in str(exc))
                 except (ResolveError, OSError):
                     ips, other_note = [], None
-                if not ips:
+                other_verdict = bool(other_note and (
+                    ("NODATA" in other_note
+                     and "verified via DoH" in other_note)
+                    or ("NXDOMAIN" in other_note
+                        and "verified" in other_note)))
+                if not ips and not other_verdict:
                     try:
                         ips, ttl = self._via_tcp_dns(
                             host, other,
@@ -1073,16 +1160,36 @@ class Resolver:
                         ips = []
                         verified_neg = verified_neg or str(exc)
                         other_note = str(exc)
-                        with self._lock:
-                            self._neg_cache[(host, qtype)] = (
-                                now + 300, str(exc).split(": ", 1)[-1])
+                        self._store_negative(
+                            host, qtype, now + 300,
+                            str(exc).split(": ", 1)[-1],
+                            name_level="NXDOMAIN" in str(exc))
+                    except (ResolveError, OSError):
+                        ips = []
+                if not ips and not other_verdict:
+                    # the cross-type query deserves the SAME last-resort
+                    # chain as the primary: a name can be A-only/AAAA-only
+                    # while TCP:53 is blocked but UDP/system DNS works.
+                    # A DoH verdict for THIS type is evidence, not an
+                    # outage, so it must not leak to plaintext.
+                    try:
+                        ips, ttl = self._via_udp_dns(host, other)
+                        if ips:
+                            source = "udp"
+                    except (ResolveError, OSError):
+                        ips = []
+                if not ips and not other_verdict:
+                    try:
+                        ips, ttl = self._via_system(host, other)
+                        if ips:
+                            source = "system"
                     except (ResolveError, OSError):
                         ips = []
                 if ips:
                     ips = [ip for ip in ips if not is_sinkhole(ip)]
                 if ips:
                     # the negative mark above is WRONG now (a working
-                    # address exists) — clear it or resolve() would report
+                    # address exists) - clear it or resolve() would report
                     # a cached negative while the positive cache below is
                     # written with real addresses
                     with self._lock:
@@ -1114,8 +1221,13 @@ class Resolver:
                         reason = (f"{reason} ({other_kind} lookup answered "
                                   f"empty: {other_note})")
                         neg_ttl = 60
-                    with self._lock:
-                        self._neg_cache[(host, qtype)] = (now + neg_ttl, reason)
+                    self._store_negative(
+                        host, qtype, now + neg_ttl, reason,
+                        drop_positive=bool(
+                            verified_neg
+                            and not str(verified_neg).lower().startswith("error")
+                            and "unconfirmed" not in verified_neg),
+                        name_level="NXDOMAIN" in str(verified_neg))
             if not ips:
                 if bypass_doh:
                     # the bypassed plaintext chain ALSO found nothing: the
@@ -1165,11 +1277,10 @@ class Resolver:
                 and ips and _public_hostname(host, getattr(self.cfg, "excluded", ()) or ())):
             priv = [ip for ip in ips if _is_private_ip(ip)]
             if priv and len(priv) == len(ips):
-                with self._lock:
-                    self._neg_cache[(host, qtype)] = (
-                        now + 120,
-                        "plaintext answer pointed into a private range "
-                        "(possible poisoning)")
+                self._store_negative(
+                    host, qtype, now + 120,
+                    "plaintext answer pointed into a private range "
+                    "(possible poisoning)")
                 raise ResolveError(
                     f"no addresses for {host} (plaintext {source.upper()} "
                     "DNS answered with private-range address(es) — dropped "
@@ -1186,8 +1297,9 @@ class Resolver:
             ips = [ip for ip in ips if not is_sinkhole(ip)]
             self.log.debug(f"resolve {host}: dropped sinkhole answer(s) {', '.join(blocked)}")
             if not ips:
-                with self._lock:
-                    self._neg_cache[(host, qtype)] = (now + 120, "all resolvers returned a sinkhole")
+                self._store_negative(
+                    host, qtype, now + 120,
+                    "all resolvers returned a sinkhole")
                 raise ResolveError(f"no addresses for {host} (all resolvers returned a sinkhole)")
         # DNS-FILTER BLOCK PAGES: a plaintext answer from Cisco Umbrella /
         # OpenDNS infrastructure is the network's 'blocked' page — the app
@@ -1201,10 +1313,9 @@ class Resolver:
                 f"resolve {host}: dropped DNS-filter block page "
                 f"answer(s) {', '.join(blockpage)}")
             if not ips:
-                with self._lock:
-                    self._neg_cache[(host, qtype)] = (
-                        now + 120,
-                        "the network's DNS filter answered with its block page")
+                self._store_negative(
+                    host, qtype, now + 120,
+                    "the network's DNS filter answered with its block page")
                 raise ResolveError(
                     f"no addresses for {host} (the network's DNS filter — "
                     "Cisco Umbrella/OpenDNS — answered with its block page; "
@@ -1214,7 +1325,15 @@ class Resolver:
         # the sinkhole filter so a rejected answer never consumes the
         # throttle slot, and only for a genuinely usable answer). "stale"
         # is an authenticated DoH answer, not a plaintext one — excluded.
-        if source in ("tcp", "udp", "system") and self.cfg.doh_enabled and ips:
+        # only a GENUINE DoH outage is a degradation: a per-domain
+        # bypass (split horizon) and a DoH NODATA that plaintext DNS
+        # answered are intentional/answers, not failures. The old check
+        # flagged both as 'Secure DNS unreachable' and flipped the badge.
+        doh_outage = (doh_note is None
+                      or str(doh_note).lower().startswith("error"))
+        if (source in ("tcp", "udp", "system") and ips
+                and self.cfg.doh_enabled and not bypass_doh
+                and doh_outage):
             self._plain_fallback_warn(host, source)
 
         # PER-DOMAIN BYPASS TRIGGER: secure DNS ANSWERED (an outage leaves
@@ -1234,61 +1353,8 @@ class Resolver:
         # zero-TTL answer usable (a 10-s cache is harmless; the honest
         # 'do not cache' intent survives).
         ttl = min(300, max(10, int(ttl) if ttl is not None else 120))
-        with self._lock:
-            cap = profile().cache_cap
-            neg_cap = profile().neg_cache_cap
-            now2 = time.time()          # bound BEFORE the compaction ifs:
-            # the stale_since block below reads it even when neither cache
-            # cap fired (a now2 defined only inside an if is a NameError)
-            if ips and not stale_served:
-                # a FRESH answer retires the stale-serving bookkeeping —
-                # the stale serve's own ttl-30 re-cache must NOT (it used
-                # to flow into this pop and erase the stamp in the same
-                # call, leaving the window unbounded again)
-                self._stale_since.pop(host, None)
-            if len(self._cache) > cap:
-                # marathon sessions: drop expired entries first, then the
-                # oldest — the cache must never grow without bound
-                alive = {(h, q): e for (h, q), e in self._cache.items()
-                         if e[0] > now2}
-                if len(alive) > cap:
-                    # keep the FRESHEST half (sorted by expiry descending):
-                    # the old ascending sort kept the soonest-to-expire
-                    # entries and threw away exactly the ones still useful
-                    alive = dict(sorted(alive.items(), key=lambda kv: kv[1][0],
-                                        reverse=True)[:cap // 2])
-                self._cache = alive
-            if len(self._neg_cache) > neg_cap:
-                alive_neg = {h: e for h, e in self._neg_cache.items()
-                             if e[0] > now2}
-                if len(alive_neg) > neg_cap:
-                    # same freshest-half rule as the positive cache: the
-                    # old expired-only compaction kept EVERY alive entry
-                    # — a burst of unique dead domains (a scan, a mall —
-                    # a page of dangling asset hosts) blew past the cap
-                    # for the lifetime of their ttl
-                    alive_neg = dict(sorted(alive_neg.items(),
-                                            key=lambda kv: kv[1][0],
-                                            reverse=True)[:neg_cap // 2])
-                self._neg_cache = alive_neg
-            if len(self._stale_since) > 256:
-                # staleness bookkeeping is per host and only popped when
-                # the same host is served again — an outage storm served
-                # stale to hundreds of hosts could leave entries here for
-                # hosts that never return. Drop what is past the window:
-                # the cap logic only needs the FIRST serve's timestamp
-                # within the live window.
-                self._stale_since = {h: t for h, t in self._stale_since.items()
-                                     if now2 - t <= self._STALE_MAX}
-            if len(self._nx_flip_warned) > 256:
-                # same bookkeeping-cleanup rule as _stale_since: a network
-                # NXDOMAIN-storm would grow this unboundedly; entries older
-                # than 10 min lose their throttle slot (they can warn again
-                # — which is correct, the tamper may be ongoing)
-                self._nx_flip_warned = {h: t for h, t in
-                                        self._nx_flip_warned.items()
-                                        if now2 - t <= 600}
-            self._cache[(host, qtype)] = (now + ttl, list(ips))
+        self._store_positive(host, qtype, now + ttl, ips,
+                              fresh=not stale_served)
         self.log.debug(f"resolve {host} -> {', '.join(ips[:4])} (ttl {ttl}s)")
         return list(ips)
 
@@ -1333,7 +1399,22 @@ class Resolver:
     # rotation (unless ALL resolvers are cooling, in which case nobody is
     # skipped — a total outage must still be attempted). The first
     # success resets it.
-    _CB_FAILS = 3          # consecutive failures before the cooldown
+    # TOTAL budget for ONE resolve's DoH phase (all resolvers,
+    # hedged): the per-attempt timeouts multiply out to ~17 s on a
+    # DoH-blocked network — this bounds the phase so plaintext
+    # fallbacks start in seconds, and the per-domain bypass keeps
+    # the next lookups fast.
+    _VIA_DOH_BUDGET = 8.0
+    # Bounded OS-resolver wait: getaddrinfo has NO timeout parameter and
+    # Windows can keep it blocked for minutes on a blackholed network (a
+    # wild session's api.spotify.com lookup spent 251.8 s in the resolver
+    # chain — the app had long given up and the handler thread was
+    # still waiting). Run it in a daemon thread and stop waiting after
+    # this long: the lookup finishes harmlessly in the background, and
+    # the caller either uses a faster resolver's answer or fails while
+    # the app can still retry.
+    _SYSTEM_DNS_TIMEOUT = 6.0
+    _CB_FAILS = 3 # consecutive failures before the cooldown
     _CB_COOLDOWN = 300.0   # seconds
 
     def _cb_note(self, name, ok):
@@ -1402,8 +1483,37 @@ class Resolver:
                 self._lat[name] = min(10.0, prev * 1.2 + 0.1)
 
     # (name matches _via_system's shape: same (host, qtype) signature)
+    @staticmethod
+    def _doh_transport_error(err):
+        """A complete DoH phase failure that says more about the NETWORK
+        than about any one name: transport/TLS failures, not a resolver
+        that answered SERVFAIL or a sinkhole/filter verdict."""
+        low = str(err or "").lower()
+        if not low or "rcode" in low or "sinkhole" in low:
+            return False
+        return any(k in low for k in (
+            "reset", "timed out", "timeout", "refused", "unreachable",
+            "tls", "handshake", "eof", "no result", "connect", "network"))
+
+    def _doh_phase_ok(self):
+        with self._lock:
+            self._doh_outage_strikes = 0
+            self._doh_outage_until = 0.0
+
+    def _doh_phase_fail(self, err):
+        if not self._doh_transport_error(err):
+            return
+        with self._lock:
+            self._doh_outage_strikes += 1
+            if self._doh_outage_strikes >= 3:
+                self._doh_outage_until = time.time() + 30.0
+
     def _via_doh(self, host, qtype):
         n = len(RESOLVERS)
+        with self._lock:
+            cooling = time.time() < self._doh_outage_until
+        if cooling:
+            return [], 120, None
         with self._lock:
             order = [RESOLVERS[(self._start_idx + i) % n] for i in range(n)]
             self._start_idx = (self._start_idx + 1) % n
@@ -1461,22 +1571,40 @@ class Resolver:
                 run()
             inflight.append(i)
 
-        result = None            # ('pos', ips, ttl) winner
-        verified = None          # CNAME-path VerifiedNegative message
-        nx_votes = []            # resolver names that voted NXDOMAIN
+        result = None # ('pos', ips, ttl) winner
+        verified = None # CNAME-path VerifiedNegative message
+        nx_votes = [] # resolver names that voted NXDOMAIN
         nodata = []
         last_err = None
+        # TOTAL PHASE BUDGET: on a DoH-blocked network every candidate
+        # connect eats its full timeout (primary + alternates, 3.5 s
+        # each) — the rotation through ALL resolvers used to take
+        # ~17 s before the plaintext fallbacks even started, and the
+        # first lookup of every domain paid it. Past the budget no NEW
+        # attempt is launched; in-flight ones get a short grace to
+        # land (their verdicts still count), then the phase returns
+        # whatever it has. The per-domain bypass then keeps the next
+        # lookups of the same host fast.
+        state["budget_end"] = time.time() + self._VIA_DOH_BUDGET
         if n:
             _launch(0)
             state["next"] = 1
             state["hedge_deadline"] = time.time() + 0.4
         while result is None and verified is None and (inflight or state["next"] < n):
+            # budget spent: no further launches; give in-flight
+            # attempts a 1 s grace to land, then abandon (their
+            # threads complete and release their pooled connections
+            # regardless)
+            if time.time() >= state["budget_end"]:
+                if not inflight or time.time() >= state["budget_end"] + 1.0:
+                    break
             # keep up to 2 attempts in flight (2nd hedges 0.4 s behind the 1st)
             # (the deadline is None only before the first launch, when the
             # inflight check already short-circuits — made explicit here so
             # that is provable, not just true)
             deadline = state["hedge_deadline"]
             if (len(inflight) < 2 and state["next"] < n
+                    and time.time() < state["budget_end"]
                     and (len(inflight) == 0
                          or (deadline is not None and time.time() >= deadline))):
                 _launch(state["next"])
@@ -1522,8 +1650,14 @@ class Resolver:
             else:
                 last_err = res[1]
         if verified:
+            # an authoritative DoH NXDOMAIN/NODATA is still a HEALTHY
+            # encrypted answer: clear a stale "degraded" badge instead of
+            # leaving it up until a positive domain happens to be looked up
+            self._doh_phase_ok()
+            self._note_doh_healthy()
             raise VerifiedNegative(verified)
         if result:
+            self._doh_phase_ok()
             return result[1], result[2], None
 
         # NXDOMAIN is a VOTE, not an immediate verdict: one filtering
@@ -1536,13 +1670,20 @@ class Resolver:
         # to sit here was unreachable)
         note = None
         if nodata:
-            # at least one resolver answered authoritatively: the name has no
-            # usable address record right now — this is a real verdict, not a
-            # resolver outage (the old code reported the LAST resolver's
-            # SERVFAIL as the reason and WARNed, then poisoned the negative
-            # cache with 'NXDOMAIN')
-            note = (f"no {rec} records (NODATA, verified via DoH "
-                    f"{', '.join(nodata)})")
+            # NODATA is a VOTE too. AdGuard/ControlD apply blocklists
+            # and can answer NODATA for a name the other resolvers
+            # resolve; a single such vote used to be called 'verified',
+            # skipping the plaintext second opinion and caching a false
+            # dead domain for five minutes. Two DIFFERENT resolvers
+            # agreeing is a verdict; one voter lets TCP/UDP/system DNS
+            # decide.
+            voters = sorted(set(nodata))
+            if len(voters) >= 2:
+                note = (f"no {rec} records (NODATA, verified via DoH "
+                        f"{', '.join(voters)})")
+            else:
+                note = (f"no {rec} records (NODATA, single resolver "
+                        f"{voters[0]})")
             self.log.debug(f"DoH verdict for {host}: {note} "
                            f"(other resolvers: {last_err})")
         elif nx_votes:
@@ -1555,6 +1696,11 @@ class Resolver:
             level = "debug" if ("sinkhole" in last_err or "rcode 0" in last_err
                                 or "no answer" in last_err) else "warn"
             getattr(self.log, level)(f"DoH failed for {host}: {last_err}")
+        if note:
+            self._doh_phase_ok()
+            self._note_doh_healthy()
+        elif last_err:
+            self._doh_phase_fail(last_err)
         return [], 120, note
 
     def _doh_attempt(self, name, dns_host, ip, host, qtype, query):
@@ -1619,14 +1765,28 @@ class Resolver:
                 raise ResolveError("empty response")
             rcode, answers = dnsmsg.parse_response(resp, qname=host)
             dt = time.time() - t0
-            self._note_latency(name, dt, ok=True)
-            self._cb_note(name, ok=True)   # reachable and answering → reset
-            self.log.debug(f"DoH {name}: {host} rcode={rcode} in {dt:.2f}s")
+            # Do not mark a resolver healthy until its RCODE is usable:
+            # a resolver stuck on SERVFAIL/REFUSED was reset to healthy on
+            # every reply and never demoted by the breaker.
+            # LOG-VOLUME FIX: a fast successful rcode=0 answer is already
+            # covered by the aggregate 'resolve host -> ips (ttl)' line
+            # — logging both doubled the debug volume of a busy page
+            # (an ad-storm session hit 2 DoH lines per lookup). Keep
+            # the per-resolver line only when it carries NEW
+            # information: a non-zero rcode or a slow answer.
+            if rcode != 0 or dt >= 0.5:
+                self.log.debug(f"DoH {name}: {host} rcode={rcode} "
+                               f"in {dt:.2f}s")
             if rcode == 3:
+                self._note_latency(name, dt, ok=True)
                 self._cb_note(name, ok=True)  # spoke authoritatively → reset
                 return ("nx", name, None)
             if rcode != 0:
+                self._note_latency(name, dt, ok=False)
+                self._cb_note(name, ok=False)
                 return ("err", f"{name}: rcode {rcode}", None)
+            self._note_latency(name, dt, ok=True)
+            self._cb_note(name, ok=True)
             ips = dnsmsg.extract_ips(answers, qtype)
             _mt = _min_ttl(answers)   # 0 is a REAL TTL (see the UDP path)
             ttl = _mt if _mt is not None else 120
@@ -1648,52 +1808,71 @@ class Resolver:
                 if not ips:
                     return ("err", f"{name}: filter block page", None)
             if not ips and answers:
-                # CNAME chain: follow the final alias on the same pooled session
-                for (_n, t, _ttl, v) in answers:
-                    if t == 5:
-                        follow = dnsmsg.encode_query(v, qtype)
-                        try:
-                            resp2 = conn.request(dns_host, follow)
-                        except (OSError, ResolveError, ssl.SSLError, ValueError):
-                            self._release_doh(conn)
-                            self._drop_doh_session(name, conn)
-                            conn = None     # FIX: cleared BEFORE reconnecting so
-                            # a reconnect failure can never double-release via
-                            # the finally below (the first retry path does this)
-                            # same endpoint rule as the direct retry: the
-                            # reconnect follows worked_ip, never the
-                            # (possibly blocked) original ip
-                            conn = self._doh_session(name, dns_host, worked_ip)
-                            resp2 = conn.request(dns_host, follow)
-                        _rc, ans2 = dnsmsg.parse_response(resp2, qname=v)
-                        if _rc == 3:
-                            # the alias target does not exist — one resolver's
-                            # word is a VOTE, not a verdict: a policy/filtering
-                            # resolver can NX a legit name. Count it like the
-                            # direct-query vote instead of raising a
-                            # single-resolver VerifiedNegative.
-                            # NO explicit _release_doh here: the finally
-                            # below releases — an explicit release made it
-                            # a DOUBLE release whose RuntimeError replaced
-                            # the return value, killed the worker thread
-                            # and lost the vote ('no result').
-                            return ("nx", name, None)
-                        if _rc != 0:
-                            # SERVFAIL/REFUSED on the follow-up is NOT NODATA
-                            # (the old code fell through and treated it as an
-                            # authoritative empty answer) — released by the
-                            # finally, like every other exit path.
-                            return ("err", f"{name}: rcode {_rc} on CNAME follow-up", None)
-                        ips = dnsmsg.extract_ips(ans2, qtype)
-                        # 0-TTL fidelity, same rule as the direct paths:
-                        # `_min_ttl(ans2) or ttl` used to treat a legit
-                        # 0-TTL ('do not cache') follow-up answer as
-                        # missing and keep the OUTER query's TTL — the
-                        # last remaining `or ttl` conflation
-                        _mt2 = _min_ttl(ans2)
-                        if _mt2 is not None:
-                            ttl = _mt2
+                # CNAME chain: follow aliases on the same pooled session.
+                # A resolver may return only the NEXT alias (not the full
+                # chain + A), so following exactly one hop used to report
+                # NODATA for a valid multi-hop name.
+                _answers = answers
+                _hops = 0
+                while _hops < 4:
+                    _follow = next(
+                        (v for (_n, t, _ttl, v) in _answers if t == 5),
+                        None)
+                    if not _follow:
                         break
+                    _hops += 1
+                    follow = dnsmsg.encode_query(_follow, qtype)
+                    try:
+                        resp2 = conn.request(dns_host, follow)
+                    except (OSError, ResolveError, ssl.SSLError, ValueError):
+                        self._release_doh(conn)
+                        self._drop_doh_session(name, conn)
+                        conn = None     # cleared BEFORE reconnecting
+                        conn = self._doh_session(name, dns_host, worked_ip)
+                        resp2 = conn.request(dns_host, follow)
+                    _rc, ans2 = dnsmsg.parse_response(resp2, qname=_follow)
+                    if _rc == 3:
+                        self._cb_note(name, ok=True)
+                        return ("nx", name, None)
+                    if _rc != 0:
+                        # a SERVFAIL/REFUSED alias follow-up is resolver
+                        # unhealthy evidence too (same rule as the direct
+                        # rcode path), not a healthy empty answer.
+                        self._cb_note(name, ok=False)
+                        return ("err",
+                                f"{name}: rcode {_rc} on CNAME follow-up",
+                                None)
+                    ips = dnsmsg.extract_ips(ans2, qtype)
+                    _blocked2 = [x for x in ips if is_sinkhole(x)]
+                    if _blocked2:
+                        ips = [x for x in ips if not is_sinkhole(x)]
+                        self.log.debug(
+                            f"DoH {name}: CNAME target {_follow} returned "
+                            f"sinkhole answer(s) {', '.join(_blocked2)}")
+                        if not ips:
+                            return ("err",
+                                    f"{name}: CNAME target sinkhole",
+                                    None)
+                    _blockpage2 = [x for x in ips
+                                   if is_filter_blockpage(x)]
+                    if _blockpage2:
+                        ips = [x for x in ips
+                               if not is_filter_blockpage(x)]
+                        self.log.debug(
+                            f"DoH {name}: CNAME target {_follow} returned "
+                            f"a DNS-filter block page {', '.join(_blockpage2)}")
+                        if not ips:
+                            return ("err",
+                                    f"{name}: CNAME target filter page",
+                                    None)
+                    _mt2 = _min_ttl(ans2)
+                    if _mt2 is not None:
+                        ttl = _mt2
+                    if ips:
+                        break
+                    _answers = ans2
+                if not ips and _hops >= 4:
+                    return ("err", f"{name}: CNAME chain too deep", None)
             with self._lock:
                 self.verbose_stats[name] = self.verbose_stats.get(name, 0) + 1
             if ips:
@@ -1762,25 +1941,25 @@ class Resolver:
         in the path can inject a plaintext DNS response into a TCP flow
         it can see, so one injected NXDOMAIN must never turn an existing
         unconfirmed DoH vote into a hard refusal. Two DIFFERENT TCP
-        servers must agree — whether confirming a DoH vote or standing
-        alone (DoH disabled / unreachable)."""
+        servers must agree - whether confirming a DoH vote or standing
+        alone (DoH disabled / unreachable).
+
+        Every fallback server is tried. The old loop returned ([], 120)
+        from INSIDE it, so a blocked 1.1.1.1:53 meant 8.8.8.8:53 and
+        9.9.9.9:53 were never consulted (the common 'DoH blocked, port
+        53 only partly open' case)."""
         query = dnsmsg.encode_query(host, qtype)
-        nx_seen = []
+        nx_seen: list = []
+        deadline = time.time() + 20.0  # total, not per server
         for ip in TCP_DNS_FALLBACKS:
+            if time.time() >= deadline:
+                break
             try:
                 with socket.create_connection((ip, 53), timeout=4) as s:
                     s.sendall(struct.pack(">H", len(query)) + query)
-                    # TOTAL deadline for the whole exchange, not just per-recv:
-                    # a network (or middlebox) dribbling 1 byte every 3.9 s
-                    # never trips the 4 s socket timeout and one lookup
-                    # could hang a handler thread per fallback server —
-                    # the same unbounded-stall class fixed on the DoH
-                    # handshake/response loops. DNS answers are small;
-                    # 12 s covers any real reply several times over.
-                    tcp_deadline = time.time() + 12.0
-                    # the 2-byte length prefix is a TCP STREAM: it can be
-                    # split across segments (a single recv(2) returning 1
-                    # byte used to abandon the server as failed). Loop.
+                    # TOTAL exchange deadline: a stream dribbling one
+                    # byte every 3.9 s never trips the socket timeout.
+                    tcp_deadline = min(time.time() + 12.0, deadline)
                     ln = b""
                     while len(ln) < 2 and time.time() < tcp_deadline:
                         part = s.recv(2 - len(ln))
@@ -1790,6 +1969,8 @@ class Resolver:
                     if len(ln) < 2:
                         continue
                     need = int.from_bytes(ln, "big")
+                    if need <= 0:
+                        continue
                     resp = b""
                     while len(resp) < need and time.time() < tcp_deadline:
                         part = s.recv(4096)
@@ -1797,87 +1978,102 @@ class Resolver:
                             break
                         resp += part
                     if len(resp) < need:
-                        continue      # cut/short reply — next server
-                rcode, answers = dnsmsg.parse_response(resp, qname=host)
-                if rcode == 3:
-                    nx_seen.append(ip)
-                    # TWO agreeing servers in BOTH branches: one injected
-                    # NXDOMAIN (or one filter-policy vote) must never be a
-                    # refusal by itself
-                    if len(nx_seen) >= 2:
-                        if doh_nx_vote:
+                        continue  # cut/short reply - next server
+                    rcode, answers = dnsmsg.parse_response(resp,
+                                                           qname=host)
+                    if rcode == 3:
+                        nx_seen.append(ip)
+                        if len(nx_seen) >= 2:
+                            if doh_nx_vote:
+                                raise VerifiedNegative(
+                                    f"{host}: NXDOMAIN (verified via DoH "
+                                    f"+ TCP DNS {nx_seen[0]} + "
+                                    f"{nx_seen[1]})")
                             raise VerifiedNegative(
-                                f"{host}: NXDOMAIN (verified via DoH + TCP DNS "
+                                f"{host}: NXDOMAIN (verified via TCP DNS "
                                 f"{nx_seen[0]} + {nx_seen[1]})")
-                        raise VerifiedNegative(
-                            f"{host}: NXDOMAIN (verified via TCP DNS "
-                            f"{nx_seen[0]} + {nx_seen[1]})")
-                    continue
-                ips = dnsmsg.extract_ips(answers, qtype)
-                if ips:
-                    self.log.debug(f"TCP DNS {ip}: {host} -> {ips[0]}")
-                    # same 0-TTL fidelity as the UDP path above
-                    _mt = _min_ttl(answers)
-                    return ips, (_mt if _mt is not None else 120)
+                        continue
+                    ips = dnsmsg.extract_ips(answers, qtype)
+                    if ips:
+                        self.log.debug(f"TCP DNS {ip}: {host} -> {ips[0]}")
+                        _mt = _min_ttl(answers)
+                        return ips, (_mt if _mt is not None else 120)
             except (OSError, ValueError) as exc:
                 self.log.debug(f"TCP DNS {ip} failed: {exc}")
+                continue
         return [], 120
 
     def _via_udp_dns(self, host, qtype):
         query = dnsmsg.encode_query(host, qtype)
-        qid = query[:2]                     # transaction ID echoed by replies
+        qid = query[:2]  # transaction ID echoed by replies
+        deadline = time.time() + 8.0
         for ip in UDP_DNS_LAST_RESORT:
+            if time.time() >= deadline:
+                break
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
                 s.settimeout(3)
                 # connect() so the kernel filters datagrams from other
-                # sources — the old recvfrom accepted a reply from ANYONE
+                # sources - never accept a reply from ANYONE.
                 s.connect((ip, 53))
                 s.send(query)
                 resp = s.recv(4096)
             except OSError as exc:
-                # FIX: the old version leaked one UDP socket per timeout/error
-                # (close() was only on the success path)
                 s.close()
                 self.log.debug(f"UDP DNS {ip} failed: {exc}")
                 continue
             s.close()
             if resp[:2] != qid:
-                # wrong transaction ID: injected/garbage reply — ignore
-                self.log.debug(f"UDP DNS {ip}: reply transaction ID mismatch — ignored")
+                self.log.debug(
+                    f"UDP DNS {ip}: reply transaction ID mismatch - ignored")
                 continue
             try:
                 rcode, answers = dnsmsg.parse_response(resp, qname=host)
-                # NXDOMAIN over plaintext UDP is NOT trusted (may be injected)
+                # NXDOMAIN over plaintext UDP is NOT trusted (injectable)
                 if rcode != 0:
                     continue
                 ips = dnsmsg.extract_ips(answers, qtype)
                 if ips:
                     self.log.debug(f"UDP DNS {ip}: {host} -> {ips[0]}")
-                    # 0 is a REAL TTL ('do not cache') — `or 120` used to
-                    # conflate it with 'no TTL found' and cache the
-                    # answer for two minutes anyway. The 10 s floor
-                    # downstream stays (a 10-s cache is harmless; the
-                    # honest intent survives).
                     _mt = _min_ttl(answers)
                     return ips, (_mt if _mt is not None else 120)
             except ValueError as exc:
-                self.log.debug(f"UDP DNS {ip}: unparseable response ({exc})")
+                self.log.debug(
+                    f"UDP DNS {ip}: unparseable response ({exc})")
+                continue
         return [], 120
 
     # (tests monkeypatch this method by name — keep the exact name)
     def _via_system(self, host, qtype) -> tuple[list, int]:
-        try:
-            family = socket.AF_INET6 if qtype == dnsmsg.TYPE_AAAA else socket.AF_INET
-            infos = socket.getaddrinfo(host, None, family, socket.SOCK_STREAM)
-            seen = []
-            for info in infos:
-                ip = info[4][0]
-                if ip not in seen:
-                    seen.append(ip)
-            return seen, 60
-        except OSError:
+        # getaddrinfo has no timeout and a blackholed Windows resolver can
+        # hold it for MINUTES. Bound the wait (the thread is a daemon and
+        # finishes on its own); the caller then fails fast enough for the
+        # application to retry instead of watching a 4-minute connect.
+        seen: list = []
+
+        def work():
+            try:
+                family = (socket.AF_INET6 if qtype == dnsmsg.TYPE_AAAA
+                          else socket.AF_INET)
+                infos = socket.getaddrinfo(host, None, family,
+                                           socket.SOCK_STREAM)
+                for info in infos:
+                    ip = info[4][0]
+                    if ip not in seen:
+                        seen.append(ip)
+            except OSError:
+                pass
+
+        t = threading.Thread(target=work, name="hookip-sysdns", daemon=True)
+        t.start()
+        t.join(self._SYSTEM_DNS_TIMEOUT)
+        if t.is_alive():
+            self.log.debug(
+                f"system DNS for {host} still blocked after "
+                f"{self._SYSTEM_DNS_TIMEOUT:.0f}s — giving up this lookup "
+                "(the OS resolver can stall for minutes on a dead network)")
             return [], 120
+        return seen, 60
 
     def cache_stats(self):
         """(positive entries, negative/NXDOMAIN entries) currently held."""
@@ -1892,7 +2088,9 @@ class Resolver:
         (host, qtype) tuples — returning them raw made the 'Clear DNS
         cache' log line crash on ", ".join()."""
         with self._lock:
-            return sorted({h for (h, _q) in self._cache})
+            now = time.time()
+            return sorted({h for (h, _q), e in self._cache.items()
+                           if e[0] > now})
 
     def pop_positive(self, host, qtype=dnsmsg.TYPE_A):
         """Drop the POSITIVE cache entries for `host` (both record types by

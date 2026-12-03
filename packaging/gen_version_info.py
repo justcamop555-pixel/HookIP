@@ -32,12 +32,17 @@ def main() -> int:
     args = ap.parse_args()
 
     from hookip import __version__
-    parts = [int(p) for p in __version__.split(".")[:3]]
+    # up to FOUR numeric components (v1.2.20.150): a 3-part-only
+    # stamp would put 1.2.20.0 in the exe resource while the live
+    # version said 1.2.20.150 - the exact stale drift this prevents.
+    parts = [int(p) for p in __version__.split(".")[:4]]
     while len(parts) < 3:
         parts.append(0)
-    quad = tuple(parts) + (0,)
+    while len(parts) < 4:
+        parts.append(0)
+    quad = tuple(parts)
     quad_txt = ", ".join(str(n) for n in quad)
-    ver_txt = ".".join(str(n) for n in parts)   # 3-part display version
+    ver_txt = ".".join(str(n) for n in parts)  # full display version
 
     try:
         with open(args.template, encoding="utf-8") as fh:
@@ -59,7 +64,7 @@ def main() -> int:
     text = re.sub(r"filevers=\(([^)]*)\)", _sub_filevers, text)
     text = re.sub(r"prodvers=\(([^)]*)\)", _sub_filevers, text)
     text = re.sub(r"(StringStruct\('FileVersion',\s*')[^']*('\))",
-                  lambda m: f"{m.group(1)}{ver_txt}.0{m.group(2)}", text)
+                  lambda m: f"{m.group(1)}{ver_txt}{m.group(2)}", text)
     text = re.sub(r"(StringStruct\('ProductVersion',\s*')[^']*('\))",
                   lambda m: f"{m.group(1)}{ver_txt}{m.group(2)}", text)
     text = re.sub(r"(StringStruct\('OriginalFilename',\s*')[^']*('\))",

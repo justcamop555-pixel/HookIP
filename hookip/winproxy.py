@@ -18,6 +18,8 @@ import threading
 import time
 import winreg
 
+from . import directlist
+
 
 # One properly-configured kernel32 for ALL handle work in the app.
 # ctypes.windll's GetLastError() is clobbered by ctypes internals, so we
@@ -176,7 +178,12 @@ def _env_no_proxy_entries(excluded):
     quote or control char inside the list would corrupt every entry after
     it for tools that parse it strictly. Returns the clean suffix list."""
     out = []
-    for pat in (excluded or []):
+    # Built-in DeepAI Code hosts must be DIRECT for CLI/Node clients too:
+    # the desktop app carries an EnvHttpProxyAgent and honors
+    # HTTP_PROXY/HTTPS_PROXY, so when env routing is on the API calls
+    # would otherwise re-enter the tunnel that interrupts them. The same
+    # hosts are in the PAC and ProxyOverride (directlist).
+    for pat in directlist.patterns() + list(excluded or []):
         s = str(pat or "").strip().lower().rstrip(".")
         had_scheme = bool(re.match(r"^[a-z0-9+.-]+://", s))
         if had_scheme:
@@ -221,6 +228,13 @@ def _env_no_proxy_entries(excluded):
     return out
 
 
+_env_no_proxy_dropped = 0  # entries the 1600-char cap cut from the
+                           # LAST _env_no_proxy() call (reported by
+                           # set_user_env_proxy's detail — a silently
+                           # truncated NO_PROXY means excluded sites
+                           # stay tunneled for CLI tools, breaking the
+                           # one-verdict-per-pattern promise)
+
 def _env_no_proxy(excluded):
     """The NO_PROXY value HookIP writes: loopback first, then the user's
     exclusions — CLI tools honoring NO_PROXY must send the SAME sites
@@ -232,23 +246,47 @@ def _env_no_proxy(excluded):
     base = "localhost,127.0.0.1"
     total = len(base)
     parts = []
-    for s in _env_no_proxy_entries(excluded):
+    entries = _env_no_proxy_entries(excluded)
+    for s in entries:
         add = len(s) + 1
         if total + add > 1600:
             break
         parts.append(s)
         total += add
+    global _env_no_proxy_dropped
+    _env_no_proxy_dropped = len(entries) - len(parts)
     return base + ("," + ",".join(parts) if parts else "")
 
 
+_ENV_RECORD_CACHE = {"key": None, "data": {}}
+
+
 def _env_record():
-    """Values HookIP last wrote ({} when missing/corrupt)."""
+    """Values HookIP last wrote ({} when missing/corrupt).
+
+    Cached by (path, mtime_ns, size): the running guard reads this every
+    dashboard tick, and an 8 ms JSON load per tick was ~1% of the UI
+    thread for a value that changes once per session. A stat is ~0.05 ms;
+    the file is re-read only when it actually changed (key carries the
+    path so tests that patch ENV_PATH never see a stale record)."""
+    try:
+        st = os.stat(ENV_PATH)
+        key = (ENV_PATH, st.st_mtime_ns, st.st_size)
+    except OSError:
+        _ENV_RECORD_CACHE["key"] = None
+        _ENV_RECORD_CACHE["data"] = {}
+        return {}
+    if _ENV_RECORD_CACHE["key"] == key:
+        return _ENV_RECORD_CACHE["data"]
     try:
         with open(ENV_PATH, encoding="utf-8") as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
+        data = d if isinstance(d, dict) else {}
     except (OSError, ValueError):
-        return {}
+        data = {}
+    _ENV_RECORD_CACHE["key"] = key
+    _ENV_RECORD_CACHE["data"] = data
+    return data
 
 
 def _read_env_values():
@@ -351,6 +389,39 @@ def set_user_env_proxy(port, excluded=None):
     if foreign:
         return False, ("skipped — already set by something else: "
                        + ", ".join(f"{n}={v}" for n, v in sorted(foreign.items())))
+    # IDEMPOTENT FAST PATH: every value already matches what we would
+    # write (re-Start after a crash-restart, or the guard's re-assert
+    # tick). Skip the registry write, the record rewrite AND the
+    # WM_SETTINGCHANGE broadcast — a broadcast costs ~0.7 s of system
+    # message traffic for literally no change.
+    # built-in direct hosts are appended to NO_PROXY: when the record was
+    # lost, the value is still EXACTLY the one we would write, so the
+    # re-assert is an idempotent no-op (the record is refreshed below)
+    def _matches(n, v):
+        if n == "NO_PROXY":
+            # EXACT new form only: an older HookIP session wrote the bare
+            # loopback list before built-in DeepAI hosts were added. The
+            # bare form is still "ours" for cleanup, but NOT sufficient to
+            # skip this re-assert — otherwise DeepAI stays tunneled for
+            # CLI/Node clients forever (the setting never migrates).
+            return str(v or "").strip() == _env_no_proxy(excluded)
+        return _is_our_env_value(n, v, port=port, recorded=recorded,
+                                 excluded=excluded)
+    # a stale NO_PROXY list is NEVER a no-op: the built-in
+    # DeepAI hosts must be migrated in even when the old bare list was ours
+    _np_stale = ("NO_PROXY" in cur and
+                 str(cur.get("NO_PROXY") or "").strip()
+                 != env["NO_PROXY"])
+    if not _np_stale and all(_matches(n, v)
+           for n, v in env.items() if n in cur) and all(n in cur for n in env):
+        if dict(recorded) != env:
+            # the record is the cleanup anchor: refresh it silently
+            try:
+                with open(ENV_PATH, "w", encoding="utf-8") as f:
+                    json.dump(env, f)
+            except OSError:
+                pass
+        return True, "already set — nothing to do"
     # bound BEFORE the try: the rollback except reads it, and a linter
     # rightly flags a try-block assignment as possibly unbound there
     written = []
@@ -386,7 +457,14 @@ def set_user_env_proxy(port, excluded=None):
     except OSError:
         pass    # best effort: exact-match cleanup also accepts the port form
     _broadcast_env_change()
-    return True, f"HTTP_PROXY/HTTPS_PROXY → {env['HTTP_PROXY']}"
+    detail = f"HTTP_PROXY/HTTPS_PROXY → {env['HTTP_PROXY']}"
+    if _env_no_proxy_dropped:
+        detail += (f" — NO_PROXY capped: {_env_no_proxy_dropped} of "
+                   f"{len(_env_no_proxy_entries(excluded) or [])} "
+                   "exclusions dropped (var would exceed 1600 "
+                   "chars; those sites stay tunneled for CLI tools)")
+    return True, detail
+
 
 
 def clear_user_env_proxy(port=None, excluded=None):
@@ -663,6 +741,40 @@ def winhttp_proxy_string():
         return None
     except Exception:  # noqa: BLE001 — diagnostics are best-effort
         return None
+
+
+def winhttp_target_dead(value):
+    """True when a WinHTTP 'Proxy Server' string points at something that
+    is NOT accepting connections right now. A STALE entry (an old
+    HookIP/VPN/Fiddler proxy that is gone) makes every WinHTTP client —
+    game launchers, updaters, some Microsoft components — fail with
+    'connection refused' while the system proxy is perfectly fine;
+    naming that is the difference between a diagnosable cause and an
+    app that 'just refuses to connect'. Local targets are probed over
+    TCP; a REMOTE proxy host is not probed (touching the network from a
+    diagnostics thread is not free) — only a syntax form it can judge.
+    Best-effort: never raises, False when unsure."""
+    try:
+        first = str(value or "").split(";", 1)[0].strip()
+        if not first or first.lower() in ("direct", ""):
+            return False
+        host, _, port = first.rpartition(":")
+        if not port.isdigit():
+            host, port = first, "8080"
+        host = host.strip("[]").lower()
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            return False
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.3)
+        try:
+            return s.connect_ex(("127.0.0.1", int(port))) != 0
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+    except Exception: # noqa: BLE001 — diagnostics are best-effort
+        return False
 
 
 def proxy_port_listening(port):
@@ -1031,6 +1143,12 @@ def backup(port=None, token="", fresh=True):
     if has_backup():
         if _is_ours(cur, port, token):
             return
+        if is_stale_hookip(cur, port, token):
+            # the registry still points at a PREVIOUS HookIP session (crash
+            # with Remember off, or a stale PAC URL). Snapshotting THAT as
+            # the 'original' would replace the user's real corporate/direct
+            # settings with HookIP's own dead entry.
+            return
         if not fresh:
             return             # mid-session external state — keep the original
     os.makedirs(_app_dir(), exist_ok=True)
@@ -1319,7 +1437,11 @@ danger — it IS the ProxyOverride separator, so a pattern containing it
     would silently inject extra bypass entries."""
     parts = []
     seen = set()
-    for p in (excluded or []):
+    # Built-in DeepAI Code hosts go DIRECT on EVERY side (this is the
+    # Windows ProxyOverride side; the PAC and tunnel use directlist too).
+    # DeepAI's long-lived API/auth/download flows were interrupted when
+    # fragmented through the local proxy.
+    for p in directlist.patterns() + list(excluded or []):
         p = _norm_override_pattern(p)
         if not p or p.startswith("#") or "/" in p:
             continue
@@ -1637,9 +1759,31 @@ def _is_ours(vals, port=None, pac_token=""):
     ac = str(vals.get("AutoConfigURL") or "")
     if port:
         ps_ours = ps == f"127.0.0.1:{port}"
-        ac_ours = bool(pac_token) and pac_token in ac and ac.endswith(".pac")
+        # EXACT PAC URL, not just 'contains the token': another local tool
+        # can read the token from the registry and point AutoConfigURL at
+        # its own host/path/token.pac. Matching only token+suffix would
+        # call that 'ours' and let it silently bypass HookIP.
+        expected_pac = (f"http://127.0.0.1:{port}/{pac_token}.pac"
+                        if pac_token else "")
+        ac_ours = bool(expected_pac) and ac.strip() == expected_pac
         if ps or ac:
-            return ps_ours or ac_ours
+            # ALL configured mechanisms must be ours. A PAC outranks the
+            # manual proxy in WinINET, so 'ProxyServer is ours' + a foreign
+            # AutoConfigURL is a SILENT bypass in manual/both mode (and
+            # '_is_ours' used to say true). Conversely, a foreign manual
+            # proxy means the state has drifted even if the PAC is ours.
+            if ps and not ps_ours:
+                return False
+            if ac and not ac_ours:
+                return False
+            # manual-only mode: ProxyEnable=0 means Windows is NOT using
+            # HookIP even though the saved ProxyServer string still says
+            # 127.0.0.1. PAC mode legitimately has ProxyEnable=0 (the PAC
+            # is active via AutoConfigURL), and both mode keeps the PAC.
+            if (ps_ours and not ac_ours and "ProxyEnable" in vals
+                    and not vals.get("ProxyEnable")):
+                return False
+            return bool(ps_ours or ac_ours)
         return False
     # heuristic fallback (no port context available)
     return ps.startswith("127.0.0.1") or ("127.0.0.1" in ac and ".pac" in ac)
@@ -1821,7 +1965,12 @@ class Watchdog:
         beats = self._beat
         while beats and self._beat_stop and not self._beat_stop.wait(2.0):
             for h in beats:
-                _k32.SetEvent(h)
+                try:
+                    _k32.SetEvent(h)
+                except OSError:
+                    # a dying beat handle must not kill the beat thread:
+                    # 40 s later the watchdog would restore under a LIVE app
+                    pass
 
     def _child_base_args(self):
         """Full command line for ONE watchdog child (the caller appends the
