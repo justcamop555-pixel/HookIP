@@ -101,6 +101,35 @@ def test_restore_and_notify_failure():
         ok = wd._restore_and_notify(os.path.join(d, "b.json"), None)
     check("notifier crash does not kill the restore", ok is True)
 
+    # the crash-path env cleanup carries the BACKUP's port: a record-less
+    # session (env.json write failed) left the dead-port HTTP_PROXY
+    # behind when the watchdog cleared record-only
+    env_calls = []
+    with mock.patch.object(wd, "restore_from_file",
+                           lambda p: os.path.isfile(p)), \
+         mock.patch.object(wd.notify, "notify", lambda *a, **k: None), \
+         mock.patch.object(winproxy, "backup_meta",
+                           lambda: (8931, "tok")), \
+         mock.patch.object(winproxy, "clear_user_env_proxy",
+                           lambda port=None, excluded=None:
+                           env_calls.append(port) or (True, "x")):
+        wd._restore_and_notify(os.path.join(d, "b.json"), None)
+    check("watchdog env cleanup passes the backup's port",
+          env_calls == [8931], str(env_calls))
+    # backup unreadable -> the record-only fallback still runs
+    env_calls.clear()
+    with mock.patch.object(wd, "restore_from_file",
+                           lambda p: os.path.isfile(p)), \
+         mock.patch.object(wd.notify, "notify", lambda *a, **k: None), \
+         mock.patch.object(winproxy, "backup_meta",
+                           lambda: (None, "")), \
+         mock.patch.object(winproxy, "clear_user_env_proxy",
+                           lambda port=None, excluded=None:
+                           env_calls.append(port) or (True, "x")):
+        wd._restore_and_notify(os.path.join(d, "b.json"), None)
+    check("watchdog env cleanup falls back to record-only",
+          env_calls == [None], str(env_calls))
+
 
 # ---- 3. self-check: deleted backup file is rebuilt from memory ---------
 def test_self_check_rebuilds_backup():

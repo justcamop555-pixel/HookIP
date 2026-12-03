@@ -112,7 +112,14 @@ class Stats:
                 keep = sorted(self.domains.items(),
                               key=lambda kv: -(kv[1][1] + kv[1][2]))[:cap // 2]
                 self.domains = dict(keep)
-            items = sorted(self.domains.items(), key=lambda kv: -(kv[1][1] + kv[1][2]))
+                # the eviction sort just ranked EVERY entry: reuse it for
+                # the display slice instead of sorting the whole table a
+                # SECOND time on the same key (the old double sort paid
+                # 2× the O(n log n) per dashboard tick while fat)
+                items = keep
+            else:
+                items = sorted(self.domains.items(),
+                               key=lambda kv: -(kv[1][1] + kv[1][2]))
             return [(h, c, u, d) for h, (c, u, d) in items[:k]]
 
     def snapshot_samples(self):
@@ -277,6 +284,8 @@ _VERIFY_SUFFIXES = (
     "funcaptcha.com",
     "hcaptcha.com",
     "challenges.cloudflare.com",  # Turnstile
+    "recaptcha.net",              # reCAPTCHA's own domain (served when
+                                  # google.com is unavailable/blocked)
 )
 
 
@@ -518,6 +527,22 @@ class ProxyServer:
         self._cut_n = {}                      # host -> session-wide cut count
         self._failnote_seen = {}              # host -> ts (repeat-failure note dedupe)
         self._malformed_seen = {}             # msg -> ts (malformed-request warn dedupe)
+        self._connfail_seen = {}              # host -> ts (connect-failure
+                                              # warn dedupe: an app polling a
+                                              # server it can never reach used
+                                              # to WARN every poll, all session)
+        self._dead_edge = {}                  # host -> (ts, primary-ips tuple):
+                                              # a set of addresses whose TCP
+                                              # connect just TIMED OUT for
+                                              # every candidate. Roblox-style
+                                              # geo-DNS re-resolves the SAME
+                                              # dead edge, so the cache-bust
+                                              # re-shot and the next strategy
+                                              # re-dial identical dead SYNs
+                                              # (the wild log: 'raw raw smart'
+                                              # = 9 s wasted per retry on one
+                                              # IP). Identical re-dials within
+                                              # the window fail instantly.
         # ADAPTIVE DPI-RETRY memory: host -> [kill timestamps] (bounded).
         # A host the filter keeps killing gets the stealthiest setup from
         # the first attempt of the NEXT connection, instead of replaying
@@ -814,6 +839,8 @@ class ProxyServer:
             self._failnote_seen.clear()
             self._cut_seen.clear()
             self._malformed_seen.clear()
+            self._connfail_seen.clear()
+            self._dead_edge.clear()
         with self._fails_lock:
             self._fails = {}
             self._dpi_hist = {}
@@ -825,6 +852,21 @@ class ProxyServer:
             r._doh_bypass = {}
             r._cb_fail = {}
             r._cb_open = {}
+        # the POOLED DoH SESSIONS were established over the OLD network:
+        # a Wi-Fi→Ethernet (or VPN toggle) move leaves keep-alive TLS
+        # connections whose TCP route is gone — every lookup on them
+        # would pay a failed request + fresh-session retry first. Same
+        # discipline as clear_cache: checked-out conns are marked dead
+        # (their in-flight lookup fails fast, never reused), idle ones
+        # are closed — the next lookup dials the NEW network's route.
+        with r._pool_lock:
+            for pool in r._pool.values():
+                for conn in pool:
+                    if r._lock_held(conn):
+                        conn.alive = False
+                    else:
+                        conn.close()
+            r._pool.clear()
         with r._inflight_lock:
             # in-flight lookups keep THEIR events (the waiters follow them
             # to completion); the next lookup per host starts fresh
@@ -899,6 +941,21 @@ class ProxyServer:
             if not note_recent:
                 self.log.debug(f"{host}: marked as repeat-failure — "
                                "next connections will try a single strategy")
+                # HUMAN-FRIENDLY hint (once per host per 60 s, same dedupe
+                # as the debug note, DPI-CAPPED hosts only): the filter
+                # beat two full strategy cycles — the site may loop on a
+                # CAPTCHA the user can SEE. There is a one-click exit:
+                # exclude it so the browser connects DIRECTLY (the site
+                # then sees the plain Wi-Fi/Ethernet connection, no
+                # proxy, no fragmentation). Infrastructural failures
+                # (refused/timeout/DNS) suggest no such thing — a dead
+                # site is not an exclusion candidate.
+                if dpi:
+                    self.log.info(
+                        f"{host} keeps being killed — if the site is "
+                        "stuck on a CAPTCHA / 'verify you are human' "
+                        "loop, right-click its line in the Log tab and "
+                        "choose 'Exclude this site (goes direct)'.")
 
     def _note_dpi(self, host):
         """Record a DPI reset for `host` — the adaptive-retry memory.
@@ -1104,7 +1161,29 @@ class ProxyServer:
                     self.log.warn(f"Malformed request from client: {mmsg}")
             else:
                 failed = True
-                self.log.warn(msg)   # messages are host:port-complete by design
+                # CONNECT-FAILURE WARN DEDUPE: the wild log showed an app
+                # (Alertus, a corporate emergency-alert client) polling its
+                # server every couple of minutes over plain HTTP — a server
+                # this network can never reach. DNS resolved fine; the
+                # connect always timed out; the SAME warn fired 24× with no
+                # new information. Every connect failure still carries
+                # host:port detail, but an identical host's warn is
+                # repeated at DEBUG for 5 minutes — the FIRST one is the
+                # event, the repeats are the noise. A success (or simply
+                # time) makes the next failure warn again.
+                cf_key = host or msg[:80]
+                cfnow = time.time()
+                with self._state_lock:
+                    if len(self._connfail_seen) > 500:
+                        self._connfail_seen.clear()
+                    cf_recent = cfnow - self._connfail_seen.get(cf_key, 0) \
+                        <= 300
+                    self._connfail_seen[cf_key] = cfnow
+                if cf_recent:
+                    self.log.debug(f"{msg} — connect failure repeat "
+                                   "within 5min, suppressed")
+                else:
+                    self.log.warn(msg)   # messages are host:port-complete by design
         except Exception as exc:  # noqa: BLE001 — contain the unexpected;
             # an unknown error type must still mark the connection failed and
             # release the slot cleanly (stats/semaphore stay balanced)
@@ -1154,7 +1233,17 @@ class ProxyServer:
                 return (b"", False)
             data = first
             csock.settimeout(self.HELLO_TAIL_TIMEOUT)
+            # TOTAL budget for the whole head, not just per-recv: a
+            # slow-drip client (1 byte every 29 s) never trips the 30 s
+            # per-recv timeout and could keep one handler thread alive for
+            # MONTHS (262144 iterations). Browsers send the head in one
+            # burst; genuine slow clients get the same total a first-byte
+            # wait plus one tail budget allows.
+            head_deadline = time.time() + (self.HELLO_FIRST_TIMEOUT
+                                           + self.HELLO_TAIL_TIMEOUT)
             while b"\r\n\r\n" not in data and len(data) < 262144:
+                if time.time() >= head_deadline:
+                    return (data, False)   # same semantics as a mid-head timeout
                 part = csock.recv(16384)
                 if not part:
                     return (data, b"\r\n\r\n" in data)
@@ -1239,8 +1328,16 @@ class ProxyServer:
                 host = pat[2:]
                 if not host:
                     continue               # bare '*.' would match nothing
-                rules.append(f"shExpMatch(host, '*.{host}')")
-                rules.append(f"host == '{host}'")   # bare domain too
+                if "*" in host or "?" in host:
+                    # '*.a.*.com': the remainder is still a GLOB, not a
+                    # domain — emitting shExpMatch(host, '*.com') (the
+                    # prefix stripped) would bypass EVERY .com site: a
+                    # sloppy pattern silently disabled HookIP for all
+                    # of .com in PAC mode. One glob, exact semantics.
+                    rules.append(f"shExpMatch(host, '{pat}')")
+                else:
+                    rules.append(f"shExpMatch(host, '*.{host}')")
+                    rules.append(f"host == '{host}'")   # bare domain too
             elif "*" in pat or "?" in pat:
                 # wildcards other than a leading '*.' are the same glob
                 # on the tunnel side (_shexp_match: * and ? only) — emit
@@ -1253,11 +1350,28 @@ class ProxyServer:
                 rules.append(f"shExpMatch(host, '*.{pat}')")   # subdomains
             else:
                 rules.append(f"shExpMatch(host, '{pat}')")
+        # fallback chain: HookIP first, then — on a RESTRICTED network
+        # (its own proxy is chained) — the NETWORK's own proxy before the
+        # final DIRECT. A browser-side DIRECT is BLOCKED there: if HookIP
+        # died, the old PAC told the browser to go direct and every site
+        # failed. The network proxy keeps the user online. Only offered
+        # when it needs NO credentials (the browser could never supply
+        # them — a 407 loop), never loopback (self-loop), and in the
+        # EXACT host:port form _upstream_target chains to (a no-port
+        # entry offered at :80 while HookIP chains :8080 would disagree).
+        fallback = "DIRECT"
+        net_up = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
+        if net_up and "@" not in net_up:
+            fhost, fport = _upstream_target(net_up)
+            fl = f"{fhost}:{fport}".lower()
+            if fhost and ("127.0.0.1" not in fl and "localhost" not in fl
+                          and "[::1]" not in fl):
+                fallback = f"PROXY {fhost}:{fport}; DIRECT"
         pac = (
             "function FindProxyForURL(url, host) {\n"
             "  host = host.toLowerCase();\n"
             f"  if ({' || '.join(rules)}) return 'DIRECT';\n"
-            f"  return 'PROXY 127.0.0.1:{self.cfg.port}; DIRECT';\n"
+            f"  return 'PROXY 127.0.0.1:{self.cfg.port}; {fallback}';\n"
             "}\n"
         ).encode()
         csock.sendall(
@@ -1348,6 +1462,17 @@ class ProxyServer:
         dpi_kills = 0
         need_backoff = False
         cache_busted = False        # one fresh-resolution retry per connection
+        # every (strategy, fragment-size) handshake ALREADY SENT this
+        # connection — the DPI second round must not replay a losing
+        # combination (the old hardcoded ('smart', stealth) repeated the
+        # identical handshake whenever the escalation had already made
+        # the loop try smart at the stealth size: pref=chunk + cfg=smart
+        # produced attempt-2 = smart@stealth, then the second round
+        # burned another ~2-3 s reconnecting into the exact same kill)
+        tried_combos = set()
+
+        def _mark_tried(strategy, frag):
+            tried_combos.add((strategy, None if strategy == "raw" else frag))
 
         last_err = None
         attempt_errors = []
@@ -1372,7 +1497,22 @@ class ProxyServer:
                          else self.HELLO_TIMEOUT_PLAIN)
         first = b""
         wait_timed_out = False
+        # TOTAL budget on the whole first flight: a slow-drip client (1
+        # byte every few seconds) never trips the per-recv timeout above —
+        # the SAME unbounded-stall class the DoH recv loops had (fixed
+        # there, missed here). One handler thread would collect a 65 KB
+        # hello at 1 byte/2 s for ~36 hours; thousands of such connections
+        # starve the thread budget. Browsers send the flight in one burst;
+        # a handshake that drips for 40 s (443) is not a handshake.
+        hello_deadline = time.time() + 4.0 * (self.HELLO_TIMEOUT_443
+                                              if port == 443 else
+                                              self.HELLO_TIMEOUT_PLAIN)
         while True:
+            if time.time() >= hello_deadline:
+                # same semantics as a per-recv timeout: the partial-record
+                # path (partial parse / emergency split) handles what came
+                wait_timed_out = True
+                break
             try:
                 part = csock.recv(65536)
             except socket.timeout:
@@ -1429,6 +1569,7 @@ class ProxyServer:
             raw_shots = 0
             while True:
                 try:
+                    _mark_tried("raw", None)
                     ssock = self._tunnel_once(csock, host, port, "raw", first,
                                               excl, force_no_frag=True,
                                               count_first=count_first)
@@ -1504,6 +1645,7 @@ class ProxyServer:
                 _SLEEP(min(0.05 * (2 ** (dpi_kills - 1)), 0.25))
                 need_backoff = False
             try:
+                _mark_tried(strategy, frag_now)
                 ssock = self._tunnel_once(csock, host, port, strategy, first,
                                           excl, count_first=count_first,
                                           frag_size=frag_now,
@@ -1606,6 +1748,7 @@ class ProxyServer:
                 _SLEEP(min(0.05 * (2 ** (dpi_kills - 1)), 0.25))
                 need_backoff = False
             try:
+                _mark_tried("raw", None)
                 ssock = self._tunnel_once(csock, host, port, "raw", first,
                                           excl, force_no_frag=True,
                                           count_first=count_first)
@@ -1647,7 +1790,20 @@ class ProxyServer:
         # threads are re-binding was the one unlocked read in the flow.)
         with self._state_lock:
             has_pref = host in self._strat_pref
-        if not excl and (has_pref or
+        # pick the second-round weapon: for a DPI-fought host the FIRST
+        # (strategy, stealth) combination NOT already sent this connection
+        # — replaying one that died is a pure repeat (the middlebox kills
+        # the same handshake again); for a flapping host a repeat of
+        # 'smart' IS the tool (another SYN in the lottery).
+        second_strategy = "smart"
+        if saw_dpi:
+            for cand in ("smart", "chunk", "random"):
+                if (cand, stealth) not in tried_combos:
+                    second_strategy = cand
+                    break
+            else:
+                second_strategy = None   # every combination already died
+        if not excl and second_strategy and (has_pref or
                          (saw_dpi and not was_capped)) and \
                 (time.time() - t_start) < 6.0:
             # pace the second round as well (see the last resort above):
@@ -1657,8 +1813,8 @@ class ProxyServer:
                 _SLEEP(min(0.05 * (2 ** (dpi_kills - 1)), 0.25))
                 need_backoff = False
             try:
-                ssock = self._tunnel_once(csock, host, port, "smart", first,
-                                          excl, count_first=count_first,
+                ssock = self._tunnel_once(csock, host, port, second_strategy,
+                                          first, excl, count_first=count_first,
                                           frag_size=stealth if saw_dpi else None)
                 if saw_dpi:
                     # saw_dpi is THIS connection's evidence; the old
@@ -1667,10 +1823,9 @@ class ProxyServer:
                     # (e.g. 'raw' from a previous network) existed
                     self.log.info(
                         f"{host}:{port} recovered on the adaptive second "
-                        f"round with {stealth}-byte fragments after DPI "
-                        "kills — the stealthiest split got through where "
-                        "the default fragmentation and the plain handshake "
-                        "died.")
+                        f"round ({second_strategy}, {stealth}-byte fragments) "
+                        "after DPI kills — a split that had not been tried "
+                        "got through where the earlier handshakes died.")
                 else:
                     self.log.info(
                         f"{host}:{port} recovered on a second round after all "
@@ -1686,10 +1841,14 @@ class ProxyServer:
                 with self._state_lock:
                     keep_raw = self._strat_pref.get(host) == "raw"
                 if not (_is_verify_host(host) and keep_raw):
-                    self._remember_strat(host, "smart")
+                    # remember the strategy that ACTUALLY won this round
+                    # (the old hardcoded 'smart' would have taught the
+                    # memory the wrong winner whenever chunk/random was
+                    # picked by the dedupe above)
+                    self._remember_strat(host, second_strategy)
                 return ssock
             except (OSError, ResolveError) as exc3:
-                attempt_errors.append(f"flap-retry: {exc3}")
+                attempt_errors.append(f"second-round({second_strategy}): {exc3}")
                 last_err = exc3
         raise OSError(
             f"{host}:{port} failed — "
@@ -1723,6 +1882,97 @@ class ProxyServer:
         raise OSError(f"all {len(candidates)} addresses failed ({last})")
 
     REPROBE_DELAY = 0.3
+    _DEAD_EDGE_WINDOW = 10.0    # an identical re-dial inside this window
+                                # after a full connect-timeout fails instantly
+                                # (short: transient windows recover in
+                                # seconds — the log showed dead-then-alive
+                                # within ~30 s; 10 s keeps honest retries)
+
+    def _connect_with_alternates(self, host, ips, port, excl=False):
+        """Happy-Eyeballs connect, with the resolver's ALTERNATE addresses
+        raced in when the primary answer's TCP connect dies.
+
+        Roblox-style geo-DNS answers ONE edge IP per name; when that
+        single edge's TCP path dies (the wild log: minutes-long windows
+        where the same edge that connected in 10 ms stops answering
+        SYNs), the strategies loop only re-dials the same dead SYN —
+        fragmentation changes the handshake, not the connect. The hedged
+        DoH race saw OTHER resolvers answer DIFFERENT regional edges of
+        the same service (the wild log: ControlD said 128.116.30.3 while
+        Google/AdGuard said 128.116.102.3 for the same host) — those
+        discarded answers are launched here alongside the primary.
+
+        Safety: the SNI is unchanged, so the CLIENT's own TLS still
+        validates whatever answers — a wrong edge serving a different
+        certificate fails the handshake visibly, never silently."""
+        # DEAD-EDGE SKIP: the same address set that just timed out for
+        # EVERY candidate within the window is not re-dialled — a geo-DNS
+        # host re-resolves the identical dead edge, so the cache-bust
+        # re-shot and the next strategy's connect are guaranteed re-runs
+        # (9 s wasted per Roblox retry in the wild log). Failing instantly
+        # lets the app retry at its own cadence; the window is short, so a
+        # recovered edge is re-dialled within seconds. Routing blips
+        # (10051/10065) never record a skip: they have their own re-round.
+        primary_key = tuple(ips)
+        now_s = time.time()
+        with self._state_lock:
+            if len(self._dead_edge) > 256:
+                self._dead_edge.clear()
+            dead = self._dead_edge.get(host)
+            if dead and now_s - dead[0] <= self._DEAD_EDGE_WINDOW \
+                    and dead[1] == primary_key:
+                raise OSError(f"all {len(ips)} address(es) timed out moments "
+                              "ago — identical set not re-dialled")
+        try:
+            return self._connect_parallel(ips, port, timeout=3.0)
+        except OSError as primary_exc:
+            if excl or _net_unreachable(primary_exc):
+                raise
+            # first round timed out with alternates available: race them
+            # (a pure connect timeout is the dead-edge signature; refusal
+            # means something IS answering — a different edge may refuse
+            # identically, so the alternates round still runs, it just
+            # never records a skip)
+            alt_fn = getattr(self.resolver, "alt_positive", None)
+            alts = [ip for ip in (alt_fn(host) if alt_fn else [])
+                    if ip not in ips][:3]
+            if not alts and not excl:
+                # the pool was empty — ASK the other resolvers for their
+                # regional edges (the clientsettingscdn case: every
+                # resolver agreed on one edge, so the hedged race never
+                # collected an alternate; only a direct question reveals
+                # the other regions' answers)
+                ask_fn = getattr(self.resolver, "query_other_edges", None)
+                if ask_fn is not None:
+                    try:
+                        alts = [ip for ip in ask_fn(host)
+                                if ip not in ips][:3]
+                    except Exception:   # noqa: BLE001 — best effort only
+                        alts = []
+            if not alts:
+                # no alternates (the common geo-DNS case: one resolver
+                # ever answers): record the dead edge for the skip if
+                # this was a pure connect timeout
+                if "timed out" in str(primary_exc):
+                    with self._state_lock:
+                        self._dead_edge[host] = (time.time(), primary_key)
+                raise
+            self.log.debug(
+                f"{host}:{port} primary edge(s) dead ({primary_exc}) — "
+                f"racing {len(alts)} alternate address(es) seen from "
+                "other DoH resolvers")
+            try:
+                return self._connect_parallel(ips + alts, port, timeout=3.0)
+            except OSError as alt_exc:
+                # BOTH rounds dead: if the whole thing timed out, remember
+                # the primary set so identical re-dials fail instantly for
+                # the skip window (routing blips and refusals never record)
+                if "timed out" in str(alt_exc):
+                    with self._state_lock:
+                        self._dead_edge[host] = (time.time(), primary_key)
+                # report the PRIMARY failure (the alternates are a bonus,
+                # not the diagnosis) — chain none of their noise
+                raise primary_exc from None
 
     def _connect_round(self, candidates, port, timeout):
         """One staggered Happy-Eyeballs round. Returns ([winning socket],
@@ -1824,7 +2074,18 @@ class ProxyServer:
                 f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n".encode()
                 + auth + b"\r\n")
             resp = b""
+            # TOTAL deadline for the CONNECT response, not just per-recv: a
+            # malicious/stalling LAN proxy answering 1 byte just inside the
+            # per-recv timeout would keep this handler for ~22 h (16 KB at
+            # 1 byte/4.9 s) — the same unbounded-stall class fixed on the
+            # DoH recv loops and the hello sniff loop.
+            resp_deadline = time.time() + 2.0 * timeout
             while b"\r\n\r\n" not in resp and len(resp) < 16384:
+                if time.time() >= resp_deadline:
+                    raise OSError(
+                        f"network proxy stalled during CONNECT to "
+                        f"{host}:{port} (no progress within "
+                        f"{2.0 * timeout:.0f}s)")
                 part = server.recv(4096)
                 if not part:
                     raise OSError("network proxy closed during CONNECT")
@@ -1940,7 +2201,7 @@ class ProxyServer:
                 up_tail = b""
         else:
             try:
-                server = self._connect_parallel(ips, port, timeout=3.0)
+                server = self._connect_with_alternates(host, ips, port, excl)
             except OSError as exc:
                 kind = "timed out" if "timed out" in str(exc) else "refused/unreachable"
                 extra = ""
@@ -2251,7 +2512,7 @@ class ProxyServer:
         else:
             ips = self.resolver.resolve(host)
             try:
-                server = self._connect_parallel(ips, port, timeout=3.0)
+                server = self._connect_with_alternates(host, ips, port)
             except OSError as exc:
                 try:
                     csock.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")

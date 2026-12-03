@@ -72,8 +72,12 @@ WHAT HAPPENS IF HookIP CRASHES OR FREEZES?
   "disconnect by itself" on wake - fixed). On top of that, HookIP
   re-verifies every ~60 s that the system proxy still points at itself;
   if anything took it away (a sleep/resume restore, a policy push,
-  another tool), it re-applies the proxy and re-arms crash protection
-  automatically within a minute and logs exactly what happened.
+  another tool), it repairs it automatically within a minute and logs
+  exactly what happened. The repair is careful: the healthy watchdogs
+  stay when the encrypted backup is intact, a deleted recovery script is
+  rebuilt from that backup, and a tool that keeps rewriting the proxy
+  every minute is not fought endlessly (3 automatic repairs per
+  10 minutes, then an honest pause warning naming the conflict).
 
   ONE THING TO CHECK ON MANAGED LAPTOPS: HookIP sets the per-user
   proxy. If Windows ALSO has a service-level (WinHTTP) proxy configured

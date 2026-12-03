@@ -76,10 +76,19 @@ rem ---- build ------------------------------------------------------------
 set CLEAN=--clean
 if defined FAST set CLEAN=
 echo Building %EXE_NAME%.exe %VARIANT% variant (icon: %ICON%) %CLEAN%...
+rem EXCLUDES (exe load speed — every excluded module is ~0.1-0.8 MB the
+rem bootloader does NOT extract and the AV does NOT scan on launch; all
+rem verified unused by hookip at runtime — see the launch-speed round):
+rem   pyexpat (xml parser), _zstd/_bz2/_lzma (compression formats zipfile never
+rem   touches at runtime), _decimal (json uses _json), unittest/pydoc/
+rem   doctest/argparse (dev tooling), asyncio/multiprocessing/concurrent
+rem   (never used), xml/email/http.server (never used).
+set EXCLUDES=--exclude-module pyexpat --exclude-module _zstd --exclude-module _bz2 --exclude-module _lzma --exclude-module _decimal --exclude-module unittest --exclude-module pydoc --exclude-module doctest --exclude-module argparse --exclude-module asyncio --exclude-module multiprocessing --exclude-module concurrent --exclude-module xml --exclude-module email --exclude-module curses
 python -m PyInstaller --onefile --windowed %CLEAN% --noconfirm ^
   --name "%EXE_NAME%" ^
   --icon %ICON% ^
   --version-file "%VER_FILE%" ^
+  %EXCLUDES% ^
   --collect-submodules hookip ^
   --add-data "%ICON%;assets" ^
   --add-data "assets\hookip.ico;assets" ^

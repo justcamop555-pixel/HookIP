@@ -1136,9 +1136,41 @@ check("antidebug: tool matcher hits IDA/dnSpy/Cheat Engine variants",
 check("antidebug: benign names never match (python/fiddler/explorer)",
       not _ad._match_tool("python") and not _ad._match_tool("fiddler")
       and not _ad._match_tool("explorer"), "no false positives")
+check("antidebug: memory-WRITE tools matched (Process Hacker/Informer)",
+      _ad._match_tool("processhacker") and
+      _ad._match_tool("processhacker-2") and
+      _ad._match_tool("systeminformer"), "injection-capable tools")
 check("antidebug: cached scan returns the same list twice in a row",
       _ad.debug_tool_processes() == _ad.debug_tool_processes(),
       "stable cache")
+
+# sweep-failure honesty: an EnumProcesses API failure used to CACHE an
+# empty list for 60 s — a green 'no RE tools' that was never established.
+import time as _t
+import os as _os
+_saved_cache, _saved_fail = _ad._tool_cache, _ad._sweep_failed
+try:
+    _ad._tool_cache = (_t.monotonic(), ["x64dbg"]) # a 'last good' list
+    import ctypes as _ct
+    with mock.patch.object(_ad._kernel32, "K32EnumProcesses",
+                           lambda *a: _ct.windll.kernel32.FALSE
+                           if False else False):
+        got = _ad.debug_tool_processes(max_age=0.0) # force re-sweep
+    check("antidebug: sweep failure KEEPS the last good list",
+          got == ["x64dbg"], str(got))
+    check("antidebug: sweep failure is REPORTED (sweep_failed)",
+          _ad.sweep_failed() is True, str(_ad.sweep_failed()))
+    # a healthy sweep clears the flag and returns the real answer
+    got2 = _ad.debug_tool_processes(max_age=0.0)
+    check("antidebug: healthy sweep clears the failed flag",
+          got2 == [] and _ad.sweep_failed() is False, str(got2))
+    # child-pid debugger check: our own pid passed as a 'child' is
+    # deduped; dead/inaccessible pids raise nothing
+    check("antidebug: child sweep dedupes own pid + tolerates dead pids",
+          _ad.remote_debugger_attached((_os.getpid(), 0, 99999999)) is False,
+          "no debugger on this test process")
+finally:
+    _ad._tool_cache, _ad._sweep_failed = _saved_cache, _saved_fail
 
 # memory-halves: the whole key never rests in one buffer
 key_mat = dg._key_material()

@@ -34,7 +34,7 @@ import time
 
 from . import notify
 from .winproxy import _k32, restore_from_file, set_runonce, _write as _write_proxy, \
-    clear_runonce
+    clear_runonce, set_thread_description
 
 WAIT_OBJECT_0 = 0
 WAIT_TIMEOUT = 0x00000102          # 258
@@ -232,12 +232,21 @@ def _restore_and_notify(backup_path, mem_backup, parent_pid=0, reason=None,
             pass
         # CLI-tool routing: an HTTP_PROXY pointing at a now-dead proxy
         # port breaks git/curl/pip wholesale after a crash — remove the
-        # env entries HookIP wrote (record-matched, foreign values stay)
+        # env entries HookIP wrote (record-matched, foreign values stay).
+        # The port from the BACKUP widens the match to the exact
+        # 127.0.0.1:<port> form even when the env.json record is missing
+        # (its write is best-effort): without it, a record-less session
+        # left the dead-port HTTP_PROXY behind until the next launch.
         try:
-            from .winproxy import clear_user_env_proxy
-            clear_user_env_proxy()
+            from .winproxy import clear_user_env_proxy, backup_meta
+            mp, _mt = backup_meta()
+            clear_user_env_proxy(port=mp)
         except Exception:
-            pass
+            try:
+                from .winproxy import clear_user_env_proxy
+                clear_user_env_proxy()
+            except Exception:
+                pass
     try:
         if restored:
             if reason == "unresponsive":
@@ -281,6 +290,7 @@ def _restore_and_notify(backup_path, mem_backup, parent_pid=0, reason=None,
 
 
 def main(backup_path, parent_pid, event_name, beat_event_name=None):
+    set_thread_description("hookip-watchdog")
     SYNCHRONIZE = 0x00100000
     # the backup content is the watchdog's own safe copy: load it BEFORE
     # anything can go wrong, and keep it for the whole lifetime. It is

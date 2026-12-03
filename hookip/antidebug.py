@@ -59,6 +59,11 @@ DEBUG_TOOLS = frozenset({
     "idat", "idat64", "dnspy", "dnspy-x86", "dnspy-x64", "dnspyce",
     "dnspyex", "cheatengine", "cheatengine-x86_64", "cheatengine-i386",
     "windbg", "windbgx", "cdb", "ntsd", "scylla", "scyllax64", "scyllax86",
+    # Process Hacker / System Informer: unlike procexp-class monitors
+    # they can READ and WRITE another process's memory and inject
+    # DLLs (incl. HookIP's) — the modern 'RE tool parked on the
+    # machine'.
+    "processhacker", "processhacker2", "systeminformer",
 })
 
 
@@ -71,17 +76,35 @@ def _match_tool(basename):
     return any(basename.startswith(t + "-") for t in DEBUG_TOOLS)
 
 
-def remote_debugger_attached():
-    """True when a debugger is attached to THIS process (the kernel
-    reports a debug port for our PID). One syscall — safe to call on
-    every dashboard tick. Never raises."""
+def remote_debugger_attached(child_pids=()):
+    """True when a debugger is attached to THIS process — or to any of
+    `child_pids` (the watchdog twins). WEAK SPOT FIXED: only HookIP's
+    own PID was checked, so attaching a debugger to a watchdog child
+    (kill crash protection / wipe the backup silently) raised no
+    anti-tamper signal at all. Each child is one extra syscall with a
+    limited-rights handle; never raises."""
     try:
-        present = wintypes.BOOL(False)
-        if _kernel32.CheckRemoteDebuggerPresent(
-                _kernel32.GetCurrentProcess(), ctypes.byref(present)):
-            return bool(present.value)
+        me = os.getpid()
+        for pid in (me, *(pid for pid in child_pids if pid and pid != me)):
+            present = wintypes.BOOL(False)
+            if pid == me:
+                h = _kernel32.GetCurrentProcess()
+                own = True
+            else:
+                h = _kernel32.OpenProcess(
+                    _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                own = False
+            if not h:
+                continue # child died / inaccessible: no signal either way
+            try:
+                if _kernel32.CheckRemoteDebuggerPresent(
+                        h, ctypes.byref(present)) and present.value:
+                    return True
+            finally:
+                if not own:
+                    _kernel32.CloseHandle(h)
         return False
-    except Exception:              # noqa: BLE001 — never break the tick
+    except Exception: # noqa: BLE001 — never break the tick
         return False
 
 
@@ -102,33 +125,50 @@ def _tool_for_pid(pid):
         _kernel32.CloseHandle(h)
 
 
+_sweep_failed = False # last sweep could NOT enumerate PIDs — the
+                      # cached list (possibly []) is stale, not a clean
+                      # verdict
+
+def sweep_failed():
+    """True when the last process sweep could not enumerate PIDs (the
+    API failed), so the reported tool list is STALE — diagnostics must
+    say so instead of showing a green 'no RE tools' that was never
+    established. Never raises."""
+    return bool(_sweep_failed)
+
 _tool_cache = None          # (timestamp, [tool basenames])
 
 
 def debug_tool_processes(max_age=60.0):
     """Basenames of known RE tools currently running, cached ~1 min
     (a full PID sweep costs a few ms — too much for every tick, nothing
-    for once a minute). Never raises."""
-    global _tool_cache
+    for once a minute). Never raises.
+
+    BUGFIX: an EnumProcesses API failure used to CACHE an empty list
+    for the full 60 s — a transient failure reported a green 'no RE
+    tools' verdict that was never established. Now the failure keeps
+    the previous list (if any) and sets _sweep_failed so diagnostics
+    can honestly mark the answer stale."""
+    global _tool_cache, _sweep_failed
     now = time.monotonic()
     if _tool_cache is not None and now - _tool_cache[0] < max_age:
         return _tool_cache[1]
     found = []
+    api_ok = False
+    count = 0
     try:
         n = 4096
-        count = 0    # bound before the loop: an API failure on the FIRST
-        # probe broke before the assignment, and the sweep below then
-        # relied on the blanket except to mask the NameError
         while True:
             pids = (wintypes.DWORD * n)()
             needed = wintypes.DWORD()
             if not _kernel32.K32EnumProcesses(pids, ctypes.sizeof(pids),
                                               ctypes.byref(needed)):
-                break               # API failed — report last known/none
+                break # API failed — sweep_failed() reports the staleness
             count = needed.value // ctypes.sizeof(wintypes.DWORD)
-            if count < n:           # list fit — stable snapshot
+            if count < n: # list fit — stable snapshot
+                api_ok = True
                 break
-            n *= 2                  # grew between calls — retry bigger
+            n *= 2 # grew between calls — retry bigger
         me = os.getpid()
         for i in range(count):
             pid = pids[i]
@@ -137,7 +177,15 @@ def debug_tool_processes(max_age=60.0):
             name = _tool_for_pid(pid)
             if name and _match_tool(name) and name not in found:
                 found.append(name)
-    except Exception:              # noqa: BLE001 — never break the tick
+    except Exception: # noqa: BLE001 — never break the tick
         pass
-    _tool_cache = (now, found)
-    return found
+    if api_ok:
+        _sweep_failed = False
+        _tool_cache = (now, found)
+        return found
+    # the sweep itself broke: keep the LAST GOOD list for the caller
+    # (stale is better than a lying []) and flag it
+    _sweep_failed = True
+    if _tool_cache is not None:
+        return _tool_cache[1]
+    return []

@@ -188,6 +188,105 @@ class Tooltip:
             self._tip = None
 
 
+class TreeviewTips:
+    """Per-row tooltips for a ttk.Treeview.
+
+    Hovering a ROW shows that row's own text (built by the caller's
+    `row_text(iid)` callable — usually the full, untruncated values of
+    the row); hovering the widget but NOT a row (headers, empty area)
+    shows `default_text` — the plain 'what is this list' description a
+    whole-widget Tooltip used to give. Two tip systems on one widget
+    would overlap, so this REPLACES the plain Tooltip for trees.
+    Never raises; the tip follows the cursor between rows and hides
+    off-widget, same discipline as NotebookTips."""
+
+    def __init__(self, tree, row_text, default_text="", delay=350, width=420):
+        self.tree = tree
+        self.row_text = row_text        # callable(iid) -> str ('' = no tip)
+        self.default_text = default_text
+        self.delay = delay
+        self.width = width
+        self._after = None
+        self._tip = None
+        self._iid = None
+        tree.bind("<Motion>", self._motion, add="+")
+        tree.bind("<Leave>", self._hide, add="+")
+        tree.bind("<ButtonPress>", self._hide, add="+")
+        tree.bind("<Destroy>", self._hide, add="+")
+
+    def _cancel(self):
+        if self._after:
+            try:
+                self.tree.after_cancel(self._after)
+            except Exception:
+                pass
+            self._after = None
+
+    def _hide(self, _event=None):
+        self._cancel()
+        self._iid = None
+        if self._tip:
+            try:
+                self._tip.destroy()
+            except Exception:
+                pass
+            self._tip = None
+
+    def _motion(self, event):
+        try:
+            iid = self.tree.identify_row(event.y)
+        except Exception:
+            self._hide()
+            return
+        if iid == self._iid:
+            return                        # same row — keep the current tip
+        self._hide()
+        self._iid = iid
+        # row tip OR the default description — but never BOTH, and
+        # neither when the callable says '' (a row with nothing to add)
+        what = (lambda: self.row_text(iid)) if iid else \
+            (lambda: self.default_text)
+        try:
+            self._after = self.tree.after(self.delay, lambda: self._show(what))
+        except Exception:
+            self._after = None
+
+    def _show(self, what):
+        self._after = None
+        if self._tip:
+            return
+        try:
+            text = what()
+        except Exception:
+            text = ""                     # a dead callable must not raise
+        if not text or not text.strip():
+            return
+        tip = None
+        try:
+            x = self.tree.winfo_rootx() + 8
+            y = self.tree.winfo_rooty() + self.tree.winfo_height() + 6
+            tip = tk.Toplevel(master=self.tree.winfo_toplevel())
+            tip.wm_overrideredirect(True)
+            tip.attributes("-topmost", True)
+            tip.wm_geometry(f"+{x}+{y}")
+            lbl = tk.Label(
+                tip, text=text, bg="#12161f", fg="#e6e9f0",
+                relief="solid", borderwidth=1, font=("Segoe UI", 9),
+                justify="left", padx=8, pady=5, wraplength=self.width)
+            lbl.pack()
+            tip.bind("<Leave>", self._hide, add="+")
+            tip.bind("<Enter>", self._hide, add="+")
+            self._tip = tip
+            _animate_in(tip, x, y, anchor_widget=self.tree)
+        except Exception:
+            if tip is not None:          # same orphan fix as Tooltip._show
+                try:
+                    tip.destroy()
+                except Exception:
+                    pass
+            self._tip = None
+
+
 class NotebookTips:
     """Tooltips for ttk.Notebook TAB headers (a plain Tooltip can't target
     a tab). Hovering a tab shows that tab's description; the tip follows

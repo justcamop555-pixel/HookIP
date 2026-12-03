@@ -48,7 +48,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 import threading
 import time
@@ -129,6 +128,9 @@ def _tasklist_images():
 def _cli_path(names, fallback_paths=()):
     """Resolve a CLI executable: PATH first, then well-known install
     paths. Returns the path or None. (Tests stub this function.)"""
+    # LAZY import: shutil pulls fnmatch/bz2/lzma (~11 ms) — only the VPN
+    # detection tick needs it, module import paid it on every start
+    import shutil
     for n in names:
         try:
             p = shutil.which(n)

@@ -1,7 +1,6 @@
 """Windows toast notifications for HookIP — pure stdlib."""
 import os
 import subprocess
-import tempfile
 import threading
 import time
 
@@ -118,17 +117,23 @@ $xml.LoadXml('<toast activationType="protocol" launch="hookip:show" scenario="de
 $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
 {expiration_line}[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('HookIP.Desktop').Show($toast)
 """
-        # unique per toast: two rapid notifications from one process used
-        # to share a path — the second write could clobber the first before
-        # its PowerShell had read it (or serve a half-written script)
-        path = os.path.join(
-            tempfile.gettempdir(),
-            f"hookip_toast_{os.getpid()}_{time.time_ns()}.ps1")
-        with open(path, "w", encoding="utf-8-sig") as fh:   # BOM: PS 5.1 needs it
-            fh.write(ps)
+        # ENCODED COMMAND, no temp file. The old transport wrote a
+        # plaintext .ps1 into the SHARED %TEMP% and spawned PowerShell
+        # with -ExecutionPolicy Bypass against it — three weaknesses
+        # in one: (1) another process could swap the file between the
+        # write and PowerShell's read and run arbitrary code as this
+        # user (classic TOCTOU); (2) Bypass against a world-readable
+        # script is a standing antivirus heuristic hit; (3) a KILLED
+        # process never cleaned up — 50 stale hookip_toast_*.ps1
+        # files accumulated on one machine. Passing the script as
+        # -EncodedCommand (base64 UTF-16LE) touches no disk, needs no
+        # policy flag, and cannot be swapped mid-read.
+        import base64
+        encoded = base64.b64encode(ps.encode("utf-16-le")).decode(
+            "ascii")
         subprocess.Popen(
-            ["powershell", "-NoProfile", "-STA", "-WindowStyle", "Hidden",
-             "-ExecutionPolicy", "Bypass", "-File", path],
+            ["powershell", "-NoProfile", "-STA", "-WindowStyle",
+             "Hidden", "-EncodedCommand", encoded],
             creationflags=CREATE_NO_WINDOW,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         # record the dedupe only after the toast actually went out —
@@ -136,14 +141,6 @@ $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
         if key is not None:
             with _cooldown_lock:
                 _last_fired[key] = time.monotonic()
-        # clean up the temp script shortly after (best effort)
-        def cleanup():
-            try:
-                time.sleep(timeout_s + 4)
-                os.remove(path)
-            except OSError:
-                pass
-        threading.Thread(target=cleanup, daemon=True).start()
         return True
     except Exception:
         return False

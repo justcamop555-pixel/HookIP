@@ -2322,6 +2322,329 @@ def test_reconnect_dials_actual_endpoint():
 
     print()
 
+# ---- DoH/SNI-less audit round: breaker re-arm, stale cap, clear-cache, ---
+# ---- pool LRU -----------------------------------------------------------
+def test_breaker_rearms_after_cooldown():
+    """CONFLICT BUG: the breaker's `name not in self._cb_open` guard never
+    set a SECOND cooldown — after the first cooldown expired the stale
+    entry stayed in the map, every later failure hit the guard, and the
+    breaker was DEAD for the rest of the session: the blocked resolver
+    was retried on EVERY lookup again (a hedge slot + 0.4 s each). A
+    failure after an expired cooldown must re-arm it."""
+    fail = OSError("blocked (simulated)")
+    scripts = {n: [fail] for n, _, _ in dohmod.RESOLVERS}
+    r = script_resolver(scripts, pool_max=2)
+    name = "Cloudflare"
+    for _ in range(3):
+        r._cb_note(name, ok=False)
+    with r._lock:
+        open1 = r._cb_open.get(name)
+    check("breaker: 3 failures arm the cooldown",
+          open1 is not None and open1 > time.time(), str(open1))
+    # one more failure while cooling (the old guard skipped re-arming)
+    r._cb_note(name, ok=False)
+    with r._lock:
+        open2 = r._cb_open.get(name)
+    check("breaker: failures during cooldown do not extend it",
+          open2 == open1, f"{open1} -> {open2}")
+    # cooldown EXPIRES; the next failure must re-arm a FRESH cooldown
+    with r._lock:
+        r._cb_open[name] = time.time() - 1.0   # expired
+    r._cb_note(name, ok=False)
+    with r._lock:
+        open3 = r._cb_open.get(name)
+    check("breaker: a failure after expiry RE-ARMS the cooldown",
+          open3 is not None and open3 > time.time(), str(open3))
+    # a success clears everything (recovery log included)
+    r._cb_note(name, ok=True)
+    with r._lock:
+        cleared = name not in r._cb_open and r._cb_fail.get(name) == 0
+    check("breaker: success clears the cooldown and the fail count",
+          cleared, str((r._cb_open.get(name), r._cb_fail.get(name))))
+
+
+def test_total_outage_negative_is_brief():
+    """A total DNS outage (every resolver transport-dead — no DoH note,
+    no verified negative) is NOT a dead-domain verdict. The old code
+    cached the refusal for 120 s: every host ATTEMPTED during a network
+    flap (Teams trouter, roblox APIs, discord gateway in the wild log)
+    kept 'refusing to connect' minutes after the network was back, and
+    each retry DURING the outage re-armed the 120 s. The outage negative
+    now expires in ~5 s; real verdicts keep their long ttls."""
+    r = make_resolver()
+    r._via_doh = lambda host, qtype: ([], 120, None)   # transports dead
+    r._via_tcp_dns = lambda *a, **k: ([], 120)
+    r._via_udp_dns = lambda *a, **k: ([], 120)
+    r._via_system = lambda *a, **k: ([], 120)
+    try:
+        r._lookup_uncached("outage.test", 1, time.time())
+        check("total outage raises ResolveError", False, "no raise")
+    except ResolveError as e:
+        check("total outage raises ResolveError",
+              "no addresses" in str(e), str(e)[:80])
+    with r._lock:
+        entry = r._neg_cache.get(("outage.test", 1))
+    check("outage negative cached ~5 s (not 120)",
+          entry is not None and 2 <= entry[0] - time.time() <= 8,
+          f"ttl={entry[0] - time.time():.1f}s" if entry else "missing")
+    # and the cache EXPIRES: a lookup a few seconds later must re-probe
+    # (the patched chain now answers) instead of raising '(cached)'
+    time.sleep(5.5)
+    r._via_doh = lambda host, qtype: (["93.184.216.34"], 300, None)
+    ips = r._lookup_uncached("outage.test", 1, time.time())
+    check("after the outage window the host resolves again",
+          ips == ["93.184.216.34"], str(ips))
+
+
+def test_query_other_edges_finds_other_regions():
+    """The clientsettingscdn storm: every resolver agreed on the one dead
+    edge, so the hedged race never collected an alternate. When the edge
+    dies, HookIP must be able to ASK the other resolvers directly for
+    their regional answers — without touching the answer cache."""
+    r = make_resolver(pool_max=4)
+    # the cached (won) answer is the dead edge
+    now = time.time()
+    with r._lock:
+        r._cache[("clientsettingscdn.roblox.com", 1)] = (
+            now + 60, ["128.116.30.3"])
+
+    def session(name, dns_host, ip):
+        c = FakeConn(ip, name)
+        # each resolver answers its own region's edge
+        edge = {"ControlD": "128.116.30.3",
+                "Google": "128.116.102.3",
+                "AdGuard": "128.116.95.3",
+                "Cloudflare": "128.116.102.3"}.get(name)
+        c.default = addrs(edge) if edge else servfail()
+        assert c._reqlock.acquire(blocking=False)
+        return c
+
+    r._doh_session = session
+    with mock.patch.object(dohmod, "dnsmsg", StubDns):
+        found = r.query_other_edges("clientsettingscdn.roblox.com",
+                                    max_resolvers=3)
+    check("other resolvers' regional edges found (won answer excluded)",
+          found == ["128.116.102.3", "128.116.95.3"], str(found))
+    with r._lock:
+        hit = r._cache.get(("clientsettingscdn.roblox.com", 1))
+        alts = r._alt_addrs.get("clientsettingscdn.roblox.com")
+    check("the answer cache is untouched (the primary answer stands)",
+          hit is not None and hit[1] == ["128.116.30.3"], str(hit))
+    check("found edges recorded into the alternate pool",
+          alts is not None and "128.116.102.3" in alts[1], str(alts))
+
+    # bounded: at most max_resolvers resolver attempts fire
+    r2 = make_resolver(pool_max=4)
+    with r2._lock:
+        r2._cache[("bounded.test", 1)] = (time.time() + 60, ["9.9.9.1"])
+    made = []
+
+    def counting_session(name, dns_host, ip):
+        made.append(name)
+        c = FakeConn(ip, name)
+        c.default = addrs("10.1.1.%d" % len(made))
+        assert c._reqlock.acquire(blocking=False)
+        return c
+
+    r2._doh_session = counting_session
+    with mock.patch.object(dohmod, "dnsmsg", StubDns):
+        r2.query_other_edges("bounded.test", max_resolvers=2)
+    check("resolver attempts capped at max_resolvers", len(made) == 2,
+          str(made))
+
+
+def test_outage_negative_not_stretched_by_retry():
+    """Every retry DURING the outage used to re-arm the 120-s negative.
+    With the 5-s outage ttl the poison window stays ~5 s no matter how
+    many attempts fire while the network is down."""
+    r = make_resolver()
+    r._via_doh = lambda host, qtype: ([], 120, None)
+    r._via_tcp_dns = lambda *a, **k: ([], 120)
+    r._via_udp_dns = lambda *a, **k: ([], 120)
+    r._via_system = lambda *a, **k: ([], 120)
+    for i in range(4):
+        try:
+            r._lookup_uncached(f"flap.test", 1, time.time())
+        except ResolveError:
+            pass
+        with r._lock:
+            entry = r._neg_cache.get(("flap.test", 1))
+        check(f"retry {i + 1}: negative still ~5 s",
+              entry is not None and 2 <= entry[0] - time.time() <= 8,
+              f"ttl={entry[0] - time.time():.1f}s" if entry else "missing")
+
+
+def test_alt_addrs_recorded_and_bounded():
+    """ALTERNATE ADDRESSES: the hedged DoH race discards every
+    non-winning positive answer; geo-DNS services (Roblox's is the wild
+    case) answer different regional edges per resolver region, so the
+    discarded answers are usable alternates for a host whose single
+    resolved edge is dead."""
+    r = make_resolver()
+    r._record_alt_addrs("edge.test", ["128.116.30.3"])
+    r._record_alt_addrs("edge.test", ["128.116.102.3", "128.116.30.3"])
+    alts = r.alt_positive("edge.test")
+    check("alternates merged and deduped",
+          alts == ["128.116.30.3", "128.116.102.3"], str(alts))
+    check("alt_positive returns a COPY (caller can't corrupt the pool)",
+          alts is not r.alt_positive("edge.test"), "")
+    r._record_alt_addrs("edge.test", [f"10.9.9.{i}" for i in range(10)])
+    alts2 = r.alt_positive("edge.test")
+    # oldest-first merge: the pool stays STABLE for a host (the same set
+    # of edges is raced on every dead-edge connection, not reshuffled)
+    check("per-host cap keeps the pool bounded and stable",
+          len(alts2) == r._ALT_PER_HOST
+          and "10.9.9.3" in alts2 and "10.9.9.9" not in alts2, str(alts2))
+    # expiry: entries older than _ALT_TTL are dropped, not served
+    with r._lock:
+        r._alt_addrs["old.test"] = (
+            time.time() - r._ALT_TTL - 1, ["1.2.3.4"])
+    check("expired alternates dropped",
+          r.alt_positive("old.test") == [], "")
+    check("unknown host -> no alternates", r.alt_positive("nope.test") == [], "")
+    # bounded like the other per-host maps
+    for i in range(r._ALT_MAX_HOSTS + 10):
+        r._record_alt_addrs(f"host{i}.test", [f"10.0.0.{i % 256}"])
+    check("host count bounded", len(r._alt_addrs) <= r._ALT_MAX_HOSTS,
+          str(len(r._alt_addrs)))
+    r.clear_cache()
+    check("Clear DNS cache clears the alternate pool",
+          r.alt_positive("edge.test") == [], "")
+
+
+def test_hedged_loser_recorded_as_alternate():
+    """The hedge thread's positive answer must be recorded even after the
+    caller left with the fast winner: Roblox geo-DNS answers different
+    edges per resolver region, and the loser's edge is the alternate the
+    proxy needs when the winner's edge dies."""
+    r = make_resolver(pool_max=4)
+
+    def slow_request(host, payload, timeout=5.0):
+        time.sleep(0.8)                      # hedge fires at 0.4 s
+        return addrs("128.116.102.3")        # the LOSING resolver's edge
+
+    slow = FakeConn("1.1.1.1", "Cloudflare")
+    slow.request = slow_request
+    fast = FakeConn("8.8.8.8", "Google")
+    fast.default = addrs("128.116.30.3")     # the winner's edge
+
+    def session(name, dns_host, ip):
+        c = slow if name == "Cloudflare" else fast
+        c._reqlock.acquire(blocking=False)
+        return c
+
+    r._doh_session = session
+    with mock.patch.object(dohmod, "dnsmsg", StubDns):
+        ips, ttl, note = r._via_doh("geoedge.test", 1)
+        check("hedged winner unaffected", ips == ["128.116.30.3"], str(ips))
+        time.sleep(1.0)   # the loser thread finishes INSIDE the mock —
+                          # its parse_response needs the stubbed dnsmsg
+    alts = r.alt_positive("geoedge.test")
+    check("losing resolver's edge recorded as alternate",
+          "128.116.102.3" in alts, str(alts))
+
+
+def test_doh_attempt_error_prefix_not_doubled():
+    """An inner failure that already carries the resolver name (the
+    candidate loop's 'no reachable endpoint') used to come back as
+    'Google: Google: no reachable endpoint (...)' after the outer
+    handler re-prefixed it — the WARN line in the wild was doubled."""
+    r = make_resolver()
+
+    def failing_session(name, dns_host, ip):
+        c = FakeConn(ip, name)
+        c.default = ResolveError(f"{name}: no reachable endpoint (net down)")
+        # real _doh_session hands the conn out with the per-conn lock HELD
+        assert c._reqlock.acquire(blocking=False)
+        return c
+
+    r._doh_session = failing_session
+    kind, msg, _note = r._doh_attempt("Google", "cloudflare-dns.com",
+                                      "1.1.1.1", "h.test", 1, b"q")
+    check("error carries the resolver name exactly once",
+          kind == "err" and msg == "Google: no reachable endpoint (net down)",
+          msg)
+
+
+def test_stale_cap_ends_staleness():
+    """BUG: the total-staleness cap only popped the STAMP — the next
+    lookup found `since is None`, stamped a fresh window, and served the
+    same stale answer for ANOTHER STALE_MAX. The cap now drops the cache
+    entry itself: after the cap fires, the answer is simply gone."""
+    r = make_resolver(pool_max=2)
+    r._via_doh = lambda host, qtype: ([], 120, "error: all failed")
+    r._via_tcp_dns = lambda *a, **k: ([], 0)
+    r._via_udp_dns = lambda *a, **k: ([], 0)
+    r._via_system = lambda *a, **k: ([], 0)
+    now = time.time()
+    r._cache[("cap2.host.name", 1)] = (now - 60, ["9.9.9.9"])
+    ips = r.resolve("cap2.host.name")
+    check("stale cap: serve #1 works and stamps",
+          ips == ["9.9.9.9"] and "cap2.host.name" in r._stale_since,
+          f"ips={ips}")
+    future_ts = now + 700          # > _STALE_MAX since the first serve
+    r._cache[("cap2.host.name", 1)] = (future_ts - 40, ["9.9.9.9"])
+    with mock.patch.object(dohmod.time, "time", lambda: future_ts):
+        try:
+            r.resolve("cap2.host.name")
+            served = True
+        except ResolveError:
+            served = False
+        check("stale cap: the capped lookup refuses",
+              not served, "served past the cap")
+        # THE FIX: one more lookup in the same far-future clock must ALSO
+        # refuse (the old stamp-pop re-opened the window here)
+        try:
+            r.resolve("cap2.host.name")
+            served2 = True
+        except ResolveError:
+            served2 = False
+    check("stale cap: staleness does NOT reopen after the cap",
+          not served2, "re-served stale after the cap")
+
+
+def test_clear_cache_clears_bypass():
+    """'Clear DNS cache' must clear the per-domain secure-DNS bypass list
+    too: a user clearing the cache to RE-TEST a domain would still see
+    the diagnostics row claim it was force-ignored (and the resolver
+    would keep skipping DoH for it)."""
+    r = make_resolver(pool_max=2)
+    r._doh_bypass["blocked.test"] = (time.time() + 900, "test")
+    r._stale_since["old.test"] = time.time() - 1
+    r._nx_flip_warned["flip.test"] = time.time() - 1
+    r._cache[("a.test", 1)] = (time.time() + 60, ["1.2.3.4"])
+    r.clear_cache()
+    check("clear_cache: the DoH bypass list is cleared",
+          not r._doh_bypass, str(r._doh_bypass))
+    check("clear_cache: stale/tamper bookkeeping cleared",
+          not r._stale_since and not r._nx_flip_warned, "bookkeeping")
+    check("clear_cache: the answer cache is cleared",
+          not r._cache, str(r._cache))
+
+
+def test_pool_checkout_lru():
+    """Pool checkout always took conns[0]: one connection was hammered
+    while the others idled past the ~25 s keep-alive window and were
+    killed as stale (bursts re-paid TLS handshakes for conns that never
+    got used). Checkout must prefer the LEAST-RECENTLY-USED conn."""
+    r = make_resolver(pool_max=3)
+    old = FakeConn("1.1.1.1", "h")
+    mid = FakeConn("1.1.1.1", "h")
+    new = FakeConn("1.1.1.1", "h")
+    old.used = time.time() - 20
+    mid.used = time.time() - 10
+    new.used = time.time() - 1
+    r._pool["Cloudflare"] = [new, old, mid]   # order scrambled on purpose
+    c = r._doh_session("Cloudflare", "h", "1.1.1.1")
+    check("pool checkout: least-recently-used connection first",
+          c is old, f"got {c.ip if c is not None else None}")
+    r._release_doh(c)
+    c2 = r._doh_session("Cloudflare", "h", "1.1.1.1")
+    check("pool checkout: next-LRU after release",
+          c2 is mid, f"got {c2.ip if c2 is not None else None}")
+    r._release_doh(c2)
+
+
 if __name__ == "__main__":
 
     test_pool_max()
@@ -2381,6 +2704,16 @@ if __name__ == "__main__":
     test_min_ttl_includes_cname()
     test_clear_cache_spares_checked_out_conns()
     test_reconnect_dials_actual_endpoint()
+    test_breaker_rearms_after_cooldown()
+    test_stale_cap_ends_staleness()
+    test_clear_cache_clears_bypass()
+    test_pool_checkout_lru()
+    test_query_other_edges_finds_other_regions()
+    test_total_outage_negative_is_brief()
+    test_outage_negative_not_stretched_by_retry()
+    test_doh_attempt_error_prefix_not_doubled()
+    test_alt_addrs_recorded_and_bounded()
+    test_hedged_loser_recorded_as_alternate()
 
 
     print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")

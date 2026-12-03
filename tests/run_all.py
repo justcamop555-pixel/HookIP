@@ -208,7 +208,14 @@ def main(argv=None):
             proc = None
             summary = f"Summary: 0/0 (could not run: {exc})"
             ok = False
-        results.append((suite, summary, dt, ok))
+        # SKIP VISIBILITY: a suite's own 'skipped when …' checks count as
+        # PASSES in its Summary — the green total can silently include
+        # checks that never ran. Count the suite's own SKIP labels (its
+        # check() prints them) so the TOTAL can say how many never ran.
+        skip_lines = sum(1 for ln in ((proc.stdout or "") if proc
+                                      else "").splitlines()
+                         if ln.startswith("SKIP"))
+        results.append((suite, summary, dt, ok, skip_lines))
         # per-suite canary: name the suite that leaked instead of only
         # failing at the end — the WPAD flag is checked here too (a leak
         # there is silent and would flip the user's 'Automatically detect
@@ -263,7 +270,7 @@ def main(argv=None):
                               + (proc.stderr.strip().splitlines()[-1]))
         failed = failed or not ok
 
-    totals = [_nums(s) for _, s, _, _ in results]
+    totals = [_nums(s) for _, s, _, _, _ in results]
     total_pass = sum(a for a, _ in totals)
     total_all = sum(b for _, b in totals)
 
@@ -324,9 +331,12 @@ def main(argv=None):
                           "write in the suites above.")
                 except OSError:
                     pass
+    total_skipped = sum(r[4] for r in results)
     print()
     print(f"TOTAL: {total_pass}/{total_all} checks in {len(results)} suites — "
-          f"{'ALL GREEN' if not failed and results else 'FAILURES PRESENT'}")
+          f"{'ALL GREEN' if not failed and results else 'FAILURES PRESENT'}"
+          + (f" ({total_skipped} SKIPPED — counted as passes but did not "
+             f"run on this machine)" if total_skipped else ""))
     return 0 if (not failed and results) else 1
 
 

@@ -1052,7 +1052,21 @@ def _key_write_probe():
         return False
 
 
-def harden_key_reg_acl():
+_key_acl_fail_reason = None     # why the last hardening attempt failed
+                                # (surfaced in diagnostics: the wild log
+                                # showed a machine where the WARN
+                                # 'key registry ACL default — retry on
+                                # next start' recurred every session with
+                                # no reason anywhere)
+
+
+def key_acl_fail_reason():
+    """Why the last per-process hardening attempt failed (None when it
+    succeeded or never ran). Read-only for callers."""
+    return _key_acl_fail_reason
+
+
+def harden_key_reg_acl(record=None):
     """Lock HKCU/Software/HookIP down to the current user + SYSTEM.
 
     ONE atomic SetNamedSecurityInfoW call with a PROTECTED DACL that is
@@ -1065,26 +1079,35 @@ def harden_key_reg_acl():
     probe runs — any failure restores the snapshot (owner rights always
     keep DACL access, so the restore cannot itself be locked out).
     Best-effort; returns False on any failure — callers must tolerate
-    False (default ACL = only the pre-existing risk, never a lockout)."""
+    False (default ACL = only the pre-existing risk, never a lockout).
+    record: optional list — human-readable failure reasons are appended
+    (the bool return type is unchanged for every caller)."""
+    def _why(msg):
+        global _key_acl_fail_reason
+        _key_acl_fail_reason = msg
+        if record is not None:
+            record.append(msg)
+        return False
     full = _key_reg_full_path()
     if not full:
-        return False
+        return _why("key path unavailable (test path)")
     sid = _current_user_sid()
     if not sid:
-        return False
+        return _why("current-user SID could not be resolved")
     try:
         # only harden a key that HAS the key-material value: probing
         # below queries it, and hardening an unrelated key is pointless
         try:
             _reg_get(_KEY_REGISTRY_VALUE)
         except OSError:
-            return False
+            return _why("key material value not present yet")
         snapshot = _read_key_dacl_snapshot(full)
         if snapshot is None:
-            return False          # no rollback available — do not write
+            return _why("DACL snapshot unavailable — refusing to write "
+                        "without rollback")
         built = _build_key_dacl(sid)
         if not built:
-            return False
+            return _why("ACE construction failed (SID ambiguity)")
         dacl_buf, _size = built
         keep = ctypes.create_string_buffer(dacl_buf, _size)
         err = _advapi32.SetNamedSecurityInfoW(
@@ -1092,8 +1115,12 @@ def harden_key_reg_acl():
             _PROTECTED_DACL_SECURITY_INFORMATION,
             None, None, ctypes.cast(keep, ctypes.c_void_p), None)
         if err != 0:
-            return False
+            return _why(f"SetNamedSecurityInfoW failed (code {err}) — "
+                        "security software or a managed policy may be "
+                        "reverting registry ACLs")
         if _key_write_probe():
+            global _key_acl_fail_reason
+            _key_acl_fail_reason = None
             return True
         # the new DACL locked our own values out — restore the old one
         # (owner rights keep DACL write access through ANY DACL)
@@ -1101,9 +1128,10 @@ def harden_key_reg_acl():
         _advapi32.SetNamedSecurityInfoW(
             full, _SE_REGISTRY_KEY, _DACL_SECURITY_INFORMATION,
             None, None, ctypes.cast(snap_buf, ctypes.c_void_p), None)
-        return False
-    except Exception:
-        return False
+        return _why("hardened DACL locked our own access out — rolled "
+                    "back (managed-policy interference is likely)")
+    except Exception as exc:   # noqa: BLE001 — never break crypto init
+        return _why(f"unexpected failure ({type(exc).__name__})")
 
 
 def key_acl_is_hardened():
@@ -1470,8 +1498,11 @@ def sweep_plaintext(app_dir):
     - winhttp_backup.txt        (older version's plaintext winhttp dump)
     - settings.json.*.tmp       (stale atomic-save temp files; encrypted
                                  content, but hygiene)
-    - %TEMP% hookip_toast_*.ps1 (toast scripts older than 24 h; new ones
-                                 self-delete after running)
+    - %TEMP% hookip_toast_*.ps1 (LEGACY litter only — the current
+                                 notifier passes its script via
+                                 -EncodedCommand and touches no disk;
+                                 the 24 h age guard keeps a still-
+                                 running OLD build's live script safe)
     """
     import glob as _glob
     import time as _time

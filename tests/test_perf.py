@@ -174,6 +174,37 @@ def test_real_machine_smoke():
 test_real_machine_smoke()
 
 
+def test_startup_import_diet():
+    """The import chain used to pay ~60 ms for modules only rare paths
+    need: urllib.request/error (http.client + email.parser — the update
+    worker imports its own), tempfile (one toast script) and shutil (one
+    shutil.which call). They are imported lazily inside those functions
+    now; a fresh interpreter importing hookip.app must NOT load them."""
+    import subprocess
+    code = ("import sys; import hookip.app; "
+            "print('urllib.request' in sys.modules, "
+            "'tempfile' in sys.modules, 'shutil' in sys.modules)")
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True,
+        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        timeout=120)
+    if proc.returncode != 0:
+        check("startup import diet (fresh interpreter)", False,
+              proc.stderr.strip()[:200])
+        return
+    urllib_loaded, tempfile_loaded, shutil_loaded = (
+        part == "True" for part in proc.stdout.split())
+    check("importing hookip.app does NOT load urllib.request",
+          not urllib_loaded, proc.stdout)
+    check("importing hookip.app does NOT load tempfile",
+          not tempfile_loaded, proc.stdout)
+    check("importing hookip.app does NOT load shutil",
+          not shutil_loaded, proc.stdout)
+
+
+test_startup_import_diet()
+
+
 for fn in (test_tiers, test_physical_cores, test_per_tier_limits,
            test_profile_threadsafe, test_log_uses_profile):
     fn()

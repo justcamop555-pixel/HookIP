@@ -32,8 +32,10 @@ WM_NULL = 0x0000
 TPM_RIGHTBUTTON = 0x0002
 TPM_BOTTOMALIGN = 0x0020
 TPM_RETURNCMD = 0x0100
+MF_STRING, MF_GRAYED, MF_SEPARATOR = 0x0000, 0x0001, 0x0800
 MENU_SHOW, MENU_TOGGLE, MENU_EXIT = 1, 2, 3
 MENU_UPDATE = 4                       # 'Check for updates' from the tray
+_TRAY_SEQ = 0                         # process-wide: class names never repeat
 
 
 def _menu_event(cmd_id):
@@ -159,6 +161,7 @@ class TrayIcon:
         self._visible = False
         self._failed = False
         self._menu_running = False    # proxy running (menu label only)
+        self._menu_starting = False   # two-phase Start in progress
 
     # -- public ------------------------------------------------------------
     def start(self):
@@ -206,15 +209,25 @@ class TrayIcon:
         elif self._failed:
             self._failed = False       # TaskbarCreated recovery
 
-    def set_menu_state(self, running):
+    def set_menu_state(self, running, starting=False):
         """Reflect the proxy state in the next popup's Start/Stop label.
-        Plain bool assignment — safe from any thread."""
+        starting=True grays the item out: the two-phase Start is already
+        in flight and a click would be silently ignored — a menu that
+        still says '▶ Start proxy' while the start is running invites
+        exactly that dead click. Plain bool assignment — safe from any
+        thread."""
         self._menu_running = bool(running)
+        self._menu_starting = bool(starting)
 
     def set_tip(self, tip):
         self._title = tip[:127]
-        if self._visible:
-            self._modify()
+        if self._visible and not self._modify():
+            # NIM_MODIFY failed: the icon vanished under us (explorer
+            # restarted between add and modify) while _visible still said
+            # True — every later tip update would silently fail forever.
+            # Re-add now; _after_add re-marks the failed state if that
+            # fails too, so available() stops claiming an icon exists.
+            self._after_add(self._add())
 
     @property
     def available(self):
@@ -290,8 +303,23 @@ class TrayIcon:
             # name — RegisterClassW would fail and the second window would
             # silently be created with the FIRST instance's wndproc (its
             # menu clicks routed to the other instance's event queue)
-            wc.lpszClassName = f"HookIPTrayWnd_{id(self):x}"
-            _user32.RegisterClassW(ctypes.byref(wc))
+            # id(self) ALONE is not enough: CPython reuses object ids —
+            # a TrayIcon recreated at a recycled address would re-register
+            # the DEAD instance's class (RegisterClassW fails with
+            # ERROR_CLASS_ALREADY_EXISTS) and CreateWindowExW would then
+            # succeed under the OLD class, routing every click into the
+            # dead instance's event queue — an icon that does nothing,
+            # forever. The process-wide sequence number never repeats.
+            global _TRAY_SEQ
+            _TRAY_SEQ += 1
+            wc.lpszClassName = f"HookIPTrayWnd_{_TRAY_SEQ:04x}_{id(self):x}"
+            _user32.RegisterClassW.restype = wintypes.ATOM
+            if not _user32.RegisterClassW(ctypes.byref(wc)):
+                # never create the window under a class this instance
+                # does not own: its wndproc would be somebody else's
+                self._failed = True
+                self._ready.set()
+                return
             # never-visible top-level window (message-only windows are not
             # reliably delivered tray callbacks by all shells)
             self._hwnd = _user32.CreateWindowExW(
@@ -314,6 +342,11 @@ class TrayIcon:
             while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 _user32.TranslateMessage(ctypes.byref(msg))
                 _user32.DispatchMessageW(ctypes.byref(msg))
+            # the loop ended WITHOUT a WM_QUIT (GetMessageW error, e.g. a
+            # stomped hwnd): WM_DESTROY never ran, so its _remove never
+            # ran — the icon would ghost in the tray. _remove() is guarded
+            # by _visible, so the normal WM_DESTROY path no-ops here.
+            self._remove()
         except Exception:
             self._failed = True
             self._ready.set()
@@ -328,11 +361,20 @@ class TrayIcon:
         if not menu:
             return
         try:
-            MF_STRING, MF_SEPARATOR = 0x0000, 0x0800
+            # state line first, GRAYED (id 0 -> never selectable): the
+            # menu is often the only surface the user sees (the window is
+            # hidden to the tray), so it should say WHERE HookIP stands
+            _user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0,
+                                self._title or "HookIP")
+            _user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            if self._menu_starting:
+                _user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, MENU_TOGGLE,
+                                    "⏳ Starting…")
+            else:
+                _user32.AppendMenuW(menu, MF_STRING, MENU_TOGGLE,
+                                    "⏹ Stop proxy" if self._menu_running
+                                    else "▶ Start proxy")
             _user32.AppendMenuW(menu, MF_STRING, MENU_SHOW, "Show HookIP")
-            _user32.AppendMenuW(menu, MF_STRING, MENU_TOGGLE,
-                                "⏹ Stop proxy" if self._menu_running
-                                else "▶ Start proxy")
             _user32.AppendMenuW(menu, MF_STRING, MENU_UPDATE,
                                 "Check for updates")
             _user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
@@ -374,7 +416,7 @@ class TrayIcon:
         nid.uFlags = NIF_TIP | (NIF_ICON if self._hicon else 0)
         nid.hIcon = self._hicon or None
         nid.szTip = self._title
-        _shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+        return bool(_shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid)))
 
     def _remove(self):
         if not self._hwnd or not self._visible:

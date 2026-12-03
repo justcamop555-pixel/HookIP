@@ -24,6 +24,17 @@ import winreg
 # must use use_last_error=True + ctypes.get_last_error(), and give handles
 # their true 64-bit type instead of truncating to c_int.
 _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+try:
+    # Win10 1607+: the thread description is the string WinDbg / Process
+    # Explorer show instead of '<unknown thread start>' — every long-lived
+    # HookIP worker names itself (see set_thread_description)
+    _k32.SetThreadDescription.argtypes = [wt.HANDLE, wt.LPCWSTR]
+    _k32.SetThreadDescription.restype = ctypes.c_long
+    _k32.GetThreadDescription.argtypes = [wt.HANDLE,
+                                          ctypes.POINTER(wt.LPCWSTR)]
+    _k32.GetThreadDescription.restype = ctypes.c_long
+except (AttributeError, OSError):
+    pass # pre-1607 Windows — the helper no-ops
 _k32.CreateMutexW.restype = wt.HANDLE
 _k32.CreateMutexW.argtypes = [wt.HANDLE, wt.BOOL, wt.LPCWSTR]
 _k32.ReleaseMutex.argtypes = [wt.HANDLE]
@@ -156,6 +167,80 @@ ENV_PATH = os.path.join(_app_dir(), "env.json")
 ENV_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
 
 
+def _env_no_proxy_entries(excluded):
+    """Exclusion patterns fit for a NO_PROXY suffix list (comma-separated):
+    normalized the same way the exclusions feature normalizes them
+    (scheme/userinfo/port/padding cut, '*.x' collapsed to 'x'), with
+    NO_PROXY-incompatible forms dropped — NO_PROXY cannot express shExpMatch
+    wildcards ('staging?.x.com' would be a LITERAL dot), and a comma,
+    quote or control char inside the list would corrupt every entry after
+    it for tools that parse it strictly. Returns the clean suffix list."""
+    out = []
+    for pat in (excluded or []):
+        s = str(pat or "").strip().lower().rstrip(".")
+        had_scheme = bool(re.match(r"^[a-z0-9+.-]+://", s))
+        if had_scheme:
+            s = re.sub(r"^[a-z0-9+.-]+://", "", s)
+        # cut path/userinfo — but only cut the QUERY part on a real URL:
+        # in a scheme-less pattern '?' is a shExpMatch wildcard the
+        # exclusions feature deliberately keeps (same rule as the
+        # tunnel-side normalizer), and NO_PROXY cannot express it —
+        # reject those below instead of truncating them into a WRONG
+        # bare name ('staging?.x.com' cut at '?' became 'staging',
+        # which as a NO_PROXY suffix matches hosts it was never meant
+        # to match)
+        s = (s.split("/")[0].split("?")[0] if had_scheme
+             else s.split("/")[0]).split("@")[-1]
+        if s.startswith("[") and "]" in s:
+            s = s[1:].split("]")[0]
+        elif s.count(":") == 1 and s.split(":", 1)[1].isdigit():
+            s = s.split(":", 1)[0]
+        s = s.strip(".")
+        if s.startswith("*."):
+            s = s[2:]          # a suffix list already covers subdomains
+        if (not s or "*" in s or "?" in s or "," in s
+                or any(ord(c) < 0x20 or ord(c) == 0x7f for c in s)
+                or any(c in s for c in "\"'\\;")):
+            continue
+        if any(ord(c) > 127 for c in s):
+            # IDN in punycode: the tunnel/PAC/ProxyOverride sides all
+            # compare the punycode wire form — a UTF-8 NO_PROXY entry
+            # would never match the punycode hostname the tool sees
+            # (the excluded IDN site stayed fragmented through HookIP
+            # for CLI tools only)
+            try:
+                s = ".".join(
+                    l if (not l or l.startswith("*"))
+                    else l.encode("idna").decode("ascii")
+                    for l in s.split("."))
+            except (UnicodeError, OSError):
+                continue       # unencodable -> the other sides can't either
+        if s in out or s in ("localhost", "127.0.0.1"):
+            continue           # dedupe; base entries are already covered
+        out.append(s)
+    return out
+
+
+def _env_no_proxy(excluded):
+    """The NO_PROXY value HookIP writes: loopback first, then the user's
+    exclusions — CLI tools honoring NO_PROXY must send the SAME sites
+    DIRECT the system proxy already sends them, or 'excluded site' means
+    two different things (browsers direct, git/curl still fragmented
+    through HookIP). Capped: a huge list must not produce a multi-KB env
+    var some tools truncate silently; when the cap cuts in, the log's
+    truncation warn for the manual bypass list covers the same cause."""
+    base = "localhost,127.0.0.1"
+    total = len(base)
+    parts = []
+    for s in _env_no_proxy_entries(excluded):
+        add = len(s) + 1
+        if total + add > 1600:
+            break
+        parts.append(s)
+        total += add
+    return base + ("," + ",".join(parts) if parts else "")
+
+
 def _env_record():
     """Values HookIP last wrote ({} when missing/corrupt)."""
     try:
@@ -185,7 +270,7 @@ def _read_env_values():
     return out
 
 
-def _is_our_env_value(name, v, port=None, recorded=None):
+def _is_our_env_value(name, v, port=None, recorded=None, excluded=None):
     """Provably written by HookIP? A value is ours only when it matches
     what env.json recorded, the exact http://127.0.0.1:<port> form for
     the given port, or the exact NO_PROXY form we write. Anything else
@@ -195,8 +280,18 @@ def _is_our_env_value(name, v, port=None, recorded=None):
     if rec and rec == v:
         return True
     if name == "NO_PROXY":
-        return v.lower().replace(" ", "") in ("localhost,127.0.0.1",
-                                              "127.0.0.1,localhost")
+        bare = v.lower().replace(" ", "") in ("localhost,127.0.0.1",
+                                             "127.0.0.1,localhost")
+        if bare:
+            return True
+        # the exclusions-bearing form is only provable when the caller
+        # supplies the same exclusion list we wrote it from — without a
+        # record and without that list the match is refused (a user could
+        # have written any suffix list themselves)
+        if excluded is not None:
+            return v.lower().replace(" ", "") == \
+                _env_no_proxy(excluded).lower().replace(" ", "")
+        return False
     if port is not None:
         return v.lower() == f"http://127.0.0.1:{int(port)}"
     return False
@@ -217,15 +312,18 @@ def _broadcast_env_change():
     threading.Thread(target=_send, daemon=True).start()
 
 
-def set_user_env_proxy(port):
+def set_user_env_proxy(port, excluded=None):
     """Point HTTP_PROXY/HTTPS_PROXY at HookIP for NEW command-line
     processes while HookIP runs. All-or-nothing: a pre-existing foreign
     value skips the whole feature (never hijack a user's own setup).
+    NO_PROXY carries the user's exclusions too (capped) — an excluded
+    site must go direct for git/curl/pip the same way it does for the
+    system proxy.
     Returns (ok, detail); detail is an honest reason when skipped."""
     port = int(port)
     env = {"HTTP_PROXY": f"http://127.0.0.1:{port}",
            "HTTPS_PROXY": f"http://127.0.0.1:{port}",
-           "NO_PROXY": "localhost,127.0.0.1"}
+           "NO_PROXY": _env_no_proxy(excluded)}
     recorded = _env_record()
     cur = _read_env_values()
 
@@ -238,6 +336,10 @@ def set_user_env_proxy(port):
             rec = (recorded.get("NO_PROXY") or "").strip()
             if rec and rec == v:
                 return False
+            if excluded is not None:
+                return not _is_our_env_value(n, v, port=port,
+                                             recorded=recorded,
+                                             excluded=excluded)
             pair = ("HTTP_PROXY" in cur or "HTTPS_PROXY" in cur) and all(
                 _is_our_env_value(p, cur.get(p, ""), port=port,
                                   recorded=recorded)
@@ -287,15 +389,17 @@ def set_user_env_proxy(port):
     return True, f"HTTP_PROXY/HTTPS_PROXY → {env['HTTP_PROXY']}"
 
 
-def clear_user_env_proxy(port=None):
+def clear_user_env_proxy(port=None, excluded=None):
     """Remove the env entries HookIP wrote. A value is removed only when
     it matches env.json, the exact 127.0.0.1:<port> form, or our exact
-    NO_PROXY form — foreign values are NEVER touched. Returns
-    (cleared_any, detail)."""
+    NO_PROXY form (including the exclusions-bearing form when the caller
+    supplies the same exclusion list) — foreign values are NEVER touched.
+    Returns (cleared_any, detail)."""
     recorded = _env_record()
     cur = _read_env_values()
     ours = [n for n, v in cur.items()
-            if _is_our_env_value(n, v, port=port, recorded=recorded)]
+            if _is_our_env_value(n, v, port=port, recorded=recorded,
+                                 excluded=excluded)]
     # NO_PROXY extra guard: with no record and no port to anchor it, the
     # exact form alone is ambiguous — the user may have set the very same
     # string themselves. NO_PROXY is only removable when HookIP's
@@ -829,6 +933,14 @@ class SessionEndWatcher:
             self._thread = None
             return False
 
+    def armed(self):
+        """True while the watcher window exists and its thread runs —
+        the honest answer for diagnostics ('Shutdown safety' row): a
+        started-but-windowless watcher is a lie, and a stopped one must
+        not be reported as protection."""
+        t = self._thread
+        return bool(self._hwnd) and bool(t and t.is_alive())
+
     def stop(self):
         """End the watcher (the message loop breaks on WM_QUIT)."""
         t, tid = self._thread, self._tid
@@ -887,7 +999,7 @@ class BackupError(OSError):
     proxy configuration with no way back."""
 
 
-def backup(port=None, token=""):
+def backup(port=None, token="", fresh=True):
     """Snapshot the CURRENT system proxy into the encrypted backup.
 
     port/token identify the HookIP session this backup belongs to (stored
@@ -896,15 +1008,31 @@ def backup(port=None, token=""):
     written — callers (apply_*) must abort with nothing changed. It still
     succeeds SILENTLY when it deliberately skips: the registry already
     holds this very session's state (an exact _is_ours match), so there
-    is nothing new to save."""
+    is nothing new to save.
+
+    fresh=True (a Start applying the proxy for this session): the current
+    registry IS the user's original — snapshot it, even over an older
+    backup (the user may have changed their proxy settings since the
+    last session).
+    fresh=False (a MID-SESSION re-apply: drift repair, restricted-mode
+    flip, one-click exclusion): the registry may hold a mid-session
+    EXTERNAL state — a policy tool or VPN client that wiped/changed the
+    proxy while HookIP runs. That state is NOT the user's original, and
+    overwriting the backup with it destroyed the only copy of the real
+    original (Stop then 'restored' the wiped state — the corporate
+    proxy config was lost). The stored snapshot wins; only a fresh
+    Start re-snapshots."""
     cur = read_current()
     # Never overwrite the saved original with HookIP's own proxy state —
     # that would happen if a second instance (or a restart) backed up while
     # the first instance's proxy was already active. EXACT match on this
     # session's port/token: the old heuristic also swallowed a local
     # Clash/Fiddler on 127.0.0.1:<other port>.
-    if has_backup() and _is_ours(cur, port, token):
-        return
+    if has_backup():
+        if _is_ours(cur, port, token):
+            return
+        if not fresh:
+            return             # mid-session external state — keep the original
     os.makedirs(_app_dir(), exist_ok=True)
     # ENCRYPTED at rest (HKCFG1): the backup holds the user's ORIGINAL
     # system-proxy config — corporate ProxyServer strings can embed
@@ -1202,9 +1330,23 @@ danger — it IS the ProxyOverride separator, so a pattern containing it
         if p in seen:
             continue        # 'example.com' and 'example.com:8080' normalize
         seen.add(p)         # to the same entry — keep the list unique
+        if "?" in p:
+            # ProxyOverride has NO '?' wildcard (only '*'): the entry
+            # would be a dead literal that silently disagrees with the
+            # tunnel/PAC (both match it as a glob). All-or-nothing rule,
+            # same as NO_PROXY: unrepresentable -> skipped, and the
+            # Start warn names it. Manual mode then gives those hosts an
+            # extra hop through HookIP — never a different verdict.
+            continue
         if p.startswith("*."):
+            rest = p[2:]
             parts.append(p)
-            parts.append(p[2:])           # bare domain (PAC/tunnel parity)
+            # bare-domain parity ONLY for a clean remainder: stripping
+            # the prefix off a wildcard remainder produced ANOTHER
+            # PATTERN ('*.*.com' emitted '*.com' — every .com site went
+            # DIRECT in manual mode, far wider than the user asked)
+            if rest and "*" not in rest and "?" not in rest:
+                parts.append(rest)
         elif "." in p and not p.replace(".", "").isdigit():
             parts.append(p)
             parts.append(f"*.{p}")
@@ -1225,8 +1367,8 @@ def _dedupe_override(override, extra):
     return ";".join(seen)
 
 
-def apply_manual(port, bypass=None):
-    backup(port)
+def apply_manual(port, bypass=None, fresh=True):
+    backup(port, fresh=fresh)
     override = LOCAL_PROXY_OVERRIDE
     extra = bypass_patterns(bypass)
     if extra:
@@ -1238,10 +1380,14 @@ def apply_manual(port, bypass=None):
         "AutoConfigURL": None,
     }
     _write(vals)
+    # RETURN what was written: the drift check compares the
+    # live registry against THIS snapshot (ProxyEnable/Override
+    # tamper keeps _is_ours quiet — they are checked here too)
+    return dict(vals)
 
 
-def apply_pac(port, token):
-    backup(port, token)
+def apply_pac(port, token, fresh=True):
+    backup(port, token, fresh=fresh)
     vals = {
         "ProxyEnable": 0,
         "ProxyServer": None,
@@ -1249,14 +1395,18 @@ def apply_pac(port, token):
         "AutoConfigURL": f"http://127.0.0.1:{port}/{token}.pac",
     }
     _write(vals)
+    # RETURN what was written: the drift check compares the
+    # live registry against THIS snapshot (ProxyEnable/Override
+    # tamper keeps _is_ours quiet — they are checked here too)
+    return dict(vals)
 
 
-def apply_both(port, token, bypass=None):
+def apply_both(port, token, bypass=None, fresh=True):
     """Manual proxy AND PAC at once: every app that honours either
     mechanism now goes through HookIP. Both point at the same local
     listener, so there is no conflict — this simply widens coverage to
     apps that ignore one of the two settings."""
-    backup(port, token)
+    backup(port, token, fresh=fresh)
     override = LOCAL_PROXY_OVERRIDE
     extra = bypass_patterns(bypass)
     if extra:
@@ -1268,6 +1418,10 @@ def apply_both(port, token, bypass=None):
         "AutoConfigURL": f"http://127.0.0.1:{port}/{token}.pac",
     }
     _write(vals)
+    # RETURN what was written: the drift check compares the
+    # live registry against THIS snapshot (ProxyEnable/Override
+    # tamper keeps _is_ours quiet — they are checked here too)
+    return dict(vals)
 
 
 LOCAL_PROXY_OVERRIDE = ("localhost;127.*;192.168.*;10.*;172.16.*;172.17.*;172.18.*;"
@@ -1369,11 +1523,22 @@ def remove_proxy():
 
 
 # ----------------------------------------------------------------------
+# SINGLE INSTANCE — with a SQUAT RESCUE. Both names are well-known; a
+# bare mutex is NOT proof another HookIP is alive: any local tool could
+# pre-create the well-known mutex name and HookIP would exit on every
+# launch with 'already running' (a free local Denial-of-Service). A live
+# HookIP ALWAYS keeps the paired activation event open — mutex present
+# + event absent means the holder is dead or faked, so the launcher
+# falls back to an alternate name pair instead of giving up forever.
 INSTANCE_MUTEX = "HookIP_Instance_Mutex"
+INSTANCE_MUTEX_ALT = "HookIP_Instance_Mutex_B"
 ACTIVATE_EVENT = "HookIP_Activate_Event"
+ACTIVATE_EVENT_ALT = "HookIP_Activate_Event_B"
+# the pair actually in use (set by acquire_single_instance_resilient so
+# _watch_activation / notify_running_instance address the SAME object)
+CHOSEN_ACTIVATE_EVENT: str = ACTIVATE_EVENT
 ERROR_ALREADY_EXISTS = 183
 EVENT_MODIFY_STATE = 0x0002
-
 
 def acquire_single_instance():
     """Hold a named mutex for the app's lifetime.
@@ -1391,10 +1556,67 @@ def acquire_single_instance():
         return False
     return handle
 
+def acquire_single_instance_resilient():
+    """Acquire the single-instance mutex, falling back to an alternate
+    name pair when the primary is held by a DEAD or FAKED owner.
 
-def notify_running_instance():
-    """Signal the running instance to show its window. True on success."""
+    Returns (handle_or_None_or_False, activate_event_name) — the same
+    contract as acquire_single_instance plus the event name THIS run
+    must create and signal.
+
+    Why not just the primary mutex: a live HookIP always keeps the
+    paired activation event open. Mutex present + event absent means the
+    holder is a killed process (kernel cleanup lag / crash) or another
+    program pre-creating the well-known name — the latter is a one-line
+    local DoS that used to block HookIP from starting FOREVER. The
+    alternate pair is taken instead; two simultaneous live HookIPs can
+    still never happen, because a genuine second instance finds BOTH
+    pairs held."""
+    global CHOSEN_ACTIVATE_EVENT
+    handle = acquire_single_instance()
+    if handle is not None and handle is not False:
+        CHOSEN_ACTIVATE_EVENT = ACTIVATE_EVENT
+        return handle, ACTIVATE_EVENT
+    if handle is False:
+        CHOSEN_ACTIVATE_EVENT = ACTIVATE_EVENT
+        return False, ACTIVATE_EVENT
+    # primary taken — is there a LIVE HookIP behind it? (it would have
+    # the paired event open)
     ev = _k32.OpenEventW(EVENT_MODIFY_STATE, False, ACTIVATE_EVENT)
+    if ev:
+        _k32.CloseHandle(ev)
+        CHOSEN_ACTIVATE_EVENT = ACTIVATE_EVENT
+        return None, ACTIVATE_EVENT
+    # dead/faked holder — take the alternate pair if free
+    h2 = _k32.CreateMutexW(None, False, INSTANCE_MUTEX_ALT)
+    if h2 and ctypes.get_last_error() != ERROR_ALREADY_EXISTS:
+        CHOSEN_ACTIVATE_EVENT = ACTIVATE_EVENT_ALT
+        return h2, ACTIVATE_EVENT_ALT
+    if h2:
+        _k32.CloseHandle(h2)
+        # the alternate is ALSO held — live HookIP behind it (it would
+        # keep the alternate event open), or a double squat. A double
+        # squat must NOT read as 'already running' (that is the exact
+        # lie this rescue exists to prevent) — only a paired event
+        # convinces us.
+        ev2 = _k32.OpenEventW(EVENT_MODIFY_STATE, False, ACTIVATE_EVENT_ALT)
+        if ev2:
+            _k32.CloseHandle(ev2)
+            CHOSEN_ACTIVATE_EVENT = ACTIVATE_EVENT_ALT
+            return None, ACTIVATE_EVENT_ALT
+        CHOSEN_ACTIVATE_EVENT = ACTIVATE_EVENT
+        return False, ACTIVATE_EVENT
+    # no mutex could be created at all: report 'cannot create' honestly
+    CHOSEN_ACTIVATE_EVENT = ACTIVATE_EVENT
+    return False, ACTIVATE_EVENT
+
+def notify_running_instance(event_name=None):
+    """Signal the running instance to show its window. True on success.
+
+    event_name defaults to the pair the RESILIENT acquisition chose — a
+    fallback-mode run must be woken on ITS event, not the primary."""
+    ev = _k32.OpenEventW(EVENT_MODIFY_STATE, False,
+                         event_name or CHOSEN_ACTIVATE_EVENT)
     if not ev:
         return False
     ok = bool(_k32.SetEvent(ev))
@@ -1423,7 +1645,7 @@ def _is_ours(vals, port=None, pac_token=""):
     return ps.startswith("127.0.0.1") or ("127.0.0.1" in ac and ".pac" in ac)
 
 
-def _write_restore_cmd(vals, port=None):
+def _write_restore_cmd(vals, port=None, conn_blob=None):
     # NOTE: ProxyServer values that embed credentials are STRIPPED here —
     # the cmd is a plaintext recovery artifact by nature (reg.exe must read
     # it), and writing 'user:***@host' would make *** the literal password
@@ -1446,7 +1668,10 @@ def _write_restore_cmd(vals, port=None):
     lines.append(f'reg delete "HKCU\\{RUNONCE_PATH}" /v {RUNONCE_NAME} /f >nul 2>&1')
     # the ORIGINAL Connections blob (WPAD flag included) — the apply side
     # may have cleared the auto-detect bit, so the script restores it
-    _cb = _read_conn_blob()
+    # conn_blob: a REBUILD mid-session must use the original blob from
+    # the encrypted backup — the live registry blob already has the
+    # WPAD bit CLEARED by HookIP
+    _cb = conn_blob if conn_blob is not None else _read_conn_blob()
     if _cb:
         lines.append(f'reg add "HKCU\\{CONN_KEY}" /v {CONN_BLOB_NAME} '
                      f'/t REG_BINARY /d "{_cb.hex()}" /f')
@@ -1482,6 +1707,55 @@ def _write_restore_cmd(vals, port=None):
                 os.remove(tmp)
         except OSError:
             pass
+
+
+def rebuild_restore_cmd():
+    """Re-create restore.cmd from the ENCRYPTED backup. A mid-session
+    drift repair cannot do it through backup(): with a backup on disk and
+    the registry already ours, backup() returns early — so a restore.cmd
+    deleted while HookIP runs (an AV quarantine, a cleaner, a user) stayed
+    missing for the whole session while the RunOnce entry still pointed at
+    it. The original Connections blob comes from the backup payload (the
+    live blob has the WPAD bit cleared). True when the script exists
+    afterwards; never raises."""
+    try:
+        with open(BACKUP_PATH, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+        vals = _parse_backup_text(raw)
+        if not isinstance(vals, dict):
+            return False
+        meta = vals.get("_hookip")
+        port = meta.get("port") if isinstance(meta, dict) else None
+        if not (isinstance(port, int) and not isinstance(port, bool)
+                and 1 <= port <= 65535):
+            port = None
+        blob_hex = vals.get(_CONN_BLOB_KEY)
+        blob = None
+        if isinstance(blob_hex, str) and blob_hex:
+            try:
+                blob = bytes.fromhex(blob_hex)
+            except ValueError:
+                blob = None
+        _write_restore_cmd(vals, port=port, conn_blob=blob)
+        return os.path.isfile(RESTORE_CMD)
+    except Exception: # noqa: BLE001 — a repair helper must never raise
+        return False
+
+
+def set_thread_description(name):
+    """Tag the CALLING thread with a Win32 thread description — the
+    human-readable string a debugger shows in its Threads pane instead
+    of '<unknown thread start>'. Call it as the FIRST statement of a
+    worker's target so an attached WinDbg session reads 'hookip-netwatch'
+    rather than a wall of identical unknown threads.
+
+    Best-effort by design: never raises, silently no-ops when the API is
+    unavailable (pre-1607 Windows) or fails — a naming failure must
+    never break a worker."""
+    try:
+        _k32.SetThreadDescription(_k32.GetCurrentThread(), str(name))
+    except (AttributeError, OSError, TypeError):
+        pass
 
 
 def set_runonce():
@@ -1537,6 +1811,7 @@ class Watchdog:
             return None
 
     def _beat_loop(self):
+        set_thread_description("hookip-beat")
         # SetEvent every 2 s while the watchdog owns beat events: the
         # children treat silence as 'app not responding'. ONE auto-reset
         # event wakes only ONE waiter per SetEvent — with two children on

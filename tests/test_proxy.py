@@ -42,6 +42,13 @@ class FakeLog:
     verbose = False
 
 
+def doh_qtype():
+    """The resolver's real A-query constant (kept out of the fakes'"
+    " signatures so pyright sees a compatible parameter type)."""
+    from hookip import doh as _doh
+    return _doh.dnsmsg.TYPE_A
+
+
 def make_server(port=9400, **kw):
     cfg = types.SimpleNamespace(port=port, fragment_size=2, strategy="smart",
                                 excluded=[], doh_enabled=False,
@@ -50,6 +57,12 @@ def make_server(port=9400, **kw):
         setattr(cfg, k, v)
     ps = ProxyServer(cfg, FakeLog(), Stats(), "tok")
     ps.resolver.resolve = lambda host, qtype=1: ["127.0.0.1"]
+    # no real DoH from unit tests: the dead-edge path must not leak into
+    # the network (a test's fake 128.116.30.3 would otherwise trigger a
+    # REAL query for the other resolvers' regional edges)
+    ps.resolver.query_other_edges = (
+        lambda host, qtype=doh_qtype(), max_resolvers=2: [])
+    ps.resolver.alt_positive = lambda host: []
     ps.running = True
     # SPEED: the real first-flight / head timeouts are 10 s and 30 s —
     # shrunken per instance so timeout-driven paths complete in
@@ -784,7 +797,6 @@ def test_always_resets_falls_through_raw():
     th = run_tunnel_async(ps, client, client_peer, "hard.test", 443, result)
     th.join(10)
     try:
-        ps._tunnel(client, "hard.test", 443) if False else None
         err = result.get("err")
         if err is None:
             check("always-reset raises final OSError", False, "no raise")
@@ -1088,6 +1100,37 @@ def test_pac():
           "host == 'foo.bar.test'" in pac2 and "dnsDomainIs" not in pac2)
 
 
+def test_pac_restricted_fallback():
+    """On a RESTRICTED network the browser-side DIRECT fallback is
+    BLOCKED: if HookIP died, the old PAC told the browser to go direct
+    and every site failed while the network's own proxy was right there.
+    The PAC now offers the network proxy as the middle fallback — only
+    when it needs no credentials (a browser could never supply them:
+    407 loop) and never loopback (self-loop)."""
+    ps = make_server(port=9414)
+    ps.cfg.upstream_proxy = "netproxy.corp.local:8080"
+    pac = get_pac(ps, [])
+    check("restricted PAC: network proxy offered as fallback",
+          "return 'PROXY 127.0.0.1:9414; PROXY netproxy.corp.local:8080; DIRECT'" in pac,
+          pac[-200:])
+    ps.cfg.upstream_proxy = "user:secret@netproxy.corp.local:8080"
+    pac = get_pac(ps, [])
+    check("credentialed network proxy NOT offered (browser cannot auth)",
+          "return 'PROXY 127.0.0.1:9414; DIRECT'" in pac
+          and "secret" not in pac, pac[-200:])
+    ps.cfg.upstream_proxy = "127.0.0.1:8899"       # loopback = self-loop
+    pac = get_pac(ps, [])
+    check("loopback network proxy NOT offered",
+          "PROXY 127.0.0.1:8899" not in pac, pac[-200:])
+    ps.cfg.upstream_proxy = ""
+    pac = get_pac(ps, [])
+    check("unrestricted PAC keeps the plain DIRECT fallback",
+          "return 'PROXY 127.0.0.1:9414; DIRECT'" in pac, pac[-200:])
+
+
+test_pac_restricted_fallback()
+
+
 # ---- 12. PUT/PATCH/DELETE forwarded ------------------------------------
 
 def test_put_patch_delete():
@@ -1389,7 +1432,53 @@ def test_exclusion_three_side_parity():
 
 test_exclusion_three_side_parity()
 
-test_exclusion_three_side_parity()
+
+def test_exclusion_no_widening():
+    """A '*' inside the remainder of a '*.' pattern used to be stripped
+    as if it were a bare domain — and the STRIPPED form was a WIDER
+    pattern: '*.*.com' emitted '*.com', so ONE sloppy pattern silently
+    sent every .com site DIRECT (PAC mode) or bypassed it (manual
+    mode) while the tunnel kept its exact glob semantics."""
+    ps = make_server(port=9413)
+
+    # PAC: the multi-star glob stays ONE glob — no '*.com' widening
+    pac = get_pac(ps, ["*.*.com"])
+    check("PAC keeps a multi-star glob whole",
+          "shExpMatch(host, '*.*.com')" in pac, pac[:300])
+    check("PAC does NOT emit the widened '*.com' rule",
+          "'*.com'" not in pac, pac[:300])
+    pac2 = get_pac(ps, ["*.example.com"])
+    check("PAC still emits bare-domain parity for a clean '*.x'",
+          "shExpMatch(host, '*.example.com')" in pac2 and
+          "host == 'example.com'" in pac2, pac2[:300])
+
+    # WinINET: no widened bare entry, '?' patterns skipped entirely
+    from hookip import winproxy as wpx
+    check("override: multi-star glob not widened",
+          wpx.bypass_patterns(["*.*.com"]) == ["*.*.com"],
+          str(wpx.bypass_patterns(["*.*.com"])))
+    check("override: clean '*.x' keeps bare-domain parity",
+          wpx.bypass_patterns(["*.example.com"]) ==
+          ["*.example.com", "example.com"])
+    check("override: '?'-pattern skipped (ProxyOverride has no ? wildcard)",
+          wpx.bypass_patterns(["exam?le.com"]) == [],
+          str(wpx.bypass_patterns(["exam?le.com"])))
+    check("override: plain patterns untouched",
+          wpx.bypass_patterns(["example.com"]) ==
+          ["example.com", "*.example.com"])
+
+    # NO_PROXY: IDN in punycode (the form CLI tools actually see)
+    check("NO_PROXY encodes IDN patterns to punycode",
+          wpx._env_no_proxy_entries(["bücher.com"]) ==
+          ["xn--bcher-kva.com"],
+          str(wpx._env_no_proxy_entries(["bücher.com"])))
+    check("NO_PROXY still rejects wildcard forms",
+          wpx._env_no_proxy_entries(["*.example.com", "exam?le.com"]) ==
+          ["example.com"],
+          str(wpx._env_no_proxy_entries(["*.example.com", "exam?le.com"])))
+
+
+test_exclusion_no_widening()
 
 def test_upstream_hardening():
     """Two upstream bugs: a CONNECT response that hit the 16 KB header
@@ -1510,9 +1599,14 @@ def test_exclusion_adaptation():
           not is_excluded("exampxxle.com", ["exam?le.com"]))
     check("URL query still cut",
           is_excluded("example.com", ["https://example.com/x?y=1"]))
+    # ProxyOverride has NO '?' wildcard (only '*'): the entries used to
+    # be dead literals that silently disagreed with tunnel/PAC, and the
+    # star-expansion of '*.exam?le.com' even matched UNRELATED hosts via
+    # WinINET's '*' wildcard. Skipped entirely now (NO_PROXY parity);
+    # manual mode gives those hosts an extra hop, never a new verdict.
     parts = _wpx.bypass_patterns(["exam?le.com"])
-    check("override keeps the ? wildcard",
-          parts == ["exam?le.com", "*.exam?le.com"], str(parts))
+    check("override skips the unrepresentable ? pattern",
+          parts == [], str(parts))
 
     # 4. junk parity: ';'/quote patterns are dead on ALL THREE sides
     check("';' pattern excluded NOWHERE (tunnel)",
@@ -2071,6 +2165,127 @@ def test_connect_parallel_no_reprobe_on_refused():
           str(calls))
 
 
+def test_connect_with_alternates_races_alt_edges():
+    """Roblox-style geo-DNS: ONE edge IP per name, and when that edge's
+    TCP path dies every strategy just re-dials the same dead SYN. The
+    hedged DoH race saw OTHER resolvers answer different regional edges
+    of the same service — those must be raced alongside the primary
+    (same SNI; the client's own TLS still validates the result)."""
+    class FakeSock:
+        def __init__(self, ip):
+            self.ip = ip
+
+    ps = make_server()
+    ps.resolver.alt_positive = lambda host: ["128.116.102.3"]
+    calls = []
+
+    def fake_cp(ips, port, timeout=3.0):
+        calls.append(list(ips))
+        if ips == ["128.116.30.3"]:
+            raise OSError("all 1 addresses failed (timeout)")
+        return FakeSock("128.116.102.3")
+
+    ps._connect_parallel = fake_cp
+    s = ps._connect_with_alternates("apis.roblox.com", ["128.116.30.3"], 443)
+    check("dead primary edge -> alternates raced in",
+          s.ip == "128.116.102.3" and calls == [
+              ["128.116.30.3"],
+              ["128.116.30.3", "128.116.102.3"]],
+          f"s={s.ip} calls={calls}")
+
+    # alternates already among the primary ips are not duplicated
+    ps.resolver.alt_positive = lambda host: ["128.116.30.3"]
+    calls.clear()
+    try:
+        ps._connect_with_alternates("apis.roblox.com", ["128.116.30.3"], 443)
+        check("dup alternate filtered -> no second round", False, "no raise")
+    except OSError:
+        check("dup alternate filtered -> no second round", len(calls) == 1,
+              str(calls))
+
+    # no alternates available -> primary error surfaces untouched
+    ps.resolver.alt_positive = lambda host: []
+    try:
+        ps._connect_with_alternates("apis.roblox.com", ["128.116.30.3"], 443)
+        check("no alternates -> primary raise", False, "no raise")
+    except OSError as exc:
+        check("no alternates -> primary raise",
+              "all 1 addresses failed" in str(exc), str(exc))
+
+    # network-unreachable primary: a ROUTING blip with its own re-round —
+    # alternates are not consulted
+    ps.resolver.alt_positive = lambda host: ["128.116.102.3"]
+    calls.clear()
+    blip = OSError(10051, "network unreachable")
+    blip.winerror = 10051
+
+    def blip_cp(ips, port, timeout=3.0):
+        raise blip
+
+    ps._connect_parallel = blip_cp
+    try:
+        ps._connect_with_alternates("apis.roblox.com", ["128.116.30.3"], 443)
+        check("net-unreachable -> no alternate round", False, "no raise")
+    except OSError as exc:
+        check("net-unreachable -> no alternate round", exc is blip, "")
+
+    # POOL EMPTY -> the resolver is ASKED for other regions' edges
+    # (clientsettingscdn: every resolver agreed on the dead edge, so the
+    # hedged race never collected an alternate — only a direct question
+    # reveals the other regions' answers)
+    ps = make_server()
+    ps._dead_edge.clear()
+    asked = []
+
+    def fake_ask(host, qtype=doh_qtype(), max_resolvers=2):
+        asked.append(host)
+        return ["128.116.102.3"]
+
+    ps.resolver.alt_positive = lambda host: []
+    ps.resolver.query_other_edges = fake_ask
+    calls = []
+
+    def cp2(ips, port, timeout=3.0):
+        calls.append(list(ips))
+        if ips == ["128.116.30.3"]:
+            raise OSError("all 1 addresses failed (timed out)")
+        return FakeSock("128.116.102.3")
+
+    ps._connect_parallel = cp2
+    s = ps._connect_with_alternates("clientsettingscdn.roblox.com",
+                                    ["128.116.30.3"], 443)
+    check("empty pool -> other resolvers ASKED for their edges",
+          asked == ["clientsettingscdn.roblox.com"] and s.ip
+          == "128.116.102.3", f"asked={asked} s={s.ip}")
+    check("asked edges are raced alongside the primary",
+          calls[-1] == ["128.116.30.3", "128.116.102.3"], str(calls[-1]))
+
+    # a query_other_edges that fails must not break the connect path
+    def broken_ask(host, qtype=doh_qtype(), max_resolvers=2):
+        raise RuntimeError("resolver exploded")
+
+    ps.resolver.query_other_edges = broken_ask
+    try:
+        ps._connect_with_alternates("apis.roblox.com", ["128.116.30.3"], 443)
+        check("broken other-edge query -> primary error surfaces",
+              False, "no raise")
+    except OSError as exc:
+        check("broken other-edge query -> primary error surfaces",
+              "all 1 addresses failed" in str(exc), str(exc))
+
+    # excluded hosts never race alternates (their traffic must stay plain)
+    ps.resolver.alt_positive = lambda host: ["128.116.102.3"]
+    calls.clear()
+    ps._connect_parallel = fake_cp
+    try:
+        ps._connect_with_alternates("bank.example", ["128.116.30.3"], 443,
+                                    excl=True)
+        check("excluded host -> no alternate round", False, "no raise")
+    except OSError:
+        check("excluded host -> no alternate round", len(calls) == 1,
+              str(calls))
+
+
 def test_plain_http_connect_error_is_host_prefixed():
     """The plain-HTTP path must not log bare 'all N addresses failed'
     WARNs — every connect error carries host:port (log invariant)."""
@@ -2100,6 +2315,165 @@ def test_plain_http_connect_error_is_host_prefixed():
         except OSError as exc:
             check("plain-http connect error carries host:port",
                   str(exc).startswith("telemetry.example.com:"), str(exc))
+
+
+def test_dead_edge_skip_not_redial_identical_set():
+    """The wild log: a Roblox retry during a dead-edge window burned 9 s
+    per attempt — raw, cache-bust re-shot on the SAME re-resolved IP,
+    then smart whose connect is identical by definition ('raw raw
+    smart'). The identical set that just timed out for every candidate
+    fails instantly inside the window; a different set, a refusal, a
+    routing blip, or an expired window dials normally."""
+    ps = make_server()
+    ps._dead_edge.clear()
+    dials = []
+
+    def dead_cp(ips, port, timeout=3.0):
+        dials.append(list(ips))
+        raise OSError("all 1 addresses failed (timed out)")
+
+    ps._connect_parallel = dead_cp
+    ps.resolver.alt_positive = lambda host: []
+    try:
+        ps._connect_with_alternates("apis.roblox.com", ["128.116.30.3"], 443)
+        check("first dial attempts", False, "no raise")
+    except OSError:
+        check("first dial attempts", len(dials) == 1, str(dials))
+    t0 = time.time()
+    try:
+        ps._connect_with_alternates("apis.roblox.com", ["128.116.30.3"], 443)
+        check("identical re-dial skipped", False, "no raise")
+    except OSError as exc:
+        check("identical re-dial skipped",
+              len(dials) == 1 and time.time() - t0 < 0.5
+              and "not re-dialled" in str(exc), f"{len(dials)} dials {exc}")
+
+    # a DIFFERENT address set dials normally (geo-DNS rotated the edge)
+    try:
+        ps._connect_with_alternates("apis.roblox.com", ["128.116.102.3"], 443)
+        check("different set dials", False, "no raise")
+    except OSError:
+        check("different set dials", len(dials) == 2, str(dials))
+
+    # a refusal is a DIFFERENT failure class — never records the skip
+    ps._dead_edge.clear()
+
+    def refusing_cp(ips, port, timeout=3.0):
+        raise OSError("[WinError 10061] refused")
+
+    ps._connect_parallel = refusing_cp
+    try:
+        ps._connect_with_alternates("refused.test", ["10.0.0.1"], 443)
+    except OSError:
+        pass
+    check("refusal never records the skip",
+          ps._dead_edge.get("refused.test") is None, str(ps._dead_edge))
+
+    # routing blips never record the skip (they have their own re-round)
+    def blip_cp(ips, port, timeout=3.0):
+        e = OSError(10051, "network unreachable")
+        e.winerror = 10051
+        raise e
+
+    ps._connect_parallel = blip_cp
+    try:
+        ps._connect_with_alternates("blip.test", ["10.0.0.2"], 443)
+    except OSError:
+        pass
+    check("routing blip never records the skip",
+          ps._dead_edge.get("blip.test") is None, str(ps._dead_edge))
+
+    # window expiry: backdate the record, the host dials again
+    ps._connect_parallel = dead_cp
+    ps.resolver.alt_positive = lambda host: []
+    try:
+        ps._connect_with_alternates("expire.test", ["10.0.0.3"], 443)
+    except OSError:
+        pass
+    with ps._state_lock:
+        ts, _ips = ps._dead_edge["expire.test"]
+        ps._dead_edge["expire.test"] = (ts - 11, _ips)
+    try:
+        ps._connect_with_alternates("expire.test", ["10.0.0.3"], 443)
+    except OSError:
+        pass
+    check("window expiry re-dials", len(dials) >= 3, str(dials))
+
+
+def test_connect_failure_warn_deduped_per_host():
+    """The wild log: an app (Alertus, a corporate alert client) polled a
+    server it can never reach every couple of minutes — the SAME warn
+    ('all 1 addresses failed (timed out)') fired 24× with no new
+    information. The FIRST warn per host is the event; repeats within
+    5 minutes go to DEBUG; a failure after a quiet period warns again."""
+    ps = make_server()
+    ps._connfail_seen.clear()
+
+    class FakeClient:
+        def sendall(self, data):
+            pass
+
+        def close(self):
+            pass
+
+        def settimeout(self, t):
+            pass
+
+    ps.resolver.resolve = lambda host, qtype=1: ["203.0.113.7"]
+
+    def dead_connect(host, ips, port, excl=False):
+        raise OSError(f"all 1 addresses failed (timed out)")
+
+    ps._connect_with_alternates = dead_connect
+
+    def one_request():
+        # through _handle (the dedupe lives in its generic except branch):
+        # a real socketpair delivers the plain-HTTP GET like a browser's
+        # absolute-URI request would
+        client, peer = socketpair()
+        result = {}
+
+        def call_handle():
+            try:
+                ps._handle(client)
+            except Exception as e:   # noqa: BLE001
+                result["err"] = e
+
+        th = threading.Thread(target=call_handle, daemon=True)
+        th.start()
+        peer.sendall(b"GET http://alertus.lexnyc.org/ HTTP/1.1\r\n"
+                     b"Host: alertus.lexnyc.org\r\n\r\n")
+        th.join(8)
+
+    def warn_counts():
+        warns = [l for l in ps.log.lines if l[0] == "warn"
+                 and "alertus.lexnyc.org" in l[1]]
+        debugs = [l for l in ps.log.lines if l[0] == "debug"
+                  and "connect failure repeat" in l[1]]
+        return warns, debugs
+
+    # clear the log between requests
+    one_request()
+    warns, debugs = warn_counts()
+    check("first connect failure WARNs", len(warns) == 1, str(ps.log.lines[-3:]))
+    one_request()
+    warns, debugs = warn_counts()
+    check("repeat within 5min is DEBUG-suppressed",
+          len(warns) == 1 and len(debugs) == 1,
+          f"warns={len(warns)} debugs={len(debugs)}")
+    one_request()
+    warns, debugs = warn_counts()
+    check("storm stays at ONE warn", len(warns) == 1 and len(debugs) == 2,
+          f"warns={len(warns)} debugs={len(debugs)}")
+    # after a quiet period (simulate by backdating the seen stamp) the
+    # next failure warns again
+    with ps._state_lock:
+        for k in ps._connfail_seen:
+            ps._connfail_seen[k] -= 400
+    one_request()
+    warns, debugs = warn_counts()
+    check("failure after a quiet period warns again", len(warns) == 2,
+          f"warns={len(warns)}")
 
 
 def test_retry_stats_count_first_once():
@@ -2206,7 +2580,26 @@ def test_reset_adaptive_state_on_network_change():
         r._doh_bypass["b.test"] = (time.time() + 60, "test")
         r._cb_fail["Cloudflare"] = 5
         r._cb_open["Cloudflare"] = time.time() + 300
+    # a pooled DoH session from the old network must not survive the
+    # move either — both pools dropped by reset_adaptive_state
+    class _FakeConn:
+        def __init__(self):
+            self.alive = True
+            self.closed = False
+            self._reqlock = threading.Lock()   # _lock_held probes this
+
+        def close(self):
+            self.alive = False
+            self.closed = True
+    idle = _FakeConn()
+    with r._pool_lock:
+        r._pool["Cloudflare"] = [idle]
     ps.reset_adaptive_state()
+    with r._pool_lock:
+        check("network change: pooled DoH sessions dropped",
+              r._pool == {})
+    check("network change: idle pooled session closed",
+          idle.closed and not idle.alive)
     with ps._state_lock:
         check("network change: strategy memory cleared",
               ps._strat_pref == {} and ps._strat_ts == {})
@@ -2224,6 +2617,39 @@ def test_reset_adaptive_state_on_network_change():
           ps._strat_dirty is True)
     client, peer = socketpair()
     client.close(); peer.close()
+
+
+def test_top_domains_over_cap():
+    """top_domains used to sort the WHOLE domain table TWICE on the same
+    key whenever the table was over its cap (the eviction sort + the
+    display sort — 2× O(n log n) per dashboard tick while fat). The
+    eviction sort now feeds the display slice directly; the result must
+    be identical to a full sort."""
+    import random as _random
+    st = Stats()
+    hosts = [f"h{i:03d}.test" for i in range(60)]
+    for i, h in enumerate(hosts):
+        st.conn_open(h)              # add() only updates EXISTING rows
+        st.add(h, up=100 + i, down=1000 + i * 7)
+    _random.shuffle(hosts)
+    for h in hosts:
+        st.add(h, up=1, down=2)      # insertion order ≠ traffic order
+    totals = {h: (st.domains[h][1] + st.domains[h][2])
+              for h in list(st.domains)}   # eviction drops entries
+    with mock.patch.object(proxymod, "profile",
+                           return_value=types.SimpleNamespace(domain_cap=32)):
+        top = st.top_domains(k=10)
+    expected = sorted(hosts, key=lambda h: -totals[h])[:10]
+    check("top_domains over cap: traffic-ordered top slice",
+          [h for h, *_ in top] == expected, str(top[:3]))
+    check("top_domains over cap: table evicted to cap/2",
+          len(st.domains) == 16, str(len(st.domains)))
+    # and once UNDER the cap the plain path is unchanged
+    st2 = Stats()
+    st2.conn_open("only.test")
+    st2.add("only.test", up=1, down=1)
+    check("top_domains under cap: single entry",
+          [h for h, *_ in st2.top_domains()] == ["only.test"])
 
 
 def test_upstream_died_is_not_dpi():
@@ -2989,10 +3415,14 @@ if __name__ == "__main__":
     test_net_unreachable_classification()
     test_connect_parallel_reprobe_on_routing_blip()
     test_connect_parallel_no_reprobe_on_refused()
+    test_connect_with_alternates_races_alt_edges()
     test_plain_http_connect_error_is_host_prefixed()
     test_retry_stats_count_first_once()
+    test_connect_failure_warn_deduped_per_host()
+    test_dead_edge_skip_not_redial_identical_set()
     test_upstream_died_is_not_dpi()
     test_reset_adaptive_state_on_network_change()
+    test_top_domains_over_cap()
     test_adaptive_escalates_frag_after_kill()
     test_adaptive_hot_start()
     test_adaptive_backoff_sleeps()
@@ -3308,6 +3738,270 @@ def test_connect_dead_fresh_resolution():
 
 test_connect_dead_fresh_resolution()
 test_bare_error_attribution()
+
+
+# ---- DPI second round: never replay a losing (strategy, frag) combo ----
+def test_dpi_second_round_dedupe():
+    """CONFLICT BUG: the adaptive DPI second round hardcoded
+    ('smart', stealth) — but escalation already makes the strategy loop
+    TRY smart at the stealth size whenever smart is not the opening
+    attempt (pref=chunk, cfg=smart: attempt 2 ran smart@stealth, then
+    the last resort ran raw, and the second round REPLAYED the exact
+    handshake the middlebox had just killed — another ~2-3 s burned
+    into the same reset, then total failure). The second round now
+    picks the FIRST (strategy, stealth) combo NOT already sent this
+    connection, and remembers the strategy that actually won."""
+    ps = make_server()
+    ps.cfg.strategy = "smart"
+    with ps._state_lock:
+        ps._strat_pref["dpi2.test"] = "chunk"
+    calls = []      # (strategy, frag_size)
+
+    def fake_tunnel_once(csock, host, port, strategy, first, excl=False,
+                         force_no_frag=False, count_first=True, frag_size=None):
+        calls.append((strategy, frag_size))
+        raise DpiReset(f"{host}:{port} connection reset during ClientHello "
+                       f"(possible DPI reset)")
+
+    ps._tunnel_once = fake_tunnel_once
+    real_sleep = proxymod._SLEEP
+    proxymod._SLEEP = lambda s: None        # pace-off: keep the test fast
+    try:
+        client, client_peer = socketpair()
+        result = {}
+        th = run_tunnel_async(ps, client, client_peer, "dpi2.test", 443,
+                              result)
+        th.join(15)
+        client.close(); client_peer.close()
+    finally:
+        proxymod._SLEEP = real_sleep
+    stealth = min(2, max(1, ps.cfg.fragment_size))
+    # loop order: pref(chunk)@default, cfg(smart)@stealth after escalation,
+    # random@stealth, then the raw last resort; second round must pick a
+    # combo NOT tried — (smart, stealth) IS tried, so (chunk, stealth)
+    check("dpi second round: escalation tried smart@stealth in the loop",
+          ("smart", stealth) in calls, str(calls))
+    check("dpi second round: does NOT repeat the losing smart@stealth combo",
+          isinstance(result.get("err"), OSError)
+          and calls[-1] == ("chunk", stealth), f"calls={calls}")
+    check("dpi second round: failure names the second-round strategy",
+          isinstance(result.get("err"), OSError)
+          and "second-round(" in str(result.get("err")), str(result.get("err")))
+
+
+test_dpi_second_round_dedupe()
+
+
+def test_dpi_second_round_remembers_winner():
+    """When the deduped second round WINS, the host's strategy memory
+    records the strategy that actually won (the old code always wrote
+    'smart' — teaching the memory a lie whenever chunk/random was
+    picked by the dedupe)."""
+    ps = make_server()
+    ps.cfg.strategy = "smart"
+    with ps._state_lock:
+        ps._strat_pref["dpiwin.test"] = "chunk"
+    calls = []
+
+    def fake_tunnel_once(csock, host, port, strategy, first, excl=False,
+                         force_no_frag=False, count_first=True, frag_size=None):
+        calls.append((strategy, frag_size))
+        if strategy == "chunk" and frag_size ==                 min(2, max(1, ps.cfg.fragment_size)):
+            s1, _s2 = socketpair()           # the deduped second round wins
+            return s1
+        raise DpiReset(f"{host}:{port} connection reset during ClientHello "
+                       f"(possible DPI reset)")
+
+    ps._tunnel_once = fake_tunnel_once
+    real_sleep = proxymod._SLEEP
+    proxymod._SLEEP = lambda s: None
+    try:
+        client, client_peer = socketpair()
+        result = {}
+        th = run_tunnel_async(ps, client, client_peer, "dpiwin.test", 443,
+                              result)
+        th.join(15)
+        client.close(); client_peer.close()
+    finally:
+        proxymod._SLEEP = real_sleep
+    check("dpi second round: recovered on the untried combination",
+          result.get("ok"), str(result.get("err")))
+    with ps._state_lock:
+        pref = ps._strat_pref.get("dpiwin.test")
+    check("dpi second round: memory records the strategy that WON",
+          pref == "chunk", str(pref))
+
+
+test_dpi_second_round_remembers_winner()
+
+
+def test_verify_host_list_recaptcha():
+    """reCAPTCHA is often served from recaptcha.net (when google.com is
+    blocked) — its challenge hosts belong in the raw-first
+    human-verification list like hcaptcha/Turnstile/Arkose."""
+    check("verify host: recaptcha.net itself is a verify host",
+          _is_verify_host("recaptcha.net"), "")
+    check("verify host: subdomains of recaptcha.net match",
+          _is_verify_host("www.recaptcha.net"), "")
+    check("verify host: lookalike domains do NOT match",
+          not _is_verify_host("recaptcha.net.evil.test")
+          and not _is_verify_host("notrecaptcha.net"), "")
+
+
+test_verify_host_list_recaptcha()
+
+
+def test_repeat_dpi_fail_suggests_bypass():
+    """The deduped repeat-failure note now carries a HUMAN hint for
+    DPI-capped hosts (right-click the log line → exclude = goes
+    direct). Infrastructural failures (refused/timeout) must NOT give
+    that advice — a dead site is not an exclusion candidate."""
+    ps = make_server()
+    ps._note_fail("dpihost.test", dpi=True)
+    ps._note_fail("dpihost.test", dpi=True)     # second kill -> capped
+    info = [m for lvl, m in ps.log.lines if lvl == "info"]
+    check("dpi-capped host: hint suggests the log right-click bypass",
+          any("Exclude this site" in m and "dpihost.test" in m
+              for m in info), str(info))
+    ps.log = FakeLog()
+    ps._failnote_seen.clear()
+    ps._note_fail("deadhost.test", dpi=False)   # infra failure, capped at once
+    info2 = [m for lvl, m in ps.log.lines if lvl == "info"]
+    check("infra-failed host: NO exclusion hint (dead is not blocked)",
+          not any("Exclude this site" in m for m in info2), str(info2))
+
+
+test_repeat_dpi_fail_suggests_bypass()
+
+
+# ---- slow-drip stalls: TOTAL deadlines on the remaining recv loops ------
+def test_hello_sniff_loop_total_deadline():
+    """The ClientHello sniff loop had a per-recv timeout only: a
+    slow-drip client (1 byte every few seconds) NEVER tripped it and
+    one handler thread could collect a 65 KB hello for ~36 hours —
+    the same unbounded-stall class the DoH recv loops had. A total
+    budget (4x the per-recv timeout) must end the wait; the partial
+    record then flows into the partial-parse fragment path."""
+    ps = make_server()
+    ps.HELLO_TIMEOUT_443 = 0.25          # shrunken -> total budget 1.0 s
+    captured = []
+
+    def fake_tunnel_once(csock, host, port, strategy, first, excl=False,
+                         force_no_frag=False, count_first=True,
+                         frag_size=None):
+        captured.append(bytes(first))
+        s1, _s2 = socketpair()
+        return s1
+
+    ps._tunnel_once = fake_tunnel_once
+    client, peer = socketpair()
+    done = {}
+
+    def run():
+        try:
+            ps._tunnel(client, "drip.test", 443)
+            done["ok"] = True
+        except Exception as e:
+            done["err"] = e
+
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    # drip: record header declares 65535 bytes; deliver 1 byte per 50 ms —
+    # the per-recv timeout (0.25 s) NEVER fires, only the total budget can
+    import time as _t
+    for _ in range(30):
+        peer.sendall(bytes([0x16]))
+        _t.sleep(0.05)
+    th.join(6)
+    peer.close(); client.close()
+    check("hello sniff: a slow drip ENDS at the total deadline (no hang)",
+          done.get("ok") or isinstance(done.get("err"), Exception)
+          and not str(done.get("err", "")).startswith("timed out waiting"),
+          str(done))
+    check("hello sniff: partial first flight reached the tunnel (not empty)",
+          bool(captured) and 0 < len(captured[0]) < 100,
+          f"len={len(captured[0]) if captured else None}")
+
+
+test_hello_sniff_loop_total_deadline()
+
+
+def test_read_head_total_deadline():
+    """_read_head had the same hole: a 30 s per-recv timeout on the
+    mid-head loop means a 1-byte-per-29 s drip keeps a handler thread
+    alive for months (262144 iterations). The total budget (first-byte
+    + tail timeouts) must end the read with the same (data, False)
+    semantics as a timeout."""
+    ps = make_server()
+    ps.HELLO_FIRST_TIMEOUT = 0.25
+    ps.HELLO_TAIL_TIMEOUT = 0.25          # total budget 0.5 s
+    client, peer = socketpair()
+    peer.sendall(b"GET http://example.com/ HTTP/1.1" + bytes([13, 10]))
+    import time as _t
+    for _ in range(30):                   # drip inside the head, no terminator
+        peer.sendall(b"x")
+        _t.sleep(0.05)
+    data = None
+    def run():
+        global_noop = ps._read_head(client)
+    # run on a thread with a hard deadline so a regression HANGS the check
+    # instead of hanging the suite forever
+    th = threading.Thread(target=lambda: None, daemon=True)
+    import concurrent.futures as _cf
+    with _cf.ThreadPoolExecutor(1) as ex:
+        fut = ex.submit(ps._read_head, client)
+        try:
+            data, complete = fut.result(timeout=5)
+        except Exception as e:
+            data, complete = None, str(e)
+    peer.close(); client.close()
+    check("read_head: a slow drip ENDS at the total deadline",
+          data is not None and complete is False and len(data) > 10,
+          f"len={len(data) if isinstance(data, bytes) else data}")
+
+
+test_read_head_total_deadline()
+
+
+def test_via_upstream_resp_total_deadline():
+    """The CONNECT-response loop through the LAN proxy trusted the
+    per-recv timeout: a stalling proxy answering 1 byte just inside it
+    pinned a handler for ~22 h (16 KB cap / 1 byte per 4.9 s). A total
+    deadline (2x timeout) must stop the wait as a network-level error."""
+    ps = make_server()
+    ps.cfg.upstream_proxy = "127.0.0.1:59999"
+    client, peer = socketpair()           # the 'LAN proxy' end we control
+
+    def fake_connect(ips, port, timeout=3.0):
+        return client
+
+    ps._connect_parallel = fake_connect
+    import time as _t
+    def drip():
+        for _ in range(60):
+            try:
+                peer.sendall(b"A")
+            except OSError:
+                return
+            _t.sleep(0.05)                # inside the per-recv 0.3 s timeout
+    threading.Thread(target=drip, daemon=True).start()
+    import concurrent.futures as _cf
+    with _cf.ThreadPoolExecutor(1) as ex:
+        fut = ex.submit(ps._via_upstream, "target.test", 443, 0.3)
+        try:
+            res = fut.result(timeout=6)
+            err = None
+        except Exception as e:
+            res, err = None, e
+    try:
+        client.close(); peer.close()
+    except OSError:
+        pass
+    check("upstream CONNECT: a stalling proxy hits the TOTAL deadline",
+          res is None and err is not None and "stalled" in str(err), str(err))
+
+
+test_via_upstream_resp_total_deadline()
 
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")

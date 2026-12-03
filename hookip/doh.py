@@ -405,6 +405,16 @@ class Resolver:
         self.chunk = chunk
         self._cache = {}                      # name -> (expiry, ips)
         self._neg_cache = {}                  # name -> (expiry, reason)
+        # ALTERNATE ADDRESSES: the hedged DoH race asks SEVERAL resolvers
+        # the same question, but only the first positive answer wins —
+        # every other resolver's answer was discarded. Geo-DNS services
+        # (Roblox's is the wild case) answer DIFFERENT regional edges per
+        # resolver region, so the discarded answers are real, usable
+        # addresses of the same service — exactly what a host whose one
+        # and only resolved edge is dead needs. Recorded per host with a
+        # short ttl; the proxy races them (same SNI, client TLS still
+        # validates) when the primary address's TCP connect dies.
+        self._alt_addrs = {}                  # host -> (expiry, [ips])
         self._lock = threading.Lock()
         self._start_idx = 0
         self._lat = {}                          # resolver name -> EMA latency (s)
@@ -518,7 +528,11 @@ class Resolver:
             # when an idle conn was returned: on pool-max>1 tiers that
             # shrank the pool until len(conns)+pending >= max with an EMPTY
             # pool, and the wait branch then spun on sleep(0.01) forever.
-            for conn in conns:
+            # LEAST-RECENTLY-USED order: the old always-conns[0] pick
+            # hammered ONE connection while the others idled past the
+            # ~25 s keep-alive window and were killed as stale — bursts
+            # then re-paid TLS handshakes for conns that never got used.
+            for conn in sorted(conns, key=lambda c: c.used):
                 if conn._reqlock.acquire(blocking=False):
                     conn.used = time.time()   # refresh at checkout
                     return conn
@@ -651,6 +665,95 @@ class Resolver:
             if ev:
                 ev.set()
 
+    _ALT_MAX_HOSTS = 256        # bounded like the other per-host maps
+    _ALT_TTL = 120.0            # geo edges rotate — a stale edge is worse
+                                # than no alternate (one wasted connect slot)
+    _ALT_PER_HOST = 6
+
+    def _record_alt_addrs(self, host, ips):
+        """Merge a positive DoH answer into the alternate-address pool.
+        Bounded: oldest hosts evicted past _ALT_MAX_HOSTS; per host the
+        newest _ALT_PER_HOST addresses; entries expire after _ALT_TTL.
+        Never raises (best-effort bookkeeping on the hot lookup path)."""
+        try:
+            now = time.time()
+            with self._lock:
+                for h in [h for h, e in self._alt_addrs.items()
+                          if e[0] <= now]:
+                    self._alt_addrs.pop(h, None)
+                cur = self._alt_addrs.get(host)
+                merged = list(dict.fromkeys(
+                    (list(cur[1]) if cur else []) + list(ips)))[: self._ALT_PER_HOST]
+                self._alt_addrs[host] = (now + self._ALT_TTL, merged)
+                while len(self._alt_addrs) > self._ALT_MAX_HOSTS:
+                    oldest = min(self._alt_addrs, key=lambda h: self._alt_addrs[h][0])
+                    self._alt_addrs.pop(oldest, None)
+        except Exception:          # noqa: BLE001 — never break a lookup
+            pass
+
+    def alt_positive(self, host):
+        """Alternate addresses recently seen for `host` from OTHER DoH
+        resolvers' positive answers (the hedged race discards the
+        non-winning answers — geo-DNS services answer different regional
+        edges per resolver region, so these are real addresses of the
+        same service). Returns a fresh COPY list; expired entries are
+        dropped. The caller still filters what it already tried and the
+        client's own TLS still validates the result."""
+        now = time.time()
+        with self._lock:
+            entry = self._alt_addrs.get(host)
+            if entry and entry[0] > now:
+                return list(entry[1])
+            if entry:
+                self._alt_addrs.pop(host, None)
+        return []
+
+    def query_other_edges(self, host, qtype=dnsmsg.TYPE_A,
+                          max_resolvers=2):
+        """Explicitly ASK the other resolvers for `host`'s address when
+        the resolved edge just died and the alternate pool is empty.
+
+        WHY: the hedged race only collects discarded answers when the
+        first attempt is slow enough to trigger the 0.4 s hedge — for
+        hosts where every resolver agrees on one geo edge (Roblox's
+        clientsettingscdn storm in the wild: only ControlD ever answered,
+        all resolvers say the same dead edge) the pool stays empty and
+        the alternates fix had nothing to race. This asks up to
+        `max_resolvers` resolvers DIRECTLY (pooled connections, breaker
+        bookkeeping normal) without touching the answer cache — the
+        primary answer stands; what comes back differently are the other
+        regions' edges, merged into the alternate pool. Return the
+        distinct addresses that are NOT the cached answer."""
+        host = (host or "").strip("[]").lower().rstrip(".")
+        if not host:
+            return []
+        now = time.time()
+        with self._lock:
+            hit = self._cache.get((host, qtype))
+        won = list(hit[1]) if (hit and hit[0] > now) else []
+        query = dnsmsg.encode_query(host, qtype)
+        n = len(RESOLVERS)
+        found = []
+        asked = 0
+        for i in range(n):
+            if asked >= max_resolvers or len(found) >= 3:
+                break
+            name, dns_host, ip = RESOLVERS[(self._start_idx + i) % n]
+            asked += 1
+            try:
+                kind, msg, _note = self._doh_attempt(
+                    name, dns_host, ip, host, qtype, query)
+            except Exception:      # noqa: BLE001 — best effort only
+                continue
+            if kind != "pos":
+                continue
+            for a in msg:          # msg IS the ips list on a positive
+                if a not in won and a not in found:
+                    found.append(a)
+        if found:
+            self._record_alt_addrs(host, found)
+        return found
+
     def _serve_stale(self, host, qtype, now):
         """Serve the recently-expired DoH answer for (host, qtype) when one
         is still inside the staleness window: re-cache it at ttl 30 and
@@ -668,8 +771,15 @@ class Resolver:
             if since is not None and now - since > self._STALE_MAX:
                 # total-staleness cap: each serve re-caches with ttl 30,
                 # which would stretch the window forever — after
-                # STALE_MAX since the first serve, stop
+                # STALE_MAX since the first serve, the answer is DONE.
+                # The old code only popped the STAMP: the very next
+                # lookup found `since is None`, stamped a fresh window,
+                # and served stale for ANOTHER STALE_MAX — the cap did
+                # not cap anything. Drop the entry itself (the answer is
+                # now simply expired, like any other); a fresh DoH
+                # answer re-populates everything.
                 self._stale_since.pop(host, None)
+                self._cache.pop((host, qtype), None)
                 return None
             if since is None:
                 self._stale_since[host] = now
@@ -874,6 +984,20 @@ class Resolver:
             else:
                 reason = "no addresses (DNS unreachable or dead domain)"
             neg_ttl = 60 if unconfirmed_nx else (300 if verified_neg else 120)
+            # A TOTAL DNS OUTAGE IS NOT A DEAD-DOMAIN VERDICT: no resolver
+            # ever ANSWERED (no DoH note, no verified negative) — the
+            # network itself was down. The old 120-s negative made every
+            # host attempted during a flap keep refusing to connect
+            # minutes after the network was back (Teams trouter, roblox
+            # APIs, discord gateway all showed the '(cached)' refusals in
+            # the wild): resolve() raised the cached negative without even
+            # retrying, and every retry DURING the outage re-armed the
+            # 120 s. An outage gets a few seconds only — the very next
+            # attempt re-probes and succeeds the moment the network is
+            # back. Real verdicts (NXDOMAIN / NODATA / refused / sinkhole)
+            # keep their long ttls.
+            if verified_neg is None and doh_note is None:
+                neg_ttl = 5
             # TAMPER-EVIDENT NEGATIVES: an NXDOMAIN for a host that had a
             # WORKING TLS-authenticated answer within the last hour is
             # suspicious — domains rarely go from resolving to nonexistent
@@ -1227,12 +1351,22 @@ class Resolver:
             else:
                 fails = prev + 1
                 self._cb_fail[name] = fails
-                if fails >= self._CB_FAILS and name not in self._cb_open:
-                    self._cb_open[name] = time.time() + self._CB_COOLDOWN
-                    msg = (f"DoH {name}: failed {fails}× in a row — paused "
-                           f"for {self._CB_COOLDOWN // 60} min (auto-retries; "
-                           "other resolvers keep serving)")
-                    lvl = "warn"
+                # RE-ARM: the old `name not in self._cb_open` never set a
+                # SECOND cooldown — after the first one expired, the stale
+                # entry stayed in the map, every later failure hit the
+                # `name in self._cb_open` guard, and the breaker was dead
+                # for the rest of the session: the blocked resolver was
+                # retried on EVERY lookup again (each miss a hedge slot
+                # + 0.4 s latency). Re-arm whenever the existing cooldown
+                # is absent or already expired.
+                if fails >= self._CB_FAILS:
+                    until = self._cb_open.get(name)
+                    if until is None or time.time() >= until:
+                        self._cb_open[name] = time.time() + self._CB_COOLDOWN
+                        msg = (f"DoH {name}: failed {fails}× in a row — "
+                               f"paused for {self._CB_COOLDOWN // 60} min "
+                               "(auto-retries; other resolvers keep serving)")
+                        lvl = "warn"
         # LOG OUTSIDE the lock: the log sink writes to disk (fsync'd) —
         # logging while holding the resolver's global lock stalls every
         # concurrent lookup for the duration of the write
@@ -1563,6 +1697,11 @@ class Resolver:
             with self._lock:
                 self.verbose_stats[name] = self.verbose_stats.get(name, 0) + 1
             if ips:
+                # every positive DoH answer (winner or late hedge finisher)
+                # seeds the alternate-address pool: other resolvers of the
+                # same service answer different geo edges, and a host
+                # whose single resolved edge is dead needs exactly these
+                self._record_alt_addrs(host, ips)
                 return ("pos", ips, ttl)
             # rcode 0 with no usable records: the name exists but has no
             # address records right now (NODATA) — a TRUSTED verdict from
@@ -1573,6 +1712,11 @@ class Resolver:
         except (OSError, ResolveError, ValueError, ssl.SSLError) as exc:
             self._note_latency(name, time.time() - t0, ok=False)
             self._cb_note(name, ok=False)     # transport failure → breaker
+            # the resolver name must appear ONCE in the reported error:
+            # an inner failure that already carries the prefix (the
+            # candidate loop's 'no reachable endpoint') used to return
+            # 'Google: Google: no reachable endpoint (...)' after the
+            # outer f"{name}: {exc}" re-prefixed it
             if "CERTIFICATE_VERIFY_FAILED" in str(exc):
                 # A LOCAL trust-store gap, not a network block: the
                 # machine's certificate store is missing the root this
@@ -1594,7 +1738,11 @@ class Resolver:
                         "demotes this resolver and the others keep serving; "
                         "verification is never disabled.")
             self.log.debug(f"DoH {name} failed: {exc}")
-            return ("err", f"{name}: {exc}", None)
+            msg = str(exc)
+            prefix = name + ": "
+            if msg.startswith(prefix):
+                msg = msg[len(prefix):]   # inner message already carried it
+            return ("err", prefix + msg, None)
         except Exception as exc:  # noqa: BLE001 — an unexpected exception
             # used to kill the worker thread and the attempt became 'no
             # result'; counting it toward the breaker keeps the resolver
@@ -1622,11 +1770,19 @@ class Resolver:
             try:
                 with socket.create_connection((ip, 53), timeout=4) as s:
                     s.sendall(struct.pack(">H", len(query)) + query)
+                    # TOTAL deadline for the whole exchange, not just per-recv:
+                    # a network (or middlebox) dribbling 1 byte every 3.9 s
+                    # never trips the 4 s socket timeout and one lookup
+                    # could hang a handler thread per fallback server —
+                    # the same unbounded-stall class fixed on the DoH
+                    # handshake/response loops. DNS answers are small;
+                    # 12 s covers any real reply several times over.
+                    tcp_deadline = time.time() + 12.0
                     # the 2-byte length prefix is a TCP STREAM: it can be
                     # split across segments (a single recv(2) returning 1
                     # byte used to abandon the server as failed). Loop.
                     ln = b""
-                    while len(ln) < 2:
+                    while len(ln) < 2 and time.time() < tcp_deadline:
                         part = s.recv(2 - len(ln))
                         if not part:
                             break
@@ -1635,11 +1791,13 @@ class Resolver:
                         continue
                     need = int.from_bytes(ln, "big")
                     resp = b""
-                    while len(resp) < need:
+                    while len(resp) < need and time.time() < tcp_deadline:
                         part = s.recv(4096)
                         if not part:
                             break
                         resp += part
+                    if len(resp) < need:
+                        continue      # cut/short reply — next server
                 rcode, answers = dnsmsg.parse_response(resp, qname=host)
                 if rcode == 3:
                     nx_seen.append(ip)
@@ -1756,6 +1914,15 @@ class Resolver:
         with self._lock:
             self._cache.clear()
             self._neg_cache.clear()
+            # the OTHER caches the button's name promises: the per-domain
+            # secure-DNS bypass list survived 'Clear DNS cache' (a user
+            # clearing the cache to re-test a domain would still see the
+            # diagnostics row claim it was force-ignored) and the stale
+            # / tamper bookkeeping pointed at entries that no longer exist
+            self._doh_bypass.clear()
+            self._stale_since.clear()
+            self._nx_flip_warned.clear()
+            self._alt_addrs.clear()
         with self._pool_lock:
             for pool in self._pool.values():
                 for conn in pool:

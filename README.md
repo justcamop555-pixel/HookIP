@@ -10,7 +10,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2B-blue?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue?style=flat-square&logo=python&logoColor=white)
 ![Portable](https://img.shields.io/badge/portable-no%20install-blue?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-1459%20checks-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-1782%20checks-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 
 <img src="assets/screenshot.png" width="820" alt="HookIP main window — dashboard with live stats, VPN pill and one-click Start">
@@ -55,7 +55,8 @@ no-admin, user-space idea and pushes it much further.
 | Tooltips everywhere | ❌ | ✅ every control explains itself — including disabled ones ("why can't I click this yet") and the tab headers — with a calm **fade+drift entrance** that still works over every inner widget (stat-card numbers included) |
 | Crash safety | ✅ watchdog + RunOnce | ✅ encrypted registry backup, **TWO identical watchdog children** (killing one leaves the other), instant event-driven reaction, **heartbeat monitoring** (a frozen-but-alive app is detected ~40 s in), **sleep/resume-aware** (a suspended wait can never fire a restore under the live app), **proxy-drift self-heal** (if anything takes the system proxy while HookIP runs — a sleep/resume restore, a policy push, a manual change — it is detected within ~60 s and the full Start sequence re-applies it: backup, proxy, RunOnce, fresh watchdog twins), **shutdown/logoff restore** (Windows' WM_QUERYENDSESSION broadcast — invisible to the normal window close path — runs the real close sequence in the ~5 s shutdown window, so a reboot can never leave the machine pointed at a dead proxy), `RunOnce` restore, next-launch self-heal, emergency listener recovery, **plaintext recovery script fallback** (value-guarded cleanup included) when the encrypted backup can't be read, and a **WinHTTP bypass check** (a service-level proxy that makes some games/launchers skip HookIP is named at start, with the exact fix) |
 | CLI-tool routing | ❌ | ✅ optional: sets `HTTP_PROXY`/`HTTPS_PROXY` while running so git/curl/pip/npm (which ignore the system proxy) connect on restricted networks — never hijacks another tool's values, cleaned up on stop and after crashes |
-| Self-updating | ❌ | ✅ see **🔄 Updates** below — check, download, install — all in one click (manual-only, never unsolicited) |
+| Self-updating | ❌ | ✅ see **🔄 Updates** below — check, download, install — all in one click (manual-only, never unsolicited); **GitHub-only link trust** — update pages, download URLs and every redirect are pinned to https on GitHub's own domains; an untrusted redirect refuses the download instead of following it |
+| Anti-debug / anti-tamper | ❌ | ✅ a debugger attached to HookIP **or its watchdog twins** is named loudly (log + toast + Diagnostics), known RE toolchains (x64dbg/x32dbg/IDA/dnSpy/Cheat Engine/Process Hacker-class) are spotted on the machine, and a failed process sweep is reported as *stale* instead of a silent green 'no tools' |
 | Hardware-aware | ❌ | ✅ a performance profile derived from **physical** cores + RAM (connection budgets, DoH pools, cache caps, UI cadence) — a 2-core/4-thread Celeron stays smooth instead of being over-credited by its SMT count, a desktop gets full throttle |
 | Data protection | ❌ | ✅ logs and settings **DPAPI-encrypted** with a **split per-install key** (half in the registry, half in the data folder — individually useless), **length-padded blobs** (no size fingerprinting), **ACL-hardened** data folder *and* key registry, and an **anti-debug watch** (x64dbg-class tools can't silently dump the key) — a copied folder *or* a registry dump alone yields nothing |
 | Portable, no install | ✅ | ✅ pure stdlib — **zero pip dependencies**, runs on x64 & ARM64 |
@@ -84,7 +85,7 @@ toasts**. Updating is a thing *you* do, in one click:
 
 | Version | Download | Notes |
 |---|---|---|
-| **v1.2.1** | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/latest) | portable, ~14 MB, no Python needed |
+| **v1.2.20** | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/latest) | portable, ~14 MB, no Python needed |
 
 Every version lives under [**Releases**](https://github.com/justcamop555-pixel/HookIP/releases) —
 each release ships its built `HookIP.exe`, a `HookIP.exe.sha256` checksum, the
@@ -173,7 +174,7 @@ HookIP/
 ├── HookIP.exe              ← the runnable build (only on machines that built it)
 ├── run_hookip.py           ← entry point (source)
 ├── hookip/                 ← the application package (proxy, DoH, UI, tray, …)
-├── tests/                  ← 1459 self-contained checks — `python tests/run_all.py`
+├── tests/                  ← 1782 self-contained checks — `python tests/run_all.py`
 ├── assets/                 ← logos (published blue + test orange, .ico + PNG sizes), screenshot
 ├── packaging/              ← PyInstaller build script + version info
 ├── install.ps1             ← one-line installer (also attached to each release)
@@ -275,9 +276,12 @@ Data protection** and **Anti-tamper**.
   under the live app — the old behavior that made internet "disconnect by itself" and
   come back only after a manual restart.
 - **Drift self-heal:** while HookIP runs, it re-verifies every ~60 s that the system
-  proxy still points at it; anything that took it away (a sleep/resume restore, a policy
-  push, another tool) is detected and the full Start sequence re-applies it — backup,
-  proxy, RunOnce, fresh watchdog twins.
+proxy still points at it; anything that took it away (a sleep/resume restore, a policy
+push, another tool) is detected and repaired with the exact reason named — the healthy
+watchdog twins are kept when the backup still exists (a blind re-arm leaves a gap with
+no crash protection), a deleted recovery script is **rebuilt from the encrypted backup**,
+and a tool that keeps rewriting the proxy every minute meets a repair brake (3 repairs
+per 10 minutes, then an honest pause warning) instead of an endless fight.
 - **Windows shutdown and logoff are covered too.** The session-end broadcast (WM_QUERYENDSESSION) never reaches a Tk window; a dedicated hidden window on its own thread receives it and runs the full close sequence — proxy restored before the machine powers off, no dead `127.0.0.1:<port>` until the next run.
 - A `RunOnce` entry restores them at next sign-in after a power loss, even if HookIP was deleted.
 - **Honest trade-off:** the encrypted proxy backup hides your original settings (internal hostnames,

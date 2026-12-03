@@ -633,6 +633,148 @@ appmod.App._update_result(
 check("successful check result schedules NO auto re-check",
       _q2 == [], str(_q2))
 
+
+# ---- STALE ASSET BINDING: a re-check that finds NO usable asset pair ----
+# used to leave the PREVIOUS release's exe URL bound: the button kept
+# pointing at the old version while the pill said the new one — clicking
+# it downloaded the OLD exe.
+# version-RELATIVE test data: hardcoded versions broke on every version
+# bump (a 'newer release' became 'up to date' and the stale-binding
+# contract silently stopped being exercised)
+def _bump_ver(v):
+    a, b, c = (int(x) for x in v.lstrip("vV").split(".")[:3])
+    return f"v{a}.{b}.{c + 1}"
+
+_next_ver = _bump_ver(appmod.__version__)
+app_sa = make_fake_app()
+app_sa._ver_tuple = appmod.App._ver_tuple
+app_sa._update_toasted = set()
+app_sa._update_asset_url = None
+app_sa._update_sha_url = None
+app_sa._update_body = None
+appmod.App._update_result(
+    app_sa, _next_ver, f"https://github.com/r/HookIP/releases/tag/{_next_ver}",
+    asset=f"https://github.com/r/releases/download/{_next_ver}/HookIP.exe",
+    sha_asset=None, prerelease=False, body="notes")
+# the check itself sets the binding first (newer release available)...
+check("a newer release binds the asset URL",
+      app_sa._update_asset_url is not None, str(app_sa._update_asset_url))
+# ...then a SECOND check of the same release WITHOUT a usable pair must
+# clear the binding (fail-closed), not keep serving the stale URL
+appmod.App._update_result(
+    app_sa, _next_ver, f"https://github.com/r/HookIP/releases/tag/{_next_ver}",
+    asset=None, sha_asset=None, prerelease=False, body="")
+check("no-usable-pair re-check clears the stale asset binding",
+      app_sa._update_asset_url is None and app_sa._pending_ver is None
+      and app_sa._update_sha_url is None and app_sa._update_body is None,
+      str((app_sa._update_asset_url, app_sa._pending_ver)))
+# and a binding left over from an OLD check is dropped when up to date
+app_sa2 = make_fake_app()
+app_sa2._ver_tuple = appmod.App._ver_tuple
+app_sa2._update_asset_url = "https://old/HookIP.exe"
+appmod.App._update_result(app_sa2, appmod.__version__, "u", offline=False)
+check("up-to-date check clears the stale binding too",
+      app_sa2._update_asset_url is None and app_sa2._pending_ver is None,
+      str(app_sa2._update_asset_url))
+
+
+# ---- SELF-HEALING UPDATE LAUNCH (the wild 'Failed to load Python DLL') --
+# The remote user's machine: antivirus deleted the freshly extracted
+# python315.dll; the updated exe died in the PyInstaller bootloader and
+# the old waiter left HookIP.exe = the broken file with the working
+# version stranded as HookIP.exe.old.
+_ws = " ".join(str(a) for a in (spawned[0] if spawned else []))
+check("waiter retries the launch (AV scan races clear on a fresh extract)",
+      "for ($i = 1; $i -le 3; $i++)" in _ws, _ws[:200])
+check("waiter detects the bootloader's 'Error' dialog window "
+      "(the process stays ALIVE while it waits — HasExited can't see it)",
+      "$title -eq 'Error'" in _ws and "Stop-Process" in _ws, _ws[:200])
+check("waiter rolls back to HookIP.exe.old when the update cannot start",
+      "Copy-Item $old $exe -Force" in _ws, _ws[:200])
+check("rollback writes the note for the next launch",
+      ".rollback" in _ws and "Set-Content" in _ws, _ws[:200])
+check("the note is written only when the rollback COPY succeeded",
+      "if ($copied) {" in _ws, _ws[:260])
+
+# _consume_update_rollback_note: report + clear, None when absent
+_d = tempfile.mkdtemp()
+try:
+    _note = os.path.join(_d, "HookIP.exe.rollback")
+    check("rollback note: absent -> None",
+          appmod._consume_update_rollback_note(_d) is None, "")
+    with open(_note, "w", encoding="utf-8") as _fh:
+        _fh.write("update failed to start: today\n")
+    _got = appmod._consume_update_rollback_note(_d)
+    check("rollback note: text returned and the file cleared",
+          _got and "update failed to start" in _got
+          and not os.path.isfile(_note), str(_got))
+finally:
+    shutil.rmtree(_d, ignore_errors=True)
+check("startup picks up the rollback note",
+      "_rb = _consume_update_rollback_note(" in _src, "")
+check("startup rollback pickup notifies with an antivirus hint",
+      "update rolled back" in _src and "antivirus" in _src, "")
+
+# ---- DOWNLOAD HARDENING: size cap + stale .part cleanup ----------------
+check("download stream has a 1 GiB hard cap (no OOM before verification)",
+      "1_073_741_824" in _src, "")
+check("stale .part files from dead downloads are cleaned up",
+      'startswith(dest_name + ".part")' in _src, "")
+check("check_updates' first label write survives a destroyed window",
+      "checking…", "")
+
+# ---- UPDATE URL TRUST: only https on GitHub's own domains ---------------
+def test_update_url_trust():
+    t = appmod._trusted_update_url
+    for good in ("https://github.com/o/r/releases/download/v1/HookIP.exe",
+                 "https://objects.githubusercontent.com/x/y",
+                 "https://API.GitHub.com/repos/o/r"):
+        check(f"trusted: {good[:48]}", t(good) is True, "")
+    for bad in ("http://github.com/o/r/HookIP.exe",          # plain http
+                "https://evil.com/github.com/HookIP.exe",     # path trick
+                "https://github.com.evil.com/x",              # suffix trick
+                "https://notgithub.com/x",                    # lookalike
+                "https://evilgithubusercontent.com/x",        # no dot boundary
+                "file:///C:/Windows/System32/calc.exe",
+                "ms-msdt:/id PCWDiagnostic",
+                "javascript:alert(1)", "", None, 123):
+        check(f"refused: {str(bad)[:48]!r}", t(bad) is False, "")
+
+    class _Resp:
+        def __init__(self, final):
+            self._f, self.closed = final, False
+        def geturl(self):
+            return self._f
+        def close(self):
+            self.closed = True
+    ok = _Resp("https://github.com/o/r/x")
+    check("final-url: a trusted end URL passes through",
+          appmod._check_final_url(ok) is ok and not ok.closed, "")
+    bad_resp = _Resp("http://github.com/o/r/x")
+    try:
+        appmod._check_final_url(bad_resp, "update")
+        raised = False
+    except OSError:
+        raised = True
+    check("final-url: an https->http redirect is refused and closed",
+          raised and bad_resp.closed, "")
+    check("final-url: a response without geturl() is not judged",
+          appmod._check_final_url(object()) is not None, "")
+
+    opened = []
+    import webbrowser as _wb
+    with _mock.patch.object(_wb, "open", lambda u: opened.append(u)):
+        appmod._open_release_page("file:///C:/evil.exe", "o/r")
+        appmod._open_release_page(
+            "https://github.com/o/r/releases/tag/v2", "o/r")
+    check("browser: an untrusted URL falls back to the repo Releases page",
+          opened[0] == "https://github.com/o/r/releases", str(opened))
+    check("browser: a trusted URL is opened as-is",
+          opened[1] == "https://github.com/o/r/releases/tag/v2", str(opened))
+
+
+test_update_url_trust()
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

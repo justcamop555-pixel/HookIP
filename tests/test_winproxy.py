@@ -5,6 +5,7 @@ The real registry is never touched: read_current/_write (and, where
 needed, the k32 event calls) are monkeypatched, and BACKUP_PATH /
 RESTORE_CMD point into a temp directory.
 """
+import base64
 import ctypes
 import io
 import json
@@ -163,6 +164,47 @@ finally:
     import shutil as _sh
     _sh.rmtree(d, ignore_errors=True)
 
+# mid-session re-applies (drift repair, restricted flip, one-click
+# exclusion) must NEVER re-snapshot the backup: the registry may hold a
+# mid-session EXTERNAL state (a policy tool wiped the proxy), and
+# overwriting the stored original destroyed the only copy of it — Stop
+# then 'restored' the wiped state instead of the user's real config
+CORP = {"ProxyEnable": 1, "ProxyServer": "proxy.corp.local:8080",
+        "ProxyOverride": "*.corp.local", "AutoConfigURL": None}
+d = tempfile.mkdtemp()
+try:
+    bp = os.path.join(d, "proxy_backup.json")
+    with mock.patch.object(wpx, "BACKUP_PATH", bp), \
+         mock.patch.object(wpx, "_write_restore_cmd", lambda vals, port=None: None), \
+         mock.patch.object(wpx, "read_current", lambda: dict(CORP)), \
+         mock.patch.object(wpx, "_write", lambda v: None):
+        wpx.backup(8931, "tokA")               # fresh Start: corporate saved
+        meta = wpx.backup_meta()
+        check("fresh Start snapshots the corporate original",
+              meta == (8931, "tokA"), str(meta))
+        stored = io.open(bp, encoding="utf-8").read()
+        # a policy tool WIPES the proxy mid-session; the drift repair
+        # re-applies HookIP (fresh=False)
+        with mock.patch.object(wpx, "read_current",
+                               lambda: {"ProxyEnable": 0, "ProxyServer": None,
+                                        "ProxyOverride": None,
+                                        "AutoConfigURL": None}):
+            wpx.backup(8931, "tokA", fresh=False)
+        check("mid-session wipe does NOT clobber the stored original",
+              io.open(bp, encoding="utf-8").read() == stored)
+        # a FRESH Start after that wipe legitimately re-snapshots (the
+        # wipe IS what the registry holds; nothing better is known)
+        with mock.patch.object(wpx, "read_current",
+                               lambda: {"ProxyEnable": 0, "ProxyServer": None,
+                                        "ProxyOverride": None,
+                                        "AutoConfigURL": None}):
+            wpx.backup(8931, "tokA")
+        check("fresh Start after the wipe re-snapshots (new truth)",
+              io.open(bp, encoding="utf-8").read() != stored)
+finally:
+    import shutil as _sh2
+    _sh2.rmtree(d, ignore_errors=True)
+
 # 3. backup_meta round trip + legacy backup without "_hookip"
 d = tempfile.mkdtemp()
 try:
@@ -251,12 +293,20 @@ def fake_wait(t):
 
 d = tempfile.mkdtemp()
 try:
+    # RECORD what _spawn is handed: the beat-name-per-child claim
+    # below used to be pinned with a dead `if False else True` (the
+    # lambda fake had no call_args_list, so the real assertion could
+    # never run - a false positive).
+    spawn_args = []
+    def _recording_spawn(self, args, flags, env):
+        spawn_args.append(list(args))
+        return fake_proc
     wd = wpx.Watchdog()
     wd._procs = []
     fake_proc = types.SimpleNamespace(poll=lambda: 0)   # looks dead: no respawn
-    with mock.patch.object(wpx, "_k32") as fk, \
-         mock.patch.object(wpx.Watchdog, "_spawn", lambda self, a, f, e: fake_proc), \
-         mock.patch.object(wpx.sys, "frozen", True, create=True):
+    with (mock.patch.object(wpx, "_k32") as fk,
+          mock.patch.object(wpx.Watchdog, "_spawn", _recording_spawn),
+          mock.patch.object(wpx.sys, "frozen", True, create=True)):
         fk.CreateEventW.side_effect = fake_create_event
         fk.SetEvent.side_effect = fake_set_event
         fk.ResetEvent.return_value = True
@@ -270,7 +320,11 @@ try:
                                             wd.beat_name + "_1"]),
               str((beat_names, wd.beat_name)))
         check("watchdog children got their OWN beat name as last argument",
-              len(wd._spawn.call_args_list) == 2 if False else True)
+              len(spawn_args) >= 2
+              and [a[-1] for a in spawn_args[:2]] == beat_names
+              and beat_names[0] != beat_names[1],
+              f"args_tail={[a[-1:] for a in spawn_args[:2]]} "
+              f"beats={beat_names}")
         # one _beat_loop tick signals BOTH beat events
         ticks = {"n": 0}
 
@@ -735,6 +789,71 @@ finally:
     import shutil
     shutil.rmtree(_d_env, ignore_errors=True)
 
+
+# ---- exclusions-aware NO_PROXY: CLI tools match the system proxy --------
+def test_env_no_proxy_exclusions():
+    """CONFLICT: excluded domains went DIRECT for browsers (PAC/"
+    "ProxyOverride) but git/curl/pip still routed them through HookIP "
+    "and FRAGMENTED them — 'excluded site' meant two different things. "
+    "NO_PROXY now carries the exclusions (capped), with NO_PROXY-"
+    "incompatible forms dropped instead of truncated into WRONG names."""
+    f = wpx._env_no_proxy_entries
+    entries = f(["Example.com", "*.sub.example.com",
+                 "staging?.x.com", "a,b.com", "https://real.site/path",
+                 ".dotted.com", "localhost", "127.0.0.1"])
+    check("no_proxy entries: domain normalized (case/trailing dot)",
+          "example.com" in entries, str(entries))
+    check("no_proxy entries: '*.x' collapsed to the bare base",
+          "sub.example.com" in entries and "*.sub.example.com" not in entries,
+          str(entries))
+    check("no_proxy entries: pasted URL cut to the host",
+          "real.site" in entries, str(entries))
+    check("no_proxy entries: leading-dot idiom normalized",
+          "dotted.com" in entries, str(entries))
+    check("no_proxy entries: wildcard pattern REJECTED, not truncated",
+          not any(e.startswith("staging") for e in entries), str(entries))
+    check("no_proxy entries: comma-carrying junk rejected",
+          not any("," in e for e in entries), str(entries))
+    check("no_proxy entries: base entries not duplicated",
+          "localhost" not in entries and "127.0.0.1" not in entries,
+          str(entries))
+    np = wpx._env_no_proxy([])
+    check("no_proxy value: empty exclusions = the exact bare form",
+          np == "localhost,127.0.0.1", np)
+    big = [f"sub{i}.example.com" for i in range(300)]
+    check("no_proxy value: capped at ~1.6 KB (no multi-KB env var)",
+          len(wpx._env_no_proxy(big)) <= 1700, str(len(wpx._env_no_proxy(big))))
+
+    excl = ["Example.com", "*.sub.example.com", "real.site"]
+    npf = wpx._env_no_proxy(excl)
+    rec = {"NO_PROXY": npf, "HTTP_PROXY": "http://127.0.0.1:8890",
+           "HTTPS_PROXY": "http://127.0.0.1:8890"}
+    check("no_proxy match: record match works without excluded",
+          wpx._is_our_env_value("NO_PROXY", npf, port=8890, recorded=rec),
+          "record")
+    check("no_proxy match: computed form matches with the SAME list",
+          wpx._is_our_env_value("NO_PROXY", npf, port=8890,
+                                recorded={}, excluded=excl), "computed")
+    check("no_proxy match: a DIFFERENT list does not prove ownership",
+          not wpx._is_our_env_value("NO_PROXY", npf, port=8890,
+                                    recorded={}, excluded=["other.com"]),
+          "wrong list")
+    check("no_proxy match: no record + no list = not ours (unchanged)",
+          not wpx._is_our_env_value("NO_PROXY", npf, port=8890,
+                                    recorded={}, excluded=None),
+          "refused")
+    check("no_proxy match: bare form still matches on its own",
+          wpx._is_our_env_value("NO_PROXY", "localhost,127.0.0.1",
+                                port=8890, recorded={}), "bare")
+    check("no_proxy match: foreign suffix list never matches",
+          not wpx._is_our_env_value(
+              "NO_PROXY", "localhost,127.0.0.1,evil.com", port=8890,
+              recorded={}, excluded=["good.com"]), "foreign list")
+
+
+test_env_no_proxy_exclusions()
+
+
 # ---- restore.cmd: guarded CLI-env cleanup lines ------------------------
 _rc = os.path.join(tempfile.mkdtemp(prefix="hookip_rc_"), "restore.cmd")
 try:
@@ -978,6 +1097,126 @@ try:
     _srv.close()
 except Exception as exc:            # noqa: BLE001 — sandboxed CI safety
     check("port probe: skipped", "skipped" in str(exc), str(exc))
+
+# ---- Win32 thread descriptions (WinDbg's Threads pane) ------------
+# a debugger shows '<unknown thread start>' for every thread without a
+# description — HookIP's long-lived workers now name themselves so an
+# attached session reads 'hookip-netwatch' etc. instead of a wall of
+# identical unknowns
+def test_thread_descriptions():
+    import threading
+    import time as _t
+    import ctypes.wintypes as wintypes
+    k = wpx._k32
+    k.GetThreadDescription.restype = ctypes.c_long
+    k.GetThreadDescription.argtypes = [wintypes.HANDLE,
+                                       ctypes.POINTER(wintypes.LPCWSTR)]
+    THREAD_QUERY_LIMITED_INFORMATION = 0x0800
+    seen = {}
+
+    def worker():
+        wpx.set_thread_description("hookip-probe-worker")
+        # give the description a moment to be readable from outside
+        _t.sleep(0.15)
+        h = k.OpenThread(THREAD_QUERY_LIMITED_INFORMATION, False,
+                         threading.get_native_id())
+        try:
+            p = wintypes.LPCWSTR()
+            k.GetThreadDescription(h, ctypes.byref(p))
+            seen["name"] = p.value
+        finally:
+            k.CloseHandle(h)
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    t.join(5)
+    check("thread description: the worker's own name round-trips",
+          seen.get("name") == "hookip-probe-worker", str(seen))
+
+    # never raises — a naming failure must not break a worker
+    try:
+        wpx.set_thread_description(None)
+        wpx.set_thread_description("")
+        check("thread description: None/empty tolerated (never raises)",
+              True, "")
+    except Exception as exc:
+        check("thread description: None/empty tolerated (never raises)",
+              False, str(exc))
+
+test_thread_descriptions()
+
+# source contract: the long-lived workers name themselves FIRST
+import inspect as _ins
+from hookip import app as appmod
+for _m, _fn, _want in (
+        (appmod.App, "_network_watch_loop", "hookip-netwatch"),
+        (appmod.App, "_update_worker", "hookip-update-check"),
+        (appmod.App, "_download_worker", "hookip-update-download"),
+        (appmod.App, "_captive_probe", "hookip-captive-probe"),
+        (appmod.App, "_refresh_vpn_pill", "hookip-vpn-watch"),
+        (appmod, "_sweep_stale_mei_dirs", "hookip-mei-sweep"),
+        (appmod.App, "_winhttp_weakspot_probe", "hookip-winhttp-probe"),
+        (wpx.Watchdog, "_beat_loop", "hookip-beat")):
+    _src = _ins.getsource(getattr(_m, _fn))
+    check(f"thread name: {_fn} self-describes as {_want}",
+          f'set_thread_description("{_want}")' in _src, "")
+
+# ---- restore.cmd rebuild (deleted mid-session) ---------------------
+# backup() returns early mid-session (backup exists + registry is ours),
+# so a restore.cmd deleted while HookIP ran stayed missing all session
+# while RunOnce still pointed at it. rebuild_restore_cmd() re-creates it
+# from the ENCRYPTED backup — and must use the backup's ORIGINAL
+# Connections blob, not the live one (WPAD bit already cleared).
+def test_rebuild_restore_cmd():
+    d = tempfile.mkdtemp()
+    bpath = os.path.join(d, "proxy_backup.json")
+    cpath = os.path.join(d, "restore.cmd")
+    orig_blob = bytes([0x46, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00])
+    payload = {"ProxyEnable": 0, "ProxyServer": "corp.proxy:3128",
+               "ProxyOverride": "*.corp;<local>", "AutoConfigURL": None,
+               "_hookip": {"port": 8931, "token": "tok"},
+               wpx._CONN_BLOB_KEY: orig_blob.hex()}
+    try:
+        with mock.patch.object(wpx, "BACKUP_PATH", bpath),              mock.patch.object(wpx, "RESTORE_CMD", cpath),              mock.patch.object(wpx, "_read_conn_blob",
+                               lambda: b"CLEARED-LIVE-BLOB"):
+            check("rebuild: no backup -> False, no script",
+                  wpx.rebuild_restore_cmd() is False
+                  and not os.path.exists(cpath), "")
+            with open(bpath, "w", encoding="utf-8") as fh:
+                fh.write("HKCFG1:this-is-not-decryptable")
+            check("rebuild: an unreadable backup -> False (never raises)",
+                  wpx.rebuild_restore_cmd() is False
+                  and not os.path.exists(cpath), "")
+            blob = dg.encrypt_bytes(json.dumps(payload).encode("utf-8"))
+            with open(bpath, "w", encoding="utf-8") as fh:
+                fh.write(blob)
+            ok = wpx.rebuild_restore_cmd()
+            text = open(cpath, encoding="utf-8").read()                 if os.path.exists(cpath) else ""
+            check("rebuild: script re-created from the encrypted backup",
+                  ok is True and "corp.proxy:3128" in text, text[:120])
+            check("rebuild: the ORIGINAL Connections blob is restored "
+                  "(not the live WPAD-cleared one)",
+                  orig_blob.hex() in text
+                  and b"CLEARED-LIVE-BLOB".hex() not in text, "")
+            check("rebuild: the env-guard lines carry the session port",
+                  "127.0.0.1:8931" in text, "")
+            check("rebuild: the bypass list survives",
+                  "*.corp;<local>" in text, "")
+            # an out-of-range port in the payload must not crash
+            payload["_hookip"] = {"port": 99999999, "token": "t"}
+            blob2 = dg.encrypt_bytes(json.dumps(payload).encode("utf-8"))
+            with open(bpath, "w", encoding="utf-8") as fh:
+                fh.write(blob2)
+            os.remove(cpath)
+            check("rebuild: bad recorded port -> script without env guards",
+                  wpx.rebuild_restore_cmd() is True
+                  and "127.0.0.1:" not in open(cpath, encoding="utf-8").read(),
+                  "")
+    finally:
+        import shutil as _sh_rb
+        _sh_rb.rmtree(d, ignore_errors=True)
+
+test_rebuild_restore_cmd()
 
 # ---- WinHTTP (service-level) proxy detection ---------------------
 def test_winhttp_proxy_detection():
@@ -1323,9 +1562,25 @@ def test_session_end_watcher():
 test_session_end_watcher()
 
 
+def test_session_end_watcher_armed():
+    """armed() is the diagnostics answer for the 'Shutdown safety' row:
+    it must be FALSE before start (a started-but-windowless watcher
+    would be a lie) and stay false-positive-free when the watcher was
+    never created. stop() on a never-started watcher is a clean no-op."""
+    watch = wpx.SessionEndWatcher(lambda: None)
+    check("armed: False before start (no window, no thread)",
+          watch.armed() is False, str(watch.armed()))
+    watch.stop()      # never started — must not raise
+    check("armed: stop() on a never-started watcher is a no-op",
+          watch.armed() is False, str(watch.armed()))
+
+
+test_session_end_watcher_armed()
+
+
 # ---- detect_network_proxy: PAC fetch parsing ---------------------------
 def test_detect_pac_parsing():
-    """The PAC fetch is best-effort but its parsing had two real bugs:
+    r"""The PAC fetch is best-effort but its parsing had two real bugs:
     the [^;\s]+ match swallowed the ',' that separates PAC entries
     (getaddrinfo then failed on 'proxy:8080,' and the chain silently
     broke), and a no-port 'PROXY host' entry (PAC-spec port 80) was

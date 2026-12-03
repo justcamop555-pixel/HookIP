@@ -176,7 +176,11 @@ calls["n"] = 0
 with mock.patch.object(vpndetect.subprocess, "run",
                        fake_run(images=("warp-svc.exe",), fail=True)):
     vpndetect.detect(force=True)          # None, NOT confident -> 20 s
-    check("failed probe returns None", vpndetect.peek() is None or True)
+    # honest assertion (the old `is None or True` was a literal
+    # always-true false positive): a failed probe must not leave a
+    # stale or confident answer reachable through peek()
+    check("failed probe returns None", vpndetect.peek() is None,
+          str(vpndetect.peek()))
 import time as _time
 # simulate the 20 s TTL passing by poking the cache timestamps
 with mock.patch.object(vpndetect, "subprocess", types.SimpleNamespace(
@@ -255,24 +259,27 @@ with mock.patch.object(notify.subprocess, "Popen",
     ok6 = notify.notify("T", "same message")
     check("reset_cooldown allows again", ok6 is True)
 
-# ---- 4b. notify script content: expiration, control chars, dedupe timing
-_tmpd = tempfile.mkdtemp()
+# ---- 4b. notify script content (EncodedCommand - the weak-spot round
+# removed the temp .ps1: the script rides base64 on the command line)
+import base64 as _b64
+_captures = []
 try:
-    with mock.patch.object(notify.tempfile, "gettempdir", lambda: _tmpd),          mock.patch.object(notify.subprocess, "Popen",
-                             lambda *a, **k: None),          mock.patch.object(notify.os, "remove", lambda p: None),          mock.patch.object(notify.threading, "Thread",
-                             lambda **k: types.SimpleNamespace(
-                                 start=lambda: None)):
+    def _capture(*args, **kw):
+        _captures.append(args[0] if args else kw.get("args", []))
+
+    with mock.patch.object(notify.subprocess, "Popen", _capture):
         def script(n_expected):
-            files = sorted(os.listdir(_tmpd))
-            assert len(files) == n_expected, (len(files), n_expected)
-            with open(os.path.join(_tmpd, files[-1]),
-                      encoding="utf-8-sig") as fh:
-                return fh.read()
+            assert len(_captures) == n_expected, (len(_captures), n_expected)
+            args = _captures[-1]
+            assert "-EncodedCommand" in args, args
+            enc = args[args.index("-EncodedCommand") + 1]
+            return _b64.b64decode(enc).decode("utf-16-le")
+
         notify.reset_cooldown()
         check("toast with expiration fires",
               notify.notify("E", "b", expiration_min=15) is True)
         txt = script(1)
-        check("expiration line written as verified PowerShell",
+        check("expiration line present in the encoded script",
               "$toast.ExpirationTime = [System.DateTimeOffset]::Now."
               "AddMinutes(15.0)" in txt, txt[-300:])
         check("no-expiration toast omits the line",
@@ -283,12 +290,9 @@ try:
               and "\x00" not in script(3) and "\x07" not in script(3)
               and "\x01" not in script(3))
         # legal whitespace survives the strip: tab kept in the script
-        # (a literal CR is normalized to LF by the XML parser per spec,
-        # so the binary check targets tab + no C0 controls)
         check("tab kept, C0 controls gone",
               notify.notify("E4", "a\tb\nc") is True
-              and b"a\tb" in open(os.path.join(_tmpd, sorted(
-                  os.listdir(_tmpd))[-1]), "rb").read())
+              and "a\tb\nc" in script(4))
         # a FAILED spawn must not burn the cooldown (the dedupe record is
         # written only after the toast actually went out)
         notify.reset_cooldown()
@@ -303,20 +307,15 @@ try:
         # silent=True: the audio element is replaced, script still valid
         notify.reset_cooldown()
         check("silent toast fires", notify.notify("S", "m", silent=True))
-        def newest():
-            files = sorted(os.listdir(_tmpd))
-            with open(os.path.join(_tmpd, files[-1]),
-                      encoding="utf-8-sig") as fh:
-                return fh.read()
-        stxt = newest()
+        stxt = script(len(_captures))
         check("silent toast embeds silent audio",
               '<audio silent="true"/>' in stxt and
               "Notification.Default" not in stxt, stxt[-200:])
         check("normal toast keeps the default sound",
               notify.notify("S2", "m") is True and
-              'ms-winsoundevent:Notification.Default' in newest())
+              'ms-winsoundevent:Notification.Default' in script(len(_captures)))
 finally:
-    _shutil.rmtree(_tmpd, ignore_errors=True)
+    pass   # no temp files to clean (EncodedCommand writes nothing)
 
 # ensure_protocol: a missing exe must be skipped, not registered (a toast
 # click then popped Windows' 'How do you want to open this?' error)
@@ -328,7 +327,8 @@ try:
         def __exit__(self, *a): return False
     with mock.patch("winreg.CreateKey", lambda *a, **k: _K()),          mock.patch("winreg.SetValueEx", lambda *a, **k: None):
         r_missing = notify.ensure_protocol(
-            os.path.join(_tmpd, "does_not_exist.exe"))
+            os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "does_not_exist.exe"))
         check("ensure_protocol skips a missing exe", r_missing is False
               and not opened, str(opened))
         r_ok = notify.ensure_protocol(__file__)
@@ -402,6 +402,14 @@ try:
     from hookip.tooltips import NotebookTips
     nb = ttk.Notebook(root)
     nbtips = NotebookTips(nb, ["tab one", "tab two"])
+    # cancel the pending fade/hide 'after' timers FIRST: firing them after
+    # destroy makes Tk print 'invalid command name' noise to stderr on
+    # every battery run (the callbacks belong to destroyed widgets)
+    for aid in root.tk.call("after", "info"):
+        try:
+            root.after_cancel(aid)
+        except Exception:
+            pass
     root.destroy()          # notebook gone; the scheduled callback may still fire
     try:
         nbtips._show(0)     # must be swallowed, not raised
