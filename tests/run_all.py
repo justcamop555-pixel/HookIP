@@ -88,11 +88,14 @@ SUITES = [
     "test_perf.py",        # fast logic first, real-process suites last
     "test_dnsmsg.py",
     "test_tlsfrag.py",
+    "test_fuzz.py",        # deterministic fuzz over untrusted parsers (pure)
     "test_dataguard.py",
     "test_config.py",
     "test_logutil.py",
+    "test_diagbundle.py", # local redacted INFO+ report bundles (pure logic)
     "test_winproxy.py",
     "test_app_logic.py",
+    "test_notify.py",      # deterministic toast checker (no real PowerShell)
     "test_ui_stress.py",   # rapid tab switching / failed lazy builds
     "test_update.py",
     "test_vpn.py",

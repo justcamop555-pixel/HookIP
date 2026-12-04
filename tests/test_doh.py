@@ -914,9 +914,12 @@ def test_circuit_breaker():
           all(r._cb_fail.get(n, 0) >= 3 for n in names), str(r._cb_fail))
     check("breaker opened on every resolver",
           set(r._cb_open) == names, str(r._cb_open))
-    pauses = [m for (lvl, m) in r.log.lines if lvl == "warn" and "paused" in m]
-    check("one pause warn per resolver (no spam)", len(pauses) == 5,
-          f"{len(pauses)} pause warns")
+    demotions = [m for (lvl, m) in r.log.lines
+                 if lvl == "warn" and "LAST CHOICE" in m]
+    check("one demotion warn per resolver (no spam)", len(demotions) == 5,
+          f"{len(demotions)} demotion warns")
+    check("breaker wording does NOT claim it stopped trying",
+          not any("paused" in m for (_lvl, m) in r.log.lines), "")
     check("total outage: nobody is skipped",
           not any(r._cb_skip(n) for n in names), str(r._cb_open))
 
@@ -2198,6 +2201,45 @@ def test_http_status_checked():
           repr(raised2))
 
 
+def test_oversized_doh_body_refused():
+    """A DNS answer cannot exceed 65535 bytes. A server that DECLARES a
+    larger Content-Length (or streams one) must be refused before the
+    accumulated body grows unbounded in memory — a compromised edge could
+    otherwise keep a handler thread feeding RAM until the deadline."""
+    import ssl as _ssl
+    CRLF = "\r\n"
+    conn = object.__new__(dohmod._DoHConn)
+    conn.ip, conn.host, conn.alive, conn.used = "1.1.1.1", "h", True, 0.0
+    conn.keepalive = True
+    conn._timeout = 3.5
+    conn._bio_out = _ssl.MemoryBIO()
+
+    class FakeSSL:
+        def write(self, data):
+            return len(data)
+        def read(self, n):
+            return (b"HTTP/1.1 200 OK" + CRLF.encode()
+                    + b"Content-Length: 70000" + CRLF.encode()
+                    + CRLF.encode() + b"x" * 70000)
+
+    class FakeSock:
+        def settimeout(self, t):
+            pass
+        def sendall(self, d):
+            pass
+
+    conn.ssl, conn.sock = FakeSSL(), FakeSock()
+    raised = None
+    try:
+        conn.request("h", b"\x12\x34abcd")
+    except dohmod.ResolveError as exc:
+        raised = exc
+    check("DoH: an oversized declared body is refused",
+          raised is not None and "too large" in str(raised), repr(raised))
+    check("DoH: the oversized-response connection is marked dead",
+          conn.alive is False, "")
+
+
 def test_request_deadline_stall():
     """A network dribbling bytes kept every recv under the socket timeout
     and the read loop alive FOREVER (both hedge workers hang, resolve()
@@ -2739,6 +2781,7 @@ if __name__ == "__main__":
     test_secure_dns_health_and_recovery()
 
     test_http_status_checked()
+    test_oversized_doh_body_refused()
     test_request_deadline_stall()
     test_min_ttl_includes_cname()
     test_clear_cache_spares_checked_out_conns()
@@ -3182,6 +3225,40 @@ def test_doh_global_outage_backoff():
 
 
 test_doh_global_outage_backoff()
+
+
+
+def test_system_dns_single_flight_on_blackhole():
+    """A blackholed Windows resolver parks getaddrinfo for MINUTES.
+    Each lookup used to spawn ANOTHER blocked OS lookup, so a DNS
+    outage leaked one thread per host/retry. One in-flight lookup now
+    serves the outage, and the next burst is suppressed for 5 s."""
+    ps = make_resolver()
+    ps._SYSTEM_DNS_TIMEOUT = 0.05
+    calls = []
+    gate = threading.Event()
+
+    def blocked(*a, **k):
+        calls.append(a[0])
+        gate.wait(2.0)
+        return []
+
+    with mock.patch.object(dohmod.socket, "getaddrinfo", blocked):
+        t0 = time.time()
+        first = ps._via_system("one.test", dohmod.dnsmsg.TYPE_A)
+        t1 = time.time()
+        second = ps._via_system("two.test", dohmod.dnsmsg.TYPE_A)
+        t2 = time.time()
+    gate.set()
+    check("system DNS: blocked lookup times out",
+          first == ([], 120) and t1 - t0 >= 0.04, str(first))
+    check("system DNS: an outage shares ONE blocked OS lookup",
+          second == ([], 120) and calls == ["one.test"], str(calls))
+    check("system DNS: suppressed retry returns in ms, not minutes",
+          t2 - t1 < 0.5, str(t2 - t1))
+
+
+test_system_dns_single_flight_on_blackhole()
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

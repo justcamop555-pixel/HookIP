@@ -1177,7 +1177,7 @@ def backup(port=None, token="", fresh=True):
             # WinINET API (atomic with WinINET's memory — no stale flush)
             payload[_CONN_FLAGS_KEY] = connflags
         blob = dataguard.encrypt_bytes(json.dumps(payload).encode("utf-8"))
-        tmp = BACKUP_PATH + f".{threading.get_ident()}.tmp"
+        tmp = BACKUP_PATH + f".{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(blob)
             fh.flush()
@@ -1324,6 +1324,10 @@ def restore_from_cmd(path=None):
         return False
     vals = {"ProxyEnable": 0, "ProxyServer": None,
             "ProxyOverride": None, "AutoConfigURL": None}
+    # v2 scripts percent-escape values for cmd.exe. They are identical
+    # except for the marker; a LEGACY script (no marker) carries the raw
+    # value and must NOT be unescaped (a literal '%%' there is real).
+    _v2 = "rem HookIP restore v2" in text
     parsed = False
     for m in _ADD_RE.finditer(text):
         if m.group("key").lower() == CONN_KEY.lower() and \
@@ -1341,6 +1345,8 @@ def restore_from_cmd(path=None):
         if name == "ProxyEnable":
             vals[name] = 1 if raw.strip() in ("1", "0x1") else 0
         else:
+            if _v2 and raw:
+                raw = raw.replace("%%", "%")
             vals[name] = raw or None
         parsed = True
     for m in _DEL_RE.finditer(text):
@@ -1789,24 +1795,42 @@ def _is_ours(vals, port=None, pac_token=""):
     return ps.startswith("127.0.0.1") or ("127.0.0.1" in ac and ".pac" in ac)
 
 
+def _cmd_value(v):
+    """A proxy value safe to embed in a double-quoted reg.exe argument in
+    restore.cmd. A quote or CR/LF in the LIVE registry value used to be
+    copied verbatim: it closed the /d "..." argument and the rest of the
+    value parsed as a NEW command (injection into the crash-restore script
+    that runs at next sign-in). Those chars are never legitimate in a
+    proxy host/bypass/PAC URL, so they are stripped (reg.exe has no
+    reliable quote escape on a .cmd command line)."""
+    bad = {chr(34), chr(13), chr(10)}
+    # cmd.exe expands %VAR% even INSIDE double quotes. A PAC URL carrying
+    # percent-escapes ('%20') or a literal '%' was silently rewritten (or
+    # eaten when the name did not exist) by the recovery script, so the
+    # restored config differed from the backed-up original. Double every
+    # '%' for the batch layer; reg.exe then receives the single literal.
+    return "".join(c for c in str(v or "")
+                   if ord(c) >= 0x20 and c not in bad).replace("%", "%%")
+
+
 def _write_restore_cmd(vals, port=None, conn_blob=None):
     # NOTE: ProxyServer values that embed credentials are STRIPPED here —
     # the cmd is a plaintext recovery artifact by nature (reg.exe must read
     # it), and writing 'user:***@host' would make *** the literal password
     # after a crash restore. host:port survives; auth re-prompts. The
     # complete unmasked values live only in the ENCRYPTED proxy backup.
-    lines = ["@echo off"]
+    lines = ["@echo off", "rem HookIP restore v2"]
     lines.append(f'reg add "HKCU\\{KEY_PATH}" /v ProxyEnable /t REG_DWORD /d {1 if vals.get("ProxyEnable") else 0} /f')
     if vals.get("ProxyServer"):
-        lines.append(f'reg add "HKCU\\{KEY_PATH}" /v ProxyServer /t REG_SZ /d "{strip_creds(vals["ProxyServer"])}" /f')
+        lines.append(f'reg add "HKCU\\{KEY_PATH}" /v ProxyServer /t REG_SZ /d "{_cmd_value(strip_creds(vals["ProxyServer"]))}" /f')
     else:
         lines.append(f'reg delete "HKCU\\{KEY_PATH}" /v ProxyServer /f >nul 2>&1')
     if vals.get("ProxyOverride"):
-        lines.append(f'reg add "HKCU\\{KEY_PATH}" /v ProxyOverride /t REG_SZ /d "{vals["ProxyOverride"]}" /f')
+        lines.append(f'reg add "HKCU\\{KEY_PATH}" /v ProxyOverride /t REG_SZ /d "{_cmd_value(vals["ProxyOverride"])}" /f')
     else:
         lines.append(f'reg delete "HKCU\\{KEY_PATH}" /v ProxyOverride /f >nul 2>&1')
     if vals.get("AutoConfigURL"):
-        lines.append(f'reg add "HKCU\\{KEY_PATH}" /v AutoConfigURL /t REG_SZ /d "{vals["AutoConfigURL"]}" /f')
+        lines.append(f'reg add "HKCU\\{KEY_PATH}" /v AutoConfigURL /t REG_SZ /d "{_cmd_value(vals["AutoConfigURL"])}" /f')
     else:
         lines.append(f'reg delete "HKCU\\{KEY_PATH}" /v AutoConfigURL /f >nul 2>&1')
     lines.append(f'reg delete "HKCU\\{RUNONCE_PATH}" /v {RUNONCE_NAME} /f >nul 2>&1')
@@ -1838,7 +1862,7 @@ def _write_restore_cmd(vals, port=None, conn_blob=None):
     # atomic: a truncated cmd in RunOnce runs HALF a script (the reg
     # delete lines execute, the restore adds do not) — a power loss
     # mid-write must not leave a cmd that only deletes our RunOnce marker
-    tmp = RESTORE_CMD + f".{threading.get_ident()}.tmp"
+    tmp = RESTORE_CMD + f".{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write("\r\n".join(lines))

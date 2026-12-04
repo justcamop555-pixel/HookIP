@@ -482,6 +482,16 @@ def _net_unreachable(exc):
     )
 
 
+def _silent_handshake_dead(exc):
+    """A ConnectDead that says the server accepted and then went silent.
+    That is the DPI signature a FRAGMENTED ClientHello can defeat — unlike
+    a refused/unreachable TCP connect, which no split can fix. Human-
+    verification hosts open with raw, so their ONLY fallback used to be a
+    hard break here; the challenge then failed with no fragmented try."""
+    s = str(exc or "").lower()
+    return "accepted the connection" in s and "sent nothing back" in s
+
+
 def _host_header(host, port):
     """Host header value for an absolute-URI request (IPv6 bracketed)."""
     h = f"[{host}]" if ":" in host else host
@@ -496,14 +506,55 @@ def _link_local(host):
     return h.startswith("169.254.") or h == "fd00:ec2::254"
 
 
+def _ipv6_only(ips):
+    """True when EVERY candidate is an IPv6 literal. A VM/network with
+    no IPv6 route answers EVERY IPv6 SYN with an instant 10051, so the
+    routing-blip re-round only doubles the wasted delay (the wild log:
+    ipv6.msftconnecttest.com / ipv6.msftncsi.com, all addresses 10051).
+    A mixed A/AAAA set keeps the re-round: a v4 candidate may land."""
+    try:
+        import ipaddress
+        return bool(ips) and all(
+            ipaddress.ip_address(str(ip).split("%", 1)[0]).version == 6
+            for ip in ips)
+    except (ValueError, TypeError):
+        return False
+
+
 def _refused(exc):
     """True when a connect error is an immediate REFUSAL (WSAECONNREFUSED
-    10061 / POSIX ECONNREFUSED or a reset on the SYN) — the case users
-    call 'refused to connect', distinct from a timeout."""
+    10061 / POSIX ECONNREFUSED) - the case users call 'refused to
+    connect', distinct from a timeout AND from a peer reset."""
     win = getattr(exc, "winerror", None)
     if win is not None:
-        return win in (10061, 10054)
+        return win == 10061
     return getattr(exc, "errno", None) == getattr(errno, "ECONNREFUSED", None)
+
+
+def _reset_by_peer(exc):
+    """True for a connection RESET by the remote side (WSAECONNRESET 10054
+    / POSIX ECONNRESET). A reset is NOT a refusal: the server HAD the
+    connection and killed it - a middlebox/DPI kill or an overloaded edge -
+    so the refusal wording ('a closed port on the server') misled users."""
+    win = getattr(exc, "winerror", None)
+    if win is not None:
+        return win == 10054
+    return getattr(exc, "errno", None) == getattr(errno, "ECONNRESET", None)
+
+
+def _refusal_advice(upstream, port):
+    """Actionable suffix for a direct-connect REFUSAL. The old message only
+    blamed 'a firewall/middlebox or a closed port', which sent users of
+    managed machines (where the same refusal arrives through the
+    service-level WinHTTP proxy) hunting the wrong cause."""
+    if upstream:
+        return (" - this machine chains through the upstream proxy; a "
+                "refusal from the ORIGIN is usually the network's filter")
+    if port in (80, 443):
+        return (" - if EVERY site refuses, an app-level proxy "
+                "(WinHTTP/UWP) or a third-party VPN/firewall is "
+                "intercepting; otherwise it is this host only")
+    return ""
 
 
 def _parse_hostport(s, default_port):
@@ -556,11 +607,23 @@ def _note_upstream_407(log, up):
         return
     _AUTH_WARNED = True
     phost, pport = _upstream_target(up)
+    target = (f"{phost}:{pport}" if phost else "host:port")
+    if _upstream_creds(up) is not None:
+        # CREDENTIALS ARE CONFIGURED — the proxy rejected them. The old
+        # message always said 'chains without credentials' and told the
+        # user to enter credentials they had already entered; a wrong
+        # password/username looked like a config field that was ignored.
+        log.warn(
+            "The network's own proxy REJECTED the configured credentials "
+            "(HTTP 407) — check the user:pass@ in Settings → Upstream "
+            f"proxy for {target}. The credentials are sent only to that "
+            "proxy (Proxy-Authorization: Basic) and never logged.")
+        return
     log.warn(
         "The network's own proxy requires authentication (HTTP 407) — "
         "HookIP chains without credentials, so connections through it "
         "fail. Fix: enter it as user:pass@"
-        + (f"{phost}:{pport}" if phost else "host:port")
+        + target
         + " in Settings → Upstream proxy (HookIP then sends the "
         "credentials to that proxy only).")
 
@@ -1801,6 +1864,14 @@ class ProxyServer:
                     ssock = self._tunnel_once(csock, host, port, "raw", first,
                                               excl, force_no_frag=True,
                                               count_first=count_first)
+                    # the raw preference was CORRECT: refresh its memory and
+                    # clear any 'silent connection' streak. The loop path
+                    # always did this; the raw-pref FAST PATH used to return
+                    # without it, so a host that answered cleanly on raw kept
+                    # a stale silence counter (and paid the adaptive second
+                    # round on its next connections).
+                    self._remember_strat(host, "raw")
+                    self._note_reply(host)
                     return ssock
                 except ResolveError:
                     raise
@@ -1857,6 +1928,16 @@ class ProxyServer:
                     if "raw" in strategies:
                         strategies = [s for s in strategies if s != "raw"]
                     if isinstance(exc, ConnectDead):
+                        # SILENT HANDSHAKE on a human-verification host:
+                        # the server accepted TCP and then went quiet. A
+                        # fragmented ClientHello is exactly the fallback
+                        # that can defeat it — do not stop retrying.
+                        if _is_verify_host(host) and _silent_handshake_dead(exc):
+                            need_backoff = True
+                            self.log.debug(
+                                f"{host}: unfragmented handshake accepted "
+                                "but went silent — trying fragmented")
+                            break
                         # the TCP connect itself died — fragmentation
                         # cannot fix a dead route. A cached IP is not the
                         # same as a dead resolution: drop the cached
@@ -1912,6 +1993,16 @@ class ProxyServer:
                 # longer dedupe keeps the log honest.
                 raise
             except ConnectDead as exc:
+                # SILENT HANDSHAKE on a human-verification host (same rule
+                # as the raw-pref branch): fragmentation is the fallback.
+                if _is_verify_host(host) and _silent_handshake_dead(exc):
+                    need_backoff = True
+                    last_err = exc
+                    attempt_errors.append(f"{strategy}: {exc}")
+                    self.log.debug(
+                        f"{host}: {strategy} handshake accepted but went "
+                        "silent — trying the next fragmented strategy")
+                    continue
                 # the TCP connect itself died (timeout / unreachable network /
                 # refused) — that happens BEFORE any ClientHello byte, so a
                 # different fragmentation strategy cannot help. But a DEAD
@@ -2156,15 +2247,32 @@ class ProxyServer:
         outs/refusals never pay the delay (they are not routing blips)."""
         candidates = ips[:6]
         socks, errors = self._connect_round(candidates, port, timeout)
-        if not socks and errors and all(_net_unreachable(e) for e in errors):
+        if not socks and errors and all(_net_unreachable(e) for e in errors) \
+                and not _ipv6_only(candidates):
             time.sleep(self.REPROBE_DELAY)
             socks, errors = self._connect_round(candidates, port, timeout)
+        if not socks and errors and all(_refused(e) or _reset_by_peer(e)
+                                         for e in errors):
+            # REFUSAL/RESET RE-ROUND: a firewall that RSTs the FIRST SYN
+            # of a hostname (CDN anti-flood, a load balancer draining an
+            # edge, a filter that drops-and-retries) refused every
+            # attempt of the connection, and NOTHING retried - the whole
+            # tunnel failed on one instant RST ('sometimes refused to
+            # connect'). One re-round after a short pause, only when
+            # EVERY candidate refuses/resets (a mixed timeout stays
+            # alone; exclusions never reach here).
+            time.sleep(self.REFUSAL_REDIAL_DELAY)
+            socks, errors = self._connect_round(candidates, port, timeout)
         if socks:
+            return socks[0]
             return socks[0]
         last = errors[-1] if errors else "timeout"
         raise OSError(f"all {len(candidates)} addresses failed ({last})")
 
     REPROBE_DELAY = 0.3
+    # one re-dial after an all-refused/all-reset round (see above):
+    # short, so a genuinely closed port still fails fast
+    REFUSAL_REDIAL_DELAY = 0.2
     _DEAD_EDGE_WINDOW = 10.0    # an identical re-dial inside this window
                                 # after a full connect-timeout fails instantly
                                 # (short: transient windows recover in
@@ -2204,8 +2312,18 @@ class ProxyServer:
             dead = self._dead_edge.get(host)
             if dead and now_s - dead[0] <= self._DEAD_EDGE_WINDOW \
                     and dead[1] == primary_key:
+                # FAIL FAST EXACTLY ONCE: the optimization exists for the
+                # IMMEDIATE retry the client fires after a timeout (the old
+                # flow burned ~9 s re-dialing the identical dead edge). It
+                # used to keep suppressing EVERY retry for the whole window,
+                # so a 2 s Roblox edge blip turned into 10 s of instant
+                # "identical set not re-dialled" failures - exactly the rare
+                # "lost connection" the user sees. Clear the record as we
+                # fail: the NEXT retry dials the fresh set and recovers.
+                self._dead_edge.pop(host, None)
                 raise OSError(f"all {len(ips)} address(es) timed out moments "
-                              "ago — identical set not re-dialled")
+                                  "ago - identical set not re-dialled once; "
+                                  "the next retry dials fresh")
         try:
             return self._connect_parallel(ips, port, timeout=3.0)
         except OSError as primary_exc:
@@ -2457,7 +2575,11 @@ class ProxyServer:
                     # a restricted network REQUIRES its proxy; going direct
                     # here would push filtered traffic into the open
                     raise ConnectDead(
-                        f"{host}:{port} through network proxy {_masked_up(upstream)}: {exc}") from exc
+                        f"{host}:{port} through network proxy {_masked_up(upstream)}: {exc}"
+                        + (" - the proxy requires AUTHENTICATION: enter it as "
+                           "user:pass@host:port in Settings -> Upstream proxy "
+                           "(a masked value in the field is not sent)"
+                           if "407" in str(exc) else "")) from exc
                 except OSError as exc:
                     opened = self._up_net_fail()
                     if not (failover and (open_c or opened)):
@@ -2511,13 +2633,23 @@ class ProxyServer:
                 if _refused(exc):
                     # a REFUSAL is the app-visible "refused to connect"
                     # wording, not a timeout: name the cause precisely
-                    # (server RST on the SYN — a firewall/middlebox or a
-                    # closed port) so a log reader stops guessing.
+                    # (SYN refused by the host/filter) so a log reader
+                    # stops guessing.
                     raise ConnectDead(
-                        f"{host}:{port} REFUSED the connection (server "
-                        f"reset on {len(ips)} address(es)) — usually a "
-                        "firewall/middlebox or a closed port on the "
-                        f"server; {exc}{extra}") from exc
+                        f"{host}:{port} REFUSED the connection (the host "
+                        f"answered RST on {len(ips)} address(es)) - the "
+                        "server sent a reset before any handshake, so TLS "
+                        f"never started; {exc}"
+                        + _refusal_advice(upstream, port) + extra) from exc
+                if _reset_by_peer(exc):
+                    # RESET, not refusal: something answered and then killed
+                    # the connection - the middlebox/DPI signature - so this
+                    # message must not read like a closed port.
+                    raise ConnectDead(
+                        f"{host}:{port} connection RESET by the network "
+                        f"({len(ips)} address(es) tried) - an intermediary "
+                        "or the edge dropped the handshake; retries usually "
+                        f"succeed; {exc}{extra}") from exc
                 raise ConnectDead(
                     f"{host}:{port} could not connect ({len(ips)} address(es) "
                     f"tried, {kind}){extra}") from exc
@@ -2721,6 +2853,26 @@ class ProxyServer:
                     f"{host} upstream closed an established connection "
                     f"after {age:.0f}s ({down} B down) - normal "
                     "keep-alive/HTTP2 close")
+                return outcome
+            # SHORT-EXCHANGE CLOSE IS NOT A CUT: a small response followed
+            # by the server's FIN/RST is how Delivery Optimization's
+            # arrayNNN.prod.do.dsp.mp.microsoft.com endpoints work (the
+            # user's log: six different array hosts, ~3 KB each, instantly
+            # closed). Windows health probes and HTTP/1.0-style servers do
+            # the same. There is no Content-Length in a raw TLS tunnel to
+            # prove truncation, so a sub-4 KB exchange is normal end of
+            # stream; only larger partial transfers stay WARN-worthy.
+            if down < 4096 and up < 4096:
+                self.log.debug(
+                    f"{host} upstream closed after a short exchange "
+                    f"({down} B down) - normal end of stream")
+                return outcome
+            if host.endswith(".prod.do.dsp.mp.microsoft.com"):
+                # Delivery Optimization deliberately closes these array
+                # endpoints after a tiny response; no retry, no WARN.
+                self.log.debug(
+                    f"{host} Delivery Optimization close after {down} B "
+                    "down - normal")
                 return outcome
             key = host
             now_s = time.time()

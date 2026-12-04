@@ -270,7 +270,7 @@ def _write_key_v3(key: bytes) -> bool:
         return False
     try:
         os.makedirs(os.path.dirname(_keystore_path()), exist_ok=True)
-        tmp = _keystore_path() + f".{threading.get_ident()}.tmp"
+        tmp = _keystore_path() + f".{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "wb") as f:
             f.write(_wrap3(wb))
             f.flush()

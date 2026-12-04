@@ -1,0 +1,285 @@
+"""Deterministic notification tests — no real PowerShell, no real toasts.
+
+The toast transport is fire-and-forget, but its DEDUPE, live-process cap,
+XML escaping and failure bookkeeping are pure and must stay bounded:
+a flapping network used to spawn one PowerShell process per event, and a
+failed spawn used to burn the cooldown for a toast nobody saw.
+
+Run: python tests/test_notify.py
+"""
+import base64
+import os
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from hookip import notify as nm
+
+
+RESULTS = []
+
+
+def check(name, cond, extra=""):
+    RESULTS.append((name, bool(cond)))
+    print(("PASS " if cond else "FAIL ") + name +
+          (" " + str(extra) if (extra and not cond) else ""), flush=True)
+
+
+def _reset():
+    global _live_pending
+    with nm._cooldown_lock:
+        nm._last_fired.clear()
+    with nm._live_ps_lock:
+        nm._live_ps.clear()
+        nm._live_pending = 0
+    with nm._cooldown_lock:
+        nm._inflight.clear()
+
+
+class _Proc:
+    def __init__(self, alive=True):
+        self.alive = alive
+
+    def poll(self):
+        return None if self.alive else 1
+
+
+class _FakePopen:
+    def __init__(self, alive=True):
+        self.calls = []
+        self.proc = None
+        self.alive = alive
+
+    def __call__(self, argv, **kw):
+        self.calls.append((argv, kw))
+        self.proc = _Proc(self.alive)
+        return self.proc
+
+
+# ---- XML escaping: hostile text must not break the toast document ------
+esc = nm._esc("a&b<c>d'e\x00\x01\t\n\r")
+check("notify: XML specials escaped",
+      esc == "a&amp;b&lt;c&gt;d&apos;e\t\n\r", repr(esc))
+check("notify: C0 controls stripped, tabs/newlines kept",
+      "\x00" not in esc and "\x01" not in esc and "\t" in esc
+      and "\n" in esc and "\r" in esc, repr(esc))
+# a lone surrogate (surrogateescape from a path/exception string) is not
+# representable in XML 1.0: LoadXml threw and the toast vanished silently
+_sur = "ok" + chr(0xD800) + "x"
+_escs = nm._esc(_sur)
+check("notify: XML-invalid lone surrogate stripped",
+      chr(0xD800) not in _escs and _escs == "okx", repr(_escs))
+
+
+# ---- dedupe: one identical toast per cooldown, force bypasses it -------
+_reset()
+fake = _FakePopen(alive=False)
+real_popen = nm.subprocess.Popen
+nm.subprocess.Popen = fake
+try:
+    a = nm.notify("T", "M", cooldown_s=30)
+    b = nm.notify("T", "M", cooldown_s=30)
+    c = nm.notify("T", "M", cooldown_s=30, force=True)
+    d = nm.notify("T", "different", cooldown_s=30)
+finally:
+    nm.subprocess.Popen = real_popen
+    _reset()
+check("notify: first toast fires", a is True and b is False and d is True,
+      str((a, b, d)))
+check("notify: force bypasses the cooldown", c is True, str(c))
+check("notify: identical toast spawned once (dedupe)",
+      len(fake.calls) == 3, str(len(fake.calls)))
+
+
+# ---- failed spawn must NOT burn the cooldown ------------------------------
+_reset()
+class _Boom:
+    def __call__(self, argv, **kw):
+        raise OSError("no powershell")
+boom = _Boom()
+nm.subprocess.Popen = boom
+try:
+    failed = nm.notify("Fail", "x", cooldown_s=30)
+finally:
+    nm.subprocess.Popen = real_popen
+fake2 = _FakePopen()
+nm.subprocess.Popen = fake2
+try:
+    retry = nm.notify("Fail", "x", cooldown_s=30)
+finally:
+    nm.subprocess.Popen = real_popen
+    _reset()
+check("notify: a failed spawn returns False", failed is False, str(failed))
+check("notify: a failed spawn does not consume the cooldown",
+      retry is True and len(fake2.calls) == 1, str(retry))
+
+
+# ---- live-process cap: no unbounded PowerShell storm --------------------
+_reset()
+fake3 = _FakePopen()
+nm.subprocess.Popen = fake3
+try:
+    n1 = nm.notify("Cap1", "one", cooldown_s=0)
+    n2 = nm.notify("Cap2", "two", cooldown_s=0)
+    n3 = nm.notify("Cap3", "three", cooldown_s=0)
+    before_reap = len(fake3.calls)
+    # mark the oldest finished; the next call may reap and fire again
+    with nm._live_ps_lock:
+        nm._live_ps[0].alive = False
+    n4 = nm.notify("Cap4", "four", cooldown_s=0)
+finally:
+    nm.subprocess.Popen = real_popen
+    _reset()
+check("notify: two live toasts allowed", n1 and n2, str((n1, n2)))
+check("notify: a third live toast is dropped, not stacked",
+      n3 is False and before_reap == 2, str((n3, before_reap)))
+check("notify: a dead child is reaped and a new toast fires",
+      n4 is True and len(fake3.calls) == 3, str((n4, len(fake3.calls))))
+
+
+# ---- concurrent notify: the cap is RESERVED before Popen (race fix) ----
+_reset()
+spawned = []
+spawn_lock = threading.Lock()
+
+class _SlowPopen:
+    def __call__(self, argv, **kw):
+        time.sleep(0.08)          # widen the check-then-spawn window
+        with spawn_lock:
+            spawned.append(argv)
+        return _Proc(True)
+
+slow = _SlowPopen()
+nm.subprocess.Popen = slow
+barrier = threading.Barrier(5)
+
+def _racer(i):
+    barrier.wait()
+    nm.notify("Race%d" % i, "msg%d" % i, cooldown_s=0)
+
+threads = [threading.Thread(target=_racer, args=(i,)) for i in range(5)]
+try:
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+finally:
+    nm.subprocess.Popen = real_popen
+    _reset()
+check("notify: concurrent callers cannot exceed the live-process cap",
+      len(spawned) <= nm._MAX_LIVE_PS, str(len(spawned)))
+check("notify: reservations are released after every spawn",
+      nm._live_pending == 0, str(nm._live_pending))
+
+
+# ---- concurrent identical toast: in-flight dedupe closes the window ----
+_reset()
+spawned.clear()
+nm.subprocess.Popen = slow
+barrier2 = threading.Barrier(3)
+
+def _same_racer():
+    barrier2.wait()
+    nm.notify("Same", "identical", cooldown_s=30)
+
+threads2 = [threading.Thread(target=_same_racer) for _ in range(3)]
+try:
+    for t in threads2:
+        t.start()
+    for t in threads2:
+        t.join(5)
+finally:
+    nm.subprocess.Popen = real_popen
+    _reset()
+check("notify: concurrent identical toasts spawn exactly once",
+      len(spawned) == 1, str(len(spawned)))
+check("notify: in-flight dedupe reservations are released",
+      nm._inflight == set(), str(nm._inflight))
+
+
+# ---- reservation must be held THROUGH the dedupe stamp ----------------
+# Deterministic interleaving: the fake live list's append() (which runs
+# between Popen returning and the stamp being recorded) fires a second
+# notify() for the same title/message. The old code had already dropped
+# the in-flight key there, so the duplicate passed and spawned twice.
+_reset()
+_stamp_calls = []
+
+class _AppendHook(list):
+    fired = False
+    def append(self, item):
+        super().append(item)
+        if not _AppendHook.fired:
+            _AppendHook.fired = True
+            nm.notify("StampRace", "same", cooldown_s=30)
+
+_hook_list = _AppendHook()
+nm._live_ps = _hook_list
+_hook_popen = _FakePopen(alive=True)
+nm.subprocess.Popen = _hook_popen
+try:
+    nm.notify("StampRace", "same", cooldown_s=30)
+finally:
+    nm.subprocess.Popen = real_popen
+    nm._live_ps = []
+    _reset()
+check("notify: duplicate arriving at the stamp point is suppressed",
+      len(_hook_popen.calls) == 1, str(len(_hook_popen.calls)))
+check("notify: exactly one live child after the stamp race",
+      len(_hook_list) == 1, str(len(_hook_list)))
+
+
+# ---- cap refusal must RELEASE the in-flight dedupe reservation --------
+# The reservation is taken before the live-slot check. When the cap was
+# full the return left the key behind forever, so the SAME toast was
+# suppressed even after a slot freed up.
+_reset()
+_cap_fake = _FakePopen(alive=True)
+nm.subprocess.Popen = _cap_fake
+try:
+    nm.notify("Fill1", "one", cooldown_s=0)
+    nm.notify("Fill2", "two", cooldown_s=0)
+    _cap_refused = nm.notify("CapLeak", "same", cooldown_s=30)
+    with nm._live_ps_lock:
+        nm._live_ps[0].alive = False
+    _cap_retry = nm.notify("CapLeak", "same", cooldown_s=30)
+finally:
+    nm.subprocess.Popen = real_popen
+    _reset()
+check("notify: cap refusal returns False", _cap_refused is False,
+      str(_cap_refused))
+check("notify: cap refusal does not poison the in-flight dedupe key",
+      _cap_retry is True, str(_cap_retry))
+check("notify: cap refusal leaves no in-flight residue",
+      nm._inflight == set(), str(nm._inflight))
+
+
+# ---- transport flags and payload shape ---------------------------------
+_reset()
+fake4 = _FakePopen()
+nm.subprocess.Popen = fake4
+try:
+    nm.notify("Silent", "info", cooldown_s=0, silent=True,
+              expiration_min=5, force=True)
+    nm.notify("Loud", "info", cooldown_s=0, force=True)
+finally:
+    nm.subprocess.Popen = real_popen
+    _reset()
+argv, kw = fake4.calls[0]
+ps = base64.b64decode(argv[-1]).decode("utf-16-le")
+check("notify: uses -EncodedCommand (no temp .ps1)",
+      "-EncodedCommand" in argv and "-ExecutionPolicy" not in argv, str(argv))
+check("notify: silent toast carries silent audio",
+      '<audio silent="true"/>' in ps, ps[:200])
+check("notify: expiration is applied", "AddMinutes(5.0)" in ps, ps[:400])
+check("notify: normal toast keeps the default sound",
+      "ms-winsoundevent:Notification.Default"
+      in base64.b64decode(fake4.calls[1][0][-1]).decode("utf-16-le"), "")
+
+
+print()
+print("Summary: %d/%d passed" % (sum(1 for _, c in RESULTS if c),
+                                 len(RESULTS)))
+sys.exit(0 if all(c for _, c in RESULTS) else 1)

@@ -39,6 +39,12 @@ RESOLVER_ALTS = {
 
 SINKHOLE_ADDRESSES = {"0.0.0.0", "::"}
 
+# DNS messages cannot exceed 65535 bytes (the 2-byte wire length). A DoH
+# server claiming/streaming more is not a DNS answer; cap before the
+# accumulated body can grow unbounded in RAM (a compromised edge could
+# otherwise keep a handler thread feeding memory until the deadline).
+_MAX_DNS_BODY = 65535
+
 # DNS-FILTER BLOCK PAGES: managed networks (Cisco Umbrella / OpenDNS are
 # the overwhelming majority on school and corporate laptops) answer every
 # blocked name with one of THEIR OWN web-server IPs, so the blocked
@@ -284,6 +290,11 @@ class _DoHConn:
             if chunked and body is not None:
                 body = _dechunk(body)
                 if body is not None:
+                    if len(body) > _MAX_DNS_BODY:
+                        self.alive = False
+                        raise ResolveError(
+                            f"DoH response too large ({len(body)} bytes, "
+                            f"max {_MAX_DNS_BODY}) — refused")
                     self.used = time.time()
                     return self._validated(body, payload)
             elif clen is not None and body is not None and len(body) >= clen:
@@ -340,6 +351,11 @@ class _DoHConn:
                     self.alive = False
                     raise ResolveError(f"DoH HTTP {status_code or 'garbage'} "
                                        f"from {self.ip} (not a DNS answer)")
+                if clen is not None and clen > _MAX_DNS_BODY:
+                    self.alive = False
+                    raise ResolveError(
+                        f"DoH response too large ({clen} bytes declared, "
+                        f"max {_MAX_DNS_BODY}) — refused")
                 body = buf[sep + 4:]
             else:
                 # accumulate the body — overwriting with `buf` would paste
@@ -349,6 +365,21 @@ class _DoHConn:
                 # (this branch only runs after the header block set it);
                 # `or b""` keeps that provable for type checkers.
                 body = (body or b"") + chunk
+            # Chunked framing adds its own size lines: only bound the RAW
+            # accumulation loosely (decoded body is checked after _dechunk),
+            # otherwise a legal 65535-byte DNS answer would be refused for
+            # its chunk headers.
+            if body is not None and not chunked and len(body) > _MAX_DNS_BODY:
+                self.alive = False
+                raise ResolveError(
+                    f"DoH response too large ({len(body)} bytes, "
+                    f"max {_MAX_DNS_BODY}) — refused")
+            if chunked and body is not None and \
+                    len(body) > _MAX_DNS_BODY * 2 + 4096:
+                self.alive = False
+                raise ResolveError(
+                    f"DoH chunked response too large ({len(body)} bytes) — "
+                    "refused")
         # connection ended — anything short of the promised length is
         # incomplete; raising triggers a fresh-session retry upstream
         if body and clen is not None and len(body) < clen:
@@ -432,6 +463,16 @@ class Resolver:
         # the next probe after it re-checks recovery automatically.
         self._doh_outage_until = 0.0
         self._doh_outage_strikes = 0
+        # SYSTEM-DNS SINGLE-FLIGHT: getaddrinfo has no timeout, so a
+        # blackholed Windows resolver parks the worker for MINUTES. Each
+        # lookup used to spawn ANOTHER blocked getaddrinfo thread, so a
+        # DNS outage leaked one OS lookup per host/retry. One in-flight
+        # system lookup serves the whole outage; a 5 s cooldown after the
+        # first timeout suppresses the next burst (the blocked thread is
+        # re-used until it returns).
+        self._sys_dns_lock = threading.Lock()
+        self._sys_dns_thread = None
+        self._sys_dns_until = 0.0
         self._cb_open = {}                      # resolver -> cooldown-until (ts)
         self._inflight = {}                     # host -> Event (lookup coalescing)
         self._inflight_lock = threading.Lock()
@@ -1445,7 +1486,8 @@ class Resolver:
                     if until is None or time.time() >= until:
                         self._cb_open[name] = time.time() + self._CB_COOLDOWN
                         msg = (f"DoH {name}: failed {fails}× in a row — "
-                               f"paused for {self._CB_COOLDOWN // 60} min "
+                               "demoted to LAST CHOICE in the resolver "
+                               f"order for {self._CB_COOLDOWN // 60} min "
                                "(auto-retries; other resolvers keep serving)")
                         lvl = "warn"
         # LOG OUTSIDE the lock: the log sink writes to disk (fsync'd) —
@@ -2050,6 +2092,19 @@ class Resolver:
         # finishes on its own); the caller then fails fast enough for the
         # application to retry instead of watching a 4-minute connect.
         seen: list = []
+        now = time.monotonic()
+        with self._sys_dns_lock:
+            if now < self._sys_dns_until:
+                self.log.debug(
+                    f"system DNS for {host} suppressed — the last "
+                    "getaddrinfo call is still blocked (DNS outage)")
+                return [], 120
+            running = self._sys_dns_thread
+            if running is not None and running.is_alive():
+                self.log.debug(
+                    f"system DNS for {host} suppressed — getaddrinfo for "
+                    "an earlier host is still blocked (DNS outage)")
+                return [], 120
 
         def work():
             try:
@@ -2065,14 +2120,22 @@ class Resolver:
                 pass
 
         t = threading.Thread(target=work, name="hookip-sysdns", daemon=True)
+        with self._sys_dns_lock:
+            self._sys_dns_thread = t
         t.start()
         t.join(self._SYSTEM_DNS_TIMEOUT)
         if t.is_alive():
+            with self._sys_dns_lock:
+                self._sys_dns_until = time.monotonic() + 5.0
             self.log.debug(
                 f"system DNS for {host} still blocked after "
                 f"{self._SYSTEM_DNS_TIMEOUT:.0f}s — giving up this lookup "
-                "(the OS resolver can stall for minutes on a dead network)")
+                "(the OS resolver can stall for minutes on a dead network; "
+                "the next 5 s of lookups share this one blocked call)")
             return [], 120
+        with self._sys_dns_lock:
+            if self._sys_dns_thread is t:
+                self._sys_dns_thread = None
         return seen, 60
 
     def cache_stats(self):

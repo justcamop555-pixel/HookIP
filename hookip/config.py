@@ -299,7 +299,7 @@ class Config:
             # from two threads (PAC-token bootstrap, settings dialog) — a
             # shared .tmp let the second writer truncate the first one's
             # file mid-write and publish a corrupt mix.
-            tmp = SETTINGS_PATH + f".{threading.get_ident()}.tmp"
+            tmp = SETTINGS_PATH + f".{os.getpid()}.{threading.get_ident()}.tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 # DPAPI-encrypted at rest: a copied settings.json shows no
                 # bypassed-site list, no port, nothing to profile

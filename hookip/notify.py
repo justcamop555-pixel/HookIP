@@ -42,11 +42,15 @@ def sys_executable():
 
 
 def _esc(s):
-    # XML-escape AND strip control characters a message could inherit
-    # from an interpolated exception/system string: a stray C0 control
-    # inside a text node makes XmlDocument.LoadXml throw (the toast is
-    # then silently dropped); \t \n \r are legal in XML text and kept
-    s = "".join(c for c in str(s) if ord(c) >= 0x20 or c in "\t\n\r")
+    # XML-escape AND strip characters XML 1.0 cannot represent: a stray
+    # C0 control OR a lone surrogate (surrogateescape from a filesystem
+    # path/exception string) makes XmlDocument.LoadXml throw, and the
+    # toast is then silently dropped. \t \n \r are legal and kept.
+    def _ok(c):
+        o = ord(c)
+        return (c in "\t\n\r" or 0x20 <= o <= 0xD7FF
+                or 0xE000 <= o <= 0xFFFD or 0x10000 <= o <= 0x10FFFF)
+    s = "".join(c for c in str(s) if _ok(c))
     return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
              .replace("'", "&apos;"))
 
@@ -66,6 +70,16 @@ _cooldown_lock = threading.Lock()
 _MAX_LIVE_PS = 2
 _live_ps = []
 _live_ps_lock = threading.Lock()
+# RESERVATIONS: the cap used to be checked, then the lock released, then
+# Popen run, then the child appended — two threads could both see "1 live"
+# and both spawn, producing 3-4 PowerShell processes (the exact storm the
+# cap exists to stop). A slot is RESERVED under the lock before Popen.
+_live_pending = 0
+# IN-FLIGHT DEDUPE: two threads can pass the cooldown check before either
+# records the timestamp (the stamp is only written AFTER a successful
+# spawn). They then both spawn the SAME toast. Reserve the key while the
+# child is being spawned; a failure releases it so a retry still works.
+_inflight = set()
 
 def _still_running(p):
     """Reap + report: True while the child is alive. A poll failure
@@ -104,6 +118,7 @@ def notify(title, message, timeout_s=8, cooldown_s=_COOLDOWN_S, force=False,
     'protecting you') used to pile up in the notification center
     forever, which is exactly the '+19 notifications' clutter."""
     key = None
+    reserved = False
     if cooldown_s and not force:
         now = time.monotonic()
         key = (title, message)
@@ -111,6 +126,12 @@ def notify(title, message, timeout_s=8, cooldown_s=_COOLDOWN_S, force=False,
             last = _last_fired.get(key)
             if last is not None and now - last < cooldown_s:
                 return False
+            if key in _inflight:
+                # a sibling is spawning this exact toast right now — the
+                # old check-then-record window let both go out
+                return False
+            _inflight.add(key)
+            reserved = True
             # keep the map bounded: drop entries older than 10x the window
             if len(_last_fired) > 64:
                 cutoff = now - cooldown_s * 10
@@ -149,25 +170,47 @@ $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
         import base64
         encoded = base64.b64encode(ps.encode("utf-16-le")).decode(
             "ascii")
+        global _live_pending
         with _live_ps_lock:
             _live_ps[:] = [p for p in _live_ps if _still_running(p)]
-            if len(_live_ps) >= _MAX_LIVE_PS:
-                # superseded by the toasts already going out — dropped,
-                # and per the existing rule the dedupe stamp is NOT
-                # recorded (nothing was shown)
+            if len(_live_ps) + _live_pending >= _MAX_LIVE_PS:
+                # superseded by the toasts already going out (or by a
+                # sibling already spawning one) — dropped, and per the
+                # existing rule the dedupe stamp is NOT recorded (nothing
+                # was shown). RELEASE the in-flight key reserved above:
+                # leaving it behind permanently suppressed this exact toast
+                # even after a live slot freed up.
+                if reserved and key is not None:
+                    with _cooldown_lock:
+                        _inflight.discard(key)
+                    reserved = False
                 return False
-        proc = subprocess.Popen(
-            ["powershell", "-NoProfile", "-STA", "-WindowStyle",
-             "Hidden", "-EncodedCommand", encoded],
-            creationflags=CREATE_NO_WINDOW,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _live_pending += 1
+        try:
+            proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-STA", "-WindowStyle",
+                 "Hidden", "-EncodedCommand", encoded],
+                creationflags=CREATE_NO_WINDOW,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        finally:
+            with _live_ps_lock:
+                _live_pending -= 1
         with _live_ps_lock:
             _live_ps.append(proc)
-        # record the dedupe only after the toast actually went out —
-        # a failed spawn used to burn the cooldown for a toast nobody saw
+        # RECORD THE STAMP BEFORE RELEASING THE IN-FLIGHT RESERVATION: the
+        # reservation was released inside the Popen finally above, leaving a
+        # tiny window in which a second thread saw no stamp and no in-flight
+        # key and spawned the SAME toast. Hold the reservation until the
+        # timestamp is in place.
         if key is not None:
             with _cooldown_lock:
                 _last_fired[key] = time.monotonic()
+        if reserved and key is not None:
+            with _cooldown_lock:
+                _inflight.discard(key)
         return True
     except Exception:
+        if reserved and key is not None:
+            with _cooldown_lock:
+                _inflight.discard(key)
         return False

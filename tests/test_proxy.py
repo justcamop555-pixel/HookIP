@@ -834,6 +834,96 @@ def test_verify_host_raw_first():
     client8.close(); peer8.close()
 
 
+def test_raw_pref_success_clears_silent_streak():
+    """The raw-pref FAST PATH returned on success WITHOUT _note_reply: a
+    host whose unfragmented handshake worked still carried its old 'no
+    reply' count, so diagnostics kept claiming silent connections and the
+    next lookup paid the adaptive second round for a host that had already
+    answered. Success must refresh the raw preference and clear silence."""
+    ps = make_server()
+    host = "raw-ok.test"
+    with ps._state_lock:
+        ps._strat_pref[host] = "raw"
+        ps._strat_ts[host] = time.time()
+    ps._no_reply[host] = 2
+    calls = []
+
+    def rec(csock, h, port, strategy, first, excl=False,
+            force_no_frag=False, count_first=True, frag_size=None):
+        calls.append((strategy, force_no_frag))
+        s1, _s2 = socketpair()
+        return s1
+
+    ps._tunnel_once = rec  # type: ignore[assignment]
+    client, peer = socketpair()
+    result = {}
+    th = run_tunnel_async(ps, client, peer, host, 443, result)
+    th.join(10)
+    check("raw-pref success: the unfragmented fast path ran once",
+          result.get("ok") and calls == [("raw", True)], str(calls))
+    check("raw-pref success: the silent streak is cleared",
+          ps._silent_streak(host) == 0, str(ps._silent_streak(host)))
+    client.close(); peer.close()
+
+
+def test_verify_host_silent_raw_falls_back_fragmented():
+    """A human-verification host opens with an UNfragmented handshake.
+    When the filter silently DROPS that handshake (accepted TCP, then
+    nothing back — a ConnectDead, not a DpiReset), the old retry logic
+    broke out entirely: the challenge host got no fragmented fallback and
+    the 'verify you are human' loop never recovered. It must continue to
+    the fragmented strategies."""
+    ps = make_server()
+    host = "captcha.roblox.com"
+    calls = []
+
+    def rec(csock, h, port, strategy, first, excl=False,
+            force_no_frag=False, count_first=True, frag_size=None):
+        calls.append((strategy, force_no_frag))
+        if strategy == "raw":
+            raise ConnectDead(
+                f"{host}:{port} accepted the connection but sent nothing back")
+        s1, _s2 = socketpair()
+        return s1
+
+    ps._tunnel_once = rec  # type: ignore[assignment]
+    client, peer = socketpair()
+    result = {}
+    th = run_tunnel_async(ps, client, peer, host, 443, result)
+    th.join(10)
+    check("verify host: silent raw handshake gets a fragmented fallback",
+          result.get("ok") and calls[0] == ("raw", True)
+          and len(calls) >= 2 and calls[1][0] != "raw", str(calls))
+    client.close(); peer.close()
+
+    # same host, but its remembered preference is raw → the FAST PATH also
+    # has to fall through to a fragmented strategy on silent death
+    ps2 = make_server()
+    with ps2._state_lock:
+        ps2._strat_pref[host] = "raw"
+        ps2._strat_ts[host] = time.time()
+    calls2 = []
+
+    def rec2(csock, h, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        calls2.append((strategy, force_no_frag))
+        if strategy == "raw":
+            raise ConnectDead(
+                f"{host}:{port} accepted the connection but sent nothing back")
+        s1, _s2 = socketpair()
+        return s1
+
+    ps2._tunnel_once = rec2  # type: ignore[assignment]
+    client2, peer2 = socketpair()
+    result2 = {}
+    th2 = run_tunnel_async(ps2, client2, peer2, host, 443, result2)
+    th2.join(10)
+    check("raw-pref verify host: silent fast path falls through to fragments",
+          result2.get("ok") and calls2[0] == ("raw", True)
+          and len(calls2) >= 2 and calls2[1][0] != "raw", str(calls2))
+    client2.close(); peer2.close()
+
+
 def test_raw_pref_connect_dead_re_shot():
     """A raw-pref host whose cached IP is DEAD: the fast path must drop
     the cached IP(s), re-resolve FRESH, and give the remembered raw
@@ -2255,6 +2345,29 @@ def test_connect_parallel_reprobe_on_routing_blip():
                   "all 1 addresses failed" in str(exc), str(exc))
     check("permanent failure also got its re-round", len(calls) == 2, str(calls))
 
+    # IPv6-only candidate on a host/VM with no IPv6 route: every SYN
+    # is an instant 10051, so the routing-blip re-round is pure waste.
+    ps6 = make_server()
+    ps6.REPROBE_DELAY = 5.0
+    v6calls = []
+
+    def v6_connect(addr, timeout=None):
+        v6calls.append(addr[0])
+        err = OSError('[WinError 10051] unreachable network')
+        err.winerror = 10051
+        raise err
+
+    with mock.patch.object(socket, 'create_connection', v6_connect):
+        try:
+            ps6._connect_parallel(['2600:1408:5400:33::1703:4b85'], 80,
+                                  timeout=3.0)
+            check('IPv6-only no-route raises', False)
+        except OSError:
+            check('IPv6-only no-route raises', True)
+    check('IPv6-only no-route skips the useless re-round',
+          len(v6calls) == 1, str(v6calls))
+
+
 
 def test_connect_parallel_no_reprobe_on_refused():
     """Refused/timeout failures are not routing blips — no re-round delay."""
@@ -2275,8 +2388,45 @@ def test_connect_parallel_no_reprobe_on_refused():
         except OSError as exc:
             check("refused raises", "all 1 addresses failed" in str(exc),
                   str(exc))
-    check("refused got NO re-round (single attempt)", len(calls) == 1,
+    check("refused got exactly ONE re-round (single retry)", len(calls) == 2,
           str(calls))
+
+    # a refusal that happens ONCE (firewall RSTs the first SYN,
+    # anti-flood, drained edge) is recoverable: exactly one re-dial.
+    ps2 = make_server()
+    ps2.REPROBE_DELAY = 0.01
+    ps2.REFUSAL_REDIAL_DELAY = 0.01
+    tries = []
+
+    def once_refused(addr, timeout=None):
+        tries.append(addr[0])
+        if len(tries) <= 1:
+            err = OSError("[WinError 10061] refused")
+            err.winerror = 10061
+            raise err
+        _s1, _s2 = socketpair()
+        return _s1
+
+    with mock.patch.object(socket, "create_connection", once_refused):
+        s = ps2._connect_parallel(["10.0.0.9"], 443, timeout=3.0)
+    check("one-shot refusal recovers on the single re-dial",
+          isinstance(s, socket.SocketType) and len(tries) == 2, str(tries))
+    tries.clear()
+
+    def always_refused(addr, timeout=None):
+        tries.append(addr[0])
+        err = OSError("[WinError 10061] refused")
+        err.winerror = 10061
+        raise err
+
+    with mock.patch.object(socket, "create_connection", always_refused):
+        try:
+            ps2._connect_parallel(["10.0.0.9"], 443, timeout=3.0)
+            raised = False
+        except OSError:
+            raised = True
+    check("permanent refusal still fails after exactly ONE extra try",
+          raised and len(tries) == 2, str(tries))
 
 
 def test_connect_with_alternates_races_alt_edges():
@@ -2462,12 +2612,20 @@ def test_dead_edge_skip_not_redial_identical_set():
               len(dials) == 1 and time.time() - t0 < 0.5
               and "not re-dialled" in str(exc), f"{len(dials)} dials {exc}")
 
+    # the fail-fast is ONE-SHOT: the next identical retry dials fresh
+    try:
+        ps._connect_with_alternates("apis.roblox.com", ["128.116.30.3"], 443)
+    except OSError:
+        pass
+    check("dead-edge skip fails fast once; next retry dials",
+          len(dials) == 2, str(dials))
+
     # a DIFFERENT address set dials normally (geo-DNS rotated the edge)
     try:
         ps._connect_with_alternates("apis.roblox.com", ["128.116.102.3"], 443)
         check("different set dials", False, "no raise")
     except OSError:
-        check("different set dials", len(dials) == 2, str(dials))
+        check("different set dials", len(dials) == 3, str(dials))
 
     # a refusal is a DIFFERENT failure class — never records the skip
     ps._dead_edge.clear()
@@ -3498,6 +3656,18 @@ def test_upstream_auth():
     check("407: warning is session-once",
           sum(1 for _l, m in ps2.log.lines if "requires authentication" in m)
           == 1, str(ps2.log.lines))
+    # configured-but-WRONG credentials: the warning must say they were
+    # REJECTED, not tell the user to enter credentials they already have
+    proxymod._AUTH_WARNED = False
+    before = len(ps2.log.lines)
+    proxymod._note_upstream_407(
+        ps2.log, "alice:s3cret@127.0.0.1:9")
+    newmsgs = [m for _l, m in ps2.log.lines[before:]]
+    check("407: wrong configured credentials are named as rejected",
+          any("REJECTED the configured credentials" in m for m in newmsgs),
+          str(newmsgs))
+    check("407: the password never appears in the warning",
+          not any("s3cret" in m for m in newmsgs), str(newmsgs))
 
     # plain-HTTP path: the header is injected into the forwarded request
     responses = (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
@@ -3562,6 +3732,8 @@ if __name__ == "__main__":
     test_dpi_flag_and_raw_last_resort()
     test_always_resets_falls_through_raw()
     test_raw_pref_connect_dead_re_shot()
+    test_raw_pref_success_clears_silent_streak()
+    test_verify_host_silent_raw_falls_back_fragmented()
     test_verify_host_raw_first()
     test_no_string_matching()
     test_relay_raise_closes_server()
@@ -4665,6 +4837,59 @@ def test_established_upstream_close_is_quiet():
 
 test_established_upstream_close_is_quiet()
 
+
+def test_short_exchange_close_is_quiet():
+    """arrayNNN.prod.do.dsp.mp.microsoft.com returns ~3 KB and closes.
+    A raw TLS tunnel cannot prove truncation; a sub-4 KB exchange is
+    a normal end of stream, not a WARN that implies a broken network."""
+    import struct
+    ps = make_server()
+    client, client_peer = socket.socketpair()
+    server, server_peer = socket.socketpair()
+    for s in (client, client_peer, server, server_peer):
+        s.settimeout(5)
+    result = {}
+
+    def run():
+        try:
+            result['out'] = ps._relay(client, server,
+                                      'array615.prod.do.dsp.mp.microsoft.com',
+                                      initial_up=300)
+        except Exception as exc: # noqa: BLE001 - asserted below
+            result['err'] = exc
+
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    client_peer.sendall(b'A' * 300)
+    server_peer.recv(1024)
+    server_peer.sendall(b'B' * 3093)
+    got = b''
+    while len(got) < 3093:
+        got += client_peer.recv(65536)
+    try:
+        server_peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                               struct.pack('hh', 1, 0))
+    except OSError:
+        pass
+    server_peer.close()
+    th.join(6)
+    warns = [m for lv, m in ps.log.lines
+             if lv == 'warn' and 'array615' in m]
+    quiet = [m for lv, m in ps.log.lines
+             if lv == 'debug' and 'short exchange' in m]
+    check('relay: a ~3 KB Delivery Optimization close is NOT a WARN',
+          warns == [], str(warns))
+    check('relay: it is recorded as a normal short exchange',
+          len(quiet) == 1, str(quiet))
+    for s in (client, client_peer, server):
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+test_short_exchange_close_is_quiet()
+
 def test_raw_pref_dpi_escalates_and_never_replays_raw():
     """Two adaptive-retry defects on a raw-preferred / verify host:
     (1) when the RAW opening was DPI-killed the fragmented fallbacks
@@ -4755,6 +4980,73 @@ def test_adaptive_retry_total_budget():
 
 
 test_adaptive_retry_total_budget()
+
+
+
+def test_refusal_vs_reset_wording():
+    """A peer RESET is not a refusal. 10061 and 10054 used to share one
+    message that blamed "a closed port on the server" — users chasing a
+    firewall saw the wrong cause, and a reset (the DPI/middlebox
+    signature) now says retries usually succeed."""
+    E = type("E", (OSError,), {})
+    refused = E("x")
+    refused.winerror = 10061
+    reset = E("x")
+    reset.winerror = 10054
+    check("refusal classifier: 10061 only",
+          proxymod._refused(refused) and not proxymod._refused(reset), "")
+    check("reset classifier: 10054 only",
+          proxymod._reset_by_peer(reset)
+          and not proxymod._reset_by_peer(refused), "")
+    check("refusal advice names app-level proxies on 443",
+          "WinHTTP" in proxymod._refusal_advice("", 443),
+          proxymod._refusal_advice("", 443))
+    check("refusal advice names the upstream when chaining",
+          "upstream" in proxymod._refusal_advice("10.0.0.1:8080", 443),
+          proxymod._refusal_advice("10.0.0.1:8080", 443))
+
+    # a reset through the whole strategies loop reads as a RESET
+    ps = make_server()
+    ps._connect_with_alternates = lambda host, ips, port, excl=False: (
+        _raise_reset(host))
+
+    def _boom(csock, host, port, strategy, first, excl=False,
+              force_no_frag=False, count_first=True, frag_size=None):
+        raise proxymod.ConnectDead(
+            f"{host}:{port} connection RESET by the network (1 "
+            "address(es) tried) - an intermediary or the edge "
+            "dropped the handshake; retries usually succeed")
+
+    ps._tunnel_once = _boom
+    client, peer = socketpair()
+    res = {}
+    th = run_tunnel_async(ps, client, peer, "reset.test", 443, res)
+    th.join(10)
+    client.close(); peer.close()
+    msg = str(res.get("err") or "")
+    check("tunnel surfaces the RESET wording, not a closed port",
+          "RESET" in msg and "closed port" not in msg, msg[:160])
+
+
+def _raise_reset(host):
+    raise OSError("unused")
+
+
+test_refusal_vs_reset_wording()
+
+
+
+def test_407_final_error_names_the_fix():
+    """The 407 session WARN names the fix, but the CONNECT that finally"
+    fails used to read only "through network proxy ...: 407" — the
+    user never saw user:pass@ in the error that actually refused."""
+    import inspect as _ins407
+    src = _ins407.getsource(proxymod.ProxyServer._tunnel_once)
+    check("407: final CONNECT error names AUTHENTICATION + user:pass@",
+          "AUTHENTICATION" in src and "user:pass@" in src, "")
+
+
+test_407_final_error_names_the_fix()
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

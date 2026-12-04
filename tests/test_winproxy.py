@@ -393,6 +393,41 @@ try:
         check("ProxyOverride survived quoting", got["ProxyOverride"] == "foo.com;bar.com",
               str(got.get("ProxyOverride")))
         check("AutoConfigURL parsed", got["AutoConfigURL"] == "http://pac/corp.pac")
+    # LEGACY script (no v2 marker): a literal %% is REAL user data and must
+    # NOT be unescaped, or an older install's bypass/PAC value changes on
+    # restoration.
+    open(rc, "w", encoding="utf-8").write("\r\n".join([
+        '@echo off',
+        'reg add "HKCU\\' + wpx.KEY_PATH + '" /v ProxyEnable /t REG_DWORD /d 1 /f',
+        'reg add "HKCU\\' + wpx.KEY_PATH + '" /v AutoConfigURL /t REG_SZ /d "http://wpad/a%%b.pac" /f',
+    ]))
+    writes.clear()
+    with mock.patch.object(wpx, "RESTORE_CMD", rc), \
+         mock.patch.object(wpx, "_write", lambda v: writes.append(dict(v))):
+        check("legacy restore.cmd keeps literal %% unescaped",
+              wpx.restore_from_cmd() is True
+              and writes[0]["AutoConfigURL"] == "http://wpad/a%%b.pac",
+              str(writes))
+
+    # v2 percent escaping must be undone when the Python FALLBACK parses the
+    # script (it reads text directly; cmd.exe's %% -> % never ran): a PAC
+    # URL with %20 restored as "%%20" before this round-trip fix.
+    writes.clear()
+    vals_pct = {"ProxyEnable": 1,
+                "ProxyServer": "proxy.corp:8080",
+                "ProxyOverride": "*.corp.local;10.0.%25.*",
+                "AutoConfigURL": "http://wpad/x%20y%%z.pac"}
+    with mock.patch.object(wpx, "RESTORE_CMD", rc),          mock.patch.object(wpx, "_write", lambda v: writes.append(dict(v))):
+        wpx._write_restore_cmd(vals_pct)
+        check("restore_from_cmd round-trips percent-escaped values",
+              wpx.restore_from_cmd() is True and len(writes) == 1, str(writes))
+        got_pct = writes[0]
+        check("ProxyOverride percent-escapes round-trip",
+              got_pct["ProxyOverride"] == "*.corp.local;10.0.%25.*",
+              str(got_pct.get("ProxyOverride")))
+        check("PAC percent-escapes round-trip",
+              got_pct["AutoConfigURL"] == "http://wpad/x%20y%%z.pac",
+              str(got_pct.get("AutoConfigURL")))
     # a DIRECT original: only deletes in the script (lines built from the
     # real KEY_PATH so no backslash-escaping guesswork is involved)
     kp = wpx.KEY_PATH
@@ -427,6 +462,28 @@ try:
 finally:
     import shutil as _sh6
     _sh6.rmtree(d, ignore_errors=True)
+
+# ---- restore.cmd values: quote/CRLF injection is stripped --------------
+# A quote or newline in the LIVE registry ProxyServer/ProxyOverride/
+# AutoConfigURL used to close the reg.exe /d "..." argument, so the rest
+# of the value ran as a NEW command in the crash-recovery script at next
+# sign-in. Those characters are never legitimate in a proxy value.
+_cv = wpx._cmd_value('a"b' + chr(13) + chr(10) + 'calc.exe')
+check("restore.cmd: quote and CRLF stripped from values", _cv == "abcalc.exe",
+      repr(_cv))
+check("restore.cmd: normal bypass list survives sanitizing",
+      wpx._cmd_value("*.corp.local;intranet") == "*.corp.local;intranet", "")
+check("restore.cmd: normal PAC URL survives sanitizing",
+      wpx._cmd_value("http://wpad.corp/proxy.pac") == "http://wpad.corp/proxy.pac",
+      "")
+# cmd.exe expands %VAR% even inside double quotes; percent-escapes in a
+# PAC URL were eaten by the recovery script (restored config differed from
+# the original). The batch layer must see every '%' doubled.
+check("restore.cmd: percent signs are escaped for cmd.exe",
+      wpx._cmd_value("http://wpad/x%20y%%z.pac")
+      == "http://wpad/x%%20y%%%%z.pac",
+      wpx._cmd_value("http://wpad/x%20y%%z.pac"))
+
 
 # ---- bypass_patterns: WinINET ProxyOverride translation ----------------
 _bp = wpx.bypass_patterns([

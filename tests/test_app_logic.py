@@ -818,6 +818,52 @@ except Exception as exc:
 check("malformed payload produced no verdict (debug note only)",
       all(lvl == "debug" for (lvl, m) in log_bad.lines), str(log_bad.lines))
 
+# 4c. CRASH SAFETY: a listener that fails to stop must not abort the
+# restore. The old order ran proxy.stop() bare FIRST; an OSError there
+# skipped watchdog shutdown AND restore_from_file — the system proxy
+# stayed pointed at a dead port until the crash watchdog noticed the exit.
+app_bad = make_app()
+app_bad.cfg = types.SimpleNamespace(port=8931, excluded=[], env_proxy=False,
+                                    proxy_mode="manual", remember=False)
+app_bad.running = True
+app_bad._live_port = 8931
+app_bad._set_running_ui = lambda running: None
+app_bad.stats = types.SimpleNamespace()
+app_bad._post_restore_probe = lambda: None
+app_bad.pac_token = "tok"
+restored_bad = []
+wd_bad = []
+
+class _BadProxy:
+    def stop(self):
+        raise OSError("listener thread wedged")
+    def persist_strat_memory(self):
+        restored_bad.append("persist")
+
+app_bad.proxy = _BadProxy()
+app_bad.watchdog = types.SimpleNamespace(stop=lambda: wd_bad.append("stop"))
+try:
+    with mock.patch.object(appmod.winproxy, "restore_from_file",
+                           lambda: restored_bad.append("restore") or True), \
+         mock.patch.object(appmod.winproxy, "clear_runonce",
+                           lambda: restored_bad.append("clear")), \
+         mock.patch.object(appmod.winproxy, "has_backup", lambda: True), \
+         mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
+        appmod.App.stop_proxy(app_bad)
+finally:
+    _bad_src = inspect.getsource(appmod.App.stop_proxy)
+check("crash safety: a failed proxy.stop still restores the proxy",
+      "restore" in restored_bad, str(restored_bad))
+check("crash safety: watchdog is stopped before the restore",
+      wd_bad == ["stop"], str(wd_bad))
+check("crash safety: listener failure is logged, not swallowed",
+      any("Proxy stop failed" in m for _l, m in app_bad.log.lines),
+      str(app_bad.log.lines))
+check("crash safety: proxy.stop is exception-guarded in the source",
+      "except Exception as exc:" in _bad_src
+      and "continuing with the restore" in _bad_src, "")
+
+
 # 4d. stop_proxy: honest toast when the restore fell back to direct
 app_sp = make_app()
 app_sp.cfg = types.SimpleNamespace(port=8931)
@@ -864,7 +910,7 @@ def test_proxy_mode_validation_and_states():
     srcui = inspect.getsource(appmod.App._set_running_ui)
     check("mode: comboboxes come back readonly after re-enable",
           'isinstance(w, ttk.Combobox) and state == "normal"' in srcui
-          and 'w.configure(state="readonly")' in srcui, "")
+          and '_set_state(w, "readonly")' in srcui, "")
     src_start = inspect.getsource(appmod.App.start_proxy)
     check("mode: start_proxy validates the mode value",
           '"manual", "pac", "both"' in src_start
@@ -1025,8 +1071,8 @@ _tapp_src = open(os.path.join(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))), "hookip", "app.py"),
     encoding="utf-8").read()
 check("tray pump scheduled without an availability gate",
-      "self.root.after(120, self._pump_tray)" in _tapp_src and
-      "if self.tray.available:\n            self.root.after(120, self._pump_tray)"
+      "self.root.after(250, self._pump_tray)" in _tapp_src and
+      "if self.tray.available:\n            self.root.after(250, self._pump_tray)"
       not in _tapp_src)
 
 # the pump routes the tray menu's new 'Check for updates' item
@@ -1959,10 +2005,16 @@ try:
     _act_run(["HookIP.exe", "hookip:show"])
     check("toast click: no modal dialog on top of the raised window",
           shown == [], str(shown))
-    # the plain launcher (no hookip: arg) keeps the informational dialog
+    # RELAUNCHING THE SAME EXE WHILE IT SITS IN THE TRAY must be equally
+    # silent: the intent is 'bring the app up', and the old info dialog
+    # covered the window it had just raised.
     _act_run(["HookIP.exe"])
-    check("plain launcher keeps the 'already running' dialog",
-          shown == ["info"], str(shown))
+    check("plain relaunch: silently raises the tray window, no dialog",
+          shown == [], str(shown))
+    _relaunch_src = inspect.getsource(appmod.run)
+    check("plain relaunch: the already-running info dialog is gone",
+          "brought to the front instead" not in _relaunch_src
+          and "_already_running_dialog" not in _relaunch_src, "")
 except Exception as exc:            # noqa: BLE001 — headless CI safety
     check("toast-click activation: skipped when Tk unavailable",
           "Tk unavailable" in str(exc), str(exc))
@@ -3633,6 +3685,39 @@ def test_display_profile_and_fit():
     check("display: off-screen saved geometry falls back to default",
           appmod._fit_window(p2, "880x780+9999+9999") == "880x620",
           appmod._fit_window(p2, "880x780+9999+9999"))
+    # MULTI-MONITOR: a window saved on a monitor LEFT of primary has a
+    # negative x. The old parser dropped the sign and validated +1920,
+    # which looked off-screen and reopened the app on the primary monitor.
+    neg = appmod._display_profile(1920, 994, 1.0, False,
+                                  -1920, 0, 3840, 994)
+    check("display: negative-x saved position is kept on the left monitor",
+          appmod._fit_window(neg, "880x780-1900+100") == "880x780-1900+100",
+          appmod._fit_window(neg, "880x780-1900+100"))
+    check("display: a position outside the whole virtual desktop falls back",
+          appmod._fit_window(neg, "880x780-5000+100") == "880x780",
+          appmod._fit_window(neg, "880x780-5000+100"))
+    _src_metrics = inspect.getsource(appmod._display_metrics)
+    check("display: virtual-screen metrics are read for placement",
+          "GetSystemMetrics(76)" in _src_metrics
+          and "GetSystemMetrics(78)" in _src_metrics, "")
+    p125 = appmod._display_profile(1536, 834, 1.25, False)
+    check("display: 125% keeps the normal dashboard",
+          not p125["compact"] and p125["scale_standard"]
+          and p125["min_h"] == 700, str(p125))
+    p150 = appmod._display_profile(1280, 680, 1.5, True)
+    check("display: 150% is a tested standard scale",
+          p150["compact"] and p150["scale_standard"], str(p150))
+    custom = appmod._display_profile(1097, 660, 1.75, True)
+    check("display: unsupported custom scale forces the safe compact layout",
+          custom["compact"] and not custom["scale_standard"]
+          and custom["min_h"] <= custom["work_h"] - 40, str(custom))
+    bad = appmod._display_profile(1280, 800, "banana")  # pyright: ignore[reportArgumentType]
+    check("display: an unparseable scale falls back to 100%",
+          bad["scale"] == 1.0 and bad["scale_standard"] and bad["compact"] is False,
+          str(bad))
+    nan = appmod._display_profile(1280, 800, float("nan"))
+    check("display: a NaN scale cannot break the window geometry",
+          nan["scale"] == 1.0 and not nan["compact"], str(nan))
     _src_sys = inspect.getsource(appmod.App._diag_system)
     check("diagnostics: Display reports work area, scale and device type",
           '"Display"' in _src_sys and "Windows scale" in _src_sys
@@ -3938,6 +4023,46 @@ check("icon: WM_SETICON big+small from the bundled .ico",
 _src_run_i = inspect.getsource(appmod.run)
 check("icon: stable AppUserModelID precedes the window",
       "SetCurrentProcessExplicitAppUserModelID" in _src_run_i, "")
+
+
+
+# DIAGNOSTIC BUNDLES: local redacted INFO+ collection only. The
+# 'Send report' upload was removed by request; no endpoint, no POST.
+_src_diag_r = inspect.getsource(appmod.App._build_diag_tab)
+check("diagnostics: LOCAL report bundle control is present",
+      "Build report bundle" in _src_diag_r
+      and "_diag_build_report" in _src_diag_r, "")
+check("diagnostics: the Send report upload is GONE",
+      "Send report" not in _src_diag_r
+      and not hasattr(appmod.App, "_diag_send_report")
+      and not hasattr(appmod.App, "_diag_send_worker"), "")
+_src_init_r = inspect.getsource(appmod.App.__init__)
+check("diagnostics: crash auto-collects a LOCAL bundle",
+      "auto_collect" in _src_init_r, "")
+_src_diagbundle_r = open(os.path.join(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))), 'hookip',
+    'diagbundle.py'), encoding='utf-8').read()
+check("diagnostics: upload helper and urllib are gone",
+      "send_bundle" not in _src_diagbundle_r
+      and "urllib" not in _src_diagbundle_r, "")
+
+
+
+
+# TclError "unknown option -state": a Frame/Treeview in a generic
+# control list must be a quiet no-op, and the internal-error log must
+# name the exact source line so a live recurrence is pinpointable.
+_src_state_r = open(os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), 'hookip', 'app.py'), encoding='utf-8').read()
+check("UI: unsupported -state widgets are a safe no-op",
+      "def _set_state(widget, state, **kw)" in _src_state_r
+      and "_NO_STATE_CLASSES" in _src_state_r
+      and "TTreeview" in _src_state_r, "")
+check("UI: tracked control lists go through _set_state",
+      "_set_state(w, state)" in _src_state_r
+      and "w.configure(state=state)" not in _src_state_r, "")
+check("errors: internal log names file:line, not a bare message",
+      "extract_tb" in _src_state_r and "last.name" in _src_state_r, "")
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

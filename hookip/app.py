@@ -9,6 +9,8 @@ import socket
 import subprocess
 import threading
 import time
+import platform
+import struct
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
@@ -212,6 +214,110 @@ def _open_release_page(url, repo):
                     else f"https://github.com/{repo}/releases")
 
 
+
+
+def _windows_file_version(path):
+    """The PE FileVersion string (x.y.z.w) or "" when unavailable."""
+    try:
+        import ctypes
+        ver = ctypes.windll.version
+        size = ver.GetFileVersionInfoSizeW(str(path), None)
+        if not size:
+            return ""
+        buf = ctypes.create_string_buffer(size)
+        if not ver.GetFileVersionInfoW(str(path), 0, size, buf):
+            return ""
+        ptr = ctypes.c_void_p()
+        ln = ctypes.c_uint()
+        if not ver.VerQueryValueW(buf, "\\", ctypes.byref(ptr),
+                                  ctypes.byref(ln)):
+            return ""
+        if not ptr.value:
+            return ""
+        rawv = ctypes.string_at(ptr, min(int(ln.value), 64))
+        if len(rawv) < 16:
+            return ""
+        if struct.unpack_from("<I", rawv, 0)[0] != 0xFEEF04BD:
+            return ""
+        ms, ls = struct.unpack_from("<II", rawv, 8)
+        return (str(ms >> 16) + "." + str(ms & 0xFFFF) + "."
+                + str(ls >> 16) + "." + str(ls & 0xFFFF))
+    except Exception: # noqa: BLE001 — version check is best-effort
+        return ""
+
+
+_PE_ARCH = {0x8664: "x64", 0xAA64: "arm64", 0x014C: "x86",
+            0x0200: "ia64"}
+
+
+def _pe_machine(path):
+    """IMAGE_FILE_HEADER.Machine of the downloaded PE, or None.
+
+    0x8664 = AMD64, 0xAA64 = ARM64. The FILE-VERSION guard alone cannot
+    stop an update built for the WRONG architecture: a good x64 exe with
+    the right tag installed over an ARM64 build (or vice versa) dies in
+    the bootloader. Read the PE header before allowing the install."""
+    try:
+        with open(str(path), "rb") as fh:
+            hdr = fh.read(64)
+            if len(hdr) < 64 or hdr[:2] != b"MZ":
+                return None
+            off = struct.unpack_from("<I", hdr, 0x3C)[0]
+            if off < 64 or off > 16 * 1024 * 1024:
+                return None
+            fh.seek(off)
+            pe = fh.read(6)
+            if len(pe) < 6 or pe[:4] != b"PE\0\0":
+                return None
+            return struct.unpack_from("<H", pe, 4)[0]
+    except (OSError, ValueError, struct.error):
+        return None
+
+
+def _pe_arch_ok(path, arch):
+    """True when the PE matches this machine, None when it cannot tell."""
+    mach = _pe_machine(path)
+    if mach is None:
+        return None
+    want = "arm64" if "arm" in str(arch or "").lower() else "x64"
+    return _PE_ARCH.get(mach) == want
+
+
+def _version_quad(txt):
+    """(a,b,c,d) for comparison; tolerant of 3- or 4-part tags."""
+    try:
+        parts = [int(p) for p in str(txt or "").strip().lstrip("vV")
+                 .split("+", 1)[0].split("-", 1)[0].split(".")[:4]
+                 if p.strip().isdigit()]
+        while len(parts) < 4:
+            parts.append(0)
+        return tuple(parts)
+    except Exception: # noqa: BLE001
+        return (0, 0, 0, 0)
+
+# Tk widgets that genuinely have no -state option but can end up in a
+# generic control list (Frames wrap rows, Treeview/Canvas are read-only
+# surfaces). Configuring them raised _tkinter.TclError: unknown option
+# "-state" from scheduled callbacks — repeat log noise pointing at no
+# actionable widget. Every state write goes through _set_state so an
+# unsupported class is a quiet no-op.
+_NO_STATE_CLASSES = frozenset((
+    "Frame", "TFrame", "LabelFrame", "TLabelframe", "Canvas", "Treeview",
+    "TTreeview", "Toplevel", "Tk", "PanedWindow", "TPanedwindow"))
+
+
+def _set_state(widget, state, **kw):
+    """Set -state when the widget supports it; return True on success."""
+    try:
+        cls = str(widget.winfo_class())
+        if cls in _NO_STATE_CLASSES:
+            return False
+        widget.configure(state=state, **kw)
+        return True
+    except (tk.TclError, RuntimeError, AttributeError):
+        return False
+
+
 def _parse_sha_file(txt):
     """First token of a .sha256 release asset -> 64-hex lowercase, or None.
     An HTML error page (or any non-hex junk) is NOT a checksum."""
@@ -330,20 +436,59 @@ def _bypass_list_chars(patterns):
         return 0
 
 
-def _display_profile(work_w=1280, work_h=720, scale=1.0, portable=False):
+# KNOWN WINDOWS SCALES: the layout is exercised at exactly these values
+# (100/125/150). Anything else is a CUSTOM scale - still accepted, but the
+# layout drops to the scroll/compact form above 150% instead of assuming a
+# dashboard that fits. The old profile stored the scale and never used it.
+STANDARD_UI_SCALES = (1.0, 1.25, 1.5)
+
+
+def _scale_standard(scale):
+    """True only for the three tested Windows scale steps."""
+    try:
+        s = float(scale)
+    except (TypeError, ValueError):
+        return False
+    return any(abs(s - want) <= 0.001 for want in STANDARD_UI_SCALES)
+
+
+def _display_profile(work_w=1280, work_h=720, scale=1.0, portable=False,
+                     virt_x=0, virt_y=0, virt_w=0, virt_h=0):
     """Pure display-sizing plan (also unit-tested). work_* are the
     logical pixels Tk will use: a 1920x1080 panel at 150% arrives as
-    roughly 1280x680 of work area, not 1920x1080."""
+    roughly 1280x680 of work area, not 1920x1080.
+
+    Custom scales (e.g. 175%, 225%) are supported defensively: above
+    150% the profile forces the compact scroll layout, because a normal
+    dashboard's fixed ~640 px body plus header does not fit once Windows
+    consumes that much of the work area. Bad/NaN scale values fall back
+    to 100% instead of producing impossible geometry."""
     try:
         work_w = max(320, int(work_w))
         work_h = max(360, int(work_h))
-        scale = max(1.0, float(scale))
-    except (TypeError, ValueError):
+        scale = float(scale)
+        if not (scale > 0.0 and scale < 10.0):  # NaN also fails this test
+            raise ValueError("bad scale")
+        scale = min(3.0, max(0.5, scale))
+    except (TypeError, ValueError, OverflowError):
         work_w, work_h, scale = 1280, 720, 1.0
+        virt_x, virt_y, virt_w, virt_h = 0, 0, 1280, 720
+    try:
+        virt_x, virt_y = int(virt_x), int(virt_y)
+        virt_w, virt_h = int(virt_w), int(virt_h)
+    except (TypeError, ValueError, OverflowError):
+        virt_x, virt_y, virt_w, virt_h = 0, 0, 0, 0
+    if virt_w < 80 or virt_h < 80:
+        # no virtual-screen data (or non-Windows): the primary work area is
+        # the only valid placement box
+        virt_x, virt_y, virt_w, virt_h = 0, 0, work_w, work_h
+    standard = _scale_standard(scale)
     min_w = min(760, max(320, work_w - 40))
     # Compact is driven by SPACE: 150%% on 4K is still tall;
     # 150%% on 1080p (or a short laptop) needs the scroll layout.
-    compact = work_h < 720
+    # CUSTOM scales above 150% also use it: the untested geometry is
+    # exactly where a fixed dashboard clipped its bottom controls.
+    compact = work_h < 720 or (not standard and scale > 1.5)
     # A normal dashboard needs ~640 px + header; prevent a normal
     # window being resized into a clipped dashboard. Compact mode
     # has the scroll canvas and a smaller floor.
@@ -351,11 +496,14 @@ def _display_profile(work_w=1280, work_h=720, scale=1.0, portable=False):
     default_w = min(880, max(min_w, work_w - 40))
     default_h = min(780, max(min_h, work_h - 60))
     return {"work_w": work_w, "work_h": work_h, "scale": scale,
+            "scale_standard": standard, "standard_scale": standard,
             "portable": bool(portable), "compact": compact,
             "min_w": min_w, "min_h": min_h,
             "default_w": default_w, "default_h": default_h,
             "max_w": max(320, work_w - 20),
-            "max_h": max(360, work_h - 40)}
+            "max_h": max(360, work_h - 40),
+            "virt_x": virt_x, "virt_y": virt_y,
+            "virt_w": virt_w, "virt_h": virt_h}
 
 
 def _fit_window(plan, saved):
@@ -376,12 +524,24 @@ def _fit_window(plan, saved):
     pos = m.group(3)
     if not pos:
         return geo
-    pm = _re.match(r"^[+-](\d+)[+-](\d+)$", pos)
+    # CAPTURE the sign: the old regex captured only the digits, so a
+    # window saved on a monitor LEFT of primary (-1920+0) was validated as
+    # x=+1920 and treated as off-screen garbage — it reopened on the
+    # primary monitor instead of where the user left it.
+    pm = _re.match(r"^([+-]\d+)([+-]\d+)$", pos)
     if not pm:
         return geo
     x, y = int(pm.group(1)), int(pm.group(2))
-    if (x > plan["work_w"] - 120 or y > plan["work_h"] - 60
-            or x + 120 < 0 or y + 60 < 0):
+    # VIRTUAL-SCREEN BOUNDS: a multi-monitor desktop can legitimately place
+    # the window at negative x/y. The primary work area is only the size
+    # clamp; placement is valid anywhere in the virtual desktop as long as
+    # a reachable strip stays visible.
+    vx = int(plan.get("virt_x", 0))
+    vy = int(plan.get("virt_y", 0))
+    vw = int(plan.get("virt_w", plan["work_w"]))
+    vh = int(plan.get("virt_h", plan["work_h"]))
+    if (x > vx + vw - 120 or y > vy + vh - 60
+            or x + 120 < vx or y + 60 < vy):
         return default
     return geo + pos
 
@@ -392,6 +552,8 @@ def _display_metrics(root=None):
     a safe 1280x720 / 100% profile when the APIs are unavailable.
     """
     work_w, work_h, scale, portable = 0, 0, 1.0, False
+    virt_x = virt_y = 0
+    virt_w = virt_h = 0
     if os.name == "nt":
         try:
             import ctypes
@@ -420,6 +582,18 @@ def _display_metrics(root=None):
                 work_w = int(rect.right - rect.left)
                 work_h = int(rect.bottom - rect.top)
             try:
+                # SM_XVIRTUALSCREEN/SM_YVIRTUALSCREEN/SM_CXVIRTUALSCREEN/
+                # SM_CYVIRTUALSCREEN: the whole multi-monitor desktop. A
+                # secondary monitor LEFT of primary has negative x; the
+                # primary-only box rejected its saved position.
+                virt_x = int(user32.GetSystemMetrics(76))
+                virt_y = int(user32.GetSystemMetrics(77))
+                virt_w = int(user32.GetSystemMetrics(78))
+                virt_h = int(user32.GetSystemMetrics(79))
+            except Exception: # noqa: BLE001 — fallback below
+                virt_x = virt_y = 0
+                virt_w = virt_h = 0
+            try:
                 shcore = ctypes.windll.shcore
                 hmon = user32.MonitorFromPoint(_POINT(0, 0), 2)
                 factor = ctypes.c_int(100)
@@ -443,7 +617,8 @@ def _display_metrics(root=None):
             work_h = max(360, int(root.winfo_screenheight())) if root else 720
         except Exception:
             work_w, work_h = 1280, 720
-    return _display_profile(work_w, work_h, scale, portable)
+    return _display_profile(work_w, work_h, scale, portable,
+                            virt_x, virt_y, virt_w, virt_h)
 
 
 class App:
@@ -569,6 +744,15 @@ class App:
                                   f"({reason or 'crash'}) at {ts} — crash "
                                   "protection restored your internet. This "
                                   "session is a fresh start.")
+                # AUTO LOCAL COLLECTION (never uploaded): a redacted INFO+
+                # bundle written next to the logs so a crash is diagnosable
+                # even when the user never opens Diagnostics.
+                try:
+                    from . import diagbundle as _db
+                    _db.auto_collect(self.log, self.cfg, os.path.join(
+                        os.path.dirname(self._log_dir), "reports"))
+                except Exception: # noqa: BLE001 — must never block startup
+                    pass
         except OSError:
             pass
         self._hook_exception_logging()
@@ -663,7 +847,7 @@ class App:
         # to leave available=False with no pump running — the TaskbarCreated
         # recovery then re-added the icon whose clicks queued events nobody
         # drained (a working icon that did nothing)
-        self.root.after(120, self._pump_tray)
+        self.root.after(250, self._pump_tray)
         if not self.tray.available:
             self.log.debug("System tray unavailable — window-only mode.")
         # Windows session end (logoff / shutdown / restart): catch the
@@ -835,10 +1019,7 @@ class App:
                     self._update_result(*args)
                 elif kind == "diag_done":
                     for b in self._diag_buttons:
-                        try:
-                            b.configure(state="normal")
-                        except tk.TclError:
-                            pass
+                        _set_state(b, "normal")
                 elif kind == "emergency_done":
                     self._set_running_ui(False)
                 elif kind == "reapply":
@@ -951,7 +1132,7 @@ class App:
             except Exception:
                 pass
         try:
-            self.root.after(120, self._pump_tray)
+            self.root.after(250, self._pump_tray)
         except (tk.TclError, RuntimeError):
             return
 
@@ -1363,9 +1544,27 @@ class App:
 
     def _update_worker(self):
         winproxy.set_thread_description("hookip-update-check")
-        import json as _json
-        import urllib.request
-        import urllib.error
+        # IMPORT GUARD: this block used to run BEFORE the worker's own
+        # try/finally. A ModuleNotFoundError here (the release build once
+        # excluded the stdlib 'email' module urllib.request needs) killed
+        # the thread before _update_result could run and left
+        # _update_running True forever — every later click answered
+        # 'Update check already running.' Clear the flag and say why.
+        try:
+            import json as _json
+            import urllib.request
+            import urllib.error
+        except Exception as exc: # noqa: BLE001 — packaging fault, not a check
+            self._update_running = False
+            self.log.error("Update check could not start: a needed "
+                f"module is missing from this build ({type(exc).__name__}: {exc}). "
+                "Reinstall HookIP from the Releases page.")
+            try:
+                self.update_label.configure(
+                    text="check failed (missing module)", fg=MUTED)
+            except (tk.TclError, RuntimeError, AttributeError):
+                pass
+            return
         latest, url, offline, asset, sha_asset, prerelease = (None, None, False,
                                                               None, None, False)
         body = None
@@ -1626,6 +1825,38 @@ class App:
             return t
         return t + (0 if "-dev" in str(s).lower() else 1,)
 
+    @staticmethod
+    def _update_rule(latest, prerelease, manual=False, test_build=False):
+        """CUSTOM UPDATE RULE - the ONE decision the UI and tests share.
+
+        Returns one of:
+          none        no release info at all
+          ahead       this build is newer than the published tag (no downgrade)
+          current     same numeric version (up to date, even for pre-release)
+          prerelease  newer PRE-RELEASE and this is an automatic check
+          test        newer release, but this is the TEST build (no self-update)
+          update      newer release and a one-click update is allowed
+
+        Version ordering is the numeric quad only (+build ignored, -suffix
+        ignored): a tag's channel never makes an OLDER number look newer.
+        The -dev suffix is handled by _ver_key for list ordering; the install
+        decision must compare the published tag to the installed exe, not to
+        whichever channel happened to be checked in.
+        """
+        if not latest:
+            return "none"
+        remote = App._ver_tuple(latest)
+        local = App._ver_tuple(__version__)
+        if remote < local:
+            return "ahead"
+        if remote == local:
+            return "current"
+        if prerelease and not manual:
+            return "prerelease"
+        if test_build:
+            return "test"
+        return "update"
+
     def _update_result(self, latest, url, offline=False, asset=None,
                        sha_asset=None, prerelease=False, body=None,
                        http_error=None, sha_pre=None):
@@ -1688,10 +1919,11 @@ class App:
                 # user checks again themselves when they want to)
                 return
             self._update_url = url
-            remote = App._ver_tuple(latest)
-            local = App._ver_tuple(__version__)
-            newer = remote > local
-            if remote < local:
+            decision = App._update_rule(
+                latest, prerelease,
+                manual=bool(getattr(self, "_update_manual", False)),
+                test_build=_test_build())
+            if decision == "ahead":
                 # this build is NEWER than anything published — a local
                 # build ID not uploaded to GitHub yet. Never offer a
                 # downgrade; say so plainly and stay quiet until the
@@ -1709,7 +1941,7 @@ class App:
                     + (f" build {__build_id__}" if __build_id__ else "")
                     + f") is newer than the latest GitHub release ({latest}) "
                     "— nothing to update until it is published.")
-            elif newer and prerelease and not getattr(self, "_update_manual", False):
+            elif decision == "prerelease":
                 # pre-release builds (v1.2.0-beta) are opt-in: automatic
                 # checks stay on the stable channel and only mention them;
                 # a MANUAL check offers the download. A pre-release whose
@@ -1722,7 +1954,7 @@ class App:
                 _drop_binding()
                 if not dl_locked:
                     self._dl_btn.pack_forget()
-            elif newer:
+            elif decision in ("update", "test"):
                 self.update_label.configure(text=f"update available: {latest}", fg=WARN)
                 self.update_pill.configure(text=f"⬆ {latest} — click to update", fg=WARN)
                 self.log.ok(f"Update available: {latest} — you are on v{__version__}.")
@@ -1927,7 +2159,7 @@ class App:
                 pass
             # UNIQUE per download: two concurrent downloads used to write
             # the SAME .part file and corrupt each other
-            tmp = dest + f".part{threading.get_ident()}"
+            tmp = dest + f".part{os.getpid()}.{threading.get_ident()}"
             data = bytearray()   # += on bytes copies the whole buffer
                                  # each chunk (quadratic on big downloads)
             deadline = time.monotonic() + 15 * 60   # overall download budget
@@ -2065,6 +2297,61 @@ class App:
                             f"{sha_src or 'the published checksum'}.")
             with open(tmp, "wb") as fh:
                 fh.write(data)
+            # VERSION-RESOURCE GUARD: a release asset can be stale or
+            # mislabelled under a newer tag (the exact 'wrong version'
+            # update in the wild). The downloaded EXE's FileVersion must
+            # equal the tag we checked; a mismatch is refused, never
+            # installed. Gate on the real-binary size so the unit tests'
+            # tiny fake payloads stay offline.
+            _want = str(getattr(self, "_pending_ver", "") or "").strip()
+            if frozen and len(data) > 5_000_000 and _want:
+                _got = _windows_file_version(tmp)
+                if _got and _version_quad(_got) != _version_quad(_want):
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                    self.log.error(
+                        "Update download REFUSED: the file is version "
+                        f"{_got} but the release tag says {_want.lstrip('v')}. "
+                        "The release asset is stale/mislabelled; install "
+                        "manually from the Releases page after the "
+                        "maintainer re-uploads it.")
+                    notify.notify(
+                        "HookIP — update refused",
+                        f"The downloaded file is version {_got}, not "
+                        f"{_want.lstrip('v')}; it was deleted.",
+                        timeout_s=15, cooldown_s=600.0, expiration_min=60)
+                    self._ui_queue.put(("dl_done", (False,)))
+                    return
+            # ARCHITECTURE GUARD: a matching FileVersion is not enough if
+            # the asset was built for the wrong CPU (x64 on an ARM64
+            # machine or vice versa): the bootloader then dies after the
+            # old exe was already renamed. Reject before os.replace.
+            # Real releases are >5 MB; the unit tests' tiny payloads are
+            # deliberately not parsed as PE files.
+            if frozen and len(data) > 5_000_000:
+                _arch_ok = _pe_arch_ok(tmp, platform.machine())
+                if _arch_ok is False:
+                    _got_mach = _pe_machine(tmp)
+                    _got_arch = (_PE_ARCH.get(_got_mach, "foreign")
+                                 if _got_mach is not None else "foreign")
+                    try:
+                        os.remove(tmp)
+                    except OSError:
+                        pass
+                    self.log.error(
+                        "Update download REFUSED: the asset is a "
+                        f"{_got_arch} build, not {platform.machine()}. "
+                        "The release asset is mislabelled; install the "
+                        "correct architecture from the Releases page.")
+                    notify.notify(
+                        "HookIP — update refused",
+                        "The downloaded update is built for a different "
+                        "processor architecture; it was deleted.",
+                        timeout_s=15, cooldown_s=600.0, expiration_min=60)
+                    self._ui_queue.put(("dl_done", (False,)))
+                    return
             os.replace(tmp, dest)   # atomic: the exe appears only when complete
             tmp = None              # moved — nothing to clean up
             self._downloaded_path = dest
@@ -2739,7 +3026,7 @@ class App:
             self._built_tabs.add("logf")
         # diag pump starts unconditionally (it drains a queue even before
         # the tab's Treeview exists — the pump guards on the widget)
-        self.root.after(200, self._pump_diag)
+        self.root.after(300, self._pump_diag)
 
         # dashboard --------------------------------------------------------
         # (the frame was created and added as the FIRST tab above — its
@@ -3603,10 +3890,7 @@ class App:
         # mid-session would race the apply).
         if self.running or getattr(self, "_starting", False):
             for w in self.set_widgets:
-                try:
-                    w.configure(state="disabled")
-                except tk.TclError:
-                    pass
+                _set_state(w, "disabled")
         # WHEEL OVER THE FORM, not just over its empty background: Tk
         # wheel events go to the widget under the pointer and do not
         # bubble, so the Settings pane only scrolled when the pointer
@@ -3680,6 +3964,17 @@ class App:
         Tooltip(cr_btn,
                 "Copy everything above to the clipboard — perfect for "
                 "attaching to a bug report.")
+        bdr_btn = tk.Button(btns, text="Build report bundle",
+                               command=self._diag_build_report,
+                               bg="#202634", fg=FG, bd=0, padx=12, pady=6,
+                               activebackground="#2a3244", activeforeground=FG,
+                               cursor="hand2")
+        bdr_btn.pack(side="left", padx=(8, 0))
+        Tooltip(bdr_btn,
+                "Builds a local ZIP with INFO+ lines only — DEBUG, usernames,"
+                " computer names, proxy credentials and e-mails are redacted"
+                " before writing. Hostnames are kept because they are the"
+                " diagnostic value. Nothing is uploaded.")
         cols = ("check", "result", "details")
         self.diag_tree = ttk.Treeview(diagf, columns=cols, show="headings", height=13)
         for cid, text, w in (("check", "Check", 220), ("result", "Result", 90),
@@ -3889,7 +4184,7 @@ class App:
                     pending.extend(msgs)
                     if len(pending) > 2000:
                         del pending[:-2000]
-                self.root.after(150, self._pump_diag)
+                self.root.after(250, self._pump_diag)
                 return
             pending = getattr(self, "_diag_pending", None)
             if pending:
@@ -5823,8 +6118,19 @@ class App:
         self.running = False
         proxy = self.proxy
         if proxy:
-            proxy.stop()
-            self.proxy = None
+            # CRASH-SAFETY FIX: a listener failure used to escape this
+            # method BEFORE restore_from_file/watchdog cleanup ran — the
+            # system proxy stayed engaged and only the crash watchdog could
+            # save the user (and a clean exit skipped the log close). The
+            # listener is already unreachable; ALWAYS continue to restore.
+            try:
+                proxy.stop()
+            except Exception as exc: # noqa: BLE001 — cleanup must continue
+                self.log.error("Proxy stop failed: "
+                               f"{type(exc).__name__}: {exc}"
+                               " — continuing with the restore")
+            finally:
+                self.proxy = None
         try:
             # _live_port is deliberately KEPT across Stop: the next Start
             # can then log 'port switched: a → b' for the diagnostics
@@ -6110,20 +6416,13 @@ class App:
         # they are BORN locked when it builds (see _build_settings_tab).
         state = "disabled" if (running or starting) else "normal"
         for w in getattr(self, "set_widgets", []):
-            try:
-                w.configure(state=state)
-            except tk.TclError:
-                pass
-            else:
+            if _set_state(w, state):
                 # a ttk.Combobox born 'readonly' must come back readonly:
                 # the generic 'normal' state makes it type-in editable,
                 # and a stray keystroke in the mode/strategy box was then
                 # read unvalidated by the next Start
                 if isinstance(w, ttk.Combobox) and state == "normal":
-                    try:
-                        w.configure(state="readonly")
-                    except tk.TclError:
-                        pass
+                    _set_state(w, "readonly")
         self.nb.select(0 if running else self.nb.index(self.nb.select()))
 
     @staticmethod
@@ -6858,9 +7157,23 @@ class App:
         def fmt(val):
             return "".join(traceback.format_exception_only(type(val), val)).strip()
 
-        def tk_exc(_exc, val, _tb):
+        def where(tb):
+            # A bare 'Internal error: TclError: unknown option "-state"'
+            # named no widget and no line, so six repeats over four seconds
+            # were impossible to trace. The LAST frame is the failing call.
             try:
-                self.log.error(f"Internal error: {fmt(val)}")
+                frames = traceback.extract_tb(tb)
+                if frames:
+                    last = frames[-1]
+                    return (f" at {os.path.basename(last.filename)}:"
+                            f"{last.lineno} ({last.name})")
+            except Exception: # noqa: BLE001 — diagnosing must not recurse
+                pass
+            return ""
+
+        def tk_exc(_exc, val, tb):
+            try:
+                self.log.error(f"Internal error: {fmt(val)}{where(tb)}")
             except Exception:
                 pass
 
@@ -6869,7 +7182,9 @@ class App:
                 return
             name = args.thread.name if args.thread else "thread"
             try:
-                self.log.error(f"Internal error in {name}: {fmt(args.exc_value)}")
+                self.log.error(f"Internal error in {name}: "
+                               f"{fmt(args.exc_value)}"
+                               f"{where(getattr(args, 'exc_traceback', None))}")
             except Exception:
                 pass
 
@@ -6937,7 +7252,7 @@ class App:
         self._diag_results = []
         self._diag_pending = [] # rows held during a scroll gesture
         for b in self._diag_buttons:
-            b.configure(state="disabled")
+            _set_state(b, "disabled")
         self._diag_result("Diagnostics", "running", time.strftime("%H:%M:%S"), "info")
 
         # capture Tk variables on the MAIN thread — the work() thread below
@@ -7162,7 +7477,9 @@ class App:
                 "Display", "info",
                 f"{_dm.get('work_w', '?')}x{_dm.get('work_h', '?')} "
                 f"work area · {round(float(_dm.get('scale', 1.0)) * 100)}% "
-                f"Windows scale · {_kind} · {_mode} layout")
+                "Windows scale"
+                + ("" if _dm.get("scale_standard", True) else " (custom)")
+                + f" · {_kind} · {_mode} layout")
         except Exception:  # noqa: BLE001 — diagnostics only
             pass
         try:
@@ -7671,6 +7988,32 @@ class App:
         self.root.clipboard_append(text)
         self.log.info("Diagnostic report copied to clipboard.")
 
+    def _diag_build_report(self):
+        """Write the redacted INFO+ bundle locally (no upload)."""
+        try:
+            from . import diagbundle
+            path = diagbundle.build_bundle(
+                self.log, self.cfg,
+                os.path.join(os.path.dirname(self._log_dir), "reports"))
+            diagbundle.prune_bundles(
+                os.path.join(os.path.dirname(self._log_dir), "reports"))
+            if path:
+                self.log.ok("Diagnostic bundle written (redacted "
+                            f"INFO+): {path}")
+                try:
+                    notify.notify("HookIP — report bundle ready",
+                                  "A redacted INFO+ bundle was saved "
+                                  f"to {os.path.dirname(path)}.",
+                                  timeout_s=15, expiration_min=60)
+                except Exception:
+                    pass
+            else:
+                self.log.warn("Diagnostic bundle could not be written "
+                              "— check disk space/permissions.")
+        except Exception as exc: # noqa: BLE001
+            self.log.warn(f"Diagnostic bundle failed: "
+                          f"{type(exc).__name__}: {exc}")
+
     def _tunnel_test(self, host, port):
         """Drive a real CONNECT + TLS handshake through our own proxy.
         Returns the response line PLUS a timing breakdown (CONNECT / TLS /
@@ -8000,25 +8343,21 @@ def run():
     if mutex is False:
         mutex = None
     elif mutex is None:
-        # a TOAST click launches us with 'hookip:show': the user tapped a
-        # notification to bring the window up — the intent is 'show the
-        # app', not 'tell me it is already running'. Signal + exit WITHOUT
-        # the modal dialog the plain launcher used to pop on top of the
-        # window we just raised.
-        toast_activation = any(
-            str(a).startswith("hookip:") for a in sys.argv[1:])
+        # RELAUNCH FROM THE TRAY IS A SILENT 'SHOW ME': clicking the same
+        # exe while HookIP is already live means 'bring the window up', not
+        # 'tell me it is already running'. Signal the live instance and exit
+        # WITHOUT any dialog - an info box covered the just-raised window,
+        # and a warning path stranded a second process when the event was
+        # briefly unavailable. A failed signal just exits; the tray icon is
+        # still one click away.
+        winproxy.notify_running_instance()
+        return
         root = tk.Tk()
         root.withdraw()
-        if winproxy.notify_running_instance():
-            if not toast_activation:
-                messagebox.showinfo(
-                    APP_NAME,
-                    f"{APP_NAME} is already running —\nit was brought to the front instead.")
-        else:
-            messagebox.showwarning(
-                APP_NAME,
-                f"{APP_NAME} is already running.\n"
-                f"Close the other instance before starting a new one.")
+        messagebox.showwarning(
+            APP_NAME,
+            f"{APP_NAME} is already running.\n"
+            f"Close the other instance before starting a new one.")
         root.destroy()
         return
     root = tk.Tk()

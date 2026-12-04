@@ -279,6 +279,9 @@ def fragment(data, strategy="smart", chunk_size=2):
         # hostname can sit in the second half of the record — Chrome
         # randomizes extension order), then big segments for the rest.
         # The old limit len(head)//2 missed an SNI placed late.
+        # NOTE: pre-SNI bytes are deliberately part of the randomized
+        # prefix (the shape is the fingerprint) — the 1-byte contract
+        # applies to the WHOLE 0..SNI-end range, not just the hostname.
         parts = []
         s, e = info["sni_start"], info["sni_end"]
         i = 0

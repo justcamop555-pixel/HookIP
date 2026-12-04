@@ -24,10 +24,29 @@ rem ---- argument parsing -------------------------------------------------
 rem Variant: default = published (blue icon); "test" = the orange test
 rem icon under a -Test exe name (the app detects the -Test name at runtime
 rem and uses the orange icon + TEST title marker itself)
-set EXE_NAME=HookIP_%ARCH%
-set ICON=assets\hookip.ico
-set ARCH=x64
-if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set ARCH=ARM64
+rem ---- 64-bit build gate -------------------------------------------------
+rem The published name MUST describe the binary PyInstaller actually
+rem produces. PROCESSOR_ARCHITECTURE describes the shell, not the Python
+rem interpreter: 32-bit Python on x64 would still be labelled x64. Ask the
+rem interpreter itself and refuse a 32-bit build outright.
+python -c "import struct,sys; sys.exit(0 if struct.calcsize('P') == 8 else 1)" >nul 2>&1
+if errorlevel 1 (
+  echo ERROR: HookIP must be built with 64-bit Python. Install Python x64
+  echo        and make sure "python" resolves to it, then rebuild.
+  exit /b 3
+)
+set ARCH=
+set PYARCH=
+for /f "delims=" %%m in ('python -c "import platform;print(platform.machine())"') do set PYARCH=%%m
+if /i "%PYARCH%"=="AMD64" set ARCH=x64
+if /i "%PYARCH%"=="X86_64" set ARCH=x64
+if /i "%PYARCH%"=="ARM64" set ARCH=ARM64
+if /i "%PYARCH%"=="AARCH64" set ARCH=ARM64
+if not defined ARCH (
+  echo ERROR: unsupported Python machine "%PYARCH%" - HookIP publishes
+  echo        x64 and ARM64 builds only.
+  exit /b 3
+)
 set EXE_NAME=HookIP_%ARCH%
 set ICON=assets\hookip.ico
 set FAST=
@@ -83,7 +102,7 @@ rem   pyexpat (xml parser), _zstd/_bz2/_lzma (compression formats zipfile never
 rem   touches at runtime), _decimal (json uses _json), unittest/pydoc/
 rem   doctest/argparse (dev tooling), asyncio/multiprocessing/concurrent
 rem   (never used), xml/email/http.server (never used).
-set EXCLUDES=--exclude-module pyexpat --exclude-module _zstd --exclude-module _bz2 --exclude-module _lzma --exclude-module _decimal --exclude-module unittest --exclude-module pydoc --exclude-module doctest --exclude-module argparse --exclude-module asyncio --exclude-module multiprocessing --exclude-module concurrent --exclude-module xml --exclude-module email --exclude-module curses
+set EXCLUDES=--exclude-module pyexpat --exclude-module _zstd --exclude-module _bz2 --exclude-module _lzma --exclude-module _decimal --exclude-module unittest --exclude-module pydoc --exclude-module doctest --exclude-module argparse --exclude-module asyncio --exclude-module multiprocessing --exclude-module concurrent --exclude-module xml --exclude-module curses
 python -m PyInstaller --onefile --windowed %CLEAN% --noconfirm ^
   --name "%EXE_NAME%" ^
   --icon %ICON% ^

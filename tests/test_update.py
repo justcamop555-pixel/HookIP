@@ -412,10 +412,11 @@ def test_worker_redirect_no_releases_not_a_bogus_tag():
 # real body's finally, so the guard is pinned at source level)
 import inspect as _inspect
 def test_worker_has_finally_net():
-    src = _inspect.getsource(appmod.App._update_worker)
+    _src_w = _inspect.getsource(appmod.App._update_worker)
     check("_update_worker clears _update_running in a finally",
-          "finally:" in src and "self._update_running = False" in src,
-          src[-400:])
+          "finally:" in _src_w
+          and "self._update_running = False" in _src_w, _src_w[-400:])
+
 test_worker_has_finally_net()
 
 
@@ -1004,9 +1005,125 @@ _rv = _sp_v.run(
     capture_output=True, text=True, timeout=60)
 check('release resource: generator succeeds',
       _rv.returncode == 0, _rv.stderr[-200:])
-check('release resource: full 4-part version stamped',
-      '1.2.20.150' in _rv.stdout
+# The current release version may be 3- or 4-part; the generator pads
+# the FILEVERSION tuple but must stamp the exact live version string.
+check('release resource: current version stamped',
+      appmod.__version__ in _rv.stdout
       and 'ProductVersion' in _rv.stdout, _rv.stdout[:200])
+
+
+
+# INSTALLER ENCODING: 'irm ... | iex' in Windows PowerShell 5.1
+# decoded a UTF-8 BOM into the first token ('i>>?#requires'), so
+# the one-liner installer failed before its first statement. The
+# script must be pure ASCII and BOM-free.
+_inst_path = os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), 'install.ps1')
+_inst = open(_inst_path, 'rb').read()
+check('install.ps1: no UTF-8 BOM',
+      not _inst.startswith(b'\\xef\\xbb\\xbf'), _inst[:6].hex())
+check('install.ps1: pure ASCII (PS 5.1 irm safe)',
+      all(byte < 128 for byte in _inst),
+      str(sorted({b for b in _inst if b > 127})))
+
+# RELEASE BUILD: urllib.request imports the stdlib 'email' package;
+# excluding it produced a crash-on-check release and a stuck
+# 'Update check already running.' flag.
+_bat_path = os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), 'packaging', 'build_exe.bat')
+_bat = open(_bat_path, encoding='utf-8', errors='replace').read()
+check('release build: does not exclude stdlib email',
+      '--exclude-module email' not in _bat, '')
+_src_w = _inspect.getsource(appmod.App._update_worker)
+check('update worker: import failure clears _update_running',
+      'import json as _json' in _src_w
+      and '_update_running = False' in _src_w
+      and 'except Exception as exc' in _src_w, '')
+
+
+
+# VERSION-RESOURCE GUARD: a release asset can be stale/mislabelled
+# under a newer tag. The updater must compare the downloaded EXE's
+# FileVersion with the tag before installing it.
+_src_ver = open(os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), 'hookip', 'app.py'),
+    encoding='utf-8').read()
+check('update: PE FileVersion is read and compared to the tag',
+      '_windows_file_version' in _src_ver
+      and '_version_quad' in _src_ver
+      and 'the release tag says' in _src_ver, '')
+check('update: four-part tag matches its file version',
+      appmod._version_quad('v1.2.20.150') == (1, 2, 20, 150)
+      and appmod._version_quad('1.2.20.150') == (1, 2, 20, 150), '')
+check('update: stale .0 asset is a mismatch',
+      appmod._version_quad('1.2.20.0') != appmod._version_quad('v1.2.20.150'),
+      '')
+
+
+
+# CUSTOM UPDATE RULE: one pure decision shared by the UI and the
+# post-publish live checker. Stable, pre-release, TEST builds and
+# build-ahead must not disagree about the same tag.
+_rule = appmod.App._update_rule
+check("update rule: newer stable is offered",
+      _rule("v99.0.0", False) == "update", "")
+check("update rule: same version is current",
+      _rule(appmod.__version__, False) == "current", "")
+check("update rule: older tag never downgrades",
+      _rule("v0.0.1", False) == "ahead", "")
+check("update rule: newer pre-release is auto-hidden",
+      _rule("v99.0.0-beta", True) == "prerelease", "")
+check("update rule: manual check offers that pre-release",
+      _rule("v99.0.0-beta", True, manual=True) == "update", "")
+check("update rule: TEST build cannot self-update",
+      _rule("v99.0.0", False, test_build=True) == "test", "")
+check("update rule: no release info is none",
+      _rule("", False) == "none", "")
+
+
+
+# ARCHITECTURE GUARD: FileVersion equality is not enough - a correct
+# tag built for the OTHER CPU installs and then dies in the bootloader.
+import struct as _struct
+_pd = tempfile.mkdtemp(prefix='hookip_pe_')
+try:
+    def _mk_pe(machine):
+        buf = bytearray(128)
+        buf[:2] = b'MZ'
+        _struct.pack_into('<I', buf, 0x3C, 64)
+        buf[64:68] = b'PE\0\0'
+        _struct.pack_into('<H', buf, 68, machine)
+        p = os.path.join(_pd, 'pe_%04x.exe' % machine)
+        with open(p, 'wb') as fh:
+            fh.write(buf)
+        return p
+    _x = _mk_pe(0x8664)
+    _a = _mk_pe(0xAA64)
+    check("update: PE x64 machine is read",
+          appmod._pe_machine(_x) == 0x8664, str(appmod._pe_machine(_x)))
+    check("update: x64 asset accepted on AMD64",
+          appmod._pe_arch_ok(_x, 'AMD64') is True, '')
+    check("update: ARM64 asset refused on AMD64",
+          appmod._pe_arch_ok(_a, 'AMD64') is False, '')
+    check("update: ARM64 asset accepted on ARM64",
+          appmod._pe_arch_ok(_a, 'ARM64') is True, '')
+    _src_arch = open(os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), 'hookip', 'app.py'),
+        encoding='utf-8').read()
+    check("update: architecture guard runs before os.replace",
+          '_pe_arch_ok(tmp, platform.machine())' in _src_arch
+          and _src_arch.index('_pe_arch_ok(tmp, platform.machine())')
+          < _src_arch.index('os.replace(tmp, dest)'), '')
+    _bat = open(os.path.join(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))), 'packaging', 'build_exe.bat'),
+        encoding='utf-8', errors='replace').read()
+    check("build: 32-bit Python cannot produce an x64-named exe",
+          "struct.calcsize('P') == 8" in _bat, '')
+    check("build: release ARCH comes from the real Python machine",
+          "platform.machine()" in _bat and "PYARCH" in _bat, '')
+finally:
+    import shutil
+    shutil.rmtree(_pd, ignore_errors=True)
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

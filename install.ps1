@@ -1,11 +1,11 @@
-﻿#requires -version 5.1
+#requires -version 5.1
 <#
 .SYNOPSIS
     HookIP one-line installer. Downloads the latest HookIP.exe release and launches it.
 
 .EXAMPLE
     irm https://github.com/justcamop555-pixel/HookIP/releases/latest/download/install.ps1 | iex
-    (served as a release asset — works even where raw.githubusercontent.com is blocked)
+    (served as a release asset - works even where raw.githubusercontent.com is blocked)
 
 .EXAMPLE
     irm https://raw.githubusercontent.com/justcamop555-pixel/HookIP/main/install.ps1 | iex
@@ -19,24 +19,24 @@ param(
 )
 $ErrorActionPreference = "Stop"
 # Windows PowerShell 5.1 on older builds negotiates TLS 1.0 by default and
-# api.github.com refuses it — this is THE most common 'one-liner fails' cause
+# api.github.com refuses it - this is THE most common 'one-liner fails' cause
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 $repo = "justcamop555-pixel/HookIP"
 $UA = "HookIP-installer"
 # NO third-party mirrors: the exe, the checksum and the installer itself
-# must all come from GitHub only — a mirror serving a swapped exe would
+# must all come from GitHub only - a mirror serving a swapped exe would
 # defeat the SHA-256 fail-closed design the app enforces on itself.
 $dest = Join-Path $Destination "HookIP.exe"
 if (-not (Test-Path $Destination)) {
     New-Item -ItemType Directory -Path $Destination -Force | Out-Null
 }
 
-Write-Host "⚓ Installing HookIP -> $dest" -ForegroundColor Cyan
+Write-Host "HookIP Installing HookIP -> $dest" -ForegroundColor Cyan
 
 # downloads from GitHub only (github.com asset CDN); integrity is
 # enforced by the SHA-256 check below
 function Get-Asset($url, $out, $minBytes = 1KB) {
-    # minBytes must fit the asset: the .sha256 file is ~100 BYTES — the
+    # minBytes must fit the asset: the .sha256 file is ~100 BYTES - the
     # old fixed 1 KB gate deleted a perfectly valid checksum file and
     # silently downgraded verification
     foreach ($u in @($url)) {
@@ -67,7 +67,7 @@ if (-not $done) {
     } catch {
         $why = $_.Exception.Message
     }
-    # 3) redirect form — for users where the API is blocked but
+    # 3) redirect form - for users where the API is blocked but
     #    github.com still answers
     if (-not $done -and $asset) {
         if (Get-Asset $asset.browser_download_url $dest) { $done = $true }
@@ -84,7 +84,7 @@ if (-not $done) {
 }
 if (-not $done) {
     if ($why -match 'being used by another process|in use') {
-        $why = "HookIP.exe is already running from this folder — stop it (right-click its tray icon > Exit) and run the installer again."
+        $why = "HookIP.exe is already running from this folder - stop it (right-click its tray icon > Exit) and run the installer again."
     }
     throw @"
 
@@ -137,9 +137,9 @@ if ($expected) {
         Remove-Item $dest -Force -ErrorAction SilentlyContinue
         throw "SHA-256 MISMATCH for HookIP.exe! Download deleted. ($actual != $expected)"
     }
-    Write-Host "✔ SHA-256 verified ($expected)" -ForegroundColor Green
+    Write-Host "OK SHA-256 verified ($expected)" -ForegroundColor Green
 } else {
-    Write-Host "! checksum file not available — skipping verification" -ForegroundColor Yellow
+    Write-Host "! checksum file not available - skipping verification" -ForegroundColor Yellow
 }
 
 Unblock-File $dest -ErrorAction SilentlyContinue
@@ -148,7 +148,7 @@ Unblock-File $dest -ErrorAction SilentlyContinue
 # icon, but Explorer caches file icons BY PATH: anyone who first
 # installed v1.0.x (which shipped a wrong icon) keeps seeing that stale
 # icon on the updated exe until the cache is flushed. SHCNE_ASSOCCHANGED
-# makes Explorer drop every cached icon and re-extract — no reboot,
+# makes Explorer drop every cached icon and re-extract - no reboot,
 # no explorer restart needed; ie4uinit is belt-and-braces for Win10+.
 try {
     Add-Type -Namespace Win32 -Name ShellNotify -MemberDefinition @'
@@ -161,7 +161,7 @@ foreach ($flag in @("-show", "-ClearIconCache")) {
     Start-Process ie4uinit.exe -ArgumentList $flag -WindowStyle Hidden -ErrorAction SilentlyContinue
 }
 
-Write-Host "✔ HookIP installed ($([math]::Round((Get-Item $dest).Length / 1MB, 1)) MB)" -ForegroundColor Green
+Write-Host "OK HookIP installed ($([math]::Round((Get-Item $dest).Length / 1MB, 1)) MB)" -ForegroundColor Green
 Write-Host "  Double-click it and press Start." -ForegroundColor Gray
 
 if (-not $NoLaunch) { Start-Process $dest }

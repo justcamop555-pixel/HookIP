@@ -280,6 +280,19 @@ check("non-string win_geometry reset to empty",
 check("win_geometry is a known default (setattr routes to the dict)",
       "win_geometry" in cfgmod.DEFAULTS, "")
 
+# ATOMIC TEMP NAMES: thread id alone collides ACROSS processes (main
+# threads share the same id), so two instances saving at once wrote the
+# same temp file and could publish a corrupt mix. Every atomic writer now
+# includes the PID.
+_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for _mod in ("config.py", "dataguard.py", "winproxy.py", "app.py"):
+    _src_atomic = open(os.path.join(_root, "hookip", _mod),
+                       encoding="utf-8").read()
+    check("atomic temp name includes PID: " + _mod,
+          "os.getpid()" in _src_atomic
+          and 'f".{threading.get_ident()}.tmp"' not in _src_atomic
+          and '".part{threading.get_ident()}"' not in _src_atomic, "")
+
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)
