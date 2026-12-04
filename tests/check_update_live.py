@@ -2,7 +2,7 @@
 
 Run after publishing a release:
 
-    python tests/check_update_live.py --expect-tag v1.2.21
+    python tests/check_update_live.py --expect-tag v1.2.21 --from-version v1.2.20.150
 
 It asks GitHub for the latest release, then prints the SAME custom rule
 the app uses (_update_rule) so you can prove the published build will be
@@ -22,11 +22,20 @@ from hookip import __version__
 
 def main(argv):
     expect = ""
+    from_ver = str(__version__)
     for i, a in enumerate(argv):
         if a == "--expect-tag" and i + 1 < len(argv):
             expect = argv[i + 1].strip()
         elif a.startswith("--expect-tag="):
             expect = a.split("=", 1)[1].strip()
+        elif a == "--from-version" and i + 1 < len(argv):
+            from_ver = argv[i + 1].strip()
+        elif a.startswith("--from-version="):
+            from_ver = a.split("=", 1)[1].strip()
+    # Simulate the PREVIOUS installed build without rebuilding it: the rule
+    # reads the module global, so point it at that version for this check.
+    from_ver = from_ver.lstrip("vV")
+    appmod.__version__ = from_ver
     url = (f"https://api.github.com/repos/{appmod.App.UPDATE_REPO}"
            "/releases/latest")
     try:
@@ -44,7 +53,8 @@ def main(argv):
                                       platform.machine())
     verdict = appmod.App._update_rule(tag, pre, manual=True,
                                       test_build=False)
-    print(f"current: v{__version__}")
+    print(f"installed: v{from_ver}")
+    print(f"source:    v{__version__}")
     print(f"latest:  {tag or '<none>'}  prerelease={pre}")
     print(f"verdict: {verdict}")
     print(f"asset:   {asset or '<no usable HookIP.exe>'}")
@@ -55,7 +65,7 @@ def main(argv):
         print("FAIL: the app would NOT offer this as an update "
               "(publish a NEWER tag than v" + __version__ + ")")
         return 1
-    print("OK: the published tag makes v" + __version__ + " offer an update.")
+    print("OK: the published tag makes v" + from_ver + " offer an update.")
     return 0
 
 
