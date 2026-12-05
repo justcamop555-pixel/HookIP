@@ -295,13 +295,20 @@ def is_excluded(host, patterns):
     return False
 
 
-# HUMAN-VERIFICATION hosts: their anti-bot engines (Arkose Labs 'press and
-# hold', hCaptcha, Cloudflare Turnstile) fingerprint the TLS handshake. A
+# RAW-FIRST hosts: anti-bot engines (Arkose Labs 'press and hold',
+# hCaptcha, Cloudflare Turnstile) fingerprint the TLS handshake. A
 # fragmented ClientHello makes the segments arrive split across TCP
 # boundaries — the risk engine flags the session and the verification
 # loops forever ('Please try again', Roblox reference IDs) even though the
-# tunnel itself is up. These hosts get the UNFRAGMENTED handshake first,
-# with the fragmented strategies kept as fallback (a filtered network can
+# tunnel itself is up. The Roblox DOWNLOAD/ASSET CDNs are here too: the
+# installer pulls setup.rbxcdn.com and the client streams large assets from
+# rbxcdn/rbxstatic/robloxusercontent; a fragmented opening was answered
+# with a refused download even though the tunnel was healthy.
+# This list is deliberately limited to CHALLENGE and FIRST-PARTY PLATFORM
+# hosts. It is NOT a general media/piracy allowlist: site-specific
+# streaming domains are not special-cased, and HookIP does not decide
+# content legality. These hosts get the UNFRAGMENTED handshake first,
+# with fragmented strategies kept as fallback (a filtered network can
 # still reach them when raw is DPI-killed).
 _VERIFY_SUFFIXES = (
     "roblox.com",                 # auth/captcha: Arkose press-and-hold
@@ -311,8 +318,12 @@ _VERIFY_SUFFIXES = (
     "challenges.cloudflare.com",  # Turnstile
     "recaptcha.net",              # reCAPTCHA's own domain (served when
                                   # google.com is unavailable/blocked)
-        "robloxlabs.com",       # Roblox client/auth infrastructure
-        "recaptcha.com",        # legacy reCAPTCHA redirect host
+    "robloxlabs.com",             # Roblox client/auth infrastructure
+    "recaptcha.com",              # legacy reCAPTCHA redirect host
+    "rbxcdn.com",                 # setup.rbxcdn.com + game asset CDN
+    "rbx.com",                    # short Roblox download/redirect host
+    "rbxstatic.com",              # Roblox static assets
+    "robloxusercontent.com",      # Roblox asset/user-content delivery
 )
 
 
@@ -1706,18 +1717,20 @@ class ProxyServer:
         # host keeps raw first regardless (its 2-attempt budget must
         # include the challenge-compatible attempt).
         if not excl and _is_verify_host(host) and "raw" not in strategies:
-            if hot_kills >= 2 and not self._recent_fail(host):
-                strategies.append("raw")
-                self.log.debug(
-                    f"{host}: human-verification host, but the network is "
-                    "currently killing unfragmented handshakes — fragmented "
-                    "attempts first, raw tried last")
-            else:
-                strategies.insert(0, "raw")
-                self.log.debug(
-                    f"{host}: human-verification host — unfragmented handshake "
-                    "first (anti-bot engines flag fragmented TLS; Roblox/Arkose "
-                    "'Please try again' loops)")
+            # ALWAYS raw-first for a verification host. The challenge engine
+            # fingerprints the TLS handshake: a fragmented opening makes it
+            # reject the session ("refused to connect"/"Please try again")
+            # even when the tunnel itself works. The previous hot-DPI guard
+            # moved raw to LAST after two network kills, which fixed
+            # connectivity but broke Roblox/Arkose verification. Raw is
+            # still allowed to fail; the fragmented strategies follow as
+            # fallback, so a filtered network is not abandoned.
+            strategies.insert(0, "raw")
+            self.log.debug(
+                f"{host}: human-verification host — unfragmented handshake "
+                "first (anti-bot engines flag fragmented TLS; Roblox/Arkose "
+                "'Please try again' loops); fragmented strategies remain "
+                "fallback if raw is blocked")
         if excl:
             # excluded hosts: single attempt, no retry noise (strategies is
             # never empty — cfg.strategy is validated — but slicing keeps
@@ -1840,8 +1853,9 @@ class ProxyServer:
         # fast path used to bypass it and hand the filter a free kill on
         # every connection of a raw-pref host — the same hole the
         # verify-host guard closed for non-pref hosts.
-        fast_raw = pref == "raw" and not (
-            hot_kills >= 2 and not self._recent_fail(host))
+        fast_raw = pref == "raw" and (
+            _is_verify_host(host)
+            or not (hot_kills >= 2 and not self._recent_fail(host)))
         if pref == "raw" and not fast_raw:
             self.log.debug(
                 f"{host}: raw is remembered, but the network is currently "
@@ -2075,15 +2089,17 @@ class ProxyServer:
             # resolver's own verdict (classified as blocked/dead upstream)
             raise last_err
         # LAST RESORT: a few servers/middleboxes normalize or reset
-        # tiny-segment handshakes (TCP scrubbers dislike 1–2 byte segments).
-        # After every fragmented strategy died mid-handshake, try ONE plain,
-        # unfragmented ClientHello. On a filtered network it may be blocked,
-        # but the fragmented attempts have already failed — connectivity
-        # beats silence.
+        # tiny-segment handshakes (TCP scrubbers dislike 1–2 byte segments),
+        # and some streaming/CDN fronts reject a fragmented TLS opening.
+        # After every fragmented strategy failed, try ONE plain, unfragmented
+        # ClientHello. A DPI reset is the strong case; a mid-handshake
+        # UpstreamDied is the other concrete "server closed before answering"
+        # signature (it is deliberately NOT recorded as DPI evidence).
         # NOT when raw was ALREADY tried this connection (a raw-pref or
         # verify host opens with it): replaying the identical losing
         # handshake is exactly the waste the dedupe exists for.
-        if (saw_dpi and not excl
+        _raw_last_reason = saw_dpi or isinstance(last_err, UpstreamDied)
+        if (_raw_last_reason and not excl
                 and (time.time() - t_start) < self._TUNNEL_BUDGET
                 and not any(s == "raw" for s, _f in tried_combos)):
             # honor the pending backoff here too: the last resort IS another
@@ -2110,7 +2126,7 @@ class ProxyServer:
             except (OSError, ResolveError) as exc2:
                 attempt_errors.append(f"unfragmented: {exc2}")
                 last_err = exc2
-                if isinstance(exc2, DpiReset):
+                if isinstance(exc2, DpiReset) and not isinstance(exc2, UpstreamDied):
                     # the PLAIN handshake was killed too — the strongest
                     # DPI evidence in the whole flow (every fragmentation
                     # pattern AND the default handshake died). The old flow
@@ -2704,11 +2720,21 @@ class ProxyServer:
                     probe_ms = (time.time() - t2) * 1000
                     if r:
                         self._note_reply(host)
-                        probe = server.recv(1, socket.MSG_PEEK)
+                        probe = server.recv(5, socket.MSG_PEEK)
                         if probe == b"":
                             raise DpiReset(
                                 f"{host}:{port} server closed right after "
                                 f"ClientHello (possible DPI reset)")
+                        if probe[:1] == b"\x15":
+                            # TLS Alert record immediately after the hello.
+                            # Anti-bot/CDN fronts use this to reject a
+                            # fragmented opening; treating it as an upstream
+                            # death (not a network DPI kill) lets the outer
+                            # loop try the raw handshake without poisoning
+                            # cross-connection DPI memory.
+                            raise UpstreamDied(
+                                f"{host}:{port} server rejected the "
+                                f"{strategy} handshake with a TLS alert")
                     else:
                         self._bump_silent(host)
                         if quiet:

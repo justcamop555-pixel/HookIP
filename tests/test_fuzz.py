@@ -38,7 +38,9 @@ for i in range(2500):
         tlsfrag.hello_needed(blob)
         for strategy in ("smart", "chunk", "random"):
             parts = tlsfrag.fragment(
-                blob, strategy, rnd.choice((0, 1, 2, 5, 255, -3)))
+                blob, strategy,
+                rnd.choice((0, 1, 2, 5, 255, -3, float("inf"),
+                            float("nan"), 10 ** 100)))  # pyright: ignore[reportArgumentType]
             if b"".join(parts) != blob:
                 bad.append((i, strategy, "bytes lost"))
                 break

@@ -1,6 +1,7 @@
 # build artifacts
 build/
 dist/
+native/build/
 *.spec
 __pycache__/
 *.pyc

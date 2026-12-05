@@ -39,7 +39,7 @@ no-admin, user-space idea and pushes it much further.
 | Feature | HookIP |
 |---|---|
 | ClientHello fragmentation | ✅ **3 strategies**: `smart` (splits exactly at the SNI hostname, randomized per connection), `chunk`, `random` — and a hard guarantee that **no single TCP segment ever carries the whole hostname**, even with a large fragment size, plus SNI parsing that accepts hostnames **not in the first name-list entry**. A **timeout-truncated ClientHello** can never leave the proxy unfragmented either: partial parsing recovers the SNI from the received bytes, and a record that can't be parsed at all goes out in random **1–3-byte emergency pieces** — and the guarantee's split point is **randomized**, never the same midpoint twice |
-| Human-verification friendly | ✅ anti-bot challenges (Arkose **press-and-hold** — Roblox "Verify you're human", hCaptcha, Cloudflare Turnstile) **fingerprint the TLS handshake** and fail fragmented ones in a loop; HookIP opens those hosts (roblox.com, arkoselabs.com, funcaptcha.com, hcaptcha.com, challenges.cloudflare.com) with an **unfragmented handshake first**, fragmented strategies kept as fallback for filtered networks |
+| Human-verification friendly | ✅ anti-bot challenges (Arkose **press-and-hold** — Roblox "Verify you're human", hCaptcha, Cloudflare Turnstile) **fingerprint the TLS handshake** and fail fragmented ones in a loop; HookIP opens those hosts (roblox.com, robloxlabs.com, setup.rbxcdn.com/rbxcdn.com/rbxstatic.com, robloxusercontent.com, arkoselabs.com, funcaptcha.com, hcaptcha.com, challenges.cloudflare.com, recaptcha.net/recaptcha.com) with an **unfragmented handshake first**, fragmented strategies kept as fallback for filtered networks |
 | Adaptive retry on DPI kills | ✅ remembers every kill per host, **backs off and escalates** (stealthier 2-byte fragments after the first kill), starts *hot* hosts at maximum stealth, and gives a fully-killed host **one second round with the hardest split** before giving up. Every reconnect is paced — the escalating backoff covers the in-loop retries, the plain last resort *and* the second round, and a kill on the unfragmented handshake is recorded as DPI evidence too |
 | DoH, SNI-less | ✅ **5 resolvers**, TLS validated by **IP SAN — no SNI sent at all** (a filter can't block DoH by name; every resolver and its alternate anycast IP is verified to carry IP SANs), latency-ordered rotating failover with a circuit breaker, a total deadline that cuts off a network dribbling response bytes forever (a stalled lookup can never hang a connection), and an HTTP-status check that names a middlebox's 403/505 instead of failing with a generic parse error; each resolver has an **alternate anycast IP** tried automatically when the firewall blocks the well-known one (Cisco-Umbrella-style networks block 1.1.1.1/8.8.8.8 but often leave the alternates open), and **DNS-filter block pages are detected** — a Cisco Umbrella/OpenDNS answer is refused with an honest "the network's DNS filter is blocking this" verdict instead of a cached fake address |
 | Verified DNS verdicts | ✅ NXDOMAIN is a **vote, not a verdict** — one filtering resolver can't kill a domain; a trusted **NODATA verdict short-circuits the fallback chain (~10 s faster on empty domains)** and caches for 5 min; NXDOMAIN voting stops the moment two resolvers agree; plaintext fallbacks need corroboration; CNAME chains followed **order-independently** |
@@ -92,8 +92,20 @@ toasts**. Updating is a thing *you* do, in one click:
 - **Notifications:** race-free live-process cap and dedupe, XML-invalid surrogate stripping.
 - **Diagnostics:** automatic local crash bundles plus a manual redacted INFO+ bundle; no network upload.
 
-## 📦 Downloads
+## 🧩 Python + C++ core
 
+HookIP is a mixed Python/C++ app: the Tk UI, proxy server and policy layer are
+Python; the hot ClientHello parser is also available as a small C++ DLL
+(`native/hookip_native.cpp`). The Python parser remains the fallback, so a source
+checkout or an ARM64 build still runs even without the native library.
+
+- Native build: `packaging\build_native.bat` (MSVC x64, `/MT`).
+- Native tests: `native/build/test_native.exe`; Python bridge/parity:
+  `tests/test_native.py` (in the normal 20-suite battery).
+- The published x64 exe bundles `assets\HookIPNative.dll`; **Diagnostics →
+  Native parser** shows whether C++ or Python is active.
+
+## 📦 Downloads
 | Version | Download | Notes |
 |---|---|---|
 | **v1.2.21** | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/latest) | portable, ~14 MB, no Python needed |
@@ -322,7 +334,12 @@ disable its SSL scanning if sites stay blocked. QUIC/HTTP-3 can't be fragmented,
 browsers fall back to TCP automatically. Windows services (Store downloads, Windows
 Update) bypass the user proxy by design. An on-path filter can still block the DoH
 resolvers **by IP** — HookIP then falls back to vote-gated plaintext DNS and the activity
-log warns you when that happens.
+log warns you when that happens. HookIP does **not** assess content legality or domain
+reputation, and it is **not a malware/content filter**. It deliberately resolves around a DNS
+filtering resolver for privacy/anti-censorship; if your network relies on DNS blocking for
+malware, enforce that at the endpoint/DNS policy layer. The raw-first list is limited to
+challenge and first-party platform compatibility — **no site-specific streaming, piracy, or
+malware allowlist** is added.
 
 ## 🛡️ Antivirus false positive — resolved
 

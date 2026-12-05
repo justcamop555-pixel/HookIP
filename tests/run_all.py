@@ -89,6 +89,7 @@ SUITES = [
     "test_dnsmsg.py",
     "test_tlsfrag.py",
     "test_fuzz.py",        # deterministic fuzz over untrusted parsers (pure)
+    "test_native.py",      # C++ parser bridge + C++ test exe parity
     "test_dataguard.py",
     "test_config.py",
     "test_logutil.py",

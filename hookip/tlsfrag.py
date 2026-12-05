@@ -2,8 +2,10 @@
 import random
 import struct
 
+from . import native as _native
 
-def parse_client_hello(data, allow_partial=False):
+
+def _parse_client_hello_py(data, allow_partial=False):
     """Parse the first TLS record if it is a ClientHello.
 
     Returns dict(total, sni_start, sni_end, host) with byte offsets absolute
@@ -85,13 +87,19 @@ def parse_client_hello(data, allow_partial=False):
             if (etype == 0 and sni_start is None and elen >= 5
                     and p + elen <= ext_end):
                 # server_name_list: listlen(2) then entries of
-                # entrytype(1) namelen(2) name
+                # entrytype(1) namelen(2) name. RESPECT listlen: an
+                # extension carrying listlen=0 plus fake host_name-shaped
+                # padding used to be parsed as a real SNI (the old loop
+                # scanned to the extension end). That fabricated a host and
+                # steered the fragment split at attacker-chosen offsets.
                 q = p + 2
                 data_end = p + elen
-                while q + 3 <= data_end:
+                list_len = int.from_bytes(body[p:p + 2], "big")
+                list_end = min(q + list_len, data_end)
+                while q + 3 <= list_end:
                     etype2 = body[q]
                     nlen = int.from_bytes(body[q + 1:q + 3], "big")
-                    if q + 3 + nlen > data_end:
+                    if q + 3 + nlen > list_end:
                         break          # malformed — this ext yields nothing
                     if etype2 == 0:    # host_name
                         sni_start = 5 + q + 3
@@ -106,6 +114,20 @@ def parse_client_hello(data, allow_partial=False):
         return {"total": total, "sni_start": sni_start, "sni_end": sni_end, "host": host}
     except (IndexError, ValueError, struct.error):
         return None
+
+
+def parse_client_hello(data, allow_partial=False):
+    """Parse the first TLS ClientHello, preferring the C++ parser.
+
+    The native result is validated and converted to the exact Python
+    shape. Any native rejection/unavailability falls through to the
+    pure-Python parser, so a missing DLL never disables fragmentation.
+    """
+    if _native.available():
+        got = _native.parse_client_hello(data, allow_partial)
+        if got is not None:
+            return got
+    return _parse_client_hello_py(data, allow_partial)
 
 
 def hello_needed(data):
@@ -199,7 +221,10 @@ def fragment(data, strategy="smart", chunk_size=2):
         n = min(255, max(1, int(chunk_size)))   # 255 = config ceiling: an
         # unbounded size (hand-edited settings, a buggy caller) would send
         # the whole head in ONE segment — silently disabling the bypass
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError covers float('inf')/Decimal overflow; the old
+        # handler let it escape into the proxy's handler as an internal
+        # error on a malformed settings value.
         n = 2
     if info is None:
         if data[:1] == b"\x16":

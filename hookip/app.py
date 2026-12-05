@@ -30,6 +30,7 @@ from .tooltips import Tooltip, NotebookTips, TreeviewTips
 from . import winproxy
 from . import notify
 from . import antidebug
+from . import native as _nativeparser
 from . import vpn as vpndetect
 from .tray import TrayIcon
 
@@ -858,13 +859,16 @@ class App:
         self._end_watch = None
         try:
             self._end_watch = winproxy.SessionEndWatcher(
-                lambda: self._ui_queue.put(("session_end", ())))
+                lambda: self._ui_queue.put(("session_end", ())),
+                lambda: self._ui_queue.put(("suspend", ())),
+                lambda: self._ui_queue.put(("resume", ())))
             if self._end_watch.start():
                 # VISIBLE, not debug-only: this is a safety layer (shutdown
                 # and logoff restore the proxy) — the user should know it
                 # is armed, and KNOW when it is not
-                self.log.ok("Shutdown safety armed — logoff, reboot and "
-                            "shutdown restore the proxy.")
+                self.log.ok("Shutdown + sleep safety armed — logoff, "
+                            "reboot, shutdown and laptop-lid sleep restore "
+                            "the proxy.")
             else:
                 self._end_watch = None
                 self.log.warn("Session-end watcher unavailable — shutdown "
@@ -1015,6 +1019,10 @@ class App:
                     self._show_self()
                 elif kind == "session_end":
                     self._handle_session_end()
+                elif kind == "suspend":
+                    self._handle_suspend()
+                elif kind == "resume":
+                    self._handle_resume()
                 elif kind == "update":
                     self._update_result(*args)
                 elif kind == "diag_done":
@@ -1529,6 +1537,14 @@ class App:
             # the app closes), or a failed Settings-tab build, must not
             # crash the caller — the check itself still runs
             pass
+        # WATCHDOG: a blocked DNS lookup / wedged TLS read can outlive the
+        # worker's 20 s internal deadline (a resolver call is not bounded by
+        # urllib's socket timeout). Without this the label stayed on
+        # "checking…" forever and every later click said "already running".
+        try:
+            self.root.after(25000, self._update_timeout)
+        except (tk.TclError, RuntimeError, AttributeError):
+            pass
         try:
             threading.Thread(target=self._update_worker, daemon=True).start()
         except RuntimeError as exc:
@@ -1541,6 +1557,30 @@ class App:
             except (tk.TclError, RuntimeError, AttributeError):
                 pass
             self.log.error(f"Update check could not start: {exc}")
+
+    def _update_timeout(self):
+        """Main-thread watchdog: never leave the Updates row on 'checking…'
+        when a resolver or proxy connection wedges past the worker deadline.
+        A late worker result still wins (it sets _update_running False and
+        updates the label normally)."""
+        if not getattr(self, "_update_running", False):
+            return
+        self._update_running = False
+        try:
+            self.update_label.configure(
+                text="update check timed out — try again", fg=MUTED)
+        except (tk.TclError, RuntimeError, AttributeError):
+            pass
+        try:
+            self.update_pill.configure(text="", fg=MUTED)
+        except (tk.TclError, RuntimeError, AttributeError):
+            pass
+        try:
+            self.log.warn("Update check timed out after 25 s — the update "
+                          "host or the local proxy did not answer. Try again; "
+                          "the network check itself is unchanged.")
+        except Exception:   # noqa: BLE001 — watchdog must never raise
+            pass
 
     def _update_worker(self):
         winproxy.set_thread_description("hookip-update-check")
@@ -1861,6 +1901,16 @@ class App:
                        sha_asset=None, prerelease=False, body=None,
                        http_error=None, sha_pre=None):
         self._update_running = False
+        # A failed lazy Settings build leaves no update_label. The result
+        # must still be logged, not raise AttributeError out of _pump_ui
+        # (which left the header/label stuck on checking…).
+        if not hasattr(self, "update_label"):
+            try:
+                self.log.warn("Update check finished, but the Settings tab "
+                              "could not be built; open it and retry.")
+            except Exception:   # noqa: BLE001
+                pass
+            return
         # checksum obtained at CHECK time (github.com, rate-limit-proof):
         # a fallback source when the .sha256 asset cannot be fetched at
         # DOWNLOAD time (same origin, fetched minutes earlier).
@@ -2040,7 +2090,7 @@ class App:
                     self._update_sha_url = None
                     self._update_body = None
                     self._pending_ver = None
-        except (tk.TclError, RuntimeError):
+        except (tk.TclError, RuntimeError, AttributeError):
             pass
         # MANUAL-ONLY updates: the worker never schedules its own re-check.
 
@@ -2711,19 +2761,16 @@ class App:
 
     @staticmethod
     def _vscrollbar(parent, widget):
-        """Win7-style blue UP/DOWN scrollbar (W7.Vertical from _style)
-        wired to `widget`; the caller places it (pack it BEFORE the
-        widget it scrolls)."""
-        sb = ttk.Scrollbar(parent, style="W7.Vertical.TScrollbar",
-                           command=widget.yview)
+        """Fast standard ttk UP/DOWN scrollbar wired to `widget`; the
+        caller places it (pack it BEFORE the widget it scrolls)."""
+        sb = ttk.Scrollbar(parent, command=widget.yview)
         widget.configure(yscrollcommand=sb.set)
         return sb
 
     @staticmethod
     def _hscrollbar(parent, widget):
-        """Win7-style blue LEFT/RIGHT scrollbar wired to `widget`."""
-        sb = ttk.Scrollbar(parent, style="W7.Horizontal.TScrollbar",
-                           orient="horizontal", command=widget.xview)
+        """Fast standard ttk LEFT/RIGHT scrollbar wired to `widget`."""
+        sb = ttk.Scrollbar(parent, orient="horizontal", command=widget.xview)
         widget.configure(xscrollcommand=sb.set)
         return sb
 
@@ -2775,71 +2822,16 @@ class App:
         self.root.option_add("*TCombobox*Listbox.selectBackground", "#2d3b5c")
         self.root.option_add("*TCombobox*Listbox.selectForeground", FG)
 
-        # W7 scrollbars: the ORIGINAL Windows 7 classic scrollbar — arrow
-        # buttons at BOTH ends (up/down and left/right) — in the app's
-        # blue theme. The trough/thumb are IMAGE elements (clam draws its
-        # trough AND thumb from the same `background` color — the first
-        # version ended up one solid blue bar with an INVISIBLE thumb:
-        # scroll position was unreadable). Images give exact control:
-        # dark trough, blue thumb with a light top edge and a dark
-        # bottom edge, like the real Win7 chrome. The arrow buttons stay
-        # clam's own (colored by -background below).
-        blue, blue_hi, blue_act = "#2d5fb8", "#3d78e0", "#4d8cf5"
-
-        def _w7_img(w, h, rows):
-            img = tk.PhotoImage(master=self.root, width=w, height=h)
-            for y, row in enumerate(rows):
-                img.put("{ " + " ".join(row) + " }", to=(0, y))
-            return img
-
-        sb_w = 15   # bar width in px (matches clam's default ~14-15px)
-        edge, body = "#245093", "#2d5fb8"
-        top_hi, bot_lo, trough_c = "#5b93f5", "#1c4080", "#0d1017"
-        v_trough = _w7_img(sb_w, 1, [[trough_c] * sb_w])
-        v_thumb = _w7_img(sb_w, 9, [
-            [edge] + [top_hi] * (sb_w - 2) + [edge],
-            *[([edge] + [body] * (sb_w - 2) + [edge]) for _ in range(7)],
-            [edge] + [bot_lo] * (sb_w - 2) + [edge]])
-        h_trough = _w7_img(1, sb_w, [[trough_c] for _ in range(sb_w)])
-        h_thumb = _w7_img(9, sb_w, [
-            [top_hi] * 9,
-            *([body] * 9 for _ in range(7)),
-            [bot_lo] * 9])
-        # keep the PhotoImage objects alive: ttk stores the element
-        # images WITHOUT holding a Python reference — GC'd images blank
-        # the scrollbar the first time Tk flushes its cache
-        self._sb_imgs = (v_trough, v_thumb, h_trough, h_thumb)
-        # ttk.Style's stub types layout()/element_create() as the GETTER
-        # only (layoutspec None) — the setters are legitimate Tcl; route
-        # them through an Any-typed binding so the rest of _style stays
-        # fully typed without ignore comments.
-        from typing import Any as _Any, cast as _cast
-        w7_layout = _cast(_Any, s.layout)   # setter overload hidden by the stub
-        w7_elem = _cast(_Any, s.element_create)
-        w7_elem("W7V.trough", "image", v_trough, sticky="ns")
-        w7_elem("W7V.thumb", "image", v_thumb,
-                border=(2, 2, 2, 2), sticky="nsew")
-        w7_elem("W7H.trough", "image", h_trough, sticky="we")
-        w7_elem("W7H.thumb", "image", h_thumb,
-                border=(2, 2, 2, 2), sticky="nsew")
-        w7_layout("W7.Vertical.TScrollbar", [
-            ("W7V.trough", {"sticky": "ns", "children": [
-                ("uparrow", {"side": "top"}),
-                ("W7V.thumb", {"expand": True, "sticky": "nsew"}),
-                ("downarrow", {"side": "bottom"})]})])
-        w7_layout("W7.Horizontal.TScrollbar", [
-            ("W7H.trough", {"sticky": "we", "children": [
-                ("leftarrow", {"side": "left"}),
-                ("W7H.thumb", {"expand": True, "sticky": "nsew"}),
-                ("rightarrow", {"side": "right"})]})])
-        for _name in ("W7.Vertical.TScrollbar", "W7.Horizontal.TScrollbar"):
-            s.configure(_name, troughcolor="#0d1017", background=blue,
-                        bordercolor="#2a3040", lightcolor=blue,
-                        darkcolor=blue, arrowcolor="#c9d6f0",
-                        relief="flat")
-            s.map(_name,
-                  background=[("active", blue_hi), ("pressed", blue_act)],
-                  arrowcolor=[("pressed", "white"), ("active", "white")])
+        # FAST STANDARD SCROLLBARS: the old Win7 image-element scrollbars
+        # looked nice but made the whole window drag: every resize redrew
+        # 4 PhotoImage element sets through Tk's image pipeline (measured
+        # ~420 ms per resize; the same code with plain ttk scrollbars is
+        # ~40 ms). Style the native clam scrollbar in the same blue family
+        # — no images, no per-resize image work.
+        s.configure("TScrollbar", background="#202634",
+                    troughcolor="#0d1017", bordercolor="#2a3040",
+                    arrowcolor="#c9d6f0", relief="flat")
+        s.map("TScrollbar", background=[("active", "#2a3244")])
 
     def _build(self):
         # header ----------------------------------------------------------
@@ -3034,6 +3026,7 @@ class App:
         self.dash_vars = {}
         self._dash_colors = {}   # dashboard key -> (lit, normal) colors
         self._stat_flash_after = {} # key -> after id (value-change flash)
+        self._dash_card_surfaces = []  # launch bloom: (card, labels, final bg)
         self._compact_ui = bool(getattr(self, "_display", {}).get("compact", False))
         # COMPACT DISPLAY (150% / short laptop): the fixed dashboard stack
         # is taller than the work area, which used to push Top domains
@@ -3052,11 +3045,50 @@ class App:
             _dwin = dcanvas.create_window((0, 0), window=dash_body,
                                           anchor="nw")
 
+            # RESIZE COALESCING: every Configure used to reconfigure the
+            # canvas item and recompute bbox("all") synchronously. A drag
+            # fires hundreds of Configure events; each layout pass walked
+            # the whole dashboard and the window felt frozen. Apply the
+            # width once per short idle and skip no-op widths.
+            _dlast_w = [0]
+            _dfit_after: list[str | None] = [None]
+            _dsync_after: list[str | None] = [None]
+
             def _dsync(_e=None):
-                dcanvas.configure(scrollregion=dcanvas.bbox("all"))
+                if _dsync_after[0] is not None:
+                    return
+                def _apply_sync():
+                    _dsync_after[0] = None
+                    try:
+                        dcanvas.configure(scrollregion=dcanvas.bbox("all"))
+                    except (tk.TclError, RuntimeError):
+                        pass
+                try:
+                    _dsync_after[0] = self.root.after(60, _apply_sync)
+                except (tk.TclError, RuntimeError):
+                    _apply_sync()
 
             def _dfit(e):
-                dcanvas.itemconfigure(_dwin, width=max(1, e.width))
+                w = max(1, e.width)
+                if w == _dlast_w[0]:
+                    return
+                _dlast_w[0] = w
+                _dpending = _dfit_after[0]
+                if _dpending is not None:
+                    try:
+                        self.root.after_cancel(_dpending)
+                    except (tk.TclError, ValueError):
+                        pass
+                def _apply_fit():
+                    _dfit_after[0] = None
+                    try:
+                        dcanvas.itemconfigure(_dwin, width=w)
+                    except (tk.TclError, RuntimeError):
+                        pass
+                try:
+                    _dfit_after[0] = self.root.after(70, _apply_fit)
+                except (tk.TclError, RuntimeError):
+                    _apply_fit()
 
             def _dwheel(e):
                 dcanvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
@@ -3082,6 +3114,27 @@ class App:
         tk.Label(dash_body, text="Throughput (last 3 min)", bg=PANEL, fg=ACCENT).pack(anchor="w", pady=(14, 2))
         self.spark = tk.Canvas(dash_body, height=64 if self._compact_ui else 110, bg="#0d1017", highlightthickness=0)
         self.spark.pack(fill="x")
+        # Resizing the window changes the sparkline width. Without this the
+        # stopped/idle text kept its OLD center coordinate until the next
+        # 1-second dashboard tick, so it looked right-shifted/clipped after
+        # a resize. Redraw once per short idle, not per Configure pixel.
+        self._spark_resize_after = None
+
+        def _spark_resized(_e=None):
+            if self._spark_resize_after is not None:
+                return
+            def _redraw():
+                self._spark_resize_after = None
+                try:
+                    self._draw_spark()
+                except (tk.TclError, RuntimeError):
+                    pass
+            try:
+                self._spark_resize_after = self.root.after(45, _redraw)
+            except (tk.TclError, RuntimeError):
+                _redraw()
+
+        self.spark.bind("<Configure>", _spark_resized)
         Tooltip(self.spark,
                 "Down/up traffic per second over the last 3 minutes\n"
                 "(green = received, blue = sent). Shows 'now' and 'peak' "
@@ -3434,12 +3487,51 @@ class App:
         inner = tk.Frame(canvas, bg=PANEL)
         window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
 
+        # RESIZE COALESCING (same feedback loop as the dashboard): each
+        # Configure recomputed the inner bbox and repacked two columns, so
+        # dragging the window edge ran a full Settings layout on every
+        # mouse pixel. Coalesce to one idle update and skip same-width
+        # events.
+        _slast_w = [0]
+        _sfit_after: list[str | None] = [None]
+        _ssync_after: list[str | None] = [None]
+
         def _sync_scroll(_e=None):
-            canvas.configure(scrollregion=canvas.bbox("all"))
+            if _ssync_after[0] is not None:
+                return
+            def _apply_sync():
+                _ssync_after[0] = None
+                try:
+                    canvas.configure(scrollregion=canvas.bbox("all"))
+                except (tk.TclError, RuntimeError):
+                    pass
+            try:
+                _ssync_after[0] = self.root.after(60, _apply_sync)
+            except (tk.TclError, RuntimeError):
+                _apply_sync()
 
         def _fit_width(event):
-            canvas.itemconfigure(window_id, width=max(1, event.width))
-            _reflow_columns()
+            w = max(1, event.width)
+            if w == _slast_w[0]:
+                return
+            _slast_w[0] = w
+            _spending = _sfit_after[0]
+            if _spending is not None:
+                try:
+                    self.root.after_cancel(_spending)
+                except (tk.TclError, ValueError):
+                    pass
+            def _apply_fit():
+                _sfit_after[0] = None
+                try:
+                    canvas.itemconfigure(window_id, width=w)
+                except (tk.TclError, RuntimeError):
+                    return
+                _reflow_columns()
+            try:
+                _sfit_after[0] = self.root.after(70, _apply_fit)
+            except (tk.TclError, RuntimeError):
+                _apply_fit()
 
         def _wheel(event):
             canvas.yview_scroll(
@@ -3992,6 +4084,18 @@ class App:
         diag_sb_y.pack(side="right", fill="y", pady=(10, 0))
         self.diag_tree.pack(fill="both", expand=True, pady=(10, 0))
         diag_sb_x.pack(side="bottom", fill="x")
+        # Empty state: a brand-new Diagnostics tab was a large blank
+        # Treeview with no hint that the buttons above are the starting
+        # point. The first run clears this row immediately.
+        try:
+            self.diag_tree.insert(
+                "", "end",
+                values=("No checks run yet", "—",
+                        "Click Run full check, DNS only, Tunnel only or "
+                        "System only above."),
+                tags=("info",))
+        except tk.TclError:
+            pass
         # diagnostics scroll-activity stamp: the results pump must not
         # insert rows mid-gesture (a Treeview re-layout on every insert is
         # what made dragging THIS scrollbar feel sticky too). Same grace
@@ -4293,8 +4397,14 @@ class App:
         val = tk.Label(card, text=str(initial), font=("Segoe UI Semibold", 18 if compact else 20),
                        bg="#1b2130", fg=normal if initial == 0 else lit)
         val.pack()
-        tk.Label(card, text=label, bg="#1b2130", fg=MUTED,
-                 font=("Segoe UI", 9)).pack()
+        caption = tk.Label(card, text=label, bg="#1b2130", fg=MUTED,
+                           font=("Segoe UI", 9))
+        caption.pack()
+        try:
+            self._dash_card_surfaces.append(
+                (card, (val, caption), "#1b2130"))
+        except AttributeError:
+            pass
         # keep the colors OFF the widget object: a Label subclass would be
         # one more widget class to carry around, and monkey-patching Tk
         # widget attributes confuses static analysis for no benefit
@@ -6257,30 +6367,170 @@ class App:
                 self.port_badge.pack(side="left")
         except tk.TclError:
             pass
-    def _fade_in(self):
-        """A 160 ms alpha fade on first paint — the window arrives
-        instead of snapping in. Best effort: remote sessions or a Tk
-        build without -alpha simply show the normal window."""
+    @staticmethod
+    def _motion_ok():
+        """Respect Windows' animation preference and skip decorative
+        motion on remote sessions. Alpha/card animation is nice on a
+        normal desktop but visibly slow on RDP or a low-end machine."""
+        if os.name != "nt":
+            return True
         try:
-            self.root.attributes("-alpha", 0.80)
+            import ctypes
+            from ctypes import wintypes as _wt
+            user32 = ctypes.windll.user32
+            # SM_REMOTESESSION: RDP deserves no animation
+            if user32.GetSystemMetrics(0x1000):
+                return False
+            enabled = _wt.BOOL(True)
+            # SPI_GETCLIENTAREAANIMATION (Windows "Show animations")
+            if not user32.SystemParametersInfoW(
+                    0x1042, 0, ctypes.byref(enabled), 0):
+                return True     # query unsupported: do not disable motion
+            return bool(enabled.value)
+        except Exception:       # noqa: BLE001 — cosmetic only
+            return True
+
+    def _fade_in(self):
+        """Short launch entrance: alpha 0.55 -> 1 over ~100 ms with an
+        ease-out curve, then a compact dashboard-card bloom. Starting
+        partially visible avoids the old white/black flash and the
+        invisible-window gap if the first paint is slow. Animations are
+        skipped when Windows says to reduce motion or the session is RDP.
+
+        Performance: 7 alpha ticks + 3 bloom steps per card. Nothing runs
+        once the app is idle."""
+        if not self._motion_ok():
+            try:
+                self.root.attributes("-alpha", 1.0)
+            except (tk.TclError, AttributeError):
+                pass
+            return
+        try:
+            if self.root.state() != "normal":
+                return
         except (tk.TclError, AttributeError):
             return
-        steps = (0.90, 0.96, 1.0)
+        try:
+            self.root.attributes("-alpha", 0.55)
+        except (tk.TclError, AttributeError):
+            return
+
+        steps = 7
+        interval = 14
 
         def step(i=0):
             try:
-                self.root.attributes("-alpha", steps[i])
-            except (tk.TclError, AttributeError):
-                return
-            if i + 1 < len(steps):
+                if getattr(self, "_closing", None) and self._closing.is_set():
+                    return
+                if i >= steps:
+                    self.root.attributes("-alpha", 1.0)
+                    self._drop_layered_window()
+                    self._launch_card_bloom()
+                    return
+                # ease-out cubic: fast arrival that settles gently
+                t = i / steps
+                alpha = 0.55 + 0.45 * (1.0 - (1.0 - t) ** 3)
+                self.root.attributes("-alpha", alpha)
+                self.root.after(interval, lambda: step(i + 1))
+            except (tk.TclError, AttributeError, RuntimeError):
                 try:
-                    self.root.after(45, lambda: step(i + 1))
-                except tk.TclError:
+                    self.root.attributes("-alpha", 1.0)
+                    self._drop_layered_window()
+                except Exception:
                     pass
 
         try:
-            self.root.after(30, lambda: step(0))
+            self.root.after(10, lambda: step(0))
         except tk.TclError:
+            pass
+
+    def _drop_layered_window(self):
+        """Remove WS_EX_LAYERED after the alpha fade.
+
+        Tk keeps the window layered after "-alpha 1.0". A layered window
+        goes through the DWM composition path on every resize; on lower-end
+        GPUs that makes the ENTIRE window drag/jitter for the rest of the
+        session even though it is fully opaque. Once the launch fade is
+        over, strip the extended style and ask for a frame-changed redraw.
+        """
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetParent(self.root.winfo_id())
+            if not hwnd:
+                return
+            GWL_EXSTYLE, WS_EX_LAYERED = -20, 0x00080000
+            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            if not (style & WS_EX_LAYERED):
+                return
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE,
+                                  style & ~WS_EX_LAYERED)
+            SWP_NOSIZE, SWP_NOMOVE = 0x0001, 0x0002
+            SWP_NOZORDER, SWP_NOACTIVATE = 0x0004, 0x0010
+            SWP_FRAMECHANGED = 0x0020
+            user32.SetWindowPos(
+                hwnd, 0, 0, 0, 0, 0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER
+                | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+        except Exception:       # noqa: BLE001 — cosmetic/performance only
+            pass
+
+    def _launch_card_bloom(self):
+        """Subtle staggered dashboard-card entrance after the window
+        fade. The cards start one shade darker and settle into the normal
+        PANEL colour; it is skipped for hidden/compact teardown and never
+        changes any value or status colour."""
+        surfaces = getattr(self, "_dash_card_surfaces", ())
+        if not surfaces or not self._motion_ok():
+            return
+        try:
+            if self.root.state() != "normal":
+                return
+        except (tk.TclError, AttributeError):
+            return
+        start = "#141a27"
+        final = "#1b2130"
+
+        def _rgb(h):
+            h = h.lstrip("#")
+            return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+        def _mix(a, b, t):
+            ar, ag, ab = _rgb(a)
+            br, bg, bb = _rgb(b)
+            return "#%02x%02x%02x" % (
+                int(ar + (br - ar) * t),
+                int(ag + (bg - ag) * t),
+                int(ab + (bb - ab) * t))
+
+        def animate(idx, step_no, card, labels):
+            try:
+                if getattr(self, "_closing", None) and self._closing.is_set():
+                    return
+                if step_no > 3:
+                    colour = final
+                else:
+                    colour = _mix(start, final, step_no / 3.0)
+                card.configure(bg=colour)
+                for lbl in labels:
+                    lbl.configure(bg=colour)
+                if step_no < 3:
+                    self.root.after(
+                        20, lambda: animate(idx, step_no + 1, card, labels))
+            except (tk.TclError, AttributeError, RuntimeError):
+                pass
+
+        try:
+            for idx, (card, labels, _final_bg) in enumerate(surfaces):
+                card.configure(bg=start)
+                for lbl in labels:
+                    lbl.configure(bg=start)
+                self.root.after(
+                    30 + idx * 28, lambda i=idx, c=card, ls=labels:
+                    animate(i, 0, c, ls))
+        except (tk.TclError, RuntimeError):
             pass
 
     def _stop_pill_pulse(self):
@@ -7095,8 +7345,11 @@ class App:
         # ring a second time after delete; same data, double the lock/copy)
         if not self.running:
             self.spark.create_text(
-                w // 2, max(12, h // 2), text="stopped — live traffic appears here",
-                fill=MUTED, font=("Segoe UI", 9))
+                max(10, w // 2), max(12, h // 2),
+                text="stopped — live traffic appears here",
+                fill=MUTED, font=("Segoe UI", 9),
+                width=max(20, w - 24), justify="center",
+                anchor="center")
             return
         if len(samples) < 2 or h <= 14:
             return
@@ -7415,17 +7668,35 @@ class App:
         # path left and the user should see that in the report, not dig
         # through debug logs
         if self._end_watch is not None and self._end_watch.armed():
-            self._diag_result("Shutdown safety", "OK",
-                              "session-end watcher running — logoff, reboot "
-                              "and shutdown restore the proxy", "ok")
+            self._diag_result("Shutdown / sleep safety", "OK",
+                              "session-end + power watcher running — logoff, "
+                              "reboot, shutdown and laptop-lid sleep restore "
+                              "the proxy", "ok")
         else:
-            self._diag_result("Shutdown safety", "WARN",
+            self._diag_result("Shutdown / sleep safety", "WARN",
                               "watcher not running — the RunOnce crash "
-                              "entry is the only shutdown restore path "
+                              "entry is the only shutdown/sleep restore path "
                               "(restarting HookIP re-arms the watcher)",
                               "warn")
+        # C++/Python mix visibility: the release ships HookIPNative.dll
+        # for the ClientHello parser; source runs and unsupported arches
+        # use the pure-Python fallback. Say which one is active.
+        try:
+            if _nativeparser.available():
+                self._diag_result(
+                    "Native parser", "OK",
+                    "C++ accelerator loaded · "
+                    + os.path.basename(_nativeparser.path()), "ok")
+            else:
+                self._diag_result(
+                    "Native parser", "Python fallback",
+                    "HookIPNative.dll not built/packaged for this run — "
+                    "the pure-Python parser is active", "info")
+        except Exception as _nat_exc:   # noqa: BLE001 — diagnostic only
+            self._diag_result("Native parser", "WARN",
+                              f"check failed: {_nat_exc}", "warn")
         # VPN awareness in the report: RUNNING and INSTALLED are two
-        # different facts (the old single line collapsed 'nothing
+        # different facts (the old single line collapsed 'nothing'
         # running', 'probe failed' and 'not installed' into one).
         try:
             installed = vpndetect.installed()
@@ -8049,6 +8320,52 @@ class App:
                         f"first byte {t_ttfb:.2f}s")
             finally:
                 tls.close()
+
+    def _handle_suspend(self):
+        """PBT_APMSUSPEND: the laptop lid is closing / the machine is going
+        to sleep. Restore the system proxy NOW and leave HookIP stopped —
+        otherwise Windows points at a frozen local listener until the
+        resume drift check catches up (the reported 'no internet after
+        closing the lid'). Runs on the Tk main thread."""
+        if getattr(self, "_close_done", False):
+            return
+        if not getattr(self, "running", False):
+            return
+        try:
+            self.log.info("Sleep / lid close detected — restoring the "
+                          "system proxy before suspend…")
+        except Exception:
+            pass
+        try:
+            self.stop_proxy(tell_user=False)
+            self._sleep_restored = True
+            try:
+                self.log.ok("Internet restored before sleep. HookIP is "
+                            "stopped; press Start after resume.")
+            except Exception:
+                pass
+        except Exception as exc:   # noqa: BLE001 — suspend must not crash
+            self._sleep_restored = False
+            try:
+                self.log.error("Sleep restore failed: "
+                               f"{type(exc).__name__}: {exc} — use 'Restore "
+                               "internet' after resume.")
+            except Exception:
+                pass
+
+    def _handle_resume(self):
+        """PBT_APMRESUMEAUTOMATIC/SUSPEND: only report when this sleep
+        actually restored an engaged proxy; a machine that was already
+        stopped does not need a resume lecture."""
+        if not getattr(self, "_sleep_restored", False):
+            return
+        self._sleep_restored = False
+        try:
+            self.log.info("Resumed from sleep — HookIP is stopped and the "
+                          "internet is direct. Press Start to enable the "
+                          "proxy again.")
+        except Exception:
+            pass
 
     def _handle_session_end(self):
         """Windows is ending the session (logoff / shutdown / restart).

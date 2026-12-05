@@ -1,6 +1,7 @@
 """HookIP launcher.
 
   python run_hookip.py                 → desktop app
+  python run_hookip.py --native-check  → 0 if the C++ parser DLL loads
   python run_hookip.py --hookip-watchdog <backup> <ppid> <event>  → crash-safety watchdog
 """
 import os
@@ -10,6 +11,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
 def main():
+    if "--native-check" in sys.argv:
+        # Also exercised by the packaged build: proves the x64 release
+        # actually extracted and loaded HookIPNative.dll, not just bundled it.
+        try:
+            from hookip import native
+            return 0 if native.available() else 1
+        except Exception:
+            return 2
     if "--hookip-watchdog" in sys.argv:
         i = sys.argv.index("--hookip-watchdog")
         args = sys.argv[i + 1:i + 5]      # backup ppid stop_event [beat_event]

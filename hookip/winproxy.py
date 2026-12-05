@@ -921,6 +921,10 @@ def mask_proxy(proxy):
 # ---- Windows session end (logoff / shutdown / restart) -----------------
 WM_QUERYENDSESSION = 0x0011
 WM_ENDSESSION = 0x0016
+WM_POWERBROADCAST = 0x0218
+PBT_APMSUSPEND = 0x0004
+PBT_APMRESUMESUSPEND = 0x0007
+PBT_APMRESUMEAUTOMATIC = 0x0012
 WM_DESTROY = 0x0002
 WM_QUIT_MSG = 0x0012  # WM_QUIT
 
@@ -946,13 +950,21 @@ class SessionEndWatcher:
     watcher thread; marshal to your UI thread yourself.
     """
 
-    def __init__(self, on_session_end):
+    def __init__(self, on_session_end, on_suspend=None, on_resume=None):
         self._on_end = on_session_end
+        # Lid close / sleep: Windows sends PBT_APMSUSPEND, NOT a session-end
+        # broadcast. A proxy left engaged while the laptop sleeps points at
+        # a frozen/dead local listener on resume. The app restores internet
+        # before suspend and leaves itself stopped; Start is one click after
+        # resume.
+        self._on_suspend = on_suspend
+        self._on_resume = on_resume
         self._thread = None
         self._wndproc_ref = None   # keep the WNDPROC callback object alive
         self._hwnd = 0
         self._tid = 0
         self._fired = False
+        self._suspend_fired = False
 
     # -- internals (run on the watcher thread) ---------------------------
     def _proc(self):
@@ -986,6 +998,24 @@ class SessionEndWatcher:
                     self._on_end()
                 except Exception:
                     pass
+            elif msg == WM_POWERBROADCAST:
+                if wparam == PBT_APMSUSPEND and not self._suspend_fired:
+                    self._suspend_fired = True
+                    try:
+                        if self._on_suspend:
+                            self._on_suspend()
+                    except Exception:
+                        pass
+                elif wparam in (PBT_APMRESUMESUSPEND,
+                                PBT_APMRESUMEAUTOMATIC):
+                    # re-arm for the NEXT lid close; the app stays stopped
+                    # until the user presses Start.
+                    self._suspend_fired = False
+                    try:
+                        if self._on_resume:
+                            self._on_resume()
+                    except Exception:
+                        pass
             if msg == WM_DESTROY:
                 user32.PostQuitMessage(0)
             return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1709,8 +1739,18 @@ def acquire_single_instance_resilient():
         CHOSEN_ACTIVATE_EVENT = ACTIVATE_EVENT
         return False, ACTIVATE_EVENT
     # primary taken — is there a LIVE HookIP behind it? (it would have
-    # the paired event open)
-    ev = _k32.OpenEventW(EVENT_MODIFY_STATE, False, ACTIVATE_EVENT)
+    # the paired event open). WAIT briefly before calling it dead: a
+    # just-started instance holds the mutex first and creates its event
+    # only after Tk has built the window. The old instant fallback let
+    # two rapid launches open TWO full HookIP windows (flicker, one X
+    # hides while the other stays up), so a startup event gets a grace
+    # window before the dead/faked rescue path is allowed.
+    ev = None
+    for _ in range(30):                 # ~1.5 s
+        ev = _k32.OpenEventW(EVENT_MODIFY_STATE, False, ACTIVATE_EVENT)
+        if ev:
+            break
+        time.sleep(0.05)
     if ev:
         _k32.CloseHandle(ev)
         CHOSEN_ACTIVATE_EVENT = ACTIVATE_EVENT

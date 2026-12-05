@@ -585,12 +585,36 @@ def test_verify_host_raw_first():
           _is_verify_host("robloxlabs.com"))
     check("verify: recaptcha.com (legacy redirect) matches",
           _is_verify_host("recaptcha.com"))
+    # Roblox installer/asset delivery: fragmented TLS here was answered
+    # with a refused download even though the tunnel was healthy.
+    check("verify: setup.rbxcdn.com (Roblox installer) matches",
+          _is_verify_host("setup.rbxcdn.com"))
+    check("verify: rbxcdn.com asset subdomain matches",
+          _is_verify_host("tr.rbxcdn.com"))
+    check("verify: rbx.com download redirect matches",
+          _is_verify_host("www.rbx.com"))
+    check("verify: rbxstatic.com matches",
+          _is_verify_host("images.rbxstatic.com"))
+    check("verify: robloxusercontent.com matches",
+          _is_verify_host("cdn.robloxusercontent.com"))
     check("verify: no false hit on fakeroblox.com",
           not _is_verify_host("fakeroblox.com"))
     check("verify: no false hit on www.cloudflare.com",
           not _is_verify_host("www.cloudflare.com"))
     check("verify: no false hit on teams.microsoft.com",
           not _is_verify_host("teams.microsoft.com"))
+    check("verify: no false hit on evil-rbxcdn.com",
+          not _is_verify_host("evil-rbxcdn.com"))
+    # NO PIRACY/MALWARE ALLOWLIST: HookIP does not special-case streaming
+    # or other content sites. A host gets raw-first only for challenge or
+    # first-party platform compatibility; these must remain ordinary
+    # tunneled hosts.
+    check("verify: no special-case for 9anime",
+          not _is_verify_host("9anime.pl")
+          and not _is_verify_host("www.9anime.to"))
+    check("verify: no special-case for streamtape/vidcloud",
+          not _is_verify_host("streamtape.com")
+          and not _is_verify_host("vidcloud9.com"))
 
     # the OPENING attempt for a verify host is raw + force_no_frag
     ps = make_server()
@@ -726,10 +750,11 @@ def test_verify_host_raw_first():
         s1, s2 = socketpair()
         return s1
 
-    # WEAK-SPOT GUARD: a verify host the network is HOT-KILLING (recent
-    # DPI kills) must NOT hand the filter a free kill as its opening
-    # attempt — fragmented attempts go first, raw last (the challenge-
-    # compatible attempt still runs, just not as a free kill)
+    # ROBLOX / ARKOSE FIX: a verify host the network is HOT-KILLING must
+    # STILL open with raw. The challenge engine rejects a fragmented TLS
+    # handshake ("refused to connect"/"Please try again"), so connectivity-
+    # first hot ordering must not override challenge compatibility. Raw is
+    # tried first; fragmented strategies remain the fallback if it dies.
     ps7 = make_server()
     ps7._note_dpi("login.roblox.com")
     ps7._note_dpi("login.roblox.com")
@@ -750,9 +775,8 @@ def test_verify_host_raw_first():
     th7 = run_tunnel_async(ps7, client7, peer7, "login.roblox.com", 443,
                            result7)
     th7.join(10)
-    check("hot-killed verify host: fragmented FIRST, raw last",
-          result7.get("ok") and calls7[0] == ("smart", False)
-          and calls7[-1] == ("raw", True), str(calls7))
+    check("hot-killed verify host: RAW FIRST for Roblox/Arkose compatibility",
+          result7.get("ok") and calls7[0] == ("raw", True), str(calls7))
     client7.close(); peer7.close()
 
     ps5._tunnel_once = rec5
@@ -799,11 +823,10 @@ def test_verify_host_raw_first():
     client6.close(); peer6.close()
 
 
-    # WEAK-SPOT CONSISTENCY: a raw-pref verify host on a network that is
-    # HOT-KILLING unfragmented handshakes must NOT take the raw fast path
-    # (the old flow bypassed the hot-aware ordering and handed the filter
-    # a free unfragmented kill on every connection). Fragmented first,
-    # raw last — same rule the non-pref verify insert follows.
+    # ROBLOX / ARKOSE FIX: a raw-pref verify host on a network that is
+    # HOT-KILLING unfragmented handshakes must STILL take the raw fast
+    # path — the challenge engine rejects fragmented TLS even when the
+    # tunnel works. Fragmented strategies remain the fallback on failure.
     ps8 = make_server()
     ps8._strat_pref["vault.roblox.com"] = "raw"
     ps8._strat_ts["vault.roblox.com"] = time.time()
@@ -826,11 +849,8 @@ def test_verify_host_raw_first():
     th8 = run_tunnel_async(ps8, client8, peer8, "vault.roblox.com", 443,
                            result8)
     th8.join(10)
-    check("hot raw-pref verify host: fast path SKIPPED, fragmented first",
-          result8.get("ok") and calls8[0] != ("raw", True)
-          and calls8[-1] == ("raw", True), str(calls8))
-    check("hot raw-pref verify host: raw runs exactly once (last)",
-          sum(1 for s2, _ in calls8 if s2 == "raw") == 1, str(calls8))
+    check("hot raw-pref verify host: FAST PATH raw still used",
+          result8.get("ok") and calls8 == [("raw", True)], str(calls8))
     client8.close(); peer8.close()
 
 
@@ -2964,8 +2984,9 @@ def test_upstream_died_is_not_dpi():
     res = {}
     th = run_tunnel_async(ps, client, peer, "updead.test", 443, res)
     th.join(10)
-    check("upstream-died: strategies retried, no raw last resort",
-          [c[0] for c in calls] == ["smart", "chunk", "random"], str(calls))
+    check("upstream-died: strategies retried, then ONE raw fallback",
+          [c[0] for c in calls] == ["smart", "chunk", "random", "raw"],
+          str(calls))
     check("upstream-died: count_first=False from the second attempt on",
           calls[0][2] is True and calls[1][2] is False, str(calls))
     check("upstream-died: still escalates fragments for the remaining "
@@ -2977,6 +2998,71 @@ def test_upstream_died_is_not_dpi():
         entry = ps._fails.get("updead.test")
     check("upstream-died: infrastructural failure capped immediately",
           entry is not None and entry[2] is True, str(entry))
+    client.close(); peer.close()
+
+
+def test_fragmented_tls_alert_retries_raw():
+    """A CDN/anti-bot front that rejects the fragmented opening with an
+    immediate TLS Alert must be classified as UpstreamDied (server
+    rejection), not a DPI kill. The outer loop can then try the raw
+    handshake without writing false cross-connection DPI memory."""
+    ps = make_server()
+    server_sock, peer = socketpair()
+    peer.sendall(b"\x15\x03\x03\x00\x02\x02\x28")
+
+    def fake_connect(host, ips, port, excl):
+        return server_sock
+
+    ps._connect_with_alternates = fake_connect  # type: ignore[assignment]
+    try:
+        ps._tunnel_once(None, "cdn-alert.test", 443, "smart",
+                        b"\x16\x03\x01\x00\x05hello")
+    except UpstreamDied as exc:
+        check("fragmented TLS alert: classified as upstream rejection",
+              "TLS alert" in str(exc), str(exc))
+    except Exception as exc:  # noqa: BLE001 - the assertion must show it
+        check("fragmented TLS alert: classified as upstream rejection",
+              False, repr(exc))
+    else:
+        check("fragmented TLS alert: classified as upstream rejection",
+              False, "no exception")
+    check("fragmented TLS alert: no DPI memory",
+          "cdn-alert.test" not in ps._dpi_hist, str(ps._dpi_hist))
+    peer.close()
+
+
+def test_upstream_died_raw_fallback_succeeds():
+    """The generic streaming/CDN fallback must actually RETURN a working
+    tunnel when the raw attempt succeeds after fragmented UpstreamDied.
+    This is the success half of the failure-path regression: if the raw
+    socket is accepted, the host is remembered as raw and no DPI memory
+    is written (a server-side anti-bot rejection is not network DPI)."""
+    ps = make_server(fragment_size=8)
+    calls = []
+
+    def fake(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        calls.append((strategy, force_no_frag, count_first))
+        if strategy == "raw" and force_no_frag:
+            s1, _s2 = socketpair()
+            return s1
+        raise UpstreamDied(f"{host} upstream died mid-connection")
+
+    ps._tunnel_once = fake
+    client, peer = socketpair()
+    res = {}
+    th = run_tunnel_async(ps, client, peer, "rawfallback.test", 443, res)
+    th.join(10)
+    check("upstream-died raw fallback: tunnel succeeds",
+          res.get("ok") is True, str(res.get("err")))
+    check("upstream-died raw fallback: raw is the FINAL attempt",
+          [c[0] for c in calls] == ["smart", "chunk", "random", "raw"]
+          and calls[-1][1:] == (True, False), str(calls))
+    check("upstream-died raw fallback: host remembered as raw",
+          ps._strat_pref.get("rawfallback.test") == "raw",
+          str(ps._strat_pref.get("rawfallback.test")))
+    check("upstream-died raw fallback: no DPI memory",
+          "rawfallback.test" not in ps._dpi_hist, str(ps._dpi_hist))
     client.close(); peer.close()
 
 
@@ -3773,6 +3859,8 @@ if __name__ == "__main__":
     test_connect_failure_warn_deduped_per_host()
     test_dead_edge_skip_not_redial_identical_set()
     test_upstream_died_is_not_dpi()
+    test_fragmented_tls_alert_retries_raw()
+    test_upstream_died_raw_fallback_succeeds()
     test_reset_adaptive_state_on_network_change()
     test_top_domains_over_cap()
     test_top_domains_cache_invalidation()
@@ -4971,7 +5059,10 @@ def test_adaptive_retry_total_budget():
     ps._tunnel_once = slow
     client, peer = socketpair()
     result = {}
-    th = run_tunnel_async(ps, client, peer, "budget.test", 80, result)
+    # 443: the plain-port server-first path may return a raw attempt when
+    # the synthetic first flight loses the 50 ms race; this test is about
+    # the strategy budget, not server-first ordering.
+    th = run_tunnel_async(ps, client, peer, "budget.test", 443, result)
     th.join(10)
     check("adaptive retry: spent total budget launches no more attempts",
           not calls and isinstance(result.get("err"), OSError),

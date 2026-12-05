@@ -441,6 +441,42 @@ def test_check_updates_thread_start_failure_clears_flag():
 test_check_updates_thread_start_failure_clears_flag()
 
 
+def test_update_timeout_watchdog_clears_checking():
+    """A DNS/proxy hang can outlive the worker's deadline; the 25 s
+    main-thread watchdog must clear 'checking…' and _update_running so the
+    next click is not answered with 'already running'."""
+    app = make_fake_app()
+    app._update_running = True
+    warns = []
+    app.log = types.SimpleNamespace(
+        debug=lambda *a, **k: None, ok=lambda *a, **k: None,
+        warn=lambda *a, **k: warns.append(a[0] if a else ""),
+        error=lambda *a, **k: None, info=lambda *a, **k: None)
+    appmod.App._update_timeout(app)
+    check("update timeout: clears the running flag",
+          app._update_running is False, str(app._update_running))
+    check("update timeout: leaves a visible failure message",
+          "timed out" in str(app.update_label.text), app.update_label.text)
+    check("update timeout: warns without raising",
+          bool(warns) and "timed out" in warns[0], str(warns))
+
+    # a missing lazy-Settings label must not crash a late result out of the
+    # UI pump (the old AttributeError left the row on checking forever)
+    missing = make_fake_app()
+    del missing.update_label
+    try:
+        appmod.App._update_result(missing, None, None, offline=True,
+                                  http_error=0)
+        ok = True
+    except Exception as exc:  # noqa: BLE001
+        ok = False
+        print("missing-label error:", repr(exc))
+    check("update result with missing label: no crash", ok)
+
+
+test_update_timeout_watchdog_clears_checking()
+
+
 def test_download_update_thread_start_failure_clears_flag():
     """Same trap on the download side: the button used to stick on
     'downloading…' forever with no dl_done ever arriving."""

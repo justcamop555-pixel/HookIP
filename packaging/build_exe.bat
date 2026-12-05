@@ -72,6 +72,20 @@ if not defined FAST (
   python -c "import PyInstaller" 2>nul || python -m pip install pyinstaller
 )
 
+rem ---- native C++ helper (x64 release) --------------------------------
+rem The Python app keeps a pure-Python parser fallback, but the published
+rem x64 exe ships HookIPNative.dll and uses it by default.
+set NATIVE_DATA=
+if /i "%ARCH%"=="x64" (
+  call packaging\build_native.bat
+  if errorlevel 1 exit /b 4
+  if exist "native\build\HookIPNative.dll" (
+    set NATIVE_DATA=--add-binary "native\build\HookIPNative.dll;assets"
+  )
+) else (
+  echo NOTE: no native helper built for %ARCH%; using the Python parser.
+)
+
 rem A RUNNING exe cannot be overwritten (PermissionError at the very end
 rem of a 2-minute build — the classic wasted cycle). taskkill directly:
 rem it exits 0 when something was killed and non-zero when no process by
@@ -110,6 +124,7 @@ python -m PyInstaller --onefile --windowed %CLEAN% --noconfirm ^
   %EXCLUDES% ^
   --collect-submodules hookip ^
   --add-data "%ICON%;assets" ^
+  %NATIVE_DATA% ^
   --add-data "assets\hookip.ico;assets" ^
   --add-data "assets\hookip_test.ico;assets" ^
   --add-data "assets\hookip_32.png;assets" ^

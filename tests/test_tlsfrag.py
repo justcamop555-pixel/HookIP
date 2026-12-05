@@ -85,6 +85,13 @@ check("parse offsets sane",
 # An unbounded size would send the whole head in ONE segment — silently
 # disabling the bypass (a hand-edited settings.json used to be able to
 # reach this via a huge fragment_size before the config layer bounded it).
+# a malformed settings value can be an infinite float; the handler must
+# fall back to 2 bytes instead of letting OverflowError escape into the
+# proxy handler.
+parts_inf = tf.fragment(rec, "smart", float("inf"))  # pyright: ignore[reportArgumentType]
+check("infinite chunk_size handled (2-byte fallback, no crash)",
+      bool(parts_inf) and b"".join(parts_inf) == rec, str(len(parts_inf)))
+
 for strat in ("smart", "chunk", "random"):
     parts = tf.fragment(rec, strat, 100000)
     check(f"huge chunk_size capped at 255 ({strat})",
@@ -246,6 +253,16 @@ check("non-host_name SNI entry -> no host, no offsets",
       info is not None and info["host"] is None
       and info["sni_start"] is None, str(info))
 
+# listlen=0 with fake host_name-shaped padding INSIDE the extension:
+# the parser used to scan to the extension end and fabricate an SNI from
+# bytes outside the declared name list. Must yield no host and no offsets.
+rec_list0 = hello_from_exts(
+    [(0, b"\x00\x00" + b"\x00" + struct.pack(">H", 4) + b"evil")])
+info = tf.parse_client_hello(rec_list0)
+check("SNI listlen=0 ignores padding outside the declared list",
+      info is not None and info["host"] is None
+      and info["sni_start"] is None, str(info))
+
 # a SECOND server_name extension must not clobber one already parsed
 # (the old loop overwrote sni offsets on every etype==0 hit)
 rec_two_sni = hello_from_exts([(0, sni_ext("first.example")),
@@ -331,7 +348,10 @@ check("guarantee never coarsens (n=1 stays 1-byte)",
 # first entry, found no SNI, and the hello went out UNFRAGMENTED
 mname = "hidden.example.net"
 nb = mname.encode()
-sni_ext_raw = (struct.pack(">H", len(nb) + 5)     # list: TWO entries
+# list length covers BOTH entries: non-host (1+2+2=5) + host
+# (1+2+len) = len+8. The old fixture wrote len+5 (host entry excluded);
+# the parser only passed because it ignored listlen entirely.
+sni_ext_raw = (struct.pack(">H", len(nb) + 8)     # list: TWO entries
                + b"\x02" + struct.pack(">H", 2) + b"ab"   # non-host entry
                + b"\x00" + struct.pack(">H", len(nb))
                + nb)                              # host_name second

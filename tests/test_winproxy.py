@@ -1777,6 +1777,44 @@ def test_session_end_watcher():
 test_session_end_watcher()
 
 
+def test_power_suspend_watcher():
+    """PBT_APMSUSPEND is the lid-close/sleep path. WM_QUERYENDSESSION
+    never fires for a normal sleep, so the old watcher could not restore
+    the internet before the machine froze. Verify suspend fires exactly
+    once per sleep, resume re-arms it, and a second sleep fires again."""
+    fired = []
+    resumed = []
+    watch = wpx.SessionEndWatcher(
+        lambda: None,
+        lambda: fired.append("suspend"),
+        lambda: resumed.append("resume"))
+    started = watch.start()
+    check("power watcher: hidden window up", started, "")
+    if started:
+        try:
+            user32 = ctypes.windll.user32
+            user32.SendMessageW(watch._hwnd, wpx.WM_POWERBROADCAST,
+                                wpx.PBT_APMSUSPEND, 0)
+            time.sleep(0.2)
+            check("power watcher: PBT_APMSUSPEND fires the restore callback",
+                  fired == ["suspend"], str(fired))
+            user32.SendMessageW(watch._hwnd, wpx.WM_POWERBROADCAST,
+                                wpx.PBT_APMRESUMEAUTOMATIC, 0)
+            time.sleep(0.2)
+            check("power watcher: resume is reported and re-arms suspend",
+                  resumed == ["resume"], str(resumed))
+            user32.SendMessageW(watch._hwnd, wpx.WM_POWERBROADCAST,
+                                wpx.PBT_APMSUSPEND, 0)
+            time.sleep(0.2)
+            check("power watcher: a second sleep fires again",
+                  fired == ["suspend", "suspend"], str(fired))
+        finally:
+            watch.stop()
+
+
+test_power_suspend_watcher()
+
+
 def test_session_end_watcher_armed():
     """armed() is the diagnostics answer for the 'Shutdown safety' row:
     it must be FALSE before start (a started-but-windowless watcher

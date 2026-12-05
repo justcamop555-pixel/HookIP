@@ -2170,6 +2170,59 @@ def test_session_end_close_latch():
 
 test_session_end_close_latch()
 
+
+def test_suspend_restores_internet_before_sleep():
+    """Lid close / sleep sends PBT_APMSUSPEND, not WM_QUERYENDSESSION.
+    The app must stop the proxy and restore the system settings BEFORE the
+    machine freezes, then leave itself stopped for the resume."""
+    import types as _t
+    calls = []
+    logs = []
+
+    def stop(tell_user=True):
+        calls.append(("stop", tell_user))
+        a.running = False
+
+    a = _t.SimpleNamespace(running=True, _close_done=False,
+                           _sleep_restored=False, stop_proxy=stop,
+                           log=_t.SimpleNamespace(
+                               info=lambda *x, **k: logs.append(("info", x)),
+                               ok=lambda *x, **k: logs.append(("ok", x)),
+                               error=lambda *x, **k: logs.append(("error", x)),
+                               warn=lambda *x, **k: None,
+                               debug=lambda *x, **k: None))
+    suspend = _t.MethodType(appmod.App._handle_suspend, a)
+    resume = _t.MethodType(appmod.App._handle_resume, a)
+    suspend()
+    check("suspend: engaged proxy is stopped before sleep",
+          calls == [("stop", False)] and a.running is False, str(calls))
+    check("suspend: resume flag is set", a._sleep_restored is True,
+          str(a._sleep_restored))
+    suspend()                       # already stopped: no second stop
+    check("suspend: already-stopped session is a no-op",
+          calls == [("stop", False)], str(calls))
+    resume()
+    check("resume: flag consumed (no duplicate resume notices)",
+          a._sleep_restored is False, str(a._sleep_restored))
+
+    # a stop failure must be reported, never crash the suspend path
+    b = _t.SimpleNamespace(running=True, _close_done=False,
+                           _sleep_restored=False,
+                           stop_proxy=lambda tell_user=True:
+                               (_ for _ in ()).throw(OSError("registry busy")),
+                           log=_t.SimpleNamespace(
+                               info=lambda *x, **k: None,
+                               ok=lambda *x, **k: None,
+                               error=lambda *x, **k: logs.append(("error", x)),
+                               warn=lambda *x, **k: None,
+                               debug=lambda *x, **k: None))
+    _t.MethodType(appmod.App._handle_suspend, b)()
+    check("suspend: restore failure is logged, not raised",
+          any(k == "error" for k, _ in logs), str(logs[-1:]))
+
+
+test_suspend_restores_internet_before_sleep()
+
 # ---- X button before Settings is ever built (real 1.2.19 bug) ----------
 def test_x_close_before_settings_built():
     """REAL session-log bug: 4× 'Internal error: AttributeError: 'App'
@@ -3148,12 +3201,35 @@ def test_ui_empty_inputs_and_tab_structure():
         check("layout: header reflows instead of overlapping at 760 px",
               "port_badge.pack_forget" in _src_header
               and "820" in _src_header, "")
-        check("animation: status pulse, fade, and value-flash helpers exist",
+        check("animation: status pulse, launch bloom, fade, and value-flash helpers exist",
               hasattr(appmod.App, "_pill_pulse")
               and hasattr(appmod.App, "_fade_in")
+              and hasattr(appmod.App, "_launch_card_bloom")
+              and hasattr(appmod.App, "_motion_ok")
               and hasattr(appmod.App, "_stop_pill_pulse")
               and hasattr(appmod.App, "_flash_stat")
               and hasattr(appmod.App, "_unflash_stat"), "")
+        _src_fade = inspect.getsource(appmod.App._fade_in)
+        check("animation: launch starts partially visible (no alpha-0 flash)",
+              '"-alpha", 0.55' in _src_fade
+              and '"-alpha", 0.0' not in _src_fade, "")
+        check("animation: reduced-motion/RDP gate exists",
+              "SM_REMOTESESSION" in inspect.getsource(appmod.App._motion_ok)
+              and "_motion_ok()" in _src_fade, "")
+        _src_style = inspect.getsource(appmod.App._style)
+        _src_build = inspect.getsource(appmod.App._build)
+        check("throughput placeholder: redraws on window resize",
+              'self.spark.bind("<Configure>", _spark_resized)' in _src_build
+              and "def _spark_resized" in _src_build, "")
+        check("scrollbars: no image-element path (resize must not redraw PhotoImages)",
+              "W7V.trough" not in _src_style
+              and "W7.Vertical.TScrollbar" not in _src_style
+              and 's.configure("TScrollbar"' in _src_style, "")
+        check("animation: layered window is stripped after the fade",
+              hasattr(appmod.App, "_drop_layered_window")
+              and "_drop_layered_window()" in _src_fade
+              and "WS_EX_LAYERED" in inspect.getsource(
+                  appmod.App._drop_layered_window), "")
         _stack2.close()
         import shutil as _sh_iso2
         _sh_iso2.rmtree(_tmp2, ignore_errors=True)
@@ -3462,6 +3538,30 @@ def test_notification_and_single_instance_hardening():
         if squat:
             wp._k32.ReleaseMutex(squat)
             wp._k32.CloseHandle(squat)
+        # SLOW-STARTING live instance: mutex exists a fraction before its
+        # activation event (Tk is still building). The old instant check
+        # called it dead and opened a SECOND full window; the startup grace
+        # must wait for the event and then report 'already running'.
+        squat2 = wp._k32.CreateMutexW(None, True, wp.INSTANCE_MUTEX)
+        late_ev = {}
+
+        def _late_event():
+            import time as _t
+            _t.sleep(0.20)
+            late_ev["h"] = wp._k32.CreateEventW(
+                None, False, False, wp.ACTIVATE_EVENT)
+
+        _lt = __import__("threading").Thread(target=_late_event, daemon=True)
+        _lt.start()
+        h5, ev5 = wp.acquire_single_instance_resilient()
+        _lt.join(3)
+        check("singleton: a slow-starting live instance is NOT duplicated",
+              h5 is None and ev5 == wp.ACTIVATE_EVENT, f"h={h5} ev={ev5}")
+        if late_ev.get("h"):
+            wp._k32.CloseHandle(late_ev["h"])
+        if squat2:
+            wp._k32.ReleaseMutex(squat2)
+            wp._k32.CloseHandle(squat2)
         # a LIVE instance (mutex + paired event) → honestly 'already running'
         live_m = wp._k32.CreateMutexW(None, True, wp.INSTANCE_MUTEX)
         live_e = wp._k32.CreateEventW(None, False, False, wp.ACTIVATE_EVENT)
