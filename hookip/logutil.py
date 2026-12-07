@@ -65,6 +65,10 @@ class Log:
         self.file_error = None     # last file-sink failure, surfaced once
         self.verbose = False
         self._last_flush = 0.0     # monotonic — time-based flush for info/ok
+        # SESSION WARN/ERROR COUNTERS: the status bar shows these without
+        # walking the buffer (a log can hold thousands of entries).
+        self._n_warn = 0
+        self._n_error = 0
 
     def subscribe(self, callback):
         """callback(level, timestamp, message) for every *new* entry."""
@@ -195,6 +199,10 @@ class Log:
                         self.file_error = str(exc)
             # ALWAYS buffered — a failed write used to lose the entry too
             self._buf.append(entry)
+            if level == "warn":
+                self._n_warn += 1
+            elif level == "error":
+                self._n_error += 1
             subs = list(self._subs) if screen else []
         for cb in subs:
             try:
@@ -227,6 +235,15 @@ class Log:
     def session_end(self):
         """Write a footer so interrupted sessions are identifiable on disk."""
         self.write("info", "— session log ended —")
+
+    def counts(self):
+        """(warnings, errors) emitted this session - status-bar source.
+
+        Cheap and lock-safe: the counters live next to the buffer, so
+        painting a status bar never scans the log.
+        """
+        with self._lock:
+            return (self._n_warn, self._n_error)
 
     def drain(self):
         """Atomically return and clear all buffered entries."""

@@ -1,4 +1,5 @@
 """TLS ClientHello parsing and fragmentation strategies."""
+import os
 import random
 import struct
 
@@ -104,10 +105,25 @@ def _parse_client_hello_py(data, allow_partial=False):
                     if etype2 == 0:    # host_name
                         sni_start = 5 + q + 3
                         sni_end = sni_start + nlen
-                        host = body[q + 3:q + 3 + nlen].decode(
-                            "ascii", "replace").lower()
+                        if nlen:
+                            host = body[q + 3:q + 3 + nlen].decode(
+                                "ascii", "replace").lower()
+                            # STRING HYGIENE: never put control chars/
+                            # newlines into a log line or a host field. The
+                            # offsets are still valid for fragmentation;
+                            # only the display name is blanked.
+                            if (len(host) > 253 or any(
+                                    ord(c) < 33 or ord(c) > 126
+                                    for c in host)):
+                                host = ""
+                        else:
+                            host = ""
+                        # ZERO-LENGTH: keep the sentinel offsets and
+                        # BREAK. Skipping it let the NEXT entry impersonate
+                        # the hostname and steered the split. (And not
+                        # advancing q here used to hang the parser.)
                         break
-                    q += 3 + nlen      # next entry (non-host type)
+                    q += 3 + nlen          # next (non-host) entry
                 # a malformed entry length stops this extension only;
                 # parsing continues with the next extension
             p += elen
@@ -126,6 +142,15 @@ def parse_client_hello(data, allow_partial=False):
     if _native.available():
         got = _native.parse_client_hello(data, allow_partial)
         if got is not None:
+            # SAFETY NET: if the native parser reports NO SNI, let the
+            # Python parser cross-check. A native edge case must never
+            # silently turn fragmentation OFF (the hello would be sent
+            # whole and a DPI filter would block every site). The extra
+            # parse only runs for no-SNI hellos, not the normal path.
+            if got.get("sni_start") is None:
+                py = _parse_client_hello_py(data, allow_partial)
+                if py is not None and py.get("sni_start") is not None:
+                    return py
             return got
     return _parse_client_hello_py(data, allow_partial)
 
@@ -194,6 +219,25 @@ def _ensure_sni_split(parts, head, info):
     return [p for p in out if p]
 
 
+def _parts_keep_sni(parts, info):
+    """Validate a native plan before using it: contiguous offsets
+    already checked by the bridge; this enforces the no-whole-SNI rule on
+    the actual returned chunks. A bad C++ plan falls back to Python."""
+    if not parts or info is None:
+        return False
+    s, e = info.get("sni_start"), info.get("sni_end")
+    if s is None or e is None:
+        return True
+    if e - s < 2:
+        return True
+    pos = 0
+    for p in parts:
+        if pos <= s and e <= pos + len(p):
+            return False
+        pos += len(p)
+    return True
+
+
 # Max sendall calls for ONE first flight: beyond this the effective
 # size grows (outside the SNI) instead of flooding the network with
 # hundreds of tiny TCP pushes (post-quantum ClientHellos are ~3x
@@ -226,6 +270,37 @@ def fragment(data, strategy="smart", chunk_size=2):
         # handler let it escape into the proxy's handler as an internal
         # error on a malformed settings value.
         n = 2
+    # COMBINED NATIVE FAST PATH (default ON): parse + split for the smart
+    # strategy in ONE DLL call. Measured here across 80 B - 12 KB hellos:
+    # ~4.6-5.0 us native vs ~7.2-7.7 us for the Python parse + strategy
+    # loop. n=1 keeps Python (a 1-byte config must stay 1-byte inside the
+    # SNI). Any rejection - no SNI, truncated, malformed, or a plan that
+    # would carry the whole hostname - falls through to the untouched
+    # Python paths. HOOKIP_NATIVE=0 disables the DLL entirely.
+    if strategy == "smart" and n >= 2 and _native.available():
+        try:
+            _got = _native.plan_smart(data, allow_partial=True, chunk_size=n)
+        except Exception:      # noqa: BLE001 - native failure means fallback
+            _got = None
+        if _got is not None:
+            _info_n, _parts_n = _got
+            if (_parts_n and len(_parts_n) <= 512
+                    and _parts_keep_sni(_parts_n, _info_n)):
+                return _parts_n
+    # Chunk strategy is deterministic: let the C++ planner build the
+    # offsets, then validate/reassemble in Python. Smart/random and every
+    # malformed/no-SNI/partial case stay in Python (the emergency split is
+    # too subtle to duplicate). A native rejection silently falls back.
+    # OPT-IN: the C++ planner is correct and covered by C++/parity tests,
+    # but for typical 1–3 KB hellos the ctypes call + Python slicing costs
+    # more than the Python loop. Default stays Python; set
+    # HOOKIP_NATIVE_FRAG=1 to exercise the mixed path in production.
+    _native_frag = str(os.environ.get("HOOKIP_NATIVE_FRAG", "")).lower()
+    if (strategy == "chunk" and info is not None and _native.available()
+            and _native_frag in ("1", "on", "true", "yes")):
+        native_parts = _native.fragment_chunk(data, n)
+        if native_parts is not None and _parts_keep_sni(native_parts, info):
+            return native_parts
     if info is None:
         if data[:1] == b"\x16":
             # EMERGENCY: a TLS record we cannot parse even partially (the

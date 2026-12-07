@@ -436,6 +436,11 @@ def test_check_updates_thread_start_failure_clears_flag():
         appmod.App.check_updates(app, manual=True)
     check("thread-start failure clears the check flag",
           app._update_running is False, str(app._update_running))
+    # the watchdog armed for the failed start must not linger: it would
+    # later fail an unrelated in-flight check
+    _aid = getattr(app, "_update_timeout_aid", None)
+    check("thread-start failure does not leave a stale watchdog",
+          _aid is None or _aid not in app._after_ids, str(_aid))
 
 
 test_check_updates_thread_start_failure_clears_flag()
@@ -475,6 +480,55 @@ def test_update_timeout_watchdog_clears_checking():
 
 
 test_update_timeout_watchdog_clears_checking()
+
+
+def test_stale_update_worker_cannot_clear_new_check():
+    """A timed-out worker can finish after a NEW check started. Its finally
+    must not clear the new check's _update_running (generation guard)."""
+    app = make_fake_app()
+    app.UPDATE_REPO = appmod.App.UPDATE_REPO
+    app._update_gen = 0
+    app._update_running = True
+    import urllib.request as _urlreq2
+
+    def fake_urlopen(*a, **k):
+        app._update_gen = 1          # a newer check started meanwhile
+        raise OSError("blocked")
+
+    with _mock.patch.object(_urlreq2, "urlopen", fake_urlopen):
+        appmod.App._update_worker(app)
+    check("update generation: stale worker cannot clear the new flag",
+          app._update_running is True, str(app._update_running))
+
+
+test_stale_update_worker_cannot_clear_new_check()
+
+
+def test_update_worker_exception_reports_fast_failure():
+    """An unexpected body exception must not leave 'checking…' for 25 s:
+    the wrapper clears the flag and queues a failure result immediately."""
+    app = make_fake_app()
+    app._update_gen = 1
+    app._update_running = True
+    app._ui_queue = _Queue()
+    errors = []
+    app.log = types.SimpleNamespace(
+        debug=lambda *a, **k: None, ok=lambda *a, **k: None,
+        warn=lambda *a, **k: None, info=lambda *a, **k: None,
+        error=lambda *a, **k: errors.append(a[0] if a else ""))
+    app._update_worker_impl = lambda: (_ for _ in ()).throw(
+        RuntimeError("worker boom"))
+    appmod.App._update_worker(app)
+    check("update worker exception: flag cleared immediately",
+          app._update_running is False, str(app._update_running))
+    check("update worker exception: failure result queued",
+          app._ui_queue and app._ui_queue[0][0] == "update"
+          and app._ui_queue[0][1][0] is None
+          and app._ui_queue[0][1][2] is True, str(app._ui_queue))
+    check("update worker exception: logged", bool(errors), str(errors))
+
+
+test_update_worker_exception_reports_fast_failure()
 
 
 def test_download_update_thread_start_failure_clears_flag():
@@ -997,6 +1051,9 @@ def test_update_check_performance_and_stale_state():
     check("HTTP 403 is not retried direct (double rate-limit burn)",
           not opener_calls and len(api_403) == 1,
           f"opener={opener_calls} api={len(api_403)}")
+    (_l3, _u3, _off3, *_rest3) = captured2[0][1]
+    check("HTTP 403 still resolves the newest tag via the redirect",
+          _l3 == "v" + appmod.__version__ and _off3 is False, str(_l3))
 
     # stale binding from an older check must not survive build-ahead
     stale = make_fake_app()
@@ -1061,6 +1118,13 @@ check('install.ps1: no UTF-8 BOM',
 check('install.ps1: pure ASCII (PS 5.1 irm safe)',
       all(byte < 128 for byte in _inst),
       str(sorted({b for b in _inst if b > 127})))
+_inst_text = _inst.decode('ascii')
+check('install.ps1: reuses an existing HookIP install folder',
+      'PSBoundParameters.ContainsKey("Destination")' in _inst_text
+      and 'CurrentVersion' in _inst_text and 'Run' in _inst_text, '')
+check('install.ps1: rejects non-PE downloads before install',
+      'missing MZ header' in _inst_text
+      and 'New-Object byte[] 2' in _inst_text, '')
 
 # RELEASE BUILD: urllib.request imports the stdlib 'email' package;
 # excluding it produced a crash-on-check release and a stuck
@@ -1070,7 +1134,7 @@ _bat_path = os.path.join(os.path.dirname(os.path.dirname(
 _bat = open(_bat_path, encoding='utf-8', errors='replace').read()
 check('release build: does not exclude stdlib email',
       '--exclude-module email' not in _bat, '')
-_src_w = _inspect.getsource(appmod.App._update_worker)
+_src_w = _inspect.getsource(appmod.App._update_worker_impl)
 check('update worker: import failure clears _update_running',
       'import json as _json' in _src_w
       and '_update_running = False' in _src_w

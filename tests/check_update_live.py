@@ -2,7 +2,7 @@
 
 Run after publishing a release:
 
-    python tests/check_update_live.py --expect-tag v1.2.21 --from-version v1.2.20.150
+    python tests/check_update_live.py --expect-tag v1.2.22 --from-version v1.2.21
 
 It asks GitHub for the latest release, then prints the SAME custom rule
 the app uses (_update_rule) so you can prove the published build will be

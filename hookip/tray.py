@@ -36,13 +36,14 @@ TPM_RETURNCMD = 0x0100
 MF_STRING, MF_GRAYED, MF_SEPARATOR = 0x0000, 0x0001, 0x0800
 MENU_SHOW, MENU_TOGGLE, MENU_EXIT = 1, 2, 3
 MENU_UPDATE = 4                       # 'Check for updates' from the tray
+MENU_RESTORE = 5                      # Restore internet (crash rescue)
 _TRAY_SEQ = 0                         # process-wide: class names never repeat
 
 
 def _menu_event(cmd_id):
     """TrackPopupMenuEx (TPM_RETURNCMD) id -> event name for the pump."""
     return {MENU_SHOW: "show", MENU_TOGGLE: "toggle", MENU_EXIT: "exit",
-            MENU_UPDATE: "update"}.get(cmd_id)
+            MENU_UPDATE: "update", MENU_RESTORE: "restore"}.get(cmd_id)
 
 _user32.CreatePopupMenu.restype = wintypes.HMENU
 _user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT,
@@ -399,6 +400,13 @@ class TrayIcon:
                                     "⏹ Stop proxy" if self._menu_running
                                     else "▶ Start proxy")
             _user32.AppendMenuW(menu, MF_STRING, MENU_SHOW, "Show HookIP")
+            # The rescue item is IRRELEVANT while our own listener is up
+            # (nothing to restore) — gray it honestly instead of offering
+            # a "Restore internet" that silently does nothing.
+            _user32.AppendMenuW(
+                menu,
+                (MF_STRING | MF_GRAYED) if self._menu_running else MF_STRING,
+                MENU_RESTORE, "Restore internet")
             _user32.AppendMenuW(menu, MF_STRING, MENU_UPDATE,
                                 "Check for updates")
             _user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)

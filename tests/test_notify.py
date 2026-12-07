@@ -279,6 +279,39 @@ check("notify: normal toast keeps the default sound",
       in base64.b64decode(fake4.calls[1][0][-1]).decode("utf-16-le"), "")
 
 
+# ---- finished toast children are forgotten eagerly ----------------
+# The old code kept every finished Popen in _live_ps until the NEXT toast
+# ran a sweep: a quiet session leaked one process handle per toast.
+nreal_popen = nm.subprocess.Popen
+nm.reset_cooldown()
+nm._live_ps.clear()
+
+
+class _FinishingPopen:
+    def __init__(self, argv, **kw):
+        self.polls = 0
+
+    def poll(self):
+        self.polls += 1
+        return 0 if self.polls else None
+
+
+nm.subprocess.Popen = _FinishingPopen
+try:
+    _ok_reap = nm.notify("reap A", "x")
+    _deadline = time.monotonic() + 3.0
+    while nm._live_ps and time.monotonic() < _deadline:
+        time.sleep(0.05)
+    check("reaper: a finished toast child is forgotten eagerly",
+          _ok_reap is True and nm._live_ps == [], str(len(nm._live_ps)))
+finally:
+    nm.subprocess.Popen = nreal_popen
+    nm._live_ps.clear()
+    nm.reset_cooldown()
+
+check("reaper: reap_live is bounded and never raises",
+      nm.reap_live(timeout_s=0.1) >= 0, "")
+
 print()
 print("Summary: %d/%d passed" % (sum(1 for _, c in RESULTS if c),
                                  len(RESULTS)))

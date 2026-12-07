@@ -83,6 +83,31 @@ toasts**. Updating is a thing *you* do, in one click:
   **under the same name in the same folder**, and starts the new version automatically.
   No hunting in Downloads, no "already running" fight, your shortcuts keep working.
 
+## 🚀 v1.2.22 highlights
+
+- **Human-verification:** anti-bot challenge engines (Turnstile / hCaptcha /
+  reCAPTCHA / Arkose) open with the unfragmented handshake even after a raw
+  loss - a fragmented first flight is what loops their "try again" check.
+- **DPI / SNI filtering:** fatal `handshake_failure` / `unrecognized_name`
+  alerts from the SPLIT handshake are treated as filtering evidence, so the
+  raw last resort and the adaptive round still run instead of a dead page.
+- **TLS parser:** a zero-length `host_name` can no longer hang the Python
+  parser or fabricate a split point from the next entry; C++ and Python
+  agree on the empty sentinel.
+- **DNS:** IDN and punycode share one cache key; a name-level NXDOMAIN is
+  cleared by a working answer; dead alternate edges are dropped with the
+  cache; forgeable plaintext answers are cached at most 60 s.
+- **Data guard:** folder ACL hardening resets explicit ACEs first (an
+  Everyone-read file survived the old inheritance-only reset) and verifies
+  the result instead of assuming it.
+- **UI:** one claimed dashboard timer, dirty flags that are actually
+  cleared (the long-session redraw lag), deferred status-bar layout, and a
+  real Start/Stop vs Restore geometry fix.
+- **Ports / CLI:** a taken local port falls back instead of failing Start,
+  and already-open shells are named when CLI routing is armed.
+- **Sleep:** resuming drops pre-sleep DNS/strategy state, sends one silent
+  toast, and a wall-clock gap watcher catches a missed power broadcast.
+
 ## 🚀 v1.2.21 highlights
 
 - **Crash safety:** a failed listener shutdown still restores the system proxy; recovery-script values are quote/CRLF/percent-safe; atomic temp files include the PID so two processes cannot collide.
@@ -100,15 +125,21 @@ Python; the hot ClientHello parser is also available as a small C++ DLL
 checkout or an ARM64 build still runs even without the native library.
 
 - Native build: `packaging\build_native.bat` (MSVC x64, `/MT`).
-- Native tests: `native/build/test_native.exe`; Python bridge/parity:
+- Native sources: `native/hookip_native.cpp`; C++ tests:
+  `native/tests/test_native.cpp`; built runner:
+  `native/build/test_native.exe`; Python bridge/parity:
   `tests/test_native.py` (in the normal 20-suite battery).
 - The published x64 exe bundles `assets\HookIPNative.dll`; **Diagnostics →
-  Native parser** shows whether C++ or Python is active.
+  Native parser** shows whether C++ or Python is active. Set
+  `HOOKIP_NATIVE=0` to force the Python parser for troubleshooting.
+  The C++ chunk-fragment planner is opt-in with `HOOKIP_NATIVE_FRAG=1`;
+  the default Python loop is faster for typical 1–3 KB hellos.
 
 ## 📦 Downloads
 | Version | Download | Notes |
 |---|---|---|
-| **v1.2.21** | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/latest) | portable, ~14 MB, no Python needed |
+| **v1.2.22** | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/latest) | portable, ~14 MB, no Python needed |
+| v1.2.21 | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/tag/v1.2.21) | previous release |
 
 Every version lives under [**Releases**](https://github.com/justcamop555-pixel/HookIP/releases) —
 each release ships its built `HookIP.exe`, a `HookIP.exe.sha256` checksum, the

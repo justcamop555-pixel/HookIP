@@ -221,5 +221,18 @@ with tempfile.TemporaryDirectory() as d:
           str(left))
 
 print()
+# 9. session warn/error counters (status bar source)
+lg = lu.Log()
+lg.info('ok')
+lg.warn('w1')
+lg.warn('w2')
+lg.error('e1')
+check('counts: warnings and errors are counted',
+      lg.counts() == (2, 1), str(lg.counts()))
+check('counts: info/ok do not count', lg.counts()[0] == 2,
+      str(lg.counts()))
+
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)
+
+

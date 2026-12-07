@@ -242,6 +242,27 @@ check("current-user SID resolvable",
       bool(_sid) and _sid.startswith("S-1-"))
 shutil.rmtree(d5, ignore_errors=True)
 
+# EXPLICIT ACE BYPASS: /inheritance:r alone left an explicit Everyone
+# ACE on a pre-existing file/folder readable; a full reset must remove it.
+d6 = tempfile.mkdtemp()
+_explicit = os.path.join(d6, "keystore3.bin")
+with open(_explicit, "wb") as _f:
+    _f.write(b"opaque")
+subprocess.run(["icacls", _explicit, "/grant", "*S-1-1-0:R"],
+               capture_output=True, text=True)
+_before = subprocess.run(["icacls", _explicit], capture_output=True,
+                         text=True).stdout
+check("ACL test fixture: explicit Everyone ACE is present",
+      "Everyone" in _before or "S-1-1-0" in _before, _before[:200])
+check("harden_dir removes explicit foreign file ACEs",
+      dg.harden_dir(d6) is True)
+_after = subprocess.run(["icacls", _explicit], capture_output=True,
+                        text=True).stdout
+check("ACL hardening leaves no Everyone access on the keystore",
+      "Everyone" not in _after and "S-1-1-0" not in _after,
+      _after[:300])
+shutil.rmtree(d6, ignore_errors=True)
+
 with mock.patch.object(dg, "_current_user_sid", lambda: None):
     tmp = tempfile.mkdtemp()
     check("harden_dir without SID -> False", dg.harden_dir(tmp) is False)

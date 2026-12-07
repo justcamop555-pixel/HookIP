@@ -91,6 +91,72 @@ def _still_running(p):
         return False
 
 
+def reap_live(timeout_s=4.0):
+    """Wait (bounded) for live toast children to exit and forget them.
+
+    Orphan prevention at exit: processes created with
+    CREATE_NO_WINDOW are NOT tied to our job, so a toast still starting
+    when HookIP quits keeps a hidden powershell.exe alive for seconds.
+    Called on close; never raises. Returns how many were reaped."""
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    with _live_ps_lock:
+        procs = list(_live_ps)
+    gone = 0
+    for p in procs:
+        try:
+            left = max(0.05, deadline - time.monotonic())
+            p.wait(timeout=left)
+            gone += 1
+        except Exception:      # noqa: BLE001 - duck-typed/timeout
+            continue
+    with _live_ps_lock:
+        _live_ps[:] = [p for p in _live_ps if _still_running(p)]
+    return gone
+
+
+_REAPER_LOCK = threading.Lock()
+_REAPER: list = []          # one live reaper thread per toast
+
+
+def _reap_soon(proc):
+    """Reap + forget a toast child in the background.
+
+    LEAK FIXED: finished Popen objects stayed in _live_ps until the NEXT
+    toast ran its reaper sweep — on a quiet session every toast of the
+    day kept its process handle (and its memory) alive forever."""
+    def _wait():
+        # POLL, do not wait(): test doubles and objects that vanish mid-wait
+        # must never raise here, and a slot is only freed once the child is
+        # really gone.
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            try:
+                if proc.poll() is not None:
+                    break
+            except Exception:      # noqa: BLE001 - duck-typed fake
+                break
+            time.sleep(0.1)
+        else:
+            return                      # still alive after 30 s: the cap's
+                                        # own sweep will reap it later
+        with _live_ps_lock:
+            try:
+                _live_ps.remove(proc)
+            except ValueError:
+                pass
+        with _REAPER_LOCK:
+            if threading.current_thread() in _REAPER:
+                _REAPER.remove(threading.current_thread())
+    try:
+        th = threading.Thread(target=_wait, name="hookip-toast-reap",
+                              daemon=True)
+        with _REAPER_LOCK:
+            _REAPER.append(th)
+        th.start()
+    except Exception:          # noqa: BLE001 - the sweep still works
+        pass
+
+
 def reset_cooldown():
     """Forget the dedupe history (tests / 'notify me again anyway')."""
     with _cooldown_lock:
@@ -197,7 +263,7 @@ $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
                 _live_pending -= 1
         with _live_ps_lock:
             _live_ps.append(proc)
-        # RECORD THE STAMP BEFORE RELEASING THE IN-FLIGHT RESERVATION: the
+        _reap_soon(proc)        # RECORD THE STAMP BEFORE RELEASING THE IN-FLIGHT RESERVATION: the
         # reservation was released inside the Popen finally above, leaving a
         # tiny window in which a second thread saw no stamp and no in-flight
         # key and spawned the SAME toast. Hold the reservation until the

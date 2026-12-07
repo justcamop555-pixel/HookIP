@@ -116,7 +116,14 @@ rem   pyexpat (xml parser), _zstd/_bz2/_lzma (compression formats zipfile never
 rem   touches at runtime), _decimal (json uses _json), unittest/pydoc/
 rem   doctest/argparse (dev tooling), asyncio/multiprocessing/concurrent
 rem   (never used), xml/email/http.server (never used).
-set EXCLUDES=--exclude-module pyexpat --exclude-module _zstd --exclude-module _bz2 --exclude-module _lzma --exclude-module _decimal --exclude-module unittest --exclude-module pydoc --exclude-module doctest --exclude-module argparse --exclude-module asyncio --exclude-module multiprocessing --exclude-module concurrent --exclude-module xml --exclude-module curses
+rem   sqlite3 (no database), lib2to3/idlelib/tkinter.test (dev tooling),
+rem   PIL/numpy (never imported), setuptools/pip/pkg_resources/venv/
+rem   ensurepip/distutils (install-time only), zoneinfo (time.strftime),
+rem   xmlrpc/wsgiref/ftplib/netrc/nntplib/imaplib/poplib/smtplib/telnetlib
+rem   (unused stdlib clients). Each exclusion is a real size saving;
+rem   anything a module ACTUALLY imports stays by definition.
+set EXCLUDES=--exclude-module pyexpat --exclude-module _zstd --exclude-module _bz2 --exclude-module _lzma --exclude-module _decimal --exclude-module unittest --exclude-module pydoc --exclude-module doctest --exclude-module argparse --exclude-module asyncio --exclude-module multiprocessing --exclude-module concurrent --exclude-module xml --exclude-module curses 
+set EXCLUDES=%EXCLUDES% --exclude-module sqlite3 --exclude-module lib2to3 --exclude-module idlelib --exclude-module tkinter.test --exclude-module PIL --exclude-module numpy --exclude-module setuptools --exclude-module pip --exclude-module pkg_resources --exclude-module zoneinfo --exclude-module xmlrpc --exclude-module wsgiref --exclude-module ftplib --exclude-module netrc --exclude-module nntplib --exclude-module imaplib --exclude-module poplib --exclude-module smtplib --exclude-module telnetlib --exclude-module distutils --exclude-module venv --exclude-module ensurepip
 python -m PyInstaller --onefile --windowed %CLEAN% --noconfirm ^
   --name "%EXE_NAME%" ^
   --icon %ICON% ^

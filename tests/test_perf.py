@@ -174,6 +174,40 @@ def test_real_machine_smoke():
 test_real_machine_smoke()
 
 
+def test_tuning():
+    """Runtime feedback: a process that is hot (own CPU) AND heavy (own
+    RAM share) gets a slower UI cadence and smaller buffers, and the
+    original values come back when it is calm again. A single spiking
+    signal is not "under load" - see the CPU/RAM regression checks in
+    test_app_logic.py."""
+    p = tier_for(8, 16.0)
+    base = (p.dash_interval_ms, p.idle_dash_interval_ms, p.log_buffer,
+            p.log_screen_lines)
+    check("calm process: no change", p.tune(2.0, 1.0) == ""
+          and (p.dash_interval_ms, p.log_screen_lines) == (base[0], base[3]))
+    check("hot CPU alone does NOT tighten", p.tune(60.0, 1.0) == ""
+          and p.dash_interval_ms == base[0])
+    check("hot CPU + RAM tightens the cadence",
+          p.tune(60.0, 30.0) == "tighten"
+          and p.dash_interval_ms > base[0]
+          and p.idle_dash_interval_ms >= base[1]
+          and p.log_screen_lines < base[3])
+    check("still hot: idempotent (no cadence ratchet)",
+          p.tune(90.0, 50.0) == "" and p.dash_interval_ms <= 2000)
+    check("calm again restores the original budgets",
+          p.tune(1.0, 1.0) == "restore"
+          and (p.dash_interval_ms, p.idle_dash_interval_ms, p.log_buffer,
+               p.log_screen_lines) == base)
+    check("describe() reports the budgets it will actually use",
+          "DNS cache" in p.describe() and "log" in p.describe(),
+          p.describe())
+    check("tuning never raises on absurd input",
+          p.tune(float("inf"), float("nan")) in ("", "tighten"))
+
+
+test_tuning()
+
+
 def test_startup_import_diet():
     """The import chain used to pay ~60 ms for modules only rare paths
     need: urllib.request/error (http.client + email.parser — the update

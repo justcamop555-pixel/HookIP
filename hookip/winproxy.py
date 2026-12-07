@@ -57,6 +57,17 @@ _k32.WaitForMultipleObjects.argtypes = [wt.DWORD, ctypes.POINTER(wt.HANDLE), wt.
 _k32.WaitForMultipleObjects.restype = wt.DWORD
 _k32.CloseHandle.argtypes = [wt.HANDLE]
 _k32.CloseHandle.restype = wt.BOOL
+_k32.K32EnumProcesses.argtypes = [ctypes.POINTER(wt.DWORD), wt.DWORD,
+                                  ctypes.POINTER(wt.DWORD)]
+_k32.K32EnumProcesses.restype = wt.BOOL
+_k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD,
+                                            wt.LPWSTR,
+                                            ctypes.POINTER(wt.DWORD)]
+_k32.QueryFullProcessImageNameW.restype = wt.BOOL
+_k32.GetProcessTimes.argtypes = [wt.HANDLE, ctypes.c_void_p,
+                                 ctypes.c_void_p, ctypes.c_void_p,
+                                 ctypes.c_void_p]
+_k32.GetProcessTimes.restype = wt.BOOL
 
 HWND_BROADCAST = 0xFFFF
 WM_SETTINGCHANGE = 0x001A
@@ -358,6 +369,7 @@ def set_user_env_proxy(port, excluded=None):
     site must go direct for git/curl/pip the same way it does for the
     system proxy.
     Returns (ok, detail); detail is an honest reason when skipped."""
+    global _env_no_proxy_dropped
     port = int(port)
     env = {"HTTP_PROXY": f"http://127.0.0.1:{port}",
            "HTTPS_PROXY": f"http://127.0.0.1:{port}",
@@ -386,9 +398,37 @@ def set_user_env_proxy(port, excluded=None):
         return not _is_our_env_value(n, v, port=port, recorded=recorded)
 
     foreign = {n: v for n, v in cur.items() if _foreign(n, v)}
+    foreign_no_proxy = False
     if foreign:
-        return False, ("skipped — already set by something else: "
-                       + ", ".join(f"{n}={v}" for n, v in sorted(foreign.items())))
+        # A standalone foreign NO_PROXY is COMMON (corporate VPN, Docker,
+        # curl profiles) and is not a proxy configuration. Skipping the
+        # whole feature made CLI routing silently do nothing on those
+        # machines. Route HTTP/HTTPS, leave the user's NO_PROXY untouched;
+        # their direct-host list still wins for CLI clients.
+        if set(foreign) == {"NO_PROXY"}:
+            foreign_no_proxy = True
+            env.pop("NO_PROXY", None)
+            # Don't report a cap warning for a value we are NOT writing.
+            _env_no_proxy_dropped = 0
+        else:
+            return False, ("skipped — already set by something else: "
+                           + ", ".join(f"{n}={v}"
+                                       for n, v in sorted(foreign.items())))
+    elif "NO_PROXY" in cur and not _is_our_env_value(
+            "NO_PROXY", cur["NO_PROXY"], port=port, recorded=recorded):
+        # CONFLICT FIX: the PRESERVATION must survive the re-assert tick.
+        # The first call pops NO_PROXY from env and records only
+        # HTTP/HTTPS — but on the NEXT call the guard re-reads the env
+        # and the record no longer proves NO_PROXY ours, so the old code
+        # fell through to the write path and OVERWROTE the user's list
+        # with HookIP's own (the 'migrate stale bare list' rule ate a
+        # foreign list it could not prove). A NO_PROXY that is not
+        # provably ours — bare form, record match, or the exact computed
+        # form — is preserved here on EVERY call, while the provably-ours
+        # bare legacy form still migrates to the new list.
+        foreign_no_proxy = True
+        env.pop("NO_PROXY", None)
+        _env_no_proxy_dropped = 0
     # IDEMPOTENT FAST PATH: every value already matches what we would
     # write (re-Start after a crash-restart, or the guard's re-assert
     # tick). Skip the registry write, the record rewrite AND the
@@ -409,7 +449,7 @@ def set_user_env_proxy(port, excluded=None):
                                  excluded=excluded)
     # a stale NO_PROXY list is NEVER a no-op: the built-in
     # DeepAI hosts must be migrated in even when the old bare list was ours
-    _np_stale = ("NO_PROXY" in cur and
+    _np_stale = ("NO_PROXY" in env and "NO_PROXY" in cur and
                  str(cur.get("NO_PROXY") or "").strip()
                  != env["NO_PROXY"])
     if not _np_stale and all(_matches(n, v)
@@ -458,6 +498,15 @@ def set_user_env_proxy(port, excluded=None):
         pass    # best effort: exact-match cleanup also accepts the port form
     _broadcast_env_change()
     detail = f"HTTP_PROXY/HTTPS_PROXY → {env['HTTP_PROXY']}"
+    if foreign_no_proxy:
+        _np_tokens = [x.strip() for x in
+                      str(cur.get("NO_PROXY") or "").lower().split(",")]
+        detail += (" — existing NO_PROXY left untouched (excluded sites "
+                   "may still use the HookIP proxy in CLI tools)")
+        if "*" in _np_tokens:
+            detail += (" — WARNING: NO_PROXY=* makes CLI tools bypass "
+                       "HookIP completely; remove the * or disable CLI "
+                       "routing to avoid broken downloads")
     if _env_no_proxy_dropped:
         detail += (f" — NO_PROXY capped: {_env_no_proxy_dropped} of "
                    f"{len(_env_no_proxy_entries(excluded) or [])} "
@@ -485,6 +534,12 @@ def clear_user_env_proxy(port=None, excluded=None):
     if "NO_PROXY" in ours and "HTTP_PROXY" not in ours and \
             "HTTPS_PROXY" not in ours:
         ours.remove("NO_PROXY")
+    # A record WITH HTTP/HTTPS but WITHOUT NO_PROXY means this session
+    # deliberately preserved a foreign NO_PROXY (common VPN/Docker list).
+    # Do not mistake its bare loopback form for a value we wrote.
+    if ("NO_PROXY" in ours and recorded
+            and "NO_PROXY" not in recorded):
+        ours.remove("NO_PROXY")
     if not ours:
         if recorded:
             try:
@@ -508,7 +563,124 @@ def clear_user_env_proxy(port=None, excluded=None):
 
 
 
+# CLI processes that commonly cache the environment block for their whole
+# lifetime: a terminal/git/pip/Node session started BEFORE routing was armed
+# keeps the old (direct) environment even though Explorer was notified.
+_CLI_PROCESS_NAMES = frozenset({
+    "cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe",
+    "git.exe", "curl.exe", "wget.exe", "ssh.exe",
+    "scp.exe", "python.exe", "pythonw.exe", "node.exe", "npm.cmd",
+    "npx.cmd", "yarn.cmd", "pnpm.cmd", "pip.exe", "pip3.exe",
+    "winget.exe", "choco.exe", "java.exe", "mvn.cmd", "gradle.bat",
+    "go.exe", "cargo.exe", "conda.exe", "docker.exe",
+})
+
+
+def running_cli_processes(before=None, after=None):
+    """Names of CLI-capable processes running now (best effort).
+
+    `before`/`after` are epoch bounds on process creation time: use
+    before=armed_at to tell the user which already-open shells/CLI
+    sessions will NOT see a newly written HTTP_PROXY. Never raises;
+    access-denied/system processes are skipped. Returns sorted names."""
+    if os.name != "nt":
+        return []
+    try:
+        cap = 8192
+        pids = (wt.DWORD * cap)()
+        needed = wt.DWORD()
+        if not _k32.K32EnumProcesses(pids, ctypes.sizeof(pids),
+                                     ctypes.byref(needed)):
+            return []
+        count = min(cap, int(needed.value) // ctypes.sizeof(wt.DWORD))
+    except Exception:          # noqa: BLE001 - detection only
+        return []
+    me = os.getpid()
+    found = set()
+    for i in range(count):
+        pid = int(pids[i])
+        if not pid or pid == me:
+            continue
+        h = _k32.OpenProcess(0x1000, False, pid)   # QUERY_LIMITED
+        if not h:
+            continue
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            n = wt.DWORD(len(buf))
+            if not _k32.QueryFullProcessImageNameW(
+                    h, 0, buf, ctypes.byref(n)):
+                continue
+            name = os.path.basename(buf.value).lower()
+            if name not in _CLI_PROCESS_NAMES:
+                continue
+            if before is not None or after is not None:
+                created = (wt.FILETIME(), wt.FILETIME(),
+                           wt.FILETIME(), wt.FILETIME())
+                if not _k32.GetProcessTimes(
+                        h, ctypes.byref(created[0]), ctypes.byref(created[1]),
+                        ctypes.byref(created[2]), ctypes.byref(created[3])):
+                    continue
+                ft = (int(created[0].dwHighDateTime) << 32) | \
+                    int(created[0].dwLowDateTime)
+                start = ft / 10_000_000.0 - 11644473600.0
+                if before is not None and start >= before:
+                    continue
+                if after is not None and start <= after:
+                    continue
+            found.add(name)
+            if len(found) >= 32:
+                break
+        finally:
+            _k32.CloseHandle(h)
+    return sorted(found)
+
+
 # ----------------------------------------------------------------------
+def network_identity():
+    """Best-effort identity of the interface Windows would use for the
+    internet. GetBestInterface returns the default-route ifindex (and
+    fails when there is NO route) — this catches Wi-Fi<->Ethernet moves
+    whose DNS servers are identical, and a total disconnect that leaves
+    stale DNS values in the registry. Never raises."""
+    if os.name != "nt":
+        return "if:?"
+    try:
+        import socket as _socket
+        iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+        iphlpapi.GetBestInterface.argtypes = [wt.DWORD,
+                                              ctypes.POINTER(wt.DWORD)]
+        iphlpapi.GetBestInterface.restype = wt.DWORD
+        # IN_ADDR is a network-order 32-bit value; little-endian storage
+        # of these bytes is what ctypes passes on x64 Windows.
+        dest = int.from_bytes(_socket.inet_aton("8.8.4.4"), "little")
+        ifindex = wt.DWORD(0)
+        rc = int(iphlpapi.GetBestInterface(dest, ctypes.byref(ifindex)))
+        if rc == 0 and ifindex.value:
+            return f"if:{ifindex.value}"
+        # Distinguish "no route" (a real disconnect) from a transient
+        # API failure. Calling every transient failure a disconnect made
+        # the watcher reset caches and log a false network-loss event.
+        err = int(ctypes.get_last_error())
+        if err in (1168, 1231, 1232):   # NOT_FOUND / NET/ HOST_UNREACH
+            return "if:-"
+        return "if:?"
+    except Exception:  # noqa: BLE001 — location detection is best-effort
+        return "if:?"
+
+
+def dns_servers():
+    """DNS servers configured on this machine (sorted unique list).
+
+    Read-only registry view of the per-interface NameServer values.
+    Used to DETECT a filtering resolver (Cisco Umbrella / OpenDNS) so the
+    user is told why a site is blocked; it never changes DNS settings.
+    Never raises; empty when unreadable."""
+    sig = network_signature()
+    if sig.startswith("dns:"):
+        return [s for s in sig[4:].split(",") if s]
+    return []
+
+
 def network_signature():
     """A cheap identity of the CURRENT network: the DNS servers Windows
     has configured per interface (HKLM read, no admin needed), sorted and
@@ -965,6 +1137,8 @@ class SessionEndWatcher:
         self._tid = 0
         self._fired = False
         self._suspend_fired = False
+        self._ready = threading.Event()
+        self._lock = threading.Lock()
 
     # -- internals (run on the watcher thread) ---------------------------
     def _proc(self):
@@ -992,12 +1166,18 @@ class SessionEndWatcher:
             ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 
         def wnd_proc(hwnd, msg, wparam, lparam):
-            if msg in (WM_QUERYENDSESSION, WM_ENDSESSION) and not self._fired:
-                self._fired = True
-                try:
-                    self._on_end()
-                except Exception:
-                    pass
+            if msg == WM_QUERYENDSESSION:
+                # QUERY can be VETOED or the user can cancel shutdown. Only
+                # returning TRUE here allowed a cancelled shutdown to close
+                # HookIP (false positive). ENDSESSION tells us it is final.
+                return 1
+            if msg == WM_ENDSESSION:
+                if wparam and not self._fired:
+                    self._fired = True
+                    try:
+                        self._on_end()
+                    except Exception:
+                        pass
             elif msg == WM_POWERBROADCAST:
                 if wparam == PBT_APMSUSPEND and not self._suspend_fired:
                     self._suspend_fired = True
@@ -1041,6 +1221,7 @@ class SessionEndWatcher:
         hinst = _k32.GetModuleHandleW(None)
         wc.hInstance = hinst
         if not user32.RegisterClassW(ctypes.byref(wc)):
+            self._ready.set()
             return
         # WS_OVERLAPPED (no WS_VISIBLE): a real top-level window that
         # stays invisible but still receives the session-end broadcasts
@@ -1048,7 +1229,9 @@ class SessionEndWatcher:
             0, class_name, "HookIP session watch", 0,   # WS_OVERLAPPED
             0, 0, 0, 0, None, None, hinst, None)
         if not self._hwnd:
+            self._ready.set()
             return
+        self._ready.set()
         msg = wt.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             user32.TranslateMessage(ctypes.byref(msg))
@@ -1058,19 +1241,21 @@ class SessionEndWatcher:
 
     # -- API (any thread) -------------------------------------------------
     def start(self):
-        """Start watching; True when the watcher thread is running."""
+        """Start watching; True when the watcher window/thread is ready."""
         try:
+            with self._lock:
+                self._fired = False
+                self._suspend_fired = False
+                self._ready.clear()
+                self._hwnd = 0
             self._thread = threading.Thread(target=self._proc, daemon=True,
                                             name="hookip-endwatch")
             self._thread.start()
-            # the window must exist BEFORE the app reports 'watching' —
-            # a watcher without a window is a lie
-            import time as _time
-            deadline = _time.time() + 3.0
-            while not self._hwnd and _time.time() < deadline:
-                _time.sleep(0.05)
+            # Wait for a REAL result, not a fixed 3 s when the class/window
+            # creation fails immediately (that was a 3 s startup stall).
+            self._ready.wait(3.0)
             self._tid = self._thread.ident or 0
-            return bool(self._hwnd)
+            return bool(self._hwnd) and self._thread.is_alive()
         except Exception:
             self._thread = None
             return False

@@ -1,4 +1,7 @@
-"""Settings persistence for HookIP (%LOCALAPPDATA%\\HookIP\\settings.json)."""
+"""Settings persistence for HookIP.
+
+Default: %LOCALAPPDATA%\\HookIP\\settings.json; opt-in portable mode
+(HookIP.portable beside the exe) keeps settings/logs in that folder."""
 import json
 import os
 import threading
@@ -9,6 +12,56 @@ from . import APP_NAME
 from . import dataguard
 
 
+PORTABLE = False
+PORTABLE_FALLBACK = ""      # non-empty: marker found but its folder unusable
+
+
+def _portable_dirs():
+    """Directories that may hold the opt-in HookIP.portable marker.
+
+    Prefer the real frozen EXE, not argv[0]: a shortcut/association or a
+    launcher can pass a different argv[0], and the marker lives beside the
+    executable users actually copied. Source runs keep argv[0] (the script).
+    """
+    out = []
+    try:
+        if getattr(sys, "frozen", False):
+            exe = os.path.abspath(sys.executable or "")
+            if exe:
+                out.append(os.path.dirname(exe))
+    except OSError:
+        pass
+    try:
+        arg = os.path.abspath(sys.argv[0] or "")
+        d = os.path.dirname(arg) if arg else ""
+        if d and d not in out:
+            out.append(d)
+    except OSError:
+        pass
+    return out
+
+
+def _writable_dir(path):
+    """True when a tiny file can actually be created (ACL-aware, unlike
+    os.access on Windows). Never leaves the probe behind."""
+    probe = None
+    try:
+        # Lazy: importing tempfile (and its shutil dependency) at module
+        # level made every launch pay for a deferred-import regression.
+        import tempfile
+        fd, probe = tempfile.mkstemp(prefix=".hookip-write-", dir=path)
+        os.close(fd)
+        return True
+    except OSError:
+        return False
+    finally:
+        if probe:
+            try:
+                os.remove(probe)
+            except OSError:
+                pass
+
+
 def _detect_app_dir():
     r"""Data folder. Default: %LOCALAPPDATA%\HookIP.
 
@@ -17,14 +70,27 @@ def _detect_app_dir():
     usage where settings, logs and the crash backup travel with the
     stick and nothing touches the user profile. Opt-in via the marker
     (auto-detecting a writable exe dir would silently move EXISTING
-    users' settings and break their backups)."""
-    try:
-        exe = os.path.abspath(sys.argv[0] or "")
-        exe_dir = os.path.dirname(exe) if exe else ""
-        if exe_dir and os.path.isfile(os.path.join(exe_dir, "HookIP.portable")):
-            return exe_dir
-    except OSError:
-        pass
+    users' settings and break their backups).
+
+    STRONG FALLBACK: a read-only/Program-Files exe dir with a marker (a
+    copied folder without write permission) falls back to LOCALAPPDATA
+    instead of failing every save. PORTABLE_FALLBACK explains why.
+    """
+    global PORTABLE, PORTABLE_FALLBACK
+    PORTABLE = False
+    PORTABLE_FALLBACK = ""
+    for exe_dir in _portable_dirs():
+        try:
+            if not os.path.isfile(os.path.join(exe_dir, "HookIP.portable")):
+                continue
+            if _writable_dir(exe_dir):
+                PORTABLE = True
+                return exe_dir
+            PORTABLE_FALLBACK = (
+                f"portable marker found in {exe_dir}, but that folder is "
+                "not writable; using LOCALAPPDATA instead")
+        except OSError:
+            continue
     return os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
                         APP_NAME)
 
@@ -71,6 +137,13 @@ class Config:
         self.quarantined = False
         self.quarantine_path = None
         self.degraded = False
+        # A corrupt/unreadable settings file that could NOT be moved to
+        # .bad: defaults are shown for this session, but save() must never
+        # overwrite the original (the user's site list is still on disk).
+        self.save_blocked = False
+        # set when the primary file was missing/corrupt and the encrypted
+        # secondary copy supplied this session's settings
+        self.recovered_from_backup = False
         self.last_save_error = None
         # dict(DEFAULTS) SHARES nested mutables with the class default —
         # an in-place cfg.excluded.append(...) or strat_memory update would
@@ -113,17 +186,29 @@ class Config:
             # inject junk entries the PAC then carried verbatim
             seen = set()
             norm = []
+            # Reject entries that cannot be a domain/wildcard/IP: a
+            # hand-edited settings.json must not inject quotes, backslashes
+            # or ";" into ProxyOverride (semicolon is the list separator!)
+            # or into the PAC shExpMatch argument.
+            _bad = set('\\";/ \t\r\n\x00')
             for x in clean["excluded"]:
                 t = x.strip().lower().rstrip(".").strip()
-                if t and t not in seen:
-                    seen.add(t)
-                    norm.append(t)
+                if (not t or len(t) > 253 or any(c in _bad for c in t)
+                        or t in seen):
+                    continue
+                seen.add(t)
+                norm.append(t)
             clean["excluded"] = norm
-        if not isinstance(clean.get("pac_token"), str):
+        _tok = clean.get("pac_token")
+        if (not isinstance(_tok, str) or len(_tok) > 64
+                or not all(c.isascii() and (c.isalnum() or c in "-_")
+                           for c in _tok)):
             clean["pac_token"] = DEFAULTS["pac_token"]
         if not isinstance(clean.get("win_geometry"), str):
             clean["win_geometry"] = DEFAULTS["win_geometry"]
-        if not isinstance(clean.get("upstream_proxy"), str):
+        _up = clean.get("upstream_proxy")
+        if (not isinstance(_up, str) or len(_up) > 512
+                or any(ord(c) < 32 or ord(c) == 127 for c in _up)):
             clean["upstream_proxy"] = DEFAULTS["upstream_proxy"]
         sm = clean.get("strat_memory")
         now = int(time.time())
@@ -198,6 +283,40 @@ class Config:
             self.quarantined = True
         except OSError:
             self.quarantine_path = None
+            # PERMISSION/LOCK FAILURE: the unreadable file is still at the
+            # real settings path. Defaults are safe to show, but the first
+            # save would overwrite that original (the exact "all settings
+            # went fresh" data-loss report). Block saving for this session.
+            self.save_blocked = True
+
+    @staticmethod
+    def _backup_path():
+        return SETTINGS_PATH + ".bak"
+
+    @classmethod
+    def _load_backup(cls):
+        """Encrypted secondary copy: last line of defence when a cleanup
+        tool deletes or truncates settings.json. Returns a Config or None."""
+        try:
+            with open(cls._backup_path(), "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            return None
+        try:
+            text = raw.decode("utf-8")
+            if not text.startswith(dataguard.CFG_MAGIC):
+                return None
+            plain = dataguard.decrypt_bytes(text)
+            if plain is None:
+                return None
+            loaded = json.loads(plain.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(loaded, dict):
+            return None
+        c = cls(loaded)
+        c.recovered_from_backup = True
+        return c
 
     @classmethod
     def load(cls):
@@ -205,6 +324,21 @@ class Config:
             with open(SETTINGS_PATH, "rb") as fh:
                 raw_bytes = fh.read()
         except OSError:
+            # PRIMARY GONE: software cleanup/AV quarantine deleted it. The
+            # encrypted secondary copy keeps the user from starting fresh.
+            b = cls._load_backup()
+            if b is not None:
+                return b
+            try:
+                backup_exists = os.path.isfile(cls._backup_path())
+            except OSError:
+                backup_exists = False
+            if backup_exists and not dataguard.using_per_install_key():
+                # The backup may be perfectly good; the registry key is
+                # temporarily unreadable. Never let defaults overwrite it.
+                c = cls()
+                c.degraded = True
+                return c
             return cls()
         try:
             raw = raw_bytes.decode("utf-8")
@@ -232,6 +366,12 @@ class Config:
                 # never touches the .bad file.
                 c = cls()
                 c._quarantine()
+                b = cls._load_backup()
+                if b is not None:
+                    b.save_blocked = c.save_blocked
+                    b.quarantined = c.quarantined
+                    b.quarantine_path = c.quarantine_path
+                    return b
                 # the caller surfaces this loudly (log + toast) — the old
                 # file with the user's site list is recoverable at .bad
                 return c
@@ -245,6 +385,12 @@ class Config:
                 # same rules — the next save must not clobber it
                 c = cls()
                 c._quarantine()
+                b = cls._load_backup()
+                if b is not None:
+                    b.save_blocked = c.save_blocked
+                    b.quarantined = c.quarantined
+                    b.quarantine_path = c.quarantine_path
+                    return b
                 return c
             return cls(loaded)
         # legacy plaintext file (older version / manual edit): honor it;
@@ -259,6 +405,10 @@ class Config:
             c = cls()
             if raw.strip():          # an empty/whitespace file is just a
                 c._quarantine()      # never-saved placeholder — no history
+            b = cls._load_backup()
+            if b is not None:
+                b.save_blocked = c.save_blocked
+                return b
             return c                 # to preserve, leave it alone
         return cls(loaded)
 
@@ -273,6 +423,12 @@ class Config:
                 self.last_save_error = (
                     "degraded session: the encryption key could not be "
                     "read, existing settings were left untouched")
+                return False
+            if getattr(self, "save_blocked", False):
+                self.last_save_error = (
+                    "refused to overwrite the unreadable settings file; "
+                    "it could not be moved aside, so defaults were used "
+                    "without replacing the original")
                 return False
             try:
                 with open(SETTINGS_PATH, "rb") as fh:
@@ -292,6 +448,11 @@ class Config:
                         "session cannot decrypt (key unavailable)")
                     return False
             os.makedirs(APP_DIR, exist_ok=True)
+            # One encrypted payload for BOTH copies; the secondary copy is
+            # the recovery path when a cleanup/security tool later deletes
+            # or truncates the primary file.
+            payload = dataguard.encrypt_bytes(
+                json.dumps(self._data, indent=2).encode("utf-8"))
             # atomic write: settings.json is replaced only after the temp
             # file is fully on disk — a crash or power loss mid-save can no
             # longer corrupt the settings file (it used to truncate it)
@@ -303,11 +464,27 @@ class Config:
             with open(tmp, "w", encoding="utf-8") as fh:
                 # DPAPI-encrypted at rest: a copied settings.json shows no
                 # bypassed-site list, no port, nothing to profile
-                fh.write(dataguard.encrypt_bytes(
-                    json.dumps(self._data, indent=2).encode("utf-8")))
+                fh.write(payload)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, SETTINGS_PATH)
+            # SECONDARY COPY (best effort, atomic). A failure here must not
+            # fail the primary save; the watchdog/key recovery still work.
+            btmp = None
+            try:
+                btmp = self._backup_path() + f".{os.getpid()}." \
+                    f"{threading.get_ident()}.tmp"
+                with open(btmp, "w", encoding="utf-8") as bf:
+                    bf.write(payload)
+                    bf.flush()
+                    os.fsync(bf.fileno())
+                os.replace(btmp, self._backup_path())
+            except Exception:  # noqa: BLE001 — main save already succeeded
+                try:
+                    if btmp and os.path.exists(btmp):
+                        os.remove(btmp)
+                except OSError:
+                    pass
             self.last_save_error = None
             return True
         except OSError as exc:

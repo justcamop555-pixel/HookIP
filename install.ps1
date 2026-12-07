@@ -23,6 +23,23 @@ $ErrorActionPreference = "Stop"
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 $repo = "justcamop555-pixel/HookIP"
 $UA = "HookIP-installer"
+# UPGRADE IN PLACE: one-line installs default to the Desktop, so an
+# existing install elsewhere (e.g. Documents) used to create a SECOND
+# copy and leave the Run/autostart entry pointing at the old, unpatched
+# exe. When -Destination was not supplied, reuse the registered HookIP
+# exe's folder. Explicit -Destination always wins.
+if (-not $PSBoundParameters.ContainsKey("Destination")) {
+    try {
+        $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+        $runCmd = (Get-ItemProperty -Path $runKey -Name "HookIP" -ErrorAction SilentlyContinue).HookIP
+        if ($runCmd -match 'HookIP\.exe') {
+            $candidate = $runCmd.Trim().Trim('"')
+            if (Test-Path -LiteralPath $candidate) {
+                $Destination = Split-Path -Parent $candidate
+            }
+        }
+    } catch { }
+}
 # NO third-party mirrors: the exe, the checksum and the installer itself
 # must all come from GitHub only - a mirror serving a swapped exe would
 # defeat the SHA-256 fail-closed design the app enforces on itself.
@@ -96,6 +113,24 @@ Fix either way:
     (then this installer uses your login automatically), or
   * download HookIP.exe manually from the Releases page.
 "@
+}
+
+# A truncated download or an HTML/login page can exceed 1 MB and was
+# previously installed unverified when the checksum asset was missing.
+# Require a real Windows PE image (MZ header) first.
+try {
+    $fs = [IO.File]::OpenRead($dest)
+    $sig = New-Object byte[] 2
+    $n = $fs.Read($sig, 0, 2)
+    $fs.Close()
+    if ($n -ne 2 -or $sig[0] -ne 0x4D -or $sig[1] -ne 0x5A) {
+        Remove-Item $dest -Force -ErrorAction SilentlyContinue
+        throw "Downloaded HookIP.exe is not a Windows executable (missing MZ header)."
+    }
+} catch {
+    if ($_.Exception.Message -like "*not a Windows executable*") { throw }
+    Remove-Item $dest -Force -ErrorAction SilentlyContinue
+    throw "Downloaded HookIP.exe could not be validated as a Windows executable."
 }
 
 # 4) verify SHA-256 checksum published alongside the exe (supply-chain

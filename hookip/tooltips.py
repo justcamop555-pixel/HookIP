@@ -17,9 +17,9 @@ import tkinter as tk
 # hard blink; a short drift-up with alpha looks calm and gives the eye
 # a fraction of a second to place it. Any failure (window torn down
 # mid-animation, a WM without alpha support) falls back to instant.
-_FADE_STEPS = 6
-_FADE_INTERVAL_MS = 18
-_FADE_SLIDE_PX = 4
+_FADE_STEPS = 3
+_FADE_INTERVAL_MS = 10
+_FADE_SLIDE_PX = 2
 
 
 def _animate_in(win, x, y, anchor_widget=None):
@@ -68,7 +68,7 @@ def _animate_in(win, x, y, anchor_widget=None):
 
 
 class Tooltip:
-    def __init__(self, widget, text, delay=450, width=340, disabled_text=None):
+    def __init__(self, widget, text, delay=280, width=340, disabled_text=None):
         self.widget = widget
         self.text = text
         self.disabled_text = disabled_text   # None = show the normal text
@@ -170,10 +170,15 @@ class Tooltip:
             tip.wm_overrideredirect(True)
             tip.attributes("-topmost", True)
             tip.wm_geometry(f"+{x}+{y}")
+            try:
+                _wrap = max(160, min(self.width,
+                                   int(tip.winfo_screenwidth()) - 40))
+            except Exception:
+                _wrap = self.width
             lbl = tk.Label(
                 tip, text=text, bg="#12161f", fg="#e6e9f0",
                 relief="solid", borderwidth=1, font=("Segoe UI", 9),
-                justify="left", padx=8, pady=5, wraplength=self.width)
+                justify="left", padx=8, pady=5, wraplength=_wrap)
             lbl.pack()
             tip.bind("<Leave>", self._hide, add="+")
             tip.bind("<Enter>", self._hide, add="+")
@@ -274,10 +279,15 @@ class TreeviewTips:
             tip.wm_overrideredirect(True)
             tip.attributes("-topmost", True)
             tip.wm_geometry(f"+{x}+{y}")
+            try:
+                _wrap = max(160, min(self.width,
+                                   int(tip.winfo_screenwidth()) - 40))
+            except Exception:
+                _wrap = self.width
             lbl = tk.Label(
                 tip, text=text, bg="#12161f", fg="#e6e9f0",
                 relief="solid", borderwidth=1, font=("Segoe UI", 9),
-                justify="left", padx=8, pady=5, wraplength=self.width)
+                justify="left", padx=8, pady=5, wraplength=_wrap)
             lbl.pack()
             tip.bind("<Leave>", self._hide, add="+")
             tip.bind("<Enter>", self._hide, add="+")

@@ -10,11 +10,12 @@ import time
 from collections import deque
 from typing import Any, Callable
 
-from . import directlist, tlsfrag
+from . import antidebug, directlist, tlsfrag
 from .perf import profile
 from .doh import Resolver, ResolveError
 
 _MAX_CONNECTIONS = profile().max_connections
+_hide_tls = threading.local()   # per-worker "debugger-hidden" latch
 
 
 class ClientAbortError(OSError):
@@ -37,11 +38,21 @@ class ConnectDead(OSError):
     """The TCP connect itself failed (timed out / network unreachable /
     refused) before any ClientHello byte was sent. Fragmentation strategy
     changes cannot influence a SYN that never completed — retrying all 3
-    strategies is pure waste (~9 s for a dead host)."""
+    strategies is pure waste (~9 s for a dead host).
+
+    `silent=True` marks the subclass of failure where the server ACCEPTED
+    the connection and sent nothing back. Callers must branch on this flag,
+    not on English substrings in the message."""
+
+    def __init__(self, message="", *args, silent=False):
+        super().__init__(message, *args)
+        self.silent = silent
 
 
 class UpstreamDied(DpiReset):
-    pass
+    """The upstream server accepted the connection but died before ever
+    sending anything back (mid-handshake reset after our 1.5s probe window).
+    Retrying with a different fragmentation strategy can defeat it."""
 
 
 class UpRefused(OSError):
@@ -50,9 +61,6 @@ class UpRefused(OSError):
     reachability, so it must not open the dead-upstream circuit breaker
     (and trigger direct failover — the network REQUIRES the proxy; going
     direct against an auth failure would leak filtered traffic)."""
-    """The upstream server accepted the connection but died before ever
-    sending anything back (mid-handshake reset after our 1.5s probe window).
-    Retrying with a different fragmentation strategy can defeat it."""
 
 
 class Stats:
@@ -324,12 +332,67 @@ _VERIFY_SUFFIXES = (
     "rbx.com",                    # short Roblox download/redirect host
     "rbxstatic.com",              # Roblox static assets
     "robloxusercontent.com",      # Roblox asset/user-content delivery
+    "vhscdn.to",                  # VhsCDN video player (Cloudflare anti-bot
+                                  # fronts can reject a fragmented opening)
 )
+
+
+# ANTI-BOT CHALLENGE ENGINES (not the first-party asset CDNs): these MUST
+# see the unfragmented opening handshake even on a network that just
+# killed a raw handshake. A fragmented first attempt is exactly what makes
+# Turnstile/hCaptcha/Arkose loop "please try again" — the user cannot
+# enter the site at all. The raw timeout is the acceptable cost here.
+_CHALLENGE_SUFFIXES = (
+    "hcaptcha.com",
+    "recaptcha.net",
+    "recaptcha.com",
+    "challenges.cloudflare.com",
+    "arkoselabs.com",
+    "funcaptcha.com",
+)
+
+
+def _is_challenge_host(host):
+    h = (host or "").strip("[]").strip().lower().rstrip(".")
+    return any(h == s or h.endswith("." + s) for s in _CHALLENGE_SUFFIXES)
 
 
 def _is_verify_host(host):
     h = (host or "").strip("[]").strip().lower().rstrip(".")
     return any(h == s or h.endswith("." + s) for s in _VERIFY_SUFFIXES)
+
+
+# TLS alert descriptions that a SNI/ClientHello filter typically returns
+# when it cannot parse the split handshake. Treating these as DPI (not a
+# dead upstream) is what gives them the raw last-resort + adaptive round.
+_SNI_REJECT_ALERTS = frozenset({
+    40,    # handshake_failure
+    49,    # access_denied
+    70,    # protocol_version
+    71,    # insufficient_security
+    112,   # unrecognized_name (explicit SNI rejection)
+})
+
+
+def _tls_alert(data):
+    """Return (level, description) of the FIRST TLS Alert at a real record
+    boundary, else None. Level 2 is fatal, 1 warning."""
+    i = 0
+    n = len(data or b"")
+    while i + 7 <= n:
+        typ = data[i]
+        length = int.from_bytes(data[i + 3:i + 5], "big")
+        if typ == 0x15:
+            return data[i + 5], data[i + 6]
+        if length == 0 or i + 5 + length > n:
+            return None
+        i += 5 + length
+    return None
+
+
+def _tls_alert_in(data):
+    """True when a complete TLS record at a real record boundary is an Alert."""
+    return _tls_alert(data) is not None
 
 
 def _set_keepalive(sock, idle=30, interval=5):
@@ -499,6 +562,10 @@ def _silent_handshake_dead(exc):
     a refused/unreachable TCP connect, which no split can fix. Human-
     verification hosts open with raw, so their ONLY fallback used to be a
     hard break here; the challenge then failed with no fragmented try."""
+    if getattr(exc, "silent", False):
+        return True
+    # BACKWARD COMPAT: tests/older callers may still construct the message
+    # by hand; never let the structured flag remove that fallback.
     s = str(exc or "").lower()
     return "accepted the connection" in s and "sent nothing back" in s
 
@@ -657,6 +724,11 @@ class ProxyServer:
         self.resolver = Resolver(cfg, log, chunk=cfg.fragment_size)
         self._strat_pref = {}                 # host -> strategy that last worked
         self._strat_ts = {}                   # host -> epoch of the last put
+        # host -> (expiry, strategy) of the split that DPI just killed.
+        # The next connection must NOT start with that same losing split;
+        # adaptive retry across connections is what breaks the browser's
+        # "same handshake fails, retry forever" loop.
+        self._strat_bad = {}
         self._strat_cap = 512                 # keep the memory map bounded
         # strategy memory SURVIVES restarts: seeded from settings at start,
         # persisted back every 5 min (and by the app AFTER the system
@@ -750,6 +822,7 @@ class ProxyServer:
         # the first attempt of the NEXT connection, instead of replaying
         # the same losing handshake every time.
         self._dpi_hist = {}                   # guarded by _fails_lock
+        self._raw_blocked = {}                # host -> raw-first suppressed until
         # one lock for the shared state dicts above (_strat_pref,
         # _blocked_seen, _cut_seen, _failnote_seen): they are mutated from
         # many threads and bare next(iter(...)) evictions can raise
@@ -834,34 +907,69 @@ class ProxyServer:
         return list(ips)
 
     # ------------------------------------------------------------------
-    def start(self):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        # Exclusive bind: WITHOUT this, Windows lets a second process bind the
-        # same port and a stale/zombie listener silently steals the traffic
-        # (clients connect to the old socket and hang or get dropped).
-        # SO_REUSEADDR must NOT be used here for that reason.
+    def _bind_listener(self, allow_fallback=True):
+        """Bind 127.0.0.1, falling back when the configured port is taken.
+
+        "Always listen" cannot mean "always use one number": Windows
+        reserves dynamic blocks (Hyper-V/WSL/Docker), another local app may
+        own the port, and a stale HookIP can leave an exclusive listener.
+        Try the configured port, a small deterministic range, then an OS-
+        chosen ephemeral port. The ACTUAL port replaces cfg.port so the
+        system proxy, PAC, watchdog and UI all point at what is listening.
+        """
         try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        except (AttributeError, OSError):
-            pass
-        try:
-            sock.bind(("127.0.0.1", self.cfg.port))
-        except OSError as exc:
-            sock.close()
-            werr = getattr(exc, "winerror", None)
-            if werr == 10013:
-                # WSAEACCES: the port is inside a Windows RESERVED port
-                # range (Hyper-V/WSL/Docker reserve big dynamic blocks) or
-                # blocked by policy — 'in use' would send the user chasing
-                # a process that does not exist
+            base = int(self.cfg.port)
+        except (TypeError, ValueError):
+            base = 8890
+        candidates = [base]
+        if allow_fallback:
+            candidates.extend(p for p in range(18890, 18900) if p != base)
+            candidates.append(0)             # OS chooses a free port
+        last_exc = None
+        for ask in candidates:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            # Exclusive bind: WITHOUT this, Windows lets a second process
+            # bind the same port and a stale/zombie listener silently
+            # steals the traffic. SO_REUSEADDR must NOT be used here.
+            try:
+                sock.setsockopt(socket.SOL_SOCKET,
+                                socket.SO_EXCLUSIVEADDRUSE, 1)
+            except (AttributeError, OSError):
+                pass
+            try:
+                sock.bind(("127.0.0.1", ask))
+                chosen = int(sock.getsockname()[1])
+            except OSError as exc:
+                last_exc = exc
+                sock.close()
+                continue
+            if chosen != base:
+                _why = str(last_exc) if last_exc is not None \
+                    else "reserved or in use"
+                self.log.warn(
+                    f"Local port {base} is unavailable ({_why}); "
+                    f"listening on 127.0.0.1:{chosen} instead for this "
+                    "session. The system proxy and PAC use this port too; "
+                    "change it in Settings if you need a fixed number.")
+            self.cfg.port = chosen
+            return sock
+        if not allow_fallback and last_exc is not None:
+            if getattr(last_exc, "winerror", None) == 10013:
                 raise OSError(
-                    f"port {self.cfg.port} is blocked by Windows (access "
-                    "denied) — it falls inside a reserved port range "
+                    f"port {base} is blocked by Windows (access denied) — "
+                    "it falls inside a reserved port range "
                     "(Hyper-V/WSL/Docker reserve large blocks) or policy. "
-                    "Pick a different port in Settings.") from exc
+                    "Pick a different port in Settings.") from last_exc
             raise OSError(
-                f"port {self.cfg.port} is already in use by another program "
-                f"({exc}) — change the port in Settings or close the other app") from exc
+                f"port {base} is already in use by another program "
+                f"({last_exc}) — change the port in Settings or close the "
+                "other app") from last_exc
+        raise OSError(
+            f"no usable local port (tried {base}, 18890-18899 and an "
+            f"OS-assigned port): {last_exc}") from last_exc
+
+    def start(self, allow_fallback=False):
+        sock = self._bind_listener(allow_fallback)
         sock.listen(profile().accept_backlog)   # hardware-scaled backlog
         self._lsock = sock
         self.running = True
@@ -1054,6 +1162,8 @@ class ProxyServer:
         with self._fails_lock:
             self._fails = {}
             self._dpi_hist = {}
+            self._raw_blocked = {}
+            self._strat_bad = {}
             self._no_reply.clear()
         self._strat_dirty = True            # persisted history forgets too
         r = self.resolver
@@ -1168,6 +1278,58 @@ class ProxyServer:
                         "loop, right-click its line in the Log tab and "
                         "choose 'Exclude this site (goes direct)'.")
 
+    def _note_raw_blocked(self, host):
+        """Remember that raw/unfragmented TLS was just killed for this
+        host. A fresh anti-bot host still gets raw first, but a network
+        that kills raw must not make every later page load pay the same
+        failed raw attempt. Fragmented strategies go first while blocked;
+        raw remains the fallback."""
+        if not host:
+            return
+        with self._fails_lock:
+            if len(self._raw_blocked) > 256:
+                now = time.time()
+                for h in [h for h, t in self._raw_blocked.items()
+                          if t < now - 300]:
+                    self._raw_blocked.pop(h, None)
+                if len(self._raw_blocked) > 256:
+                    oldest = sorted(self._raw_blocked.items(),
+                                    key=lambda kv: kv[1])
+                    for h, _t in oldest[:len(self._raw_blocked) - 256]:
+                        self._raw_blocked.pop(h, None)
+            self._raw_blocked[host] = time.time()
+
+    def _raw_blocked_recent(self, host, window=300.0):
+        with self._fails_lock:
+            t = self._raw_blocked.get(host)
+            return bool(t and time.time() - t < window)
+
+    def _clear_raw_blocked(self, host):
+        with self._fails_lock:
+            self._raw_blocked.pop(host, None)
+
+    def _note_strat_bad(self, host, strategy):
+        """Remember the split DPI just killed for this host (bounded)."""
+        if not host or not strategy:
+            return
+        with self._fails_lock:
+            if len(self._strat_bad) > 256 and host not in self._strat_bad:
+                self._strat_bad.pop(next(iter(self._strat_bad)), None)
+            self._strat_bad[host] = (time.time() + 300, strategy)
+
+    def _strat_bad_recent(self, host):
+        with self._fails_lock:
+            entry = self._strat_bad.get(host)
+            if entry and entry[0] > time.time():
+                return entry[1]
+            if entry:
+                self._strat_bad.pop(host, None)
+        return None
+
+    def _clear_strat_bad(self, host):
+        with self._fails_lock:
+            self._strat_bad.pop(host, None)
+
     def _note_dpi(self, host):
         """Record a DPI reset for `host` — the adaptive-retry memory.
 
@@ -1246,6 +1408,13 @@ class ProxyServer:
 
     # ------------------------------------------------------------------
     def _handle(self, csock):
+        if not getattr(_hide_tls, "hidden", False):
+            # Hide each connection worker from ordinary debugger events too:
+            # hiding only the UI thread left proxy threads breakpoint-able.
+            # Thread-local means once per worker, no object monkey-patching
+            # (and no unbounded thread-id map).
+            antidebug.hide_current_thread()
+            _hide_tls.hidden = True
         ssock = None
         host = ""
         port = 0               # bound before try: the attribution fix in
@@ -1390,7 +1559,8 @@ class ProxyServer:
                 else:
                     # parallel connections to the same dead host: log once
                     self.log.debug(f"{msg} — blocked/dead upstream (repeat within 5 min, suppressed)")
-            elif "sent nothing back" in msg and (
+            elif (getattr(exc, "silent", False)
+                  or "sent nothing back" in msg) and (
                     self._silent_streak(host) >= 3):
                 blocked = True
                 key2 = host or msg[:80]
@@ -1693,6 +1863,20 @@ class ProxyServer:
         # what actually worked last time
         with self._state_lock:
             pref = self._strat_pref.get(host)
+        # DPI ACROSS CONNECTIONS: do not open the next connection with the
+        # split that was JUST killed. A browser retries the same URL many
+        # times; replaying the same losing strategy made the site look
+        # permanently disconnected even though another split could work.
+        _bad = self._strat_bad_recent(host)
+        if _bad and not _is_challenge_host(host):
+            if not pref or pref == _bad:
+                for _cand in ("smart", "chunk", "random"):
+                    if _cand != _bad:
+                        pref = _cand
+                        break
+                self.log.debug(
+                    f"{host}: DPI killed {_bad} last time — starting the "
+                    f"next connection with {pref} instead")
         strategies = [s for s in (pref, self.cfg.strategy) if s and s != "raw"]
         # DEDUPE: the remembered winner is often the configured default
         # (smart won while smart is the default) — the list comprehension
@@ -1717,20 +1901,41 @@ class ProxyServer:
         # host keeps raw first regardless (its 2-attempt budget must
         # include the challenge-compatible attempt).
         if not excl and _is_verify_host(host) and "raw" not in strategies:
-            # ALWAYS raw-first for a verification host. The challenge engine
-            # fingerprints the TLS handshake: a fragmented opening makes it
-            # reject the session ("refused to connect"/"Please try again")
-            # even when the tunnel itself works. The previous hot-DPI guard
-            # moved raw to LAST after two network kills, which fixed
-            # connectivity but broke Roblox/Arkose verification. Raw is
-            # still allowed to fail; the fragmented strategies follow as
-            # fallback, so a filtered network is not abandoned.
-            strategies.insert(0, "raw")
-            self.log.debug(
-                f"{host}: human-verification host — unfragmented handshake "
-                "first (anti-bot engines flag fragmented TLS; Roblox/Arkose "
-                "'Please try again' loops); fragmented strategies remain "
-                "fallback if raw is blocked")
+            # Remembered winner wins: if fragmentation ALREADY worked for
+            # this host, replaying the raw handshake first costs a full
+            # timeout on a filtered network and makes Roblox gameplay
+            # stutter ("sometimes refused"). Raw still remains the second
+            # attempt so an anti-bot challenge can fall back to it. Only a
+            # fresh host (or one whose remembered winner IS raw) opens raw.
+            if _is_challenge_host(host):
+                # CHALLENGE ENGINE: raw first even after a raw DPI kill.
+                # A fragmented opening is the actual failure mode here;
+                # one raw timeout is cheaper than making the site
+                # unenterable. Fragmented strategies remain fallback.
+                strategies.insert(0, "raw")
+                self.log.debug(
+                    f"{host}: anti-bot challenge host — unfragmented "
+                    "handshake first even after an earlier raw loss")
+            elif self._raw_blocked_recent(host):
+                # Fresh anti-bot hosts still open raw; once raw has just
+                # been DPI-killed on this network, replaying it first on
+                # every page load is what made some sites look broken.
+                strategies.insert(1, "raw")
+                self.log.debug(
+                    f"{host}: raw was DPI-killed recently — fragmented "
+                    "attempt first; raw kept as the anti-bot fallback")
+            elif pref in ("smart", "chunk", "random"):
+                strategies.insert(1, "raw")
+                self.log.debug(
+                    f"{host}: remembered {pref} strategy first; raw "
+                    "reserved as the anti-bot fallback")
+            else:
+                strategies.insert(0, "raw")
+                self.log.debug(
+                    f"{host}: human-verification host — unfragmented "
+                    "handshake first (anti-bot engines flag fragmented TLS; "
+                    "Roblox/Arkose 'Please try again' loops); fragmented "
+                    "strategies remain fallback if raw is blocked")
         if excl:
             # excluded hosts: single attempt, no retry noise (strategies is
             # never empty — cfg.strategy is validated — but slicing keeps
@@ -1743,8 +1948,17 @@ class ProxyServer:
             # raw opening, one fragmented fallback must still run, or the
             # challenge host would be unreachable for the whole cap window
             # — every connection during the cap would replay only raw)
-            strategies = strategies[:2] if _is_verify_host(host) \
-                else strategies[:1]
+            # STRONG ROBLOX FALLBACK: raw + TWO fragmented strategies.
+            # The old 2-attempt cap left a blocked raw + one unlucky
+            # fragmentation with no third chance on a game/download
+            # connection.
+            # A host with RECENT DPI kills gets a second fragmented try
+            # even while repeat-capped: one strategy + raw was the
+            # "fails again and does nothing" case on networks that kill
+            # the remembered split but allow another pattern.
+            _cap_attempts = (3 if _is_verify_host(host)
+                             else (2 if hot_kills else 1))
+            strategies = strategies[:_cap_attempts]
         # was this host ALREADY repeat-failure-capped BEFORE this connection?
         # (captured here: _note_fail below caps non-DPI failures immediately,
         # so reading it after the loop would be always-true)
@@ -1853,9 +2067,11 @@ class ProxyServer:
         # fast path used to bypass it and hand the filter a free kill on
         # every connection of a raw-pref host — the same hole the
         # verify-host guard closed for non-pref hosts.
-        fast_raw = pref == "raw" and (
-            _is_verify_host(host)
-            or not (hot_kills >= 2 and not self._recent_fail(host)))
+        fast_raw = (pref == "raw"
+                    and not self._raw_blocked_recent(host)
+                    and (_is_verify_host(host)
+                         or not (hot_kills >= 2
+                                 and not self._recent_fail(host))))
         if pref == "raw" and not fast_raw:
             self.log.debug(
                 f"{host}: raw is remembered, but the network is currently "
@@ -1885,7 +2101,9 @@ class ProxyServer:
                     # a stale silence counter (and paid the adaptive second
                     # round on its next connections).
                     self._remember_strat(host, "raw")
+                    self._clear_raw_blocked(host)
                     self._note_reply(host)
+                    self._clear_strat_bad(host)
                     return ssock
                 except ResolveError:
                     raise
@@ -1917,6 +2135,8 @@ class ProxyServer:
                             # fake 'kills' could evict a REAL host's
                             # adaptive memory)
                             self._note_dpi(host)
+                            self._note_raw_blocked(host)
+                            self._note_strat_bad(host, "raw")
                         if frag_now != stealth:
                             # SAME ESCALATION as the in-loop path: the raw
                             # opening was killed, so the fragmented fallbacks
@@ -1947,6 +2167,7 @@ class ProxyServer:
                         # fragmented ClientHello is exactly the fallback
                         # that can defeat it — do not stop retrying.
                         if _is_verify_host(host) and _silent_handshake_dead(exc):
+                            self._note_raw_blocked(host)
                             need_backoff = True
                             self.log.debug(
                                 f"{host}: unfragmented handshake accepted "
@@ -1992,9 +2213,11 @@ class ProxyServer:
                                           frag_size=frag_now,
                                           force_no_frag=(strategy == "raw"))
                 self._remember_strat(host, strategy)
+                self._clear_raw_blocked(host)
                 self._note_reply(host) # the host answers — forget the silence
+                self._clear_strat_bad(host)
                 return ssock
-            except ResolveError as exc:
+            except ResolveError:
                 # DNS-level failure (NXDOMAIN / SERVFAIL / sinkhole-only /
                 # verified NODATA): re-fragmenting the ClientHello cannot
                 # make a name resolve, so retrying strategies is pure waste
@@ -2028,7 +2251,13 @@ class ProxyServer:
                 # per connection gives the rotation a chance at a different
                 # IP before giving up; a resolver that genuinely answers the
                 # same IP twice just fails twice (~3 s extra, once).
-                saw_dpi = False
+                # Do NOT erase earlier DPI evidence from this SAME
+                # connection: the first strategy may have been reset by
+                # DPI and the next connect may die for a route reason.
+                # Clearing saw_dpi here skipped the raw last resort and
+                # the adaptive second round, so a host with one transient
+                # dead edge looked like a plain dead route ("error but
+                # nothing retried").
                 last_err = exc
                 attempt_errors.append(f"{strategy}: {exc}")
                 self.log.debug(f"{host}: attempt {attempt+1} ({strategy}) failed: {exc}")
@@ -2064,6 +2293,7 @@ class ProxyServer:
                     dpi_kills += 1
                     if not excl:      # excluded hosts: no DPI memory (see raw-pref branch)
                         self._note_dpi(host)
+                        self._note_strat_bad(host, strategy)
                     if frag_now != stealth:
                         # ADAPTIVE ESCALATION: after the first kill in
                         # this connection, every remaining fragmented
@@ -2098,7 +2328,9 @@ class ProxyServer:
         # NOT when raw was ALREADY tried this connection (a raw-pref or
         # verify host opens with it): replaying the identical losing
         # handshake is exactly the waste the dedupe exists for.
-        _raw_last_reason = saw_dpi or isinstance(last_err, UpstreamDied)
+        _raw_last_reason = (saw_dpi
+                            or isinstance(last_err, UpstreamDied)
+                            or _silent_handshake_dead(last_err))
         if (_raw_last_reason and not excl
                 and (time.time() - t_start) < self._TUNNEL_BUDGET
                 and not any(s == "raw" for s, _f in tried_combos)):
@@ -2121,7 +2353,9 @@ class ProxyServer:
                     "tiny segments); protection was still active for the "
                     "handshake attempt itself.")
                 self._remember_strat(host, "raw")
+                self._clear_raw_blocked(host)
                 self._note_reply(host) # the host answers — forget the silence
+                self._clear_strat_bad(host)
                 return ssock
             except (OSError, ResolveError) as exc2:
                 attempt_errors.append(f"unfragmented: {exc2}")
@@ -2135,6 +2369,8 @@ class ProxyServer:
                     # 3 of the 4 kills, under-counting the hot threshold.
                     dpi_kills += 1
                     self._note_dpi(host)
+                    self._note_raw_blocked(host)
+                    self._note_strat_bad(host, "raw")
                     need_backoff = True
         # FLAP RETRY / ADAPTIVE SECOND ROUND: one more fresh attempt when
         # the 6 s budget allows.
@@ -2159,10 +2395,10 @@ class ProxyServer:
         # — replaying one that died is a pure repeat (the middlebox kills
         # the same handshake again); for a flapping host a repeat of
         # 'smart' IS the tool (another SYN in the lottery).
-        # saw_dpi is reset to False by a ConnectDead attempt (the TCP
-        # connect died before any hello) — but this connection DID send
-        # fragmented handshakes that outlived their probe, which is the
-        # 'host went silent' signature this round exists for.
+        # A ConnectDead after an earlier DPI kill no longer erases that
+        # evidence (the raw last resort and this round are still valid).
+        # A pure silent round is the 'host went silent' signature this
+        # second attempt exists for.
         silent_round = dpi_kills == 0 and self._silent_streak(host) > 0
         second_strategy = "smart"
         if silent_round and not saw_dpi:
@@ -2189,6 +2425,23 @@ class ProxyServer:
                     break
             else:
                 second_strategy = None   # every combination already died
+        # Never replay a (strategy, stealth) combination that already
+        # died in this connection; the old has_pref branch could set the
+        # default "smart" a second time and burn the whole retry budget
+        # on an identical handshake.
+        if second_strategy is not None:
+            _second_frag = stealth if saw_dpi else None
+            _combo_key = ((second_strategy, None)
+                          if second_strategy == "raw"
+                          else (second_strategy, _second_frag))
+            if (_combo_key in tried_combos
+                    and (saw_dpi or silent_round)):
+                for cand in ("smart", "chunk", "random"):
+                    if (cand, stealth if saw_dpi else None) not in tried_combos:
+                        second_strategy = cand
+                        break
+                else:
+                    second_strategy = None
         if not excl and second_strategy and (has_pref or silent_round or
                          (saw_dpi and not was_capped)) and \
                 (time.time() - t_start) < 6.0:
@@ -2234,6 +2487,7 @@ class ProxyServer:
                     # picked by the dedupe above)
                     self._remember_strat(host, second_strategy)
                 self._note_reply(host) # the host answers
+                self._clear_strat_bad(host)
                 return ssock
             except (OSError, ResolveError) as exc3:
                 attempt_errors.append(f"second-round({second_strategy}): {exc3}")
@@ -2281,7 +2535,6 @@ class ProxyServer:
             socks, errors = self._connect_round(candidates, port, timeout)
         if socks:
             return socks[0]
-            return socks[0]
         last = errors[-1] if errors else "timeout"
         raise OSError(f"all {len(candidates)} addresses failed ({last})")
 
@@ -2328,13 +2581,37 @@ class ProxyServer:
             dead = self._dead_edge.get(host)
             if dead and now_s - dead[0] <= self._DEAD_EDGE_WINDOW \
                     and dead[1] == primary_key:
-                # FAIL FAST EXACTLY ONCE: the optimization exists for the
-                # IMMEDIATE retry the client fires after a timeout (the old
-                # flow burned ~9 s re-dialing the identical dead edge). It
-                # used to keep suppressing EVERY retry for the whole window,
-                # so a 2 s Roblox edge blip turned into 10 s of instant
-                # "identical set not re-dialled" failures - exactly the rare
-                # "lost connection" the user sees. Clear the record as we
+                # STRONG ROBLOX FALLBACK: never fail fast when another
+                # regional edge is known/advertisable. Race the alternates
+                # instead of telling the game client "refused" on a host
+                # whose geo-DNS gave it a different working edge.
+                _alt_fn = getattr(self.resolver, "alt_positive", None)
+                _alts = [ip for ip in (_alt_fn(host) if _alt_fn else [])
+                         if ip not in ips][:3]
+                if not _alts:
+                    _ask_fn = getattr(self.resolver, "query_other_edges", None)
+                    if _ask_fn is not None:
+                        try:
+                            _alts = [ip for ip in _ask_fn(host)
+                                     if ip not in ips][:3]
+                        except Exception:  # noqa: BLE001
+                            _alts = []
+                if _alts:
+                    self.log.debug(
+                        f"{host}:{port} dead edge recorded, but "
+                        f"{len(_alts)} alternate edge(s) are available — "
+                        "trying them before failing fast")
+                    try:
+                        return self._connect_parallel(
+                            ips + _alts, port, timeout=3.0)
+                    except OSError as alt_exc:
+                        self.log.debug(
+                            f"{host}:{port} alternate Roblox edge(s) "
+                            f"also failed: {alt_exc}")
+                        raise
+                # FAIL FAST EXACTLY ONCE, only when there is nowhere else
+                # to go: the optimization exists for the IMMEDIATE retry
+                # the client fires after a timeout. Clear the record as we
                 # fail: the NEXT retry dials the fresh set and recovers.
                 self._dead_edge.pop(host, None)
                 raise OSError(f"all {len(ips)} address(es) timed out moments "
@@ -2353,6 +2630,21 @@ class ProxyServer:
             alt_fn = getattr(self.resolver, "alt_positive", None)
             alts = [ip for ip in (alt_fn(host) if alt_fn else [])
                     if ip not in ips][:3]
+            if not alts and not excl:
+                # POOL EMPTY BUT THE ANSWER MAY BE WRONG/REACHABLE-ELSEWHERE:
+                # the resolved set was cached by a resolver that answered
+                # an address this network cannot reach (Umbrella-style
+                # filtered/geo answer). Ask the resolver for a FRESH answer
+                # from the other resolvers ONLY on a connect failure - the
+                # old flow replayed the identical cached set via the
+                # strategies loop and never re-asked.
+                bust = getattr(self.resolver, "query_other_edges", None)
+                if bust is not None:
+                    try:
+                        alts = [ip for ip in bust(host)
+                                if ip not in ips][:3]
+                    except Exception:   # noqa: BLE001 - best effort only
+                        alts = []
             if not alts and not excl:
                 # the pool was empty — ASK the other resolvers for their
                 # regional edges (the clientsettingscdn case: every
@@ -2720,21 +3012,34 @@ class ProxyServer:
                     probe_ms = (time.time() - t2) * 1000
                     if r:
                         self._note_reply(host)
-                        probe = server.recv(5, socket.MSG_PEEK)
+                        # Peek a whole first flight, not just one byte:
+                        # video/CDN fronts may send a ServerHello record
+                        # and THEN an Alert rejecting the fragmented
+                        # opening. Scanning record boundaries catches that;
+                        # a raw single-byte check missed it and relayed the
+                        # refusal to the browser.
+                        probe = server.recv(4096, socket.MSG_PEEK)
                         if probe == b"":
                             raise DpiReset(
                                 f"{host}:{port} server closed right after "
                                 f"ClientHello (possible DPI reset)")
-                        if probe[:1] == b"\x15":
-                            # TLS Alert record immediately after the hello.
-                            # Anti-bot/CDN fronts use this to reject a
-                            # fragmented opening; treating it as an upstream
-                            # death (not a network DPI kill) lets the outer
-                            # loop try the raw handshake without poisoning
-                            # cross-connection DPI memory.
+                        _alert = _tls_alert(probe)
+                        if _alert is not None:
+                            _level, _desc = _alert
+                            if _level == 2 and _desc in _SNI_REJECT_ALERTS:
+                                # EXPLICIT SNI/fragment rejection: a
+                                # handshake_failure/unrecognized_name during
+                                # the split opening is a filter verdict, not
+                                # a dead upstream. Mark it DPI so the raw
+                                # last resort + adaptive round still run.
+                                raise DpiReset(
+                                    f"{host}:{port} server/filter rejected "
+                                    f"the {strategy} handshake with TLS "
+                                    f"alert {_desc} (possible SNI filtering)")
                             raise UpstreamDied(
                                 f"{host}:{port} server rejected the "
-                                f"{strategy} handshake with a TLS alert")
+                                f"{strategy} handshake with a TLS alert "
+                                f"(level {_level}, description {_desc})")
                     else:
                         self._bump_silent(host)
                         if quiet:
@@ -2750,7 +3055,7 @@ class ProxyServer:
                                 "connect timeout is what reports this "
                                 "as refused/unreachable) "
                                 f"({self._silent_streak(host)} silent "
-                                "connections in a row)")
+                                "connections in a row)", silent=True)
                 except (ConnectionResetError, ConnectionAbortedError,
                         BrokenPipeError) as exc:
                     raise DpiReset(
@@ -2803,6 +3108,7 @@ class ProxyServer:
         sent = initial_up          # detection counter (always counts)
         up = initial_up if count_first else 0
         down = len(initial_down)   # CONNECT-tail bytes came from upstream
+        down_progress = bool(initial_down)   # ...so that IS progress
         if initial_down:
             try:
                 csock.sendall(initial_down)
@@ -2834,7 +3140,8 @@ class ProxyServer:
                             # request sent but zero bytes ever came back and
                             # the upstream closed → died mid-handshake;
                             # anything else is a normal end of stream
-                            outcome = "server" if (sent and not down) else "ok"
+                            outcome = "server" if (sent and not down_progress) \
+                                else "ok"
                         else:
                             outcome = "client"
                         stop = True
@@ -2850,6 +3157,15 @@ class ProxyServer:
                         up += len(data)
                     else:
                         down += len(data)
+                        # PROGRESS LATCH: something real came back (TLS
+                        # record length > 1). The retry classifier below
+                        # uses this instead of the 4 KB heuristic, which
+                        # let a small-but-established exchange be treated
+                        # as a mid-HANDSHAKE death and DUPLICATED on
+                        # retry (the exact "upstream cut mid-transfer" a
+                        # user sees as a broken download).
+                        if len(data) > 1:
+                            down_progress = True
                 if stop:
                     break
         finally:
@@ -2857,7 +3173,7 @@ class ProxyServer:
             self.log.debug(
                 f"{host} relay closed after {time.time()-started:.1f}s "
                 f"({up} B up, {down} B down) [{outcome}]")
-        if outcome == "server" and not down:
+        if outcome == "server" and not down_progress:
             # let the strategy loop retry — a mid-HANDSHAKE reset can be
             # defeated by a different fragmentation pattern. (A mid-transfer
             # death must NOT be retried: requests may already have been
@@ -2888,7 +3204,9 @@ class ProxyServer:
             # the same. There is no Content-Length in a raw TLS tunnel to
             # prove truncation, so a sub-4 KB exchange is normal end of
             # stream; only larger partial transfers stay WARN-worthy.
-            if down < 4096 and up < 4096:
+            # (a bare TLS fragment from a cut connection is 1 byte, which
+            # the progress latch already excludes from the retry path)
+            if not down_progress or (down < 4096 and up < 4096):
                 self.log.debug(
                     f"{host} upstream closed after a short exchange "
                     f"({down} B down) - normal end of stream")
@@ -2996,7 +3314,7 @@ class ProxyServer:
                 except OSError:
                     pass
                 raise
-            except OSError as exc:
+            except OSError:
                 opened = self._up_net_fail()
                 if not (failover and (open_c or opened)):
                     try:

@@ -53,7 +53,7 @@ class FakeConn:
     created_per_name = {}
 
     def __init__(self, ip, host, timeout=3.5, chunk=2, keepalive=False,
-                 validate_by_ip=True):
+                 validate_by_ip=True, upstream=""):
         FakeConn.created += 1
         FakeConn.created_per_name[host] = FakeConn.created_per_name.get(host, 0) + 1
         self.ip, self.host = ip, host
@@ -230,10 +230,14 @@ def test_cname_no_double_release():
         TYPE_AAAA = 28
 
         @staticmethod
-        def encode_query(h, q): return b""
+        def encode_query(h, q, randomize_case=False): return b""
 
         @staticmethod
         def parse_response(resp, qname=None): return (0, [(5, 5, 300, "alias.example.com")])
+
+        @staticmethod
+        def response_matches_query(body, query, case_sensitive=False):
+            return True
 
         @staticmethod
         def extract_ips(answers, q): return []
@@ -254,6 +258,95 @@ def test_cname_no_double_release():
 
 
 # ---- 4. _frag_send chunk semantics -----------------------------------
+def test_filter_dns_detection():
+    """Cisco Umbrella/OpenDNS resolver IPs are recognized so the UI can
+    explain a school/corporate block instead of showing a dead site."""
+    check("filter DNS: OpenDNS resolver recognized",
+          dohmod.is_filter_dns_server("208.67.222.222")
+          and dohmod.is_filter_dns_server("208.67.220.220"), "")
+    check("filter DNS: Cisco Umbrella net recognized",
+          dohmod.is_filter_dns_server("146.112.61.104")
+          and dohmod.is_filter_dns_server("2620:119:35::35"), "")
+    check("filter DNS: public resolvers are not filters",
+          not dohmod.is_filter_dns_server("1.1.1.1")
+          and not dohmod.is_filter_dns_server("8.8.8.8")
+          and not dohmod.is_filter_dns_server("not-an-ip"), "")
+
+
+def test_cached_cisco_blockpage_is_not_served():
+    """A Cisco/OpenDNS block page cached by an older build (or a race)
+    must never be replayed from the positive cache; it is dropped and the
+    resolver asks again."""
+    r = make_resolver()
+    r._via_doh = lambda host, qtype: (["198.51.100.9"], 60, "ok")
+    now = time.time()
+    with r._lock:
+        r._cache[("cached-blockpage.test", 1)] = (
+            now + 120, ["146.112.61.104"])
+    ips = r.resolve("cached-blockpage.test")
+    check("cached Cisco block-page address is discarded, not served",
+          ips == ["198.51.100.9"], str(ips))
+    with r._lock:
+        hit = r._cache.get(("cached-blockpage.test", 1))
+    check("the block-page cache entry was replaced by the real answer",
+          hit is not None and hit[1] == ["198.51.100.9"], str(hit))
+
+
+def test_idn_cache_key_is_canonical():
+    """A Unicode name and its punycode form are one DNS name: one cache
+    entry and one lookup, not two."""
+    r = make_resolver()
+    seen = []
+
+    def doh(host, qtype):
+        seen.append(host)
+        return (["203.0.113.9"], 60, None)
+
+    r._via_doh = doh
+    a = r.resolve("bücher.example")
+    b = r.resolve("xn--bcher-kva.example")
+    check("IDN and punycode share one cached answer",
+          a == b == ["203.0.113.9"], str((a, b)))
+    check("IDN lookup is sent as punycode once",
+          seen == ["xn--bcher-kva.example"], str(seen))
+    with r._lock:
+        hit = r._cache.get(("xn--bcher-kva.example", 1))
+    check("IDN cache key is the canonical punycode form",
+          hit is not None and hit[1] == ["203.0.113.9"], str(hit))
+
+
+def test_positive_answer_clears_name_level_negatives_and_edges():
+    """A working A answer disproves a name-level NXDOMAIN for AAAA too,
+    and a failed connect must drop the alternate-edge pool with the
+    positive entries — otherwise the next retry races the same dead edge."""
+    r = make_resolver()
+    now = time.time()
+    with r._lock:
+        r._neg_cache[("fresh.test", 1)] = (now + 300, "NXDOMAIN")
+        r._neg_cache[("fresh.test", 28)] = (now + 300, "NXDOMAIN")
+        r._stale_since[("fresh.test", 1)] = now - 1
+        r._stale_since[("fresh.test", 28)] = now - 1
+    r._store_positive("fresh.test", 1, now + 60, ["203.0.113.5"])
+    with r._lock:
+        _neg = dict(r._neg_cache)
+        _stale = dict(r._stale_since)
+    check("a positive answer clears BOTH name-level negatives",
+          ("fresh.test", 1) not in _neg and ("fresh.test", 28) not in _neg,
+          str(_neg))
+    check("a positive answer clears both stale stamps",
+          ("fresh.test", 1) not in _stale and ("fresh.test", 28) not in _stale,
+          str(_stale))
+    r2 = make_resolver()
+    with r2._lock:
+        r2._cache[("deadedge.test", 1)] = (now + 60, ["203.0.113.5"])
+        r2._cache[("deadedge.test", 28)] = (now + 60, ["203.0.113.6"])
+        r2._alt_addrs["deadedge.test"] = (now + 60, ["203.0.113.7"])
+    check("connect failure drops the alternate edge pool",
+          r2.pop_positive("deadedge.test")
+          and "deadedge.test" not in r2._alt_addrs
+          and not any(h == "deadedge.test" for h, _q in r2._cache), "")
+
+
 def test_sinkhole_only_answer_raises():
     """A sinkhole-only answer must RAISE 'all resolvers returned a
     sinkhole' regardless of which source produced it — a refactor once
@@ -350,7 +443,7 @@ def test_sni_less_and_fallback():
     captured = {}
     class RecordingConn(dohmod._DoHConn):
         def __init__(self, ip, host, timeout=3.5, chunk=2, keepalive=False,
-                     validate_by_ip=True):
+                     validate_by_ip=True, upstream=""):
             captured.setdefault("modes", []).append(validate_by_ip)
             self.ip, self.host = ip, host
             self.used = time.time()
@@ -407,8 +500,86 @@ def test_sni_less_and_fallback():
         check("re-probe refreshes the fallback timestamp",
               time.time() - r2._sni_mode_ts["NoSAN"] < 5,
               str(r2._sni_mode_ts))
+
+        # A resolver that REJECTS SNI-less TLS with an alert (not a cert
+        # error) must get the hostname-SNI retry too; otherwise DoH looks
+        # permanently dead while plaintext silently takes over.
+        class AlertConn(RecordingConn):
+            def __init__(self, *a, **k):
+                captured.setdefault("modes", []).append(
+                    k.get("validate_by_ip", True))
+                if k.get("validate_by_ip", True):
+                    class _Alert(_ssl.SSLError):
+                        reason = "UNRECOGNIZED_NAME"
+                    raise _Alert("no SNI")
+                self.ip, self.host = a[0], a[1]
+                self.used = time.time()
+                self.alive = True
+                self.keepalive = k.get("keepalive", False)
+                self._reqlock = threading.Lock()
+                self.healthy = lambda max_idle=25.0: True
+
+        captured.clear()
+        dohmod._DoHConn = AlertConn
+        r3 = make_resolver()
+        r3._new_conn("NoSNI", "9.9.9.9", "dns.nosni.example")
+        check("SNI-less TLS alert falls back to hostname SNI",
+              captured.get("modes") == [True, False]
+              and r3._sni_mode.get("NoSNI") == "host",
+              str(captured.get("modes")) + " " + str(r3._sni_mode))
     finally:
         dohmod._DoHConn = real_conn
+
+
+def test_doh_via_upstream_proxy():
+    """Cisco Umbrella/corporate Wi-Fi: DoH must ride the configured HTTP
+    upstream when direct resolver IPs are blocked."""
+    class Sock:
+        def __init__(self, reply):
+            self.reply = reply
+            self.sent = []
+            self.closed = False
+            self.timeout = None
+
+        def settimeout(self, t):
+            self.timeout = t
+
+        def sendall(self, data):
+            self.sent.append(data)
+
+        def recv(self, n):
+            r, self.reply = self.reply, b""
+            return r
+
+        def close(self):
+            self.closed = True
+
+    ok = Sock(b"HTTP/1.1 200 Connection established\r\n\r\n")
+    with mock.patch.object(dohmod.socket, "create_connection",
+                           lambda addr, timeout=None: ok):
+        got = dohmod._open_doh_socket(
+            "1.1.1.1", 2, "user:pw@proxy.corp:8080")
+    sent = b"".join(ok.sent)
+    check("DoH CONNECT goes through the configured upstream",
+          got is ok and b"CONNECT 1.1.1.1:443" in sent
+          and b"Proxy-Authorization: Basic " in sent
+          and b"user:pw" not in sent, sent[:160].decode(errors="replace"))
+
+    bad = Sock(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+    direct = Sock(b"")
+    calls = []
+
+    def _connect(addr, timeout=None):
+        calls.append(addr)
+        return bad if len(calls) == 1 else direct
+
+    with mock.patch.object(dohmod.socket, "create_connection", _connect):
+        got = dohmod._open_doh_socket("1.1.1.1", 2, "proxy.corp:8080")
+    check("failed upstream CONNECT falls back to direct DoH",
+          got is direct and bad.closed and len(calls) == 2,
+          f"{calls} closed={bad.closed}")
+    check("direct fallback does not send a proxy CONNECT",
+          direct.sent == [], str(direct.sent))
 
 
 def test_sni_less_preferred_in_rotation():
@@ -489,7 +660,7 @@ class StubDns:
     TYPE_AAAA = 28
 
     @staticmethod
-    def encode_query(h, q):
+    def encode_query(h, q, randomize_case=False):
         return b"Q" + h.encode()
 
     @staticmethod
@@ -497,6 +668,9 @@ class StubDns:
         # resp is a dict from the fake conn: {"rcode": n, "answers": [...]}
         # (qname accepted for compatibility with the real wire parser)
         return resp["rcode"], resp["answers"]
+
+    @staticmethod
+    def response_matches_query(body, query, case_sensitive=False): return True
 
     @staticmethod
     def extract_ips(answers, q):
@@ -791,7 +965,7 @@ def test_udp_verification():
     real_encode = StubDns.encode_query
     real_parse = StubDns.parse_response      # pre-bound: the finally must
     real_extract = StubDns.extract_ips       # never see these unbound
-    StubDns.encode_query = staticmethod(lambda h, q: _qbytes)
+    StubDns.encode_query = staticmethod(lambda h, q, **k: _qbytes)  # type: ignore[assignment]
     try:
         r = Resolver(FakeCfg(), FakeLog(), chunk=2)
         # wrong transaction ID -> ignored
@@ -877,7 +1051,7 @@ def test_serve_stale_on_doh_outage():
     r._cache[("cap.host.name", 1)] = (now - 60, ["8.8.8.8"])
     ips = r.resolve("cap.host.name")
     check("stale serve #1 works and stamps _stale_since",
-          ips == ["8.8.8.8"] and "cap.host.name" in r._stale_since,
+          ips == ["8.8.8.8"] and ("cap.host.name", 1) in r._stale_since,
           f"ips={ips} since={r._stale_since}")
     # simulate a lookup far in the future: the re-cached (ttl 30) entry has
     # long expired again, and > STALE_MAX has passed since the FIRST serve
@@ -890,7 +1064,7 @@ def test_serve_stale_on_doh_outage():
         except ResolveError:
             check("total staleness cap stops endless re-serving", True)
     check("cap bookkeeping cleared on refusal",
-          "cap.host.name" not in r._stale_since, str(r._stale_since))
+          ("cap.host.name", 1) not in r._stale_since, str(r._stale_since))
 
 
 def test_circuit_breaker():
@@ -1018,6 +1192,27 @@ def test_private_ip_poisoning_guard():
         check("guard still applies when DoH was unreachable",
               "private-range" in str(exc))
 
+    # The SYSTEM resolver is the local/corporate split-horizon source:
+    # a public-looking intranet name legitimately answers 10.x. The old
+    # guard dropped it when DoH was blocked, so the site vanished.
+    r10 = chain(([], 120, None), ([], 0))
+    r10._via_system = lambda *a, **k: (["10.7.0.8"], 60)
+    ips = r10.resolve("wiki.corp.example.com")
+    check("system split-horizon private answer accepted when DoH is down",
+          ips == ["10.7.0.8"], str(ips))
+
+    # PLAINTEXT CACHE TRUST: a forgeable fallback answer may be cached,
+    # but only for a short window so DoH can correct a poisoned address.
+    r11 = make_resolver()
+    r11._via_doh = lambda host, qtype: ([], 120, None)
+    r11._via_tcp_dns = lambda *a, **k: (["93.184.216.34"], 300)
+    r11._via_udp_dns = lambda *a, **k: ([], 0)
+    r11._via_system = lambda *a, **k: ([], 0)
+    _ = r11.resolve("public-cache.test")
+    with r11._lock:
+        _hit = r11._cache.get(("public-cache.test", 1))
+    check("plaintext fallback cache is capped at 60 s",
+          _hit is not None and _hit[0] - time.time() <= 61, str(_hit))
     check("_is_private_ip sanity",
           dohmod._is_private_ip("10.1.2.3") and dohmod._is_private_ip("100.64.0.1")
           and dohmod._is_private_ip("::ffff:10.0.0.9") and dohmod._is_private_ip("fe80::1")
@@ -1161,12 +1356,16 @@ def test_doh_attempt_unexpected_exception():
         TYPE_AAAA = 28
 
         @staticmethod
-        def encode_query(h, q):
+        def encode_query(h, q, randomize_case=False):
             return b"Q"
 
         @staticmethod
         def parse_response(resp, qname=None):
             raise TypeError("unexpected int internal")
+
+        @staticmethod
+        def response_matches_query(body, query, case_sensitive=False):
+            return True
 
         @staticmethod
         def extract_ips(answers, q):
@@ -1244,13 +1443,25 @@ def test_doh_bypass_recorded_on_plaintext_success():
     r._via_tcp_dns = lambda *a, **k: (["93.184.216.34"], 60)
     r._via_udp_dns = lambda *a, **k: ([], 0)
     r._via_system = lambda *a, **k: ([], 0)
-    ips = r.resolve("split.test")
+    ips = r.resolve("split.corp.internal")
     check("plaintext answer wins despite the DoH NX vote",
           ips == ["93.184.216.34"], repr(ips))
     snap = r.doh_bypass_snapshot()
-    check("domain force-ignored for secure DNS",
-          any(h == "split.test" and "secure DNS" in rr for h, rr in snap),
-          str(snap))
+    check("private split-horizon domain force-ignored for secure DNS",
+          any(h == "split.corp.internal" and "secure DNS" in rr
+              for h, rr in snap), str(snap))
+
+    # A PUBLIC host must not get a permanent DoH bypass from a forgeable
+    # plaintext answer; DoH is asked again on the next lookup.
+    r2 = make_resolver()
+    r2._via_doh = lambda host, qtype: ([], 120,
+                                      "NXDOMAIN (unconfirmed, single resolver)")
+    r2._via_tcp_dns = lambda *a, **k: (["93.184.216.34"], 60)
+    r2._via_udp_dns = lambda *a, **k: ([], 0)
+    r2._via_system = lambda *a, **k: ([], 0)
+    r2.resolve("public.example.com")
+    check("public host is not given a per-domain DoH bypass",
+          not r2.doh_bypass_snapshot(), str(r2.doh_bypass_snapshot()))
 
 
 def test_resolver_alt_ip_on_connect_failure():
@@ -1365,6 +1576,11 @@ def test_filter_blockpage_detected():
           dohmod.is_filter_blockpage("146.112.255.155"))
     check("block-page detector: OpenDNS redirect matches",
           dohmod.is_filter_blockpage("208.67.222.222"))
+    check("block-page detector: Umbrella IPv6 page matches",
+          dohmod.is_filter_blockpage("2620:119:35::35"))
+    check("block-page detector: Cisco block-page CNAME matches",
+          dohmod.is_filter_blockpage_name("block.opendns.com")
+          and not dohmod.is_filter_blockpage_name("www.example.com"))
     check("block-page detector: real address does NOT match",
           not dohmod.is_filter_blockpage("93.184.216.34"))
 
@@ -1445,6 +1661,62 @@ def test_split_horizon_system_rescue():
     check("rescued domain force-ignored for secure DNS",
           any(h == "corp.lan.example" and "NXDOMAIN" in rr for h, rr in snap),
           str(snap))
+
+
+def test_public_host_never_gets_permanent_doh_bypass():
+    """A PUBLIC name whose lookup was answered by a forgeable plaintext
+    path (after a DoH NXDOMAIN vote) must NOT be permanently bypassed:
+    an on-path attacker must not be able to disable secure DNS for a
+    public site forever. Private/split-horizon names keep the fast path."""
+    r = make_resolver()
+    r._via_doh = lambda host, qtype: ([], 120,
+                                      "NXDOMAIN (unconfirmed, single resolver)")
+
+    def tcp_confirms(host, qtype, doh_nx_vote=False):
+        raise VerifiedNegative(f"{host}: NXDOMAIN (verified via DoH + TCP DNS x)")
+
+    r._via_tcp_dns = tcp_confirms
+    r._via_udp_dns = lambda *a, **k: ([], 0)
+    r._via_system = lambda *a, **k: (["10.0.0.5"], 60)
+    ips = r.resolve("corp.lan.example")
+    check("private split-horizon name is answered", ips == ["10.0.0.5"], repr(ips))
+    r2 = make_resolver()
+    r2._via_doh = lambda host, qtype: ([], 120,
+                                       "NXDOMAIN (unconfirmed, single resolver)")
+    r2._via_tcp_dns = lambda *a, **k: ([], 0)
+    r2._via_udp_dns = lambda *a, **k: (["203.0.113.9"], 60)
+    r2._via_system = lambda *a, **k: ([], 0)
+    got = r2.resolve("public.example.com")
+    snap2 = r2.doh_bypass_snapshot()
+    check("public host got a FORGEABLE plaintext answer",
+          got == ["203.0.113.9"], repr(got))
+    check("public host is NOT given a permanent DoH bypass",
+          not any(h == "public.example.com" for h, _r in snap2), str(snap2))
+    # BLOCKLIST GATE: a PUBLIC name that secure DNS says does not exist
+    # must not be rescued through the plaintext/system resolver (a
+    # filtering network injects exactly that answer) and must not be
+    # permanently bypassed either.
+    r3 = make_resolver()
+    r3._via_doh = lambda host, qtype: ([], 120,
+                                       "NXDOMAIN (verified via DoH)")
+    r3._via_tcp_dns = lambda *a, **k: ([], 0)
+    r3._via_udp_dns = lambda *a, **k: ([], 0)
+    sys_calls = []
+
+    def sys_lookup(host, qtype):
+        sys_calls.append(host)
+        return (["203.0.113.7"], 60)
+
+    r3._via_system = sys_lookup
+    try:
+        r3.resolve("blocked.example.com")
+    except ResolveError:
+        pass
+    snap3 = r3.doh_bypass_snapshot()
+    check("public host refused by DoH never leaks to the system resolver",
+          sys_calls == [], str(sys_calls))
+    check("public host refused by DoH keeps secure DNS active",
+          not any(h == "blocked.example.com" for h, _r in snap3), str(snap3))
 
 
 def test_cname_followup_double_release():
@@ -1536,6 +1808,32 @@ def test_cache_trim_keeps_freshest():
           ("mid.test", 1) not in r._cache, str(keys))
 
 
+def test_cache_stays_bounded_at_exact_cap():
+    """An exact-cap cache must make room for the new answer BEFORE the
+    insert; the old > cap check let it grow to cap+1 and kept it there
+    (wasted memory and a later half-eviction)."""
+    now = time.time()
+    r = make_resolver()
+    r._via_doh = lambda host, qtype: (["9.9.9.9"], 300, None)
+    r._via_tcp_dns = lambda *a, **k: ([], 0)
+    r._via_udp_dns = lambda *a, **k: ([], 0)
+    r._via_system = lambda *a, **k: ([], 0)
+    with r._lock:
+        r._cache[("one.test", 1)] = (now + 100, ["1.1.1.1"])
+        r._cache[("two.test", 1)] = (now + 200, ["2.2.2.2"])
+
+    class Tiny2:
+        cache_cap = 2
+        neg_cache_cap = 4096
+
+    with mock.patch.object(dohmod, "profile", lambda: Tiny2()):
+        r.resolve("new.test")
+    with r._lock:
+        keys = sorted(r._cache)
+    check("cache stays at the exact cap after inserting a new answer",
+          len(keys) <= 2 and ("new.test", 1) in r._cache, str(keys))
+
+
 def test_cname_follow_zero_ttl_honored():
     """Regression: the CNAME follow-up TTL was `ttl = _min_ttl(ans2) or ttl`
     — a LEGIT 0-TTL ('do not cache') follow-up answer was conflated with
@@ -1593,12 +1891,16 @@ def test_tcp_length_prefix_split():
         TYPE_AAAA = 28
 
         @staticmethod
-        def encode_query(h, q):
+        def encode_query(h, q, randomize_case=False):
             return b"Q"
 
         @staticmethod
         def parse_response(data, qname=None):
             return 0, [("x", 1, 120, "203.0.113.9")]
+
+        @staticmethod
+        def response_matches_query(body, query, case_sensitive=False):
+            return True
 
         @staticmethod
         def extract_ips(answers, q):
@@ -1898,7 +2200,7 @@ class _WireDns:
     TYPE_AAAA = 28
 
     @staticmethod
-    def encode_query(h, q):
+    def encode_query(h, q, randomize_case=False):
         return b"Q" + h.encode()
 
     @staticmethod
@@ -1908,6 +2210,9 @@ class _WireDns:
         answers = [(("n"), _WireDns.TYPE_A, 300, ip)
                    for ip in rest.split(",") if ip]
         return rcode, answers
+
+    @staticmethod
+    def response_matches_query(body, query, case_sensitive=False): return True
 
     @staticmethod
     def extract_ips(answers, q):
@@ -1960,6 +2265,21 @@ def _tcp_dns_script(script):
     return fake_create, dialed
 
 
+def test_plaintext_dns_has_secondary_anycast_servers():
+    """The PLAINTEXT last resort must not be only the well-known anycast
+    IPs: Cisco-Umbrella style networks block 1.1.1.1/8.8.8.8 wholesale
+    while the providers' SECONDARY addresses still answer."""
+    tcp = list(dohmod.TCP_DNS_FALLBACKS)
+    udp = list(dohmod.UDP_DNS_LAST_RESORT)
+    check("plaintext DNS list carries secondary anycast addresses",
+          "1.0.0.1" in tcp and "8.8.4.4" in tcp
+          and "149.112.112.112" in tcp, str(tcp))
+    check("plaintext DNS list has no duplicates",
+          len(tcp) == len(set(tcp)) and len(udp) == len(set(udp)), str(tcp))
+    check("UDP last resort also has a secondary address",
+          "1.0.0.1" in udp and "8.8.4.4" in udp, str(udp))
+
+
 def test_tcp_confirm_needs_two_votes():
     """TAMPER FIX: ONE injected TCP NXDOMAIN must not upgrade an
     unconfirmed DoH NX vote into a hard refusal — two DIFFERENT TCP
@@ -1975,8 +2295,9 @@ def test_tcp_confirm_needs_two_votes():
         out = r._via_tcp_dns("tamper.test", 1, doh_nx_vote=True)
     check("one TCP NX + one dead server = NO confirmation",
           out == ([], 120), str(out))
-    check("all three TCP servers were consulted",
-          len(dialed) == 3, str(dialed))
+    check("every TCP fallback server was consulted",
+          len(dialed) == len(dohmod.TCP_DNS_FALLBACKS)
+          and dialed[:3] == ["1.1.1.1", "1.0.0.1", "8.8.8.8"], str(dialed))
 
     fake_create2, dialed2 = _tcp_dns_script([(3, []), (3, [])])
     with mock.patch.object(dohmod, "dnsmsg", _WireDns),          mock.patch.object(_socket, "create_connection", fake_create2):
@@ -1986,6 +2307,67 @@ def test_tcp_confirm_needs_two_votes():
         except VerifiedNegative as e:
             check("two agreeing TCP NX confirm the DoH vote",
                   "DoH + TCP DNS" in str(e) and "+" in str(e), str(e)[:100])
+
+
+def test_tcp_only_nx_not_verified_while_doh_enabled():
+    """School/work DNS can intercept ALL port-53 servers. Two plaintext
+    NXDOMAINs are not a secure verdict while DoH is enabled (it may just
+    be unreachable); only a DoH NX vote upgrades them. With DoH disabled
+    the user opted out, so two TCP servers remain the best evidence."""
+    import socket as _socket
+    r = make_resolver()
+    fake_create, _ = _tcp_dns_script([(3, []), (3, [])])
+    with mock.patch.object(dohmod, "dnsmsg", _WireDns), \
+            mock.patch.object(_socket, "create_connection", fake_create):
+        try:
+            r._via_tcp_dns("school-block.test", 1, doh_nx_vote=False)
+            verified = False
+        except VerifiedNegative:
+            verified = True
+        except ResolveError:
+            verified = False
+    check("plaintext-only TCP NX is NOT verified while DoH is on",
+          not verified, "treated as a verified refusal")
+    r.cfg.doh_enabled = False
+    fake_create2, _ = _tcp_dns_script([(3, []), (3, [])])
+    with mock.patch.object(dohmod, "dnsmsg", _WireDns), \
+            mock.patch.object(_socket, "create_connection", fake_create2):
+        try:
+            r._via_tcp_dns("optout.test", 1, doh_nx_vote=False)
+            verified2 = False
+        except VerifiedNegative:
+            verified2 = True
+        except ResolveError:
+            verified2 = False
+    check("plaintext-only TCP NX is trusted when DoH is disabled",
+          verified2, "opt-out path lost its second-opinion verdict")
+
+
+def test_tcp_confirmed_nx_stale_rescue():
+    """A TCP-confirmed NXDOMAIN can still be forged by a school/work
+    network. A recent authenticated positive must be served briefly
+    instead of refusing/caching the site as dead."""
+    r = make_resolver()
+    r._via_doh = lambda host, qtype: (
+        [], 120, "NXDOMAIN (unconfirmed, single resolver)")
+
+    def tcp_nx(*a, **k):
+        raise VerifiedNegative(
+            "tcp.test: NXDOMAIN (verified via DoH + TCP DNS 1.1.1.1 + 8.8.8.8)")
+
+    r._via_tcp_dns = tcp_nx
+    r._via_udp_dns = lambda *a, **k: ([], 0)
+    r._via_system = lambda *a, **k: ([], 0)
+    now = time.time()
+    with r._lock:
+        r._cache[("tcp.test", 1)] = (now - 60, ["203.0.113.55"])
+    ips = r._lookup_uncached("tcp.test", 1, now)
+    check("TCP-confirmed NX serves the last secure answer",
+          ips == ["203.0.113.55"], str(ips))
+    with r._lock:
+        neg = r._neg_cache.get(("tcp.test", 1))
+    check("TCP-confirmed NX is not cached as dead after a stale rescue",
+          neg is None, str(neg))
 
 
 def test_stale_served_before_forged_plaintext():
@@ -2032,20 +2414,19 @@ def test_sudden_nx_gets_short_ttl_and_warn():
     r = make_resolver()
     r._via_doh = lambda host, qtype: (
         [], 120, "NXDOMAIN (verified via DoH Cloudflare, Google)")
+    r._via_tcp_dns = lambda *a, **k: ([], 0)
     r._via_udp_dns = lambda *a, **k: ([], 0)
     r._via_system = lambda *a, **k: ([], 0)
     now = time.time()
     with r._lock:
-        r._cache[("takedown-study.com", 1)] = (now - 1800, ["198.51.100.3"])
-    try:
-        r._lookup_uncached("takedown-study.com", 1, now)
-        check("sudden NX raises", False, "no raise")
-    except ResolveError:
-        pass
+        r._cache[("takedown-study.com", 1)] = (now - 60, ["198.51.100.3"])
+    ips_rescue = r._lookup_uncached("takedown-study.com", 1, now)
+    check("sudden NX serves the last secure answer instead of refusing",
+          ips_rescue == ["198.51.100.3"], str(ips_rescue))
     with r._lock:
         neg = r._neg_cache.get(("takedown-study.com", 1))
-    check("sudden NX cached briefly (60 s), not the full 300 s",
-          neg is not None and 0 < neg[0] - now <= 61, str(neg))
+    check("sudden NX is NOT cached as a dead-domain verdict",
+          neg is None, str(neg))
     warns = [m for (lvl, m) in r.log.lines if lvl == "warn"]
     check("tamper-evidence WARN fired",
           any("tampering with secure" in w for w in warns), str(warns[:1]))
@@ -2661,7 +3042,7 @@ def test_stale_cap_ends_staleness():
     r._cache[("cap2.host.name", 1)] = (now - 60, ["9.9.9.9"])
     ips = r.resolve("cap2.host.name")
     check("stale cap: serve #1 works and stamps",
-          ips == ["9.9.9.9"] and "cap2.host.name" in r._stale_since,
+          ips == ["9.9.9.9"] and ("cap2.host.name", 1) in r._stale_since,
           f"ips={ips}")
     future_ts = now + 700          # > _STALE_MAX since the first serve
     r._cache[("cap2.host.name", 1)] = (future_ts - 40, ["9.9.9.9"])
@@ -2744,7 +3125,12 @@ if __name__ == "__main__":
     test_udp_verification()
     test_start_idx_threadsafe()
     test_sni_less_and_fallback()
+    test_doh_via_upstream_proxy()
     test_plain_fallback_warn_throttled()
+    test_filter_dns_detection()
+    test_cached_cisco_blockpage_is_not_served()
+    test_idn_cache_key_is_canonical()
+    test_positive_answer_clears_name_level_negatives_and_edges()
     test_sinkhole_only_answer_raises()
     test_hedge_thread_start_failure_degrades()
     test_private_ip_poisoning_guard()
@@ -2761,6 +3147,7 @@ if __name__ == "__main__":
     test_filter_blockpage_detected()
     test_doh_bypass_dropped_when_plaintext_dies()
     test_split_horizon_system_rescue()
+    test_public_host_never_gets_permanent_doh_bypass()
     test_cache_keys_include_qtype()
     test_inflight_keyed_by_qtype()
     test_cross_type_verified_neg_not_swallowed()
@@ -2770,12 +3157,16 @@ if __name__ == "__main__":
     test_cname_followup_double_release()
     test_cache_hosts_returns_names()
     test_cache_trim_keeps_freshest()
+    test_cache_stays_bounded_at_exact_cap()
     test_cname_follow_zero_ttl_honored()
     test_tcp_length_prefix_split()
     test_trailing_dot_canonicalized()
     test_cert_verify_failure_warns_once()
     test_cert_verify_not_swallowed_by_alt_ip()
+    test_plaintext_dns_has_secondary_anycast_servers()
     test_tcp_confirm_needs_two_votes()
+    test_tcp_only_nx_not_verified_while_doh_enabled()
+    test_tcp_confirmed_nx_stale_rescue()
     test_stale_served_before_forged_plaintext()
     test_sudden_nx_gets_short_ttl_and_warn()
     test_secure_dns_health_and_recovery()
@@ -2963,7 +3354,7 @@ def test_fallback_failover_uses_later_servers():
         TYPE_AAAA = 28
 
         @staticmethod
-        def encode_query(host, qtype):
+        def encode_query(host, qtype, randomize_case=False):
             return b"\xab\xcdquery"
 
         @staticmethod
@@ -2971,6 +3362,10 @@ def test_fallback_failover_uses_later_servers():
             if resp.endswith(b"bad"):
                 raise ValueError("bad payload")
             return 0, [(("n"), 1, 60, "2.2.2.2")]
+
+        @staticmethod
+        def response_matches_query(body, query, case_sensitive=False):
+            return True
 
         @staticmethod
         def extract_ips(answers, q):
@@ -3112,10 +3507,38 @@ def test_cname_target_filter_bypass():
     with mock.patch.object(dohmod, "dnsmsg", StubDns):
         out = r._doh_attempt("Cloudflare", "h", "1.1.1.1",
                              "chain.test", 1, b"q")
-    check("CNAME target sinkhole is rejected", out[0] == "err", repr(out))
+    check("CNAME target sinkhole is rejected",
+          out[0] in ("err", "filtered"), repr(out))
 
 
 test_cname_target_filter_bypass()
+
+
+def test_cname_blockpage_name_is_filtered():
+    """Cisco can return a CNAME to block.opendns.com without the block-page
+    A record. That answer must be classified as a filter page, not a DoH
+    outage (which previously sent the next lookup to plaintext DNS)."""
+    r = make_resolver()
+
+    def session(name, dns_host, ip):
+        c = FakeConn(ip, name)
+        c.default = {"rcode": 0,
+                     "answers": [("asked.test", 5, 60,
+                                  "block.opendns.com")]}
+        assert c._reqlock.acquire(blocking=False)
+        return c
+
+    r._doh_session = session
+    with mock.patch.object(dohmod, "dnsmsg", StubDns):
+        out = r._doh_attempt("Cloudflare", "h", "1.1.1.1",
+                             "asked.test", 1, b"q")
+    check("CNAME to a Cisco block page is classified as filtered",
+          out[0] == "filtered", repr(out))
+    check("Cisco block-page CNAME does not cool the resolver",
+          r._cb_fail.get("Cloudflare", 0) == 0, str(r._cb_fail))
+
+
+test_cname_blockpage_name_is_filtered()
 
 
 def test_servfail_counts_toward_resolver_breaker():

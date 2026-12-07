@@ -36,6 +36,35 @@ def build_resp(qname, records):
     return header + q + body
 
 
+# ---- 0. response/question anti-poisoning ------------------------------
+def matching_resp(q, name=None, qtype=None, flags=0x8180, qd=1):
+    body = bytearray(q)
+    body[2:4] = struct.pack(">H", flags)
+    body[4:6] = struct.pack(">H", qd)
+    if name is not None or qtype is not None:
+        qn = name if name is not None else "example.com"
+        qt = qtype if qtype is not None else dm.TYPE_A
+        question = enc_name(qn) + struct.pack(">HH", qt, 1)
+        body[12:] = question
+    return bytes(body)
+
+q = dm.encode_query("example.com", dm.TYPE_A)
+check("dns validation: matching response accepted",
+      dm.response_matches_query(matching_resp(q), q))
+check("dns validation: TXID mismatch rejected",
+      not dm.response_matches_query(
+          matching_resp(bytes([q[0] ^ 1]) + q[1:]), q))
+check("dns validation: missing QR bit rejected",
+      not dm.response_matches_query(matching_resp(q, flags=0x0100), q))
+check("dns validation: different question name rejected",
+      not dm.response_matches_query(
+          matching_resp(q, name="evil.example"), q))
+check("dns validation: different qtype rejected",
+      not dm.response_matches_query(
+          matching_resp(q, qtype=dm.TYPE_AAAA), q))
+check("dns validation: zero-question response rejected",
+      not dm.response_matches_query(matching_resp(q, qd=0), q))
+
 # ---- 1. trailing dot --------------------------------------------------
 def test_trailing_dot():
     q1 = dm.encode_query("example.com", dm.TYPE_A)

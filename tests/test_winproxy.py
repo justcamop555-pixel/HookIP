@@ -621,6 +621,9 @@ check("network signature collects all adapters' DNS servers",
       sig == "dns:1.1.1.1,8.8.8.8,9.9.9.9", sig)
 check("network signature is sorted+deduped", sig.split(":", 1)[1]
       == ",".join(sorted(set(sig.split(":", 1)[1].split(",")))))
+_ident = wpx.network_identity()
+check("network identity names the default-route interface or a known state",
+      _ident in ("if:-", "if:?") or _ident.startswith("if:"), _ident)
 
 # every different network changes the signature (the location trigger)
 _INTERFACES["GUID-B"]["NameServer"] = "10.0.0.1"
@@ -697,6 +700,12 @@ try:
     with mock.patch.object(wpx, "ENV_PATH", _envfile):
         # empty environment → set works, writes all three + the record file
         _ENV.clear(); _DELETED.clear()
+        _cli = wpx.running_cli_processes()
+        check("env: running CLI process detection returns a sorted list",
+              isinstance(_cli, list) and _cli == sorted(_cli), str(_cli))
+        check("env: CLI process time bounds are honored",
+              wpx.running_cli_processes(before=0) == [],
+              str(wpx.running_cli_processes(before=0)))
         with _env_patch2(), _no_env_broadcast():
             ok, detail = wpx.set_user_env_proxy(8890)
         check("env: set on empty environment", ok, detail)
@@ -769,11 +778,18 @@ try:
         def _denied(key, path=None, *a, **k):
             raise OSError(5, "denied")
         _ENV.clear(); _DELETED.clear()
-        with mock.patch("winreg.CreateKeyEx", _denied), _no_env_broadcast():
+        if os.path.exists(_envfile):        # prior tests' record: gone
+            os.remove(_envfile)
+        wpx._ENV_RECORD_CACHE["key"] = None # cache reset with the file
+        # ISOLATION: reads must go to the FAKE registry too — an unpatched
+        # OpenKey read the REAL HKCU\Environment (a live HookIP session's
+        # entries made the set take the idempotent fast path before any
+        # write was attempted, masking the denied-write path entirely).
+        with _env_patch2(),              mock.patch("winreg.CreateKeyEx", _denied), _no_env_broadcast():
             ok, detail = wpx.set_user_env_proxy(8890)
         check("env: denied write fails honestly",
               not ok and "denied" in detail, detail)
-        with mock.patch("winreg.OpenKey", _denied), _no_env_broadcast():
+        with _env_patch2(),              mock.patch("winreg.OpenKey", _denied), _no_env_broadcast():
             cleared, detail = wpx.clear_user_env_proxy(8890)
         check("env: clear on unreadable registry is honest",
               not cleared, detail)
@@ -795,15 +811,37 @@ try:
         check("env: NO_PROXY cleared alongside our HTTP_PROXY",
               cleared and "NO_PROXY" not in _ENV, detail)
 
-        # SET-side NO_PROXY anchor: a user's own NO_PROXY with no proxy
-        # pair is foreign — the feature is skipped, their value untouched
+        # SET-side NO_PROXY: a user's own standalone NO_PROXY is common
+        # (VPN/Docker/curl profiles). It must NOT block HTTP/HTTPS routing
+        # and must be left byte-for-byte untouched. NOTE: a genuinely
+        # foreign list (not the bare legacy HookIP form — that one is
+        # provably ours and MIGRATES to the built-in list instead).
         _ENV.clear(); _DELETED.clear()
-        _ENV["NO_PROXY"] = "localhost,127.0.0.1"
+        _ENV["NO_PROXY"] = "vpn.corp.internal,10.0.0.0/8"
         with _env_patch2(), _no_env_broadcast():
             ok, detail = wpx.set_user_env_proxy(8890)
-        check("env: user's standalone NO_PROXY blocks the feature",
-              not ok and _ENV.get("NO_PROXY") == "localhost,127.0.0.1",
+        check("env: standalone NO_PROXY does not block HTTP/HTTPS routing",
+              ok and _ENV.get("NO_PROXY") == "vpn.corp.internal,10.0.0.0/8"
+              and _ENV.get("HTTP_PROXY") == "http://127.0.0.1:8890",
               detail)
+        check("env: foreign NO_PROXY is called out in the detail",
+              "NO_PROXY left untouched" in detail, detail)
+        # CONFLICT FIX regression: the re-assert tick (a second identical
+        # set) must NOT overwrite the preserved foreign NO_PROXY — the
+        # record no longer proves it ours after the first set popped it.
+        ok2, d2 = wpx.set_user_env_proxy(8890)
+        check("env: re-assert preserves the foreign NO_PROXY",
+              ok2 and _ENV.get("NO_PROXY") == "vpn.corp.internal,10.0.0.0/8"
+              and _ENV.get("HTTP_PROXY") == "http://127.0.0.1:8890",
+              f"{d2} {_ENV}")
+        with _env_patch2(), _no_env_broadcast():
+            cleared, cdet = wpx.clear_user_env_proxy(8890, excluded=[])
+        check("env: cleanup removes only our HTTP/HTTPS, not foreign "
+              "NO_PROXY",
+              cleared and "HTTP_PROXY" not in _ENV
+              and "HTTPS_PROXY" not in _ENV
+              and _ENV.get("NO_PROXY") == "vpn.corp.internal,10.0.0.0/8",
+              f"{cdet} {_ENV}")
         # ...but a previous session's trio (record lost) re-sets fine
         _ENV["HTTP_PROXY"] = "http://127.0.0.1:8890"
         _ENV["HTTPS_PROXY"] = "http://127.0.0.1:8890"
@@ -1281,7 +1319,7 @@ import inspect as _ins
 from hookip import app as appmod
 for _m, _fn, _want in (
         (appmod.App, "_network_watch_loop", "hookip-netwatch"),
-        (appmod.App, "_update_worker", "hookip-update-check"),
+        (appmod.App, "_update_worker_impl", "hookip-update-check"),
         (appmod.App, "_download_worker", "hookip-update-download"),
         (appmod.App, "_captive_probe", "hookip-captive-probe"),
         (appmod.App, "_refresh_vpn_pill", "hookip-vpn-watch"),
@@ -1752,17 +1790,24 @@ def test_session_end_watcher():
             user32 = ctypes.windll.user32
             WM_QUERYENDSESSION, WM_ENDSESSION = 0x0011, 0x0016
             r1 = user32.SendMessageW(watch._hwnd, WM_QUERYENDSESSION, 0, 0)
-            # big lParam: 64-bit argtype correctness (pointer-sized)
-            user32.SendMessageW(watch._hwnd, WM_ENDSESSION, 0, 0x80000000)
-            check("watcher: callback fired on the broadcast",
-                  fired.wait(2.0), str(kinds))
             check("watcher: QUERYENDSESSION returned TRUE (shutdown allowed)",
                   r1 != 0, str(r1))
-            # second broadcast (ENDSESSION after QUERYENDSESSION) must
-            # NOT run the callback again — the app close must be once
-            user32.SendMessageW(watch._hwnd, WM_ENDSESSION, 0, 1)
+            time.sleep(0.2)
+            check("watcher: a mere QUERY does not close HookIP",
+                  not fired.is_set() and kinds == [], str(kinds))
+            # wParam FALSE = the shutdown was CANCELLED: no close.
+            user32.SendMessageW(watch._hwnd, WM_ENDSESSION, 0, 0)
+            time.sleep(0.2)
+            check("watcher: cancelled session-end is ignored",
+                  not fired.is_set(), str(kinds))
+            # wParam TRUE = final. big lParam: pointer-sized argtypes.
+            user32.SendMessageW(watch._hwnd, WM_ENDSESSION, 1, 0x80000000)
+            check("watcher: callback fired on the FINAL broadcast",
+                  fired.wait(2.0), str(kinds))
+            # a second final broadcast must not run the callback again
+            user32.SendMessageW(watch._hwnd, WM_ENDSESSION, 1, 0x80000000)
             time.sleep(0.3)
-            check("watcher: broadcast fires the callback exactly once",
+            check("watcher: final broadcast fires exactly once",
                   kinds == ["end"], str(kinds))
             t0 = time.time()
             watch.stop()

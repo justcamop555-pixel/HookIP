@@ -164,11 +164,60 @@ class Profile:
         cores = (f"{self.physical} physical/{self.cores} logical cores"
                  if self.physical else f"{self.cores} logical cores")
         ram = f"{self.ram_gb:.0f} GB RAM" if self.ram_gb else "RAM n/a"
+
         return (f"{self.tier} ({cores}, {ram}) — up to "
                 f"{self.max_connections} connections, "
-                f"{self.doh_pool_per_resolver} DoH conns/resolver")
+                f"{self.doh_pool_per_resolver} DoH conns/resolver, "
+                f"log {self.log_buffer} entries / "
+                f"{self.log_screen_lines} lines, "
+                f"DNS cache {self.cache_cap}")
 
 
+    def tune(self, cpu_percent, ram_percent):
+        """Feedback from the runtime: tighten or restore the budgets.
+
+        `cpu_percent` is HookIP's own process CPU load and
+        `ram_percent` its working-set share of physical RAM, both sampled
+        by the app. A process that is genuinely struggling (or holding a
+        large share of memory) gets LONGER UI intervals and SMALLER
+        buffers, so the UI stays responsive instead of competing with
+        the proxy threads; a calm process gets the original values back
+        (the profile itself is never mutated - the original limits are
+        kept). Returns "tighten", "restore" or "" (no change).
+        """
+        try:
+            if not hasattr(self, "_base"):
+                self._base = (self.dash_interval_ms,
+                              self.idle_dash_interval_ms,
+                              self.log_buffer, self.log_screen_lines)
+                self._tuned = ""
+            base = self._base
+            # CPU and RAM must BOTH look bad to tighten: the old OR made a
+            # CPU-only burst (a big page load) cut the memory budget, and a
+            # RAM-only spike (a large tree build) slow the cadence for no
+            # reason. Hysteresis: enter hot at >=30/>=15, leave only at
+            # <=12/<=7 — a sample hovering on the threshold used to flip the
+            # whole profile back and forth twice a second.
+            hot = cpu_percent >= 30.0 and ram_percent >= 15.0
+            cold = cpu_percent <= 12.0 and ram_percent <= 7.0
+            if hot and self._tuned != "tighten":
+                self._tuned = "tighten"
+                self.dash_interval_ms = min(2000, int(base[0] * 1.6))
+                self.idle_dash_interval_ms = min(6000,
+                                                 int(base[1] * 1.5))
+                # cap by the base size: a 200-line profile cannot drop to
+                # 400 lines (the old max() ROSE on small machines)
+                self.log_screen_lines = max(base[3] // 2,
+                                            min(400, base[3]))
+                return "tighten"
+            if cold and self._tuned == "tighten":
+                self._tuned = ""
+                (self.dash_interval_ms, self.idle_dash_interval_ms,
+                 self.log_buffer, self.log_screen_lines) = base
+                return "restore"
+        except Exception:       # noqa: BLE001 - tuning is best-effort
+            return ""
+        return ""
 _PROFILE = None
 _profile_lock = threading.Lock()
 

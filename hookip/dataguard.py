@@ -210,15 +210,6 @@ def _reg_get(value_name, reg_path=None):
         return None
 
 
-def _reg_del(value_name):
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _KEY_REGISTRY_PATH,
-                            0, winreg.KEY_SET_VALUE) as k:
-            winreg.DeleteValue(k, value_name)
-    except OSError:
-        pass
-
-
 def _load_key_v3():
     """Recombine the split key. Returns the 32-byte key, or None when v3
     storage is not present/usable (the caller falls back and may
@@ -511,6 +502,30 @@ def _drop_key_entropy(buf, n):
         ctypes.memset(buf, 0, n)
     except Exception:          # noqa: BLE001 — never break the crypto call
         pass
+
+
+def portable_startup_check():
+    """Return an honest warning for a portable/no-install data root.
+
+    A portable folder is encrypted with the CURRENT Windows account + the
+    registry half of the per-install key. Copying the USB stick to another
+    PC/account makes those files unreadable by design (DPAPI is per-user).
+    A marker in a read-only folder falls back to LOCALAPPDATA. Returns ""
+    when no warning is needed; never raises."""
+    try:
+        from .config import PORTABLE, PORTABLE_FALLBACK
+        if PORTABLE_FALLBACK:
+            return ("Data guard: " + PORTABLE_FALLBACK + ". Portable data "
+                    "does not follow and encryption stays per Windows user.")
+        if not PORTABLE:
+            return ""
+        return ("Portable mode is active: settings/logs/keystore live beside "
+                "the exe. The encryption key is bound to THIS Windows "
+                "account (HKCU + DPAPI); copying the folder to another "
+                "PC or user will make the encrypted files unreadable, and "
+                "no-install mode still writes per-user proxy settings.")
+    except Exception:      # noqa: BLE001 - startup advice only
+        return ""
 
 
 def using_per_install_key():
@@ -862,7 +877,17 @@ def harden_dir(path):
         sid = _current_user_sid()
         if not sid:
             return False
-        cmd = ["icacls", path, "/inheritance:r",
+        # FIRST reset to inherited defaults: /inheritance:r only strips
+        # INHERITED ACEs, so an explicit "Everyone: read" ACE left on a
+        # pre-existing data folder survived the old grant:r and kept the
+        # encrypted logs/keystore readable — a real cross-account bypass.
+        # /reset replaces explicit ACEs with the parent ACL; the following
+        # inheritance:r + two grants then leave exactly user + SYSTEM.
+        subprocess.run(["icacls", path, "/reset", "/T"],
+                       capture_output=True, text=True,
+                       errors="replace", timeout=20,
+                       creationflags=0x08000000 if os.name == "nt" else 0)
+        cmd = ["icacls", path, "/inheritance:r", "/T",
                "/grant:r", f"*{sid}:(OI)(CI)F",
                "/grant:r", "*S-1-5-18:(OI)(CI)F"]
         r = subprocess.run(cmd, capture_output=True, text=True,
@@ -923,12 +948,6 @@ class _TRUSTEE_W(ctypes.Structure):
                 ("MultipleTrusteeOperation", ctypes.c_int),
                 ("TrusteeForm", ctypes.c_int),
                 ("Trustee", ctypes.c_void_p)]
-
-class _EXPLICIT_ACCESS_W(ctypes.Structure):
-    _fields_ = [("grfAccessPermissions", wintypes.DWORD),
-                ("grfAccessMode", wintypes.DWORD),
-                ("grfInheritance", wintypes.DWORD),
-                ("Trustee", _TRUSTEE_W)]
 
 class _ACLHDR(ctypes.Structure):
     _fields_ = [("AclRevision", wintypes.BYTE),
@@ -1535,13 +1554,21 @@ def sweep_plaintext(app_dir):
         tmpdir = os.environ.get("TEMP") or os.path.join(
             os.path.expanduser("~"), "AppData", "Local", "Temp")
         day_ago = _time.time() - 86400
-        for p in _glob.glob(os.path.join(tmpdir, "hookip_toast_*.ps1")):
-            try:
-                if os.path.getmtime(p) < day_ago:
-                    os.remove(p)
-                    removed.append(os.path.basename(p))
-            except OSError:
-                pass
+        # SCANDIR, not glob: %TEMP% can hold tens of thousands of entries;
+        # glob built a full match list before filtering, adding ~100 ms to
+        # every launch. One pass with a prefix/suffix test is bounded by the
+        # files we actually own.
+        with os.scandir(tmpdir) as it:
+            for ent in it:
+                if not (ent.name.startswith("hookip_toast_")
+                        and ent.name.endswith(".ps1")):
+                    continue
+                try:
+                    if ent.is_file() and ent.stat().st_mtime < day_ago:
+                        os.remove(ent.path)
+                        removed.append(ent.name)
+                except OSError:
+                    pass
     except OSError:
         pass
     return removed

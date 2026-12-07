@@ -882,6 +882,21 @@ Ethernet adapter NordLynx:
 
    Media State . . . . . . . . . . . : Media disconnected
 """
+DOWN_NORD_DNS = """Windows IP Configuration
+
+Ethernet adapter NordLynx:
+
+   Connection-specific DNS Suffix  . :
+   Default Gateway . . . . . . . . . : 10.5.0.1
+   DNS Servers . . . . . . . . . . . : 1.1.1.1
+"""
+UP_NORD_IPV6 = """Windows IP Configuration
+
+Ethernet adapter NordLynx:
+
+   IPv6 Address. . . . . . . . . . . : 2a00:1450:4001:800::200e
+   Default Gateway . . . . . . . . . : fe80::1
+"""
 UP_WARP = """Windows IP Configuration
 
 Ethernet adapter Cloudflare WARP:
@@ -911,6 +926,12 @@ check("presence-only VPN: an UP branded adapter is detected as running",
       st is not None and st.get("connected") is True
       and "adapter" in str(st.get("detail")), str(st))
 
+with mock.patch.object(vpndetect.subprocess, "run",
+                       fake_vpn_run(("nordvpn.exe",), UP_NORD_IPV6)):
+    st = vpndetect.detect(force=True)
+check("presence-only VPN: IPv6-only tunnel adapter is detected",
+      st is not None and st.get("connected") is True, str(st))
+
 # same process, adapter present but media disconnected = installed/off
 with mock.patch.object(vpndetect.subprocess, "run",
                        fake_vpn_run(("nordvpn.exe",), DOWN_NORD)):
@@ -918,6 +939,14 @@ with mock.patch.object(vpndetect.subprocess, "run",
 check("presence-only VPN: an idle branded adapter is NOT reported running",
       st is not None and st.get("connected") is False
       and st.get("mode") == "off", str(st))
+
+# DNS/gateway lines are also IPv4 text: they must NOT make an idle
+# branded adapter look connected (false VPN pill/toast).
+with mock.patch.object(vpndetect.subprocess, "run",
+                       fake_vpn_run(("nordvpn.exe",), DOWN_NORD_DNS)):
+    st = vpndetect.detect(force=True)
+check("presence-only VPN: leftover DNS/gateway is not adapter-up",
+      st is not None and st.get("connected") is False, str(st))
 
 # no branded adapter evidence at all: stay honestly unknown
 with mock.patch.object(vpndetect.subprocess, "run",

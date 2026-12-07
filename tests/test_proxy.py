@@ -1,5 +1,6 @@
 """Tests for hookip.proxy — localhost sockets only, no real network.
 Run: python tests/test_proxy.py"""
+import inspect
 import os
 import socket
 import sys
@@ -14,7 +15,8 @@ from hookip import proxy as proxymod  # noqa: E402
 from hookip.proxy import (ProxyServer, Stats, DpiReset, UpstreamDied,  # noqa: E402
                           UpRefused,  # noqa: E402
                           ClientAbortError, ConnectDead, is_excluded,
-                          _is_verify_host)
+                          _is_verify_host, _is_challenge_host,
+                          _tls_alert_in)
 from hookip.doh import ResolveError  # noqa: E402
 
 RESULTS = []
@@ -105,6 +107,28 @@ def recv_until(sock, marker, budget=5.0):
 
 
 # ---- 1. _parse_head with a body containing ':' lines ------------------
+def test_port_fallback():
+    """A port already owned by another process must never be a dead end:
+    the listener falls back, and cfg.port follows the real socket."""
+    ps = make_server(port=free_port())
+    _base = ps.cfg.port
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", _base))
+    blocker.listen(1)
+    try:
+        sock = ps._bind_listener()
+        try:
+            chosen = int(sock.getsockname()[1])
+            check("port fallback: a taken configured port still listens",
+                  chosen > 0 and chosen != _base, str(chosen))
+            check("port fallback: cfg.port is the ACTUAL listener",
+                  ps.cfg.port == chosen, f"{ps.cfg.port} vs {chosen}")
+        finally:
+            sock.close()
+    finally:
+        blocker.close()
+
+
 def test_parse_head_body():
     head = (b"POST http://x/y HTTP/1.1\r\nHost: x.test\r\n"
             b'Content-Type: application/json\r\nContent-Length: 26\r\n\r\n'
@@ -615,6 +639,18 @@ def test_verify_host_raw_first():
     check("verify: no special-case for streamtape/vidcloud",
           not _is_verify_host("streamtape.com")
           and not _is_verify_host("vidcloud9.com"))
+    check("challenge: anti-bot engines are identified",
+          _is_challenge_host("hcaptcha.com")
+          and _is_challenge_host("challenges.cloudflare.com")
+          and _is_challenge_host("client-api.arkoselabs.com")
+          and _is_challenge_host("www.recaptcha.net")
+          and not _is_challenge_host("roblox.com")
+          and not _is_challenge_host("setup.rbxcdn.com"), "")
+    _src_order = inspect.getsource(proxymod.ProxyServer._tunnel)
+    check("challenge: raw-first bypasses the raw-blocked demotion",
+          "_is_challenge_host(host)" in _src_order
+          and _src_order.find("_is_challenge_host(host)")
+          < _src_order.find("_raw_blocked_recent(host)"), "")
 
     # the OPENING attempt for a verify host is raw + force_no_frag
     ps = make_server()
@@ -727,6 +763,31 @@ def test_verify_host_raw_first():
           result4.get("ok") and calls4 == [("raw", True), ("smart", False)],
           str(calls4))
     client4.close(); peer4.close()
+
+    # ROBLOX GAMEPLAY FIX regression: a verify host whose remembered
+    # winner is a FRAGMENTED strategy must not replay raw first on every
+    # connection (a filtered network paid a full raw timeout each time).
+    ps4b = make_server()
+    ps4b._strat_pref["captcha.roblox.com"] = "smart"
+    ps4b._strat_ts["captcha.roblox.com"] = time.time()
+    calls4b = []
+
+    def rec4b(csock, host, port, strategy, first, excl=False,
+              force_no_frag=False, count_first=True, frag_size=None):
+        calls4b.append((strategy, force_no_frag))
+        s1, s2 = socketpair()
+        return s1
+
+    ps4b._tunnel_once = rec4b
+    client4b, peer4b = socketpair()
+    result4b = {}
+    th4b = run_tunnel_async(ps4b, client4b, peer4b,
+                            "captcha.roblox.com", 443, result4b)
+    th4b.join(10)
+    check("remembered fragmented Roblox strategy wins before raw",
+          result4b.get("ok") and calls4b and calls4b[0] == ("smart", False),
+          str(calls4b))
+    client4b.close(); peer4b.close()
 
     # CONFLICT FIX regression: a verify host whose REMEMBERED strategy is
     # 'raw' runs the raw attempt via the raw-pref FAST PATH — the
@@ -2640,6 +2701,28 @@ def test_dead_edge_skip_not_redial_identical_set():
     check("dead-edge skip fails fast once; next retry dials",
           len(dials) == 2, str(dials))
 
+    # STRONG ROBLOX FALLBACK: a recorded dead edge must NOT fail fast
+    # when another regional edge can be reached.
+    ps_alt = make_server()
+    alt_dials = []
+
+    def alt_cp(ips, port, timeout=3.0):
+        alt_dials.append(list(ips))
+        raise OSError("all addresses failed (timed out)")
+
+    ps_alt._connect_parallel = alt_cp
+    ps_alt.resolver.alt_positive = lambda host: ["128.116.102.9"]
+    ps_alt._dead_edge["apis.roblox.com"] = (
+        time.time(), ("128.116.30.3",))
+    try:
+        ps_alt._connect_with_alternates("apis.roblox.com",
+                                        ["128.116.30.3"], 443)
+    except OSError:
+        pass
+    check("dead Roblox edge still races an alternate edge",
+          bool(alt_dials) and "128.116.102.9" in alt_dials[0],
+          str(alt_dials))
+
     # a DIFFERENT address set dials normally (geo-DNS rotated the edge)
     try:
         ps._connect_with_alternates("apis.roblox.com", ["128.116.102.3"], 443)
@@ -2899,7 +2982,8 @@ def test_reset_adaptive_state_on_network_change():
               not ps._failnote_seen and not ps._cut_seen)
     with ps._fails_lock:
         check("network change: DPI memory + fail caps cleared",
-              ps._dpi_hist == {} and ps._fails == {})
+              ps._dpi_hist == {} and ps._fails == {}
+              and ps._strat_bad == {})
     with r._lock:
         check("network change: DNS answer/negative/bypass caches cleared",
               r._cache == {} and r._neg_cache == {} and r._doh_bypass == {})
@@ -2910,6 +2994,27 @@ def test_reset_adaptive_state_on_network_change():
     client, peer = socketpair()
     client.close(); peer.close()
 
+
+
+def test_adaptive_rotates_away_from_killed_strategy():
+    """A DPI kill must not make the NEXT connection replay the same
+    losing split: the browser retries immediately and used to loop on
+    one strategy while another pattern would have worked."""
+    ps = make_server()
+    host = "rotate.test"
+    check("adaptive: no killed strategy recorded initially",
+          ps._strat_bad_recent(host) is None)
+    ps._note_strat_bad(host, "smart")
+    check("adaptive: the killed split is remembered",
+          ps._strat_bad_recent(host) == "smart")
+    _src_rot = inspect.getsource(proxymod.ProxyServer._tunnel)
+    check("adaptive: the next connection rotates away from it",
+          "_strat_bad_recent(host)" in _src_rot
+          and _src_rot.find("_strat_bad_recent(host)")
+          < _src_rot.find("strategies = [s for s in"), "")
+    ps._clear_strat_bad(host)
+    check("adaptive: a successful attempt clears the killed split",
+          ps._strat_bad_recent(host) is None)
 
 
 def test_top_domains_cache_invalidation():
@@ -3001,14 +3106,28 @@ def test_upstream_died_is_not_dpi():
     client.close(); peer.close()
 
 
+def test_tls_alert_record_scanner():
+    """A server may send ServerHello and THEN an Alert; the probe used to
+    peek one byte and miss it, relaying the refusal to the browser. The
+    scanner must walk record boundaries and not match 0x15 inside a
+    certificate/body byte."""
+    check("TLS alert scanner: alert after ServerHello",
+          _tls_alert_in(b"\x16\x03\x03\x00\x04\x02\x00\x00\x00"
+                        b"\x15\x03\x03\x00\x02\x02\x28"))
+    check("TLS alert scanner: no false hit inside a record",
+          not _tls_alert_in(b"\x16\x03\x03\x00\x04\x15\x00\x00\x00"))
+    check("TLS alert scanner: partial record is not an alert",
+          not _tls_alert_in(b"\x16\x03\x03\x00\x10abc"))
+
+
 def test_fragmented_tls_alert_retries_raw():
-    """A CDN/anti-bot front that rejects the fragmented opening with an
-    immediate TLS Alert must be classified as UpstreamDied (server
-    rejection), not a DPI kill. The outer loop can then try the raw
-    handshake without writing false cross-connection DPI memory."""
+    """A NON-SNI alert (unexpected_message, desc 10) stays an upstream
+    rejection: the raw fallback may still run, but it must not write
+    cross-connection DPI memory. Descriptions that explicitly reject SNI/
+    fragmentation are covered separately as DPI evidence."""
     ps = make_server()
     server_sock, peer = socketpair()
-    peer.sendall(b"\x15\x03\x03\x00\x02\x02\x28")
+    peer.sendall(b"\x15\x03\x03\x00\x02\x02\x0a")
 
     def fake_connect(host, ips, port, excl):
         return server_sock
@@ -3028,6 +3147,58 @@ def test_fragmented_tls_alert_retries_raw():
               False, "no exception")
     check("fragmented TLS alert: no DPI memory",
           "cdn-alert.test" not in ps._dpi_hist, str(ps._dpi_hist))
+    peer.close()
+
+
+def test_silent_connect_classification_is_structured():
+    """The silent-handshake branch must not depend only on English text:
+    a ConnectDead(silent=True) is the same signature across wording changes,
+    while a hand-built legacy message still classifies as before."""
+    check("silent: structured flag is recognized without message text",
+          proxymod._silent_handshake_dead(
+              ConnectDead("opaque", silent=True)))
+    check("silent: legacy message fallback remains",
+          proxymod._silent_handshake_dead(ConnectDead(
+              "host accepted the connection but sent nothing back")))
+    check("silent: an ordinary timeout is not silent",
+          not proxymod._silent_handshake_dead(
+              ConnectDead("timed out")))
+
+
+def test_sni_rejection_alert_is_dpi_evidence():
+    """A server/filter that answers the SPLIT opening with handshake_failure
+    (40) or unrecognized_name (112) is rejecting the fragmentation, not
+    dying: classify it as DPI so the raw last resort AND the adaptive
+    round still run (the old blanket UpstreamDied skipped both for these
+    descriptions, leaving the user with a dead page)."""
+    check("SNI alerts: handshake_failure counted as DPI evidence", 40 in
+          proxymod._SNI_REJECT_ALERTS, "")
+    check("SNI alerts: unrecognized_name counted as DPI evidence", 112 in
+          proxymod._SNI_REJECT_ALERTS, "")
+    check("SNI alerts: a benign alert stays an upstream rejection",
+          proxymod._tls_alert(b"\x15\x03\x03\x00\x02\x02\x0a")
+          == (2, 10), str(proxymod._tls_alert(
+              b"\x15\x03\x03\x00\x02\x02\x0a")))
+    ps = make_server()
+    server_sock, peer = socketpair()
+    peer.sendall(b"\x15\x03\x03\x00\x02\x02\x28")   # alert 40
+
+    def fake_connect(host, ips, port, excl):
+        return server_sock
+
+    ps._connect_with_alternates = fake_connect  # type: ignore[assignment]
+    _raised = None
+    try:
+        ps._tunnel_once(None, "sni-reject.test", 443, "smart",
+                        b"\x16\x03\x01\x00\x05hello")
+    except Exception as exc:  # noqa: BLE001 - the assertion shows it
+        _raised = exc
+    check("SNI rejection: raised DpiReset, not UpstreamDied",
+          isinstance(_raised, DpiReset)
+          and not isinstance(_raised, UpstreamDied), repr(_raised))
+    check("SNI rejection: the log names the alert honestly",
+          "alert 40" in str(_raised) and "SNI filtering" in str(_raised),
+          str(_raised))
     peer.close()
 
 
@@ -3246,6 +3417,31 @@ def test_adaptive_capped_host_no_second_round():
           calls[-1] == ("raw", None), str(calls))
     client.close(); peer.close()
 
+    # A recently DPI-killed capped host gets a SECOND fragmented strategy
+    # before the raw last resort; the old single-attempt cap made every
+    # retry repeat the same losing split and look like it did nothing.
+    ps_hot = make_server()
+    hot_calls = []
+
+    def fake_hot(csock, host, port, strategy, first, excl=False,
+                 force_no_frag=False, count_first=True, frag_size=None):
+        hot_calls.append((strategy, frag_size))
+        raise DpiReset(f"{host}:{port} reset during ClientHello")
+
+    ps_hot._tunnel_once = fake_hot
+    ps_hot._note_dpi("cappedhot.test")
+    ps_hot._note_fail("cappedhot.test", dpi=True)
+    ps_hot._note_fail("cappedhot.test", dpi=True)
+    client_h, peer_h = socketpair()
+    res_h = {}
+    th_h = run_tunnel_async(ps_hot, client_h, peer_h, "cappedhot.test",
+                            443, res_h)
+    th_h.join(10)
+    check("adaptive: capped DPI host gets two strategies + raw",
+          len(hot_calls) == 3 and hot_calls[-1][0] == "raw",
+          str(hot_calls))
+    client_h.close(); peer_h.close()
+
 
 def test_adaptive_raw_pref_escalates():
     """A DPI kill on the remembered-raw first attempt feeds the SAME
@@ -3358,6 +3554,32 @@ def test_last_resort_kill_recorded_and_paced():
         client.close(); peer.close()
     finally:
         proxymod._SLEEP = real_sleep
+
+
+def test_raw_blocked_skips_raw_first_for_verify_host():
+    """A raw DPI kill is remembered: the next Roblox/challenge host's
+    connection starts fragmented and keeps raw only as the fallback."""
+    ps = make_server()
+    with ps._state_lock:
+        ps._strat_pref["blocked.roblox.com"] = "raw"
+    ps._note_raw_blocked("blocked.roblox.com")
+    calls = []
+
+    def fake(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        calls.append((strategy, force_no_frag))
+        s1, _s2 = socketpair()
+        return s1
+
+    ps._tunnel_once = fake
+    client, peer = socketpair()
+    result = {}
+    th = run_tunnel_async(ps, client, peer, "blocked.roblox.com", 443,
+                          result)
+    th.join(10)
+    check("raw-blocked verify host: fragmented first, raw not replayed",
+          result.get("ok") and calls == [("smart", False)], str(calls))
+    client.close(); peer.close()
 
 
 def test_raw_pref_upstream_died_escalates():
@@ -3809,6 +4031,7 @@ def test_hello_timeout_defaults_unchanged():
 
 if __name__ == "__main__":
 
+    test_port_fallback()
     test_parse_head_body()
     test_plain_http_body_once()
     test_expect_100_continue()
@@ -3859,12 +4082,16 @@ if __name__ == "__main__":
     test_connect_failure_warn_deduped_per_host()
     test_dead_edge_skip_not_redial_identical_set()
     test_upstream_died_is_not_dpi()
+    test_tls_alert_record_scanner()
+    test_silent_connect_classification_is_structured()
     test_fragmented_tls_alert_retries_raw()
+    test_sni_rejection_alert_is_dpi_evidence()
     test_upstream_died_raw_fallback_succeeds()
     test_reset_adaptive_state_on_network_change()
     test_top_domains_over_cap()
     test_top_domains_cache_invalidation()
     test_adaptive_escalates_frag_after_kill()
+    test_adaptive_rotates_away_from_killed_strategy()
     test_adaptive_hot_start()
     test_adaptive_backoff_sleeps()
     test_adaptive_second_round_dpi_host()
@@ -3874,6 +4101,7 @@ if __name__ == "__main__":
     test_adaptive_dedupes_remembered_default()
     test_excluded_host_keeps_no_dpi_memory()
     test_last_resort_kill_recorded_and_paced()
+    test_raw_blocked_skips_raw_first_for_verify_host()
     test_raw_pref_upstream_died_escalates()
     test_dpi_hist_bounded()
     test_hello_timeout_defaults_unchanged()
@@ -4288,6 +4516,9 @@ def test_verify_host_list_recaptcha():
     check("verify host: lookalike domains do NOT match",
           not _is_verify_host("recaptcha.net.evil.test")
           and not _is_verify_host("notrecaptcha.net"), "")
+    check("verify host: VhsCDN player is raw-first like other anti-bot fronts",
+          _is_verify_host("play.vhscdn.to")
+          and not _is_verify_host("vhscdn.to.evil.test"), "")
 
 
 test_verify_host_list_recaptcha()
@@ -4924,6 +5155,57 @@ def test_established_upstream_close_is_quiet():
 
 
 test_established_upstream_close_is_quiet()
+
+
+def test_mid_transfer_cut_is_never_retried():
+    """THE DOWNLOAD BUG: a connection that already streamed data back must
+    NEVER be replayed. The old classifier used `down` (bytes) with a 4 KB
+    heuristic, so a small-but-established exchange looked exactly like a
+    mid-handshake death - and the strategy loop then RE-SENT the same
+    request (duplicated POSTs / truncated downloads). The decision now
+    uses a progress latch: any upstream payload byte (beyond a bare TLS
+    fragment) means the exchange was established."""
+    import struct
+    cases = [("one TLS fragment only", [b"\x17"], True),
+             ("small complete answer", [b"\x17\x03\x03\x00\x10\xaa\xbb"], False),
+             ("large partial transfer", [b"P" * 9000], False)]
+    for label, blobs, should_retry in cases:
+        ps = make_server()
+        client, client_peer = socket.socketpair()
+        server, server_peer = socket.socketpair()
+        for s in (client, client_peer, server, server_peer):
+            s.settimeout(5)
+        out = {}
+
+        def run():
+            try:
+                out["v"] = ps._relay(client, server, "cut.test", initial_up=10)
+            except Exception as exc:      # noqa: BLE001 - asserted below
+                out["err"] = exc
+
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        client_peer.sendall(b"A" * 10)
+        server_peer.recv(1024)
+        for blob in blobs:
+            server_peer.sendall(blob)
+        # a clean FIN: queued bytes must reach the relay before EOF (a
+        # linger-0 reset discards them and would make this a handshake
+        # death instead of a mid-transfer cut)
+        server_peer.close()
+        th.join(6)
+        retried = isinstance(out.get("err"), proxymod.UpstreamDied)
+        check(f"relay: mid-transfer cut retry decision ({label})",
+              retried == should_retry,
+              f"retried={retried} out={out}")
+        for s in (client, client_peer):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+test_mid_transfer_cut_is_never_retried()
 
 
 def test_short_exchange_close_is_quiet():

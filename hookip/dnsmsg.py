@@ -1,12 +1,13 @@
 """Minimal DNS wire-format helpers (stdlib only)."""
 import os
+import secrets
 import struct
 
 TYPE_A = 1
 TYPE_AAAA = 28
 
 
-def encode_query(name, qtype=TYPE_A):
+def encode_query(name, qtype=TYPE_A, randomize_case=False):
     # a trailing dot is a legal FQDN form (CONNECT 'Host: example.com.')
     # and must be stripped BEFORE encoding — the ASCII path would else
     # emit an empty label before the terminator and every resolver
@@ -37,9 +38,63 @@ def encode_query(name, qtype=TYPE_A):
         raise ValueError("invalid DNS name")      # label > 63 bytes
     if len(name) > 253:
         raise ValueError("invalid DNS name")      # FQDN exceeds 253
-    labels = b"".join(bytes([len(p)]) + p for p in labels_split) + b"\x00"
+    def _case_label(label):
+        # DNS 0x20: off-path spoofers must guess each randomized letter
+        # case in addition to the 16-bit TXID and source port. Resolvers
+        # echo the question verbatim; UDP validation below enforces it.
+        if not randomize_case:
+            return label
+        return bytes((b ^ 0x20) if (65 <= b <= 90 or 97 <= b <= 122)
+                     and secrets.randbelow(2) else b for b in label)
+    labels = b"".join(bytes([len(p)]) + _case_label(p)
+                        for p in labels_split) + b"\x00"
     header = struct.pack(">HHHHHH", int.from_bytes(os.urandom(2), "big"), 0x0100, 1, 0, 0, 0)
     return header + labels + struct.pack(">HH", qtype, 1)
+
+
+def _question(data, off=12):
+    """Read exactly one question -> (name, qtype, qclass, next_off)."""
+    name, off = _read_name(data, off)
+    if off + 4 > len(data):
+        raise ValueError("truncated question")
+    qtype, qclass = struct.unpack(">HH", data[off:off + 4])
+    return name, qtype, qclass, off + 4
+
+
+def response_matches_query(body, query, case_sensitive=False):
+    """True when a DNS response echoes the query ID/flags/question.
+
+    DoH is already TLS-authenticated, but this rejects a resolver or
+    middlebox that swaps in another name answer (cache poisoning), a stale
+    response, or a question-less message. Names are compared
+    case-insensitively and trailing dots are ignored.
+    """
+    if len(query) < 12 or len(body) < 12:
+        return False
+    if body[:2] != query[:2]:
+        return False
+    qflags = int.from_bytes(query[2:4], "big")
+    rflags = int.from_bytes(body[2:4], "big")
+    if not (rflags & 0x8000):                 # QR must be set
+        return False
+    if ((qflags >> 11) & 0x0F) != ((rflags >> 11) & 0x0F):
+        return False
+    qd_q = int.from_bytes(query[4:6], "big")
+    qd_r = int.from_bytes(body[4:6], "big")
+    if qd_q != 1 or qd_r != 1:
+        return False
+    try:
+        qn, qt, qc, _ = _question(query)
+        rn, rt, rc, _ = _question(body)
+    except (ValueError, IndexError, struct.error):
+        return False
+    if case_sensitive:
+        # DNS 0x20: the resolver must echo the randomized case from the
+        # query. A blind off-path spoofer cannot guess it per letter.
+        names_match = str(qn).rstrip(".") == str(rn).rstrip(".")
+    else:
+        names_match = _norm_name(qn) == _norm_name(rn)
+    return names_match and qt == rt and qc == rc
 
 
 def _read_name(data, off):

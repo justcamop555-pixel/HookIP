@@ -103,6 +103,56 @@ for name, content in [("invalid json", "{not json"),
               not os.path.exists(SETTINGS) or
               open(SETTINGS, encoding="utf-8").read() == content)
 
+# A locked/permission-denied quarantine must NOT let the defaults save
+# overwrite the still-present original (the "all settings went fresh"
+# data-loss report).
+with open(SETTINGS, "w", encoding="utf-8") as fh:
+    fh.write("{still-broken")
+with redirect()[0], redirect()[1]:
+    with mock.patch.object(cfgmod.os, "replace",
+                           side_effect=OSError("locked")):
+        c_lock = Config.load()
+    check("quarantine failure leaves the original file in place",
+          os.path.isfile(SETTINGS)
+          and open(SETTINGS, encoding="utf-8").read() == "{still-broken", "")
+    check("quarantine failure blocks saving this session",
+          c_lock.save_blocked and not c_lock.quarantined, "")
+    _before = open(SETTINGS, "rb").read()
+    check("blocked save refuses and does not overwrite the original",
+          c_lock.save() is False
+          and open(SETTINGS, "rb").read() == _before, str(c_lock.last_save_error))
+
+# ---- 1b. encrypted secondary copy survives primary deletion/corruption --
+if HAVE_DPAPI:
+    for _n in (SETTINGS, SETTINGS + ".bak", SETTINGS + ".bad"):
+        try:
+            os.remove(_n)
+        except OSError:
+            pass
+    with redirect()[0], redirect()[1]:
+        _c = Config({"port": 8123, "excluded": ["keep.test"]})
+        check("config save succeeds for backup test", _c.save() is True,
+              str(_c.last_save_error))
+        check("config save writes encrypted secondary copy",
+              os.path.isfile(SETTINGS + ".bak")
+              and open(SETTINGS + ".bak", encoding="utf-8").read().startswith(
+                  dg.CFG_MAGIC), "")
+        os.remove(SETTINGS)
+        _recovered = Config.load()
+        check("missing primary recovers from encrypted backup",
+              _recovered.port == 8123
+              and _recovered.excluded == ["keep.test"]
+              and _recovered.recovered_from_backup, str(_recovered.snapshot()))
+        with open(SETTINGS, "w", encoding="utf-8") as _fh:
+            _fh.write("HKCFG1:corrupt-primary")
+        _recovered2 = Config.load()
+        check("corrupt primary falls back to encrypted backup",
+              _recovered2.port == 8123 and _recovered2.recovered_from_backup
+              and _recovered2.quarantined,
+              str((_recovered2.port, _recovered2.quarantine_path)))
+else:
+    print("SKIP encrypted-backup checks (non-Windows)")
+
 # ---- 2. degraded key session: no quarantine, no overwrite --------------
 enc_text = "HKCFG1:zzzz"     # decrypt_bytes will be mocked to None
 with open(SETTINGS, "w", encoding="utf-8") as fh:
@@ -230,6 +280,18 @@ try:
         fh.write("")
     with mock.patch.object(cfgmod.sys, "argv", [os.path.join(_pdir, "HookIP.exe")]):
         d1 = cfgmod._detect_app_dir()
+    _san = cfgmod.Config._sanitize({
+        "excluded": ["ok.com", 'bad";x', "bad \\ y", "semi;colon",
+                     "a b", "", "ok.com"],
+        "pac_token": "bad token/../x",
+        "upstream_proxy": "proxy.example:8080\r\nX: y",
+    })
+    check("config: hostile exclusion entries are rejected",
+          _san["excluded"] == ["ok.com"], str(_san["excluded"]))
+    check("config: an invalid PAC token is cleared for regeneration",
+          _san["pac_token"] == "", _san["pac_token"])
+    check("config: CR/LF in upstream proxy is cleared",
+          _san["upstream_proxy"] == "", repr(_san["upstream_proxy"]))
     check("portable marker -> data folder is the exe's own directory",
           d1 == _pdir, d1)
     # no marker -> default LOCALAPPDATA (or ~ fallback)
@@ -240,6 +302,38 @@ try:
         d2 = cfgmod._detect_app_dir()
     check("no portable marker -> %LOCALAPPDATA%\\HookIP",
           d2 == os.path.join(_pdir + os.sep + "env", "HookIP"), d2)
+    # FROZEN EXE (not argv[0]): the marker is found beside the real
+    # executable even when a shortcut passes a different argv[0].
+    _real = tempfile.mkdtemp()
+    try:
+        with open(os.path.join(_real, "HookIP.portable"), "w") as fh:
+            fh.write("")
+        with mock.patch.object(cfgmod.sys, "frozen", True,
+                               create=True), \
+             mock.patch.object(cfgmod.sys, "executable",
+                               os.path.join(_real, "HookIP.exe")), \
+             mock.patch.object(cfgmod.sys, "argv",
+                               [os.path.join(_pdir, "Shortcut.lnk")]):
+            d3 = cfgmod._detect_app_dir()
+        check("portable marker is found beside the frozen EXE, not argv[0]",
+              d3 == _real, d3)
+        check("portable mode flag is reported", cfgmod.PORTABLE is True, "")
+    finally:
+        _sh.rmtree(_real, ignore_errors=True)
+    # READ-ONLY marker folder: fall back instead of failing every save
+    with mock.patch.object(cfgmod, "_writable_dir", lambda p: False), \
+         mock.patch.dict(os.environ, {"LOCALAPPDATA": _pdir + os.sep + "env"}):
+        with open(os.path.join(_pdir, "HookIP.portable"), "w") as fh:
+            fh.write("")
+        with mock.patch.object(cfgmod.sys, "argv",
+                               [os.path.join(_pdir, "HookIP.exe")]):
+            d4 = cfgmod._detect_app_dir()
+        check("an unwritable portable folder falls back to LOCALAPPDATA",
+              d4 == os.path.join(_pdir + os.sep + "env", "HookIP"), d4)
+        check("the fallback explains itself",
+              "not writable" in cfgmod.PORTABLE_FALLBACK
+              and cfgmod.PORTABLE is False,
+              cfgmod.PORTABLE_FALLBACK)
     # the unified source of truth: winproxy._app_dir() must agree — the
     # old duplicate recomputation would split portable data across two
     # folders (backup/restore.cmd in one, settings in the other)

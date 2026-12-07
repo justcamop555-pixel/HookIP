@@ -486,6 +486,14 @@ def _adapter_states():
             for nxt in lines[i + 1:i + 40]:
                 if nxt.strip() and not nxt[:1].isspace():
                     break
+                # Only an address line proves the tunnel is up. DNS
+                # server/default-gateway/subnet-mask lines are also IPv4
+                # text in the block; scanning them made an idle VPN with
+                # a leftover DNS entry look CONNECTED (false pill/toast).
+                if any(label in nxt.lower() for label in (
+                        "dns servers", "default gateway", "subnet mask",
+                        "dhcp server")):
+                    continue
                 for ip in re.findall(
                         r"\b\d{1,3}(?:\.\d{1,3}){3}\b", nxt):
                     if ip == "0.0.0.0" or ip.startswith("169.254.") \
@@ -493,6 +501,19 @@ def _adapter_states():
                         continue
                     up = True
                     break
+                if not up and "ipv6" in nxt.lower():
+                    # IPv6-only tunnels exist; link-local/loopback do not
+                    # prove a live tunnel.
+                    import ipaddress as _ipa
+                    for ip6 in re.findall(r"\b[0-9a-fA-F:]{2,}\b", nxt):
+                        try:
+                            a = _ipa.ip_address(ip6)
+                        except ValueError:
+                            continue
+                        if a.is_link_local or a.is_loopback or a.is_unspecified:
+                            continue
+                        up = True
+                        break
                 if up:
                     break
             if up:
@@ -789,9 +810,6 @@ def transition_note(prev, cur):
       pill text already covers it); only LOG it at debug level"""
     def _on(st):
         return bool(st) and st.get("connected") is True
-
-    def _off(st):
-        return bool(st) and st.get("connected") is False
 
     if prev is None:
         return None                     # first observation = the baseline:

@@ -69,8 +69,49 @@ for label, rec in hellos.items():
             check(f"round-trip {label} {strat} cs={cs}", ok,
                   f"{len(parts)} parts")
 
+def _two_entry(first_type, first_name):
+    name = b"example.com"
+    lb = (bytes([first_type]) + struct.pack(">H", len(first_name))
+          + first_name)
+    lb += b"\x00" + struct.pack(">H", len(name)) + name
+    se = struct.pack(">H", len(lb)) + lb
+    eb = struct.pack(">HH", 0, len(se)) + se
+    body = (b"\x03\x03" + b"\x11" * 32 + b"\x00"
+            + b"\x00\x02\x13\x01" + b"\x01\x00"
+            + struct.pack(">H", len(eb)) + eb)
+    hs = b"\x01" + struct.pack(">I", len(body))[1:] + body
+    return b"\x16\x03\x01" + struct.pack(">H", len(hs)) + hs
+
+_zero = _two_entry(0, b"")
+_zi = tf.parse_client_hello(_zero)
+check("zero-length host_name yields an EMPTY sni, not the next entry",
+      _zi is not None and _zi["sni_start"] is not None
+      and _zi["sni_end"] == _zi["sni_start"] and _zi["host"] == "",
+      str(_zi))
+check("zero-length host_name hello still round-trips",
+      b"".join(tf.fragment(_zero, "smart", 2)) == _zero)
+_ctl = _two_entry(0, b"bad\nhost")
+_ci = tf.parse_client_hello(_ctl)
+check("control-character SNI is blanked, offsets stay valid",
+      _ci is not None and _ci["host"] == ""
+      and _ci["sni_start"] is not None
+      and _ci["sni_end"] > _ci["sni_start"], str(_ci))
+check("control-character SNI hello still round-trips",
+      b"".join(tf.fragment(_ctl, "smart", 2)) == _ctl)
+_skip = _two_entry(0x99, b"aaaa")
+_si = tf.parse_client_hello(_skip)
+check("non-host first entry still finds the real name",
+      _si is not None and _si["host"] == "example.com", str(_si))
+
 # trailing bytes after the hello must ride along untouched
 rec = build_hello("example.com")
+# UNKNOWN strategy: a hand-edited/old settings value must not crash the
+# proxy; unknown names fall through to the smart split (the safe path).
+_unknown = tf.fragment(rec, "future-strategy", 2)
+_ui = tf.parse_client_hello(rec)
+check("unknown fragmentation strategy falls back safely",
+      bool(_unknown) and b"".join(_unknown) == rec
+      and tf._parts_keep_sni(_unknown, _ui), str(len(_unknown)))
 tagged = rec + b"\x17\x03\x03\x00\x05hello"
 for strat in ("smart", "chunk", "random"):
     parts = tf.fragment(tagged, strat, 2)
@@ -80,6 +121,49 @@ info = tf.parse_client_hello(rec)
 check("parse offsets sane",
       info is not None and rec[info["sni_start"]:info["sni_end"]] == b"example.com"
       and info["host"] == "example.com" and info["total"] == len(rec))
+check("plan safety: a whole-SNI chunk is rejected",
+      info is not None and not tf._parts_keep_sni([rec], info))
+if info is not None:
+    _s, _e = info["sni_start"], info["sni_end"]
+    _safe = [rec[:_s + 1], rec[_s + 1:_e], rec[_e:]]
+    check("plan safety: split-SNI chunks accepted",
+          tf._parts_keep_sni(_safe, info) and b"".join(_safe) == rec)
+
+# SAFETY NET: a native parser that wrongly reports no SNI must not turn
+# fragmentation off for a valid hello. Force that native result and verify
+# the Python cross-check recovers the hostname/offsets.
+if tf._native.available():
+    _native_parse = tf._native.parse_client_hello
+    try:
+        tf._native.parse_client_hello = lambda data, partial=False: {
+            "total": len(data), "sni_start": None, "sni_end": None,
+            "host": None}
+        cross = tf.parse_client_hello(rec)
+        check("native no-SNI result is cross-checked by Python",
+              cross is not None and cross["host"] == "example.com"
+              and cross["sni_start"] is not None, str(cross))
+    finally:
+        tf._native.parse_client_hello = _native_parse
+else:
+    print("SKIP native no-SNI cross-check: DLL not built")
+
+# A native planner exception must fall back to Python, never escape into
+# the proxy connection handler (one bad DLL call would kill the site).
+if tf._native.available():
+    _native_plan = tf._native.plan_smart
+    try:
+        def _boom(*a, **k):
+            raise RuntimeError("simulated native planner failure")
+        tf._native.plan_smart = _boom
+        _fp = tf.fragment(rec, "smart", 2)
+        check("native planner exception falls back to Python",
+              bool(_fp) and b"".join(_fp) == rec
+              and tf._parts_keep_sni(_fp, info),
+              str(len(_fp)))
+    finally:
+        tf._native.plan_smart = _native_plan
+else:
+    print("SKIP native planner exception fallback: DLL not built")
 
 # ---- 0: chunk_size is capped at the config ceiling (255) ---------------
 # An unbounded size would send the whole head in ONE segment — silently

@@ -84,6 +84,128 @@ check("type gate: npm fetch failures are recognized",
       and _install_failure("npm ERR! network request failed") is True
       and _install_failure("hookip/x.py:1:1 - error: boom") is False)
 
+# ----------------------------------------------------------------
+# C++ support: compile the native helper and its test executable with
+# the same warning level the release build uses (/W4) and warnings as
+# ERRORS (/WX). That catches a lost prototype, a signed/unsigned slip or
+# an unused-but-meaningful parameter before the DLL is built. The whole
+# check is one compiler invocation, no link, no DLL rebuild.
+# ----------------------------------------------------------------
+def _msvc_command():
+    """(prefix_args, shell) for cl, or None when MSVC is unavailable."""
+    cl = shutil.which("cl")
+    if cl:
+        return ("cl", cl)
+    candidates = []
+    for root_var in ("ProgramFiles", "ProgramFiles(x86)"):
+        root = os.environ.get(root_var)
+        if not root:
+            continue
+        for vs in ("2022", "18", "17"):
+            for flavor in ("Community", "BuildTools", "Professional",
+                           "Enterprise"):
+                candidates.append(os.path.join(
+                    root, "Microsoft Visual Studio", vs, flavor,
+                    "VC", "Auxiliary", "Build", "vcvars64.bat"))
+    for vcvars in candidates:
+        if os.path.isfile(vcvars):
+            return ("vcvars", vcvars)
+    return None
+
+
+def _alt_cpp_compiler():
+    """g++/clang++ fallback for a machine without MSVC (never silent)."""
+    for name in ("clang++", "g++"):
+        exe = shutil.which(name)
+        if exe:
+            return exe
+    return None
+
+
+def _cpp_type_check():
+    msvc = _msvc_command()
+    if msvc is None:
+        alt = _alt_cpp_compiler()
+        if alt is None:
+            print("SKIP C++ type check (no MSVC, clang++ or g++; "
+                  "Python checks still ran)")
+            return
+        ok = True
+        for src in ("native/hookip_native.cpp",
+                    "native/tests/test_native.cpp"):
+            try:
+                proc = subprocess.run(
+                    [alt, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                     "-fsyntax-only", src],
+                    cwd=ROOT, capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=180,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                ok = False
+                print(f" C++ compile could not run: {exc}")
+                break
+            out_alt = (proc.stdout or "") + (proc.stderr or "")
+            if proc.returncode != 0 or "error:" in out_alt.lower():
+                ok = False
+                print(f" C++ {src}: exit {proc.returncode}")
+                for ln in out_alt.splitlines()[:20]:
+                    print(" " + ln.strip())
+                break
+        check("C++: native sources compile cleanly (clang++/g++ -Werror)",
+              ok, "see the compiler output above")
+        return
+    kind, tool = msvc
+    import tempfile
+    outdir = tempfile.mkdtemp(prefix="hookip_types_")
+    ok = True
+    try:
+        for src in ("native/hookip_native.cpp",
+                    "native/tests/test_native.cpp"):
+            obj = os.path.join(outdir, os.path.basename(src) + ".obj")
+            src_path = src
+            flags = ("/nologo /std:c++17 /W4 /WX /EHsc /c "
+                     f'/Fo"{obj}" "{src_path}"')
+            if kind == "cl":
+                args = [tool] + flags.split()
+            else:
+                # a tiny .bat: cmd/cmd.exe quoting of a vcvars path with
+                # spaces is fragile (escaped quotes made the compiler
+                # path itself "not recognized"), while a batch file
+                # carries the call and the compiler line verbatim
+                bat = os.path.join(outdir, "cc.bat")
+                with open(bat, "w", encoding="utf-8") as fh:
+                    fh.write("@echo off\r\n")
+                    fh.write(f'call "{tool}" >nul\r\n')
+                    fh.write(f"cl {flags}\r\n")
+                    fh.write("exit /b %errorlevel%\r\n")
+                args = ["cmd", "/c", bat]
+            try:
+                proc = subprocess.run(
+                    args, cwd=ROOT, capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=180,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                ok = False
+                print(f" C++ compile could not run: {exc}")
+                break
+            out_c = (proc.stdout or "") + (proc.stderr or "")
+            clean = (proc.returncode == 0
+                     and ": error" not in out_c.lower()
+                     and ": warning" not in out_c.lower())
+            if not clean:
+                ok = False
+                print(f" C++ {src}: exit {proc.returncode}")
+                for ln in out_c.splitlines()[:20]:
+                    print(" " + ln.strip())
+                break
+    finally:
+        shutil.rmtree(outdir, ignore_errors=True)
+    check("C++: native sources compile cleanly (MSVC /W4 /WX)", ok,
+          "see the compiler output above")
+
+
+_cpp_type_check()
+
 npx = shutil.which("npx") or shutil.which("npx.cmd")
 if not npx:
     skip("no npx/node on PATH — install node or run npx pyright manually")
