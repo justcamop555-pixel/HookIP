@@ -104,6 +104,14 @@ WHERE ARE MY SETTINGS AND LOGS?
   cannot help from a drive that is gone. Also note the per-install
   encryption key is machine-specific: logs written on one PC do not
   decrypt on another.
+  The "Open data folder" and logs-folder buttons open that folder in
+  Explorer; pressing twice re-uses the same window instead of opening a
+  second copy.
+  YOUR PORT AND PROXY ARE YOURS: if the configured port was taken and
+  HookIP listened on a fallback port for that session, or the network
+  forced its own proxy to be detected, neither value is written into
+  settings.json. The next launch tries your configured port and your own
+  proxy again.
   Note on restore.cmd: the encrypted backup protects your original
   settings, but the last-resort recovery script must stay plaintext so
   reg.exe can read it after a crash with no decryption key available.
@@ -145,6 +153,12 @@ WHAT DOES "Secure DNS (DoH)" DO, AND WHAT IF A SITE DOESN'T RESOLVE?
       fake address that then fails TLS confusingly.
   If every resolver is blocked at the IP layer, no DNS bypass can work
   on that network - the log will say which is the case.
+
+  WHEN THE WHOLE NETWORK IS DOWN (Wi-Fi or VPN dropped), that is not a
+  resolver problem: HookIP writes ONE line ("the network itself looks
+  down") instead of a warning per site, keeps trying, and does not
+  permanently demote the resolvers that failed during the outage - they
+  are back in rotation the moment DNS answers again.
 
 WHAT ARE "EXCLUDED DOMAINS"?
   Domains HookIP leaves alone completely - the browser goes to them
@@ -210,7 +224,10 @@ SOMETHING DOESN'T WORK - WHAT SHOULD I CHECK FIRST?
   1. Diagnostics -> "Run full check" (copy the report if you ask for help).
   2. Try Stop, then Start.
   3. "Restore internet" puts your original settings back at any time.
-  4. If a specific site fails: add it to Excluded domains.
+  4. If a specific site fails: HookIP already tries several handshake
+     shapes before giving up (fragmented -> unfragmented -> coarse
+     1400-byte segments for anti-bot hosts). If it still fails, add the
+     site to Excluded domains (the site then sees a normal connection).
   5. If updates fail: retry later - GitHub rate limits and transient
      blocks are the usual cause, and the error message says so.
 
