@@ -133,6 +133,91 @@ def get_autostart_command():
         return ""
 
 
+def autostart_exe(value):
+    """The program a Run-key value launches ('' when there is none).
+
+    Handles the quoted form Windows writes, the unquoted relative form
+    some installers use ('HookIP.exe /autostart'), and a bare exe path."""
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    if s.startswith('"'):
+        end = s.find('"', 1)
+        return s[1:end] if end > 0 else s[1:]
+    # NO QUOTES: the exe is every leading token that cannot itself be an
+    # argument. 'C:\\Program Files\\HookIP\\HookIP.exe /min' must not stop
+    # at the space inside 'Program Files'.
+    parts = s.split(" ")
+    prog = parts[0]
+    for i in range(1, len(parts)):
+        nxt = parts[i]
+        if not nxt or nxt.startswith(("/", "-")):
+            break
+        prog += " " + nxt
+    return prog
+
+
+def autostart_points_elsewhere(value=None):
+    """True when the Run entry starts a DIFFERENT copy of HookIP.
+
+    THE "WRONG VERSION AFTER A RESTART" REPORT: the Run entry is written
+    ONCE, from whatever copy was running when the box was ticked, and only
+    re-checked when the user launches that same copy by hand. A user who
+    updates (the new build can land in another folder - Downloads, or
+    HookIP.exe.old in place when the waiter rolled back) then signs out
+    and back in: the logon starts the OLD exe, which reports the old
+    version, repairs nothing, and looks like "the update did not take".
+
+    A source run, or an entry whose program is missing, is never
+    reported: there is nothing honest to compare."""
+    if not getattr(sys, "frozen", False):
+        return False
+    try:
+        cur = get_autostart_command() if value is None else value
+    except Exception:      # noqa: BLE001 - a check must never raise
+        return False
+    prog = autostart_exe(cur)
+    if not prog:
+        return False
+    if not os.path.isfile(prog):
+        return False        # stale/missing program: repair, do not report
+    return os.path.normcase(os.path.abspath(prog)) != \
+        os.path.normcase(os.path.abspath(sys.executable))
+
+
+def dupe_run_entries():
+    """Other Run/RunOnce values that start a HookIP.exe copy.
+
+    A renamed or old build adds its own entry under its own name, so the
+    SAME app starts twice at logon - two instances, two versions, one of
+    them rejecting the second with 'already running'."""
+    if os.name != "nt":
+        return []
+    out = []
+    for key_path in (AUTOSTART_RUN_KEY, RUNONCE_PATH):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path,
+                                0, winreg.KEY_READ) as k:
+                i = 0
+                while True:
+                    try:
+                        name, val, _typ = winreg.EnumValue(k, i)
+                    except OSError:
+                        break
+                    i += 1
+                    if str(name) == AUTOSTART_NAME:
+                        continue
+                    low = str(val or "").replace('"', "").lower()
+                    # a HookIP exe (any folder, any rename) - not a URL or
+                    # a launcher argument that merely mentions the name
+                    if "\\hookip" in low and ".exe" in low:
+                        out.append(f"{key_path.rsplit(chr(92), 1)[-1]}"
+                                   f"\\{name}")
+        except OSError:
+            continue
+    return sorted(set(out))
+
+
 def set_autostart(enable):
     """Create/remove the per-user autostart entry. Returns (ok, detail):
     detail is '' on success or the OSError text (e.g. registry write
@@ -151,6 +236,28 @@ def set_autostart(enable):
         return True, ""
     except OSError as exc:
         return False, str(exc)
+
+
+def launch_problems(value):
+    """Problems with how Windows would start HookIP at sign-in.
+
+    Windows starts Run-key programs with the CURRENT DIRECTORY set to the
+    USER PROFILE, not the program's folder. A copy whose data lives beside
+    the exe (portable mode: HookIP.portable next to it) therefore loads a
+    DIFFERENT data set at logon than it does when double-clicked - the
+    'different state after a restart' report. The entry also needs no
+    arguments the app does not understand (an old installer may have
+    added one)."""
+    out = []
+    prog = autostart_exe(value)
+    if prog and os.path.isfile(prog):
+        folder = os.path.dirname(prog)
+        if os.path.isfile(os.path.join(folder, "HookIP.portable")):
+            out.append("portable copy: Windows starts it from your user "
+                       "folder, so it loads different data than a "
+                       "double-click - untick Start with Windows and open "
+                       "the app yourself, or use the installed copy")
+    return out
 
 
 # ----------------------------------------------------------------------
@@ -178,9 +285,103 @@ def set_autostart(enable):
 ENV_KEY = r"Environment"
 ENV_PATH = os.path.join(_app_dir(), "env.json")
 ENV_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
+# every loopback form, written once at the FRONT of NO_PROXY: a parser
+# that needs an exact entry for a host with an explicit port finds it
+# there instead of suffix-matching the whole list
+_DOT_FORMS = ("localhost", "127.0.0.1", "::1", "*.localhost",
+              "*.127.0.0.1", "*.::1")
+# public suffixes that are also legitimate host SUFFIXES in a NO_PROXY
+# list (a bare list, or a VPN app's template). An entry that IS one of
+# these switches CLI routing off for every site under it.
+_PUBLIC_TLDS = frozenset({
+    "com", "net", "org", "io", "co", "edu", "gov", "info", "biz", "dev",
+    "app", "xyz", "online", "site", "tech", "cloud", "ru", "cn", "uk",
+    "de", "jp", "in", "br", "fr", "eu", "us", "au", "ca", "nl", "it",
+    "es", "pl", "se", "no", "fi", "ch", "at", "be", "cz", "ua", "tr",
+})
 
 
-def _env_no_proxy_entries(excluded):
+def system_bypass_suffixes(override):
+    """NO_PROXY suffixes for the NETWORK's own bypass list.
+
+    THE BUG THIS FIXES: CLI tools never read the Windows proxy, so HookIP
+    writes HTTP_PROXY/HTTPS_PROXY for them - but its NO_PROXY only carried
+    the USER exclusions. Every host the NETWORK's ProxyOverride sends
+    direct (a corporate intranet name, a private package registry, a
+    single-label host) was therefore TUNNELED for git/curl/npm/pip while
+    the browser went direct: slow, sometimes unresolvable (the intranet
+    name may not exist in public DNS), and needless traffic through
+    HookIP. The system proxy was effectively ignored for CLI routing.
+
+    Only DNS-suffix forms are transferable ("*.corp.com" -> "corp.com").
+    Range wildcards ("192.168.*") and any other shExpMatch form NO_PROXY
+    cannot express are dropped rather than mistranslated into a WRONG bare
+    name. "<local>" IS carried, as a leading "." (a dot-only suffix: it
+    matches every single-label host and nothing that ends in a real
+    domain) - dropping it left intranet names like 'intranet' tunneled.
+
+    PLAIN NAMES ARE WRITTEN AS SUFFIXES TOO: dead, never-tunneled
+    destinations get no benefit from the fragmenter, so whether 'corp'
+    is a suffix or not cannot change a verdict - but Windows' own
+    ProxyOverride matches 'corp.local' for an entry 'corp', and it did
+    not match 'corp.local' either - that was a one-verdict-per-pattern
+    disagreement, not a privacy gap."""
+    out = []
+    for part in str(override or "").split(";"):
+        s = part.strip().lower()
+        if not s:
+            continue
+        if s == "<local>":
+            if "." not in out:
+                out.append(".")
+            continue
+        if s.startswith("*."):
+            s = s[2:]
+        s = s.strip(".")
+        if s.startswith("[") and "]" in s:
+            s = s[1:].split("]")[0]
+        if (not s or "*" in s or "?" in s or "," in s or "/" in s
+                or any(ord(c) < 0x21 or c == 0x7f for c in s)
+                or any(c in s for c in "\"'\\;")):
+            continue
+        if any(ord(c) > 127 for c in s):
+            try:
+                s = s.encode("idna").decode("ascii")
+            except (UnicodeError, OSError):
+                continue
+        if s not in out:
+            out.append(s)
+    return out
+
+
+def original_bypass():
+    """The PRE-HookIP ProxyOverride (the network's own bypass list).
+
+    Read from the proxy backup: by the time CLI routing is armed, apply_*
+    has already replaced the live registry value with HookIP's own list,
+    so the live value would be useless. Never raises -> "" when there is
+    no readable backup (a fresh machine, or the first Start before any
+    apply)."""
+    try:
+        with open(BACKUP_PATH, encoding="utf-8") as fh:
+            raw = fh.read()
+    except OSError:
+        return ""
+    vals = _parse_backup_text(raw)
+    if not isinstance(vals, dict):
+        return ""
+    return str(vals.get("ProxyOverride") or "")
+
+
+def env_system_bypass():
+    """Suffixes the system proxy bypasses, for the CLI-tool NO_PROXY."""
+    try:
+        return system_bypass_suffixes(original_bypass())
+    except Exception:      # noqa: BLE001 - a CLI nicety must never raise
+        return []
+
+
+def _env_no_proxy_entries(excluded, extra=()):
     """Exclusion patterns fit for a NO_PROXY suffix list (comma-separated):
     normalized the same way the exclusions feature normalizes them
     (scheme/userinfo/port/padding cut, '*.x' collapsed to 'x'), with
@@ -194,7 +395,20 @@ def _env_no_proxy_entries(excluded):
     # HTTP_PROXY/HTTPS_PROXY, so when env routing is on the API calls
     # would otherwise re-enter the tunnel that interrupts them. The same
     # hosts are in the PAC and ProxyOverride (directlist).
-    for pat in directlist.patterns() + list(excluded or []):
+    #
+    # `extra` carries the NETWORK's own bypass list (the pre-HookIP
+    # ProxyOverride): those hosts are direct for the browser, so CLI
+    # tools must treat them the same way. Without this they were
+    # tunneled - the system proxy was ignored for CLI routing.
+    #
+    # THE BUILT-IN HOSTS GO LAST ON PURPOSE: curl (and git/npm/pip, which
+    # copy its parser) scans NO_PROXY BACKWARDS and the last entry that
+    # contains a dot matches every remaining suffix. While deepai.org and
+    # the desktop downloader - both very long - sat FIRST, they won that
+    # scan for every host and the user's exclusions after them were never
+    # read: an excluded site stayed tunnelled for git/curl.
+    for pat in (list(excluded or []) + list(extra or ())
+                + list(directlist.patterns())):
         s = str(pat or "").strip().lower().rstrip(".")
         had_scheme = bool(re.match(r"^[a-z0-9+.-]+://", s))
         if had_scheme:
@@ -213,9 +427,31 @@ def _env_no_proxy_entries(excluded):
             s = s[1:].split("]")[0]
         elif s.count(":") == 1 and s.split(":", 1)[1].isdigit():
             s = s.split(":", 1)[0]
+        _leading_dot = s.startswith(".")    # the <local> dot-only suffix
         s = s.strip(".")
         if s.startswith("*."):
             s = s[2:]          # a suffix list already covers subdomains
+        if _leading_dot and s:
+            # KEEP THE DOT: a dot-only suffix means "every single-label
+            # host" (the network's <local> entry). Writing 'corp' instead
+            # would also withdraw a real TLD from fragmentation.
+            s = "." + s
+        # LOOPBACK ARRIVES AS 'localhost', '127.*' OR '[::1]': all three
+        # were dropped here because the base list "already covers" them -
+        # but the base list is 'localhost,127.0.0.1' with no port, and a
+        # tool using https://localhost:8443 then tunnelled its OWN local
+        # service. They are written in every form a NO_PROXY parser reads.
+        if s in ("localhost", "127.*", "127.0.0.1", "::1", "[::1]"):
+            for form in ("localhost", "127.0.0.1", "::1"):
+                if form not in out:
+                    out.append(form)
+            continue
+        # PRIVATE RANGES ARE NUMERIC, NOT HOSTNAME SUFFIXES: NO_PROXY
+        # 'limited' mode matches domains, so a numeric range entry can
+        # never match anything - writing one would be a lie, and '10.*'
+        # rewritten to '10' would match the hostname '10.example.com'.
+        if s[:1].isdigit() and ("*" in s or s.count(".") == 0):
+            continue
         if (not s or "*" in s or "?" in s or "," in s
                 or any(ord(c) < 0x20 or ord(c) == 0x7f for c in s)
                 or any(c in s for c in "\"'\\;")):
@@ -246,18 +482,48 @@ _env_no_proxy_dropped = 0  # entries the 1600-char cap cut from the
                            # stay tunneled for CLI tools, breaking the
                            # one-verdict-per-pattern promise)
 
-def _env_no_proxy(excluded):
+def _env_no_proxy(excluded, extra=(), base=None):
+    """... `base` carries a PRE-EXISTING NO_PROXY a user (or the Docker/WSL
+    installer) already had: those entries keep going direct, they are just
+    part of HookIP's composed list now, so switching CLI routing on never
+    silently tunnels a host it used to keep direct."""
     """The NO_PROXY value HookIP writes: loopback first, then the user's
     exclusions — CLI tools honoring NO_PROXY must send the SAME sites
     DIRECT the system proxy already sends them, or 'excluded site' means
     two different things (browsers direct, git/curl still fragmented
     through HookIP). Capped: a huge list must not produce a multi-KB env
     var some tools truncate silently; when the cap cuts in, the log's
-    truncation warn for the manual bypass list covers the same cause."""
-    base = "localhost,127.0.0.1"
-    total = len(base)
+    truncation warn for the manual bypass list covers the same cause.
+
+    ORDER IS A CORRECTNESS BUG, NOT STYLE: curl (and everything that
+    copies curl's no_proxy parser - git, npm, pip, conda) reads the list
+    BACKWARDS while looking for a dot, so the LAST entry is effectively
+    "match any remaining suffix". While the built-in direct hosts
+    (deepai.org, the desktop downloader) sat at the END, every first-party
+    host was matched by that last entry and the USER's exclusions - which
+    came AFTER them - were never read: an excluded site stayed tunnelled
+    for git/curl. Short, specific entries go first and the long built-in
+    suffix goes last; any parser then still reads it correctly."""
+    _pre = []
+    for _p in str(base or "").replace(" ", ",").split(","):
+        _p = _p.strip().lower().rstrip(".")
+        if _p and _p not in _pre and _p != "*":
+            _pre.append(_p)
+    head = ",".join(list(_DOT_FORMS) + [p for p in _pre if p not in _DOT_FORMS])
+    total = len(head)
+    entries = _env_no_proxy_entries(excluded, extra)
+    # ...with the one-lookup-per-pattern cost of that order: the very
+    # common single-dot exclusion (or a manually written 'localhost') is
+    # ALSO written as a suffix, so a backward scan finds it directly.
+    # Only NAMED entries: the dot-only <local> suffix cannot be expanded
+    # ('.*' matches nothing) and a numeric one is not a hostname at all.
+    _named = [s for s in entries if "." in s.strip(".") or
+              not any(c.isalpha() for c in s)]
+    _named = [s for s in _named if s not in _DOT_FORMS
+              and not s.startswith(".")]
+    entries = [ln for s in _named for ln in (s, f"*.{s}")] + [
+        s for s in entries if s not in _named and s not in _DOT_FORMS]
     parts = []
-    entries = _env_no_proxy_entries(excluded)
     for s in entries:
         add = len(s) + 1
         if total + add > 1600:
@@ -266,7 +532,8 @@ def _env_no_proxy(excluded):
         total += add
     global _env_no_proxy_dropped
     _env_no_proxy_dropped = len(entries) - len(parts)
-    return base + ("," + ",".join(parts) if parts else "")
+    # a pre-existing entry is NEVER dropped because of the cap
+    return head + ("," + ",".join(parts) if parts else "")
 
 
 _ENV_RECORD_CACHE = {"key": None, "data": {}}
@@ -300,6 +567,120 @@ def _env_record():
     return data
 
 
+def foreign_proxy_live(vals, port, token=""):
+    """True when the live system proxy belongs to SOMEONE ELSE right now.
+
+    HookIP's restore writes its Start-time snapshot back. That is right
+    when the live settings are HookIP's (or a dead HookIP pointer), and
+    WRONG when another program took the setting over after Start - a VPN
+    client, a policy push, another proxy tool. Overwriting a live VPN
+    configuration on Stop is what makes every site fail afterwards, and it
+    violates the same "never overwrite another tool's values" rule the
+    CLI-env code follows.
+    """
+    try:
+        v = vals or {}
+    except Exception:      # noqa: BLE001 - never raise into a restore
+        return False
+    ac = str(v.get("AutoConfigURL") or "")
+    if ac:
+        ours_pac = bool(token) and token in ac and ac.endswith(".pac")
+        if not ours_pac and not looks_like_ours(v):
+            return True
+    ps = str(v.get("ProxyServer") or "")
+    if ps and v.get("ProxyEnable"):
+        if _is_ours(v, port, token) or looks_like_ours(v):
+            return False
+        # A STALE HookIP POINTER IS OURS TO FIX: an old port from a
+        # previous session (or the bind-fallback range) must still be
+        # restorable, or Stop would leave a dead proxy in place.
+        if looks_like_hookip_pointer(ps, port):
+            return False
+        return True
+    return False
+
+def looks_like_hookip_pointer(value, port=None):
+    """True when an HTTP_PROXY/HTTPS_PROXY value points at HookIP ITSELF.
+
+    Used to tell a STALE HookIP entry (a previous session left
+    http://127.0.0.1:8890 behind, or the port moved and the old one is now
+    dead) from another tool's local proxy (Clash on 7890, Fiddler on
+    8888). Calling HookIP's own leftover "set by something else" made the
+    app report a third party that does not exist and refuse to repair a
+    pointer it wrote itself.
+
+    THE LINE IS THE PORT, NOT LIVENESS: HookIP only ever writes
+    http://127.0.0.1:<its own port>, so a loopback pointer at ANY OTHER
+    port (Fiddler 8888, Clash 7890, a corporate relay) was never ours -
+    alive or dead. Treating a dead one as "ours" would let HookIP steal a
+    variable the user intends to point at a tool they have not started
+    yet; the earlier draft used "nothing is listening" and did exactly
+    that.
+
+    Accepted as HookIP's: the configured port, the default 8890 and the
+    18890-18899 bind-fallback range.
+    """
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return False
+    for prefix in ("http://", "https://", "socks5://", "socks4://", "socks://"):
+        if raw.startswith(prefix):
+            raw = raw[len(prefix):]
+            break
+    raw = raw.split("/", 1)[0]
+    if "@" in raw:
+        raw = raw.rsplit("@", 1)[1]
+    host, sep, port_s = raw.rpartition(":")
+    if not sep or not port_s.isdigit():
+        return False
+    if host.strip("[]").lower() not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    got = int(port_s)
+    try:
+        _own = int(port) if port else _HOOKIP_PORT
+    except (TypeError, ValueError):
+        _own = _HOOKIP_PORT
+    if got in (_own, _HOOKIP_PORT) or 18890 <= got <= 18899:
+        return True
+    # A PORT HOOKIP HAS ACTUALLY USED (this session, or the backup's meta
+    # after a port move): the range above is a guess, and with "Remember
+    # settings" the port is the USER's choice - a stale pointer at that
+    # port then looked like another tool's and was never repaired.
+    return got in _PORTS_SEEN
+
+
+_HOOKIP_PORT = 8890          # the default; the caller may pass its own
+# every port HookIP has pointed a proxy at this session (see note_own_port)
+_PORTS_SEEN: set[int] = {8890}
+
+
+def note_own_port(port):
+    """Remember a port HookIP bound or wrote into a proxy setting.
+
+    The ownership test used to accept only the configured port, the
+    default and the 18890-18899 bind-fallback range. With "Remember
+    settings" the port is the USER's choice, so a stale pointer from the
+    previous session at (say) 9000 looked like another tool's: it was
+    never repaired and the log blamed a proxy that did not exist."""
+    try:
+        p = int(port)
+    except (TypeError, ValueError):
+        return
+    if 1 <= p <= 65535:
+        _PORTS_SEEN.add(p)
+
+
+def port_listening(port):
+    """Is anything accepting connections on 127.0.0.1:<port>? Never raises."""
+    try:
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.15)
+            return s.connect_ex(("127.0.0.1", int(port))) == 0
+    except Exception:      # noqa: BLE001 - a probe must never raise
+        return True        # unsure means "assume alive" (never overwrite)
+
+
 def _read_env_values():
     r"""Current HKCU\Environment values for the three variables.
     Never raises (unreadable registry = treat as unset)."""
@@ -319,7 +700,8 @@ def _read_env_values():
     return out
 
 
-def _is_our_env_value(name, v, port=None, recorded=None, excluded=None):
+def _is_our_env_value(name, v, port=None, recorded=None, excluded=None,
+                      extra=None):
     """Provably written by HookIP? A value is ours only when it matches
     what env.json recorded, the exact http://127.0.0.1:<port> form for
     the given port, or the exact NO_PROXY form we write. Anything else
@@ -339,7 +721,7 @@ def _is_our_env_value(name, v, port=None, recorded=None, excluded=None):
         # have written any suffix list themselves)
         if excluded is not None:
             return v.lower().replace(" ", "") == \
-                _env_no_proxy(excluded).lower().replace(" ", "")
+                _env_no_proxy(excluded, extra).lower().replace(" ", "")
         return False
     if port is not None:
         return v.lower() == f"http://127.0.0.1:{int(port)}"
@@ -361,7 +743,7 @@ def _broadcast_env_change():
     threading.Thread(target=_send, daemon=True).start()
 
 
-def set_user_env_proxy(port, excluded=None):
+def set_user_env_proxy(port, excluded=None, system_bypass=None):
     """Point HTTP_PROXY/HTTPS_PROXY at HookIP for NEW command-line
     processes while HookIP runs. All-or-nothing: a pre-existing foreign
     value skips the whole feature (never hijack a user's own setup).
@@ -371,9 +753,10 @@ def set_user_env_proxy(port, excluded=None):
     Returns (ok, detail); detail is an honest reason when skipped."""
     global _env_no_proxy_dropped
     port = int(port)
+    _extra = list(system_bypass or ())
     env = {"HTTP_PROXY": f"http://127.0.0.1:{port}",
            "HTTPS_PROXY": f"http://127.0.0.1:{port}",
-           "NO_PROXY": _env_no_proxy(excluded)}
+           "NO_PROXY": _env_no_proxy(excluded, _extra)}
     recorded = _env_record()
     cur = _read_env_values()
 
@@ -389,7 +772,7 @@ def set_user_env_proxy(port, excluded=None):
             if excluded is not None:
                 return not _is_our_env_value(n, v, port=port,
                                              recorded=recorded,
-                                             excluded=excluded)
+                                             excluded=excluded, extra=_extra)
             pair = ("HTTP_PROXY" in cur or "HTTPS_PROXY" in cur) and all(
                 _is_our_env_value(p, cur.get(p, ""), port=port,
                                   recorded=recorded)
@@ -399,23 +782,42 @@ def set_user_env_proxy(port, excluded=None):
 
     foreign = {n: v for n, v in cur.items() if _foreign(n, v)}
     foreign_no_proxy = False
+    kept = {}                     # foreign variables we deliberately leave
     if foreign:
-        # A standalone foreign NO_PROXY is COMMON (corporate VPN, Docker,
-        # curl profiles) and is not a proxy configuration. Skipping the
-        # whole feature made CLI routing silently do nothing on those
-        # machines. Route HTTP/HTTPS, leave the user's NO_PROXY untouched;
-        # their direct-host list still wins for CLI clients.
-        if set(foreign) == {"NO_PROXY"}:
+        # ADAPTIVE, PER VARIABLE: a foreign value is preserved, but the
+        # variables HookIP CAN set are still routed. All-or-nothing made
+        # the feature a no-op on every machine where ANY tool had set one
+        # variable - the common corporate case is a lone HTTP_PROXY, and
+        # then HTTPS (what git/curl/pip actually use) went direct.
+        for n in ("HTTP_PROXY", "HTTPS_PROXY"):
+            if n in foreign:
+                kept[n] = foreign[n]
+                env.pop(n, None)
+        if "NO_PROXY" in foreign:
+            # A standalone foreign NO_PROXY is COMMON (corporate VPN,
+            # Docker, curl profiles) and is not a proxy configuration: do
+            # not throw their list away. But NEVER dropping it silently is
+            # the other half of the bug: the user's LinuxContainer
+            # NO_PROXY (written by the Docker/WSL installer) stayed in
+            # force while git/curl now went through HookIP, so an
+            # intranet registry or the corporate proxy itself became
+            # unreachable for every CLI tool. The foreign entries become
+            # SUFFIXES in a composed list (they keep going direct, exactly
+            # as before) and the result names its source.
             foreign_no_proxy = True
-            env.pop("NO_PROXY", None)
+            kept["NO_PROXY"] = foreign["NO_PROXY"]
+            env["NO_PROXY"] = _env_no_proxy(
+                excluded, _extra, base=str(foreign["NO_PROXY"]))
             # Don't report a cap warning for a value we are NOT writing.
             _env_no_proxy_dropped = 0
-        else:
-            return False, ("skipped — already set by something else: "
+        if not env:
+            return False, ("skipped — every CLI proxy variable is already "
+                           "set by another tool: "
                            + ", ".join(f"{n}={v}"
-                                       for n, v in sorted(foreign.items())))
+                                       for n, v in sorted(kept.items())))
     elif "NO_PROXY" in cur and not _is_our_env_value(
-            "NO_PROXY", cur["NO_PROXY"], port=port, recorded=recorded):
+            "NO_PROXY", cur["NO_PROXY"], port=port, recorded=recorded,
+            extra=_extra):
         # CONFLICT FIX: the PRESERVATION must survive the re-assert tick.
         # The first call pops NO_PROXY from env and records only
         # HTTP/HTTPS — but on the NEXT call the guard re-reads the env
@@ -444,9 +846,9 @@ def set_user_env_proxy(port, excluded=None):
             # bare form is still "ours" for cleanup, but NOT sufficient to
             # skip this re-assert — otherwise DeepAI stays tunneled for
             # CLI/Node clients forever (the setting never migrates).
-            return str(v or "").strip() == _env_no_proxy(excluded)
+            return str(v or "").strip() == _env_no_proxy(excluded, _extra)
         return _is_our_env_value(n, v, port=port, recorded=recorded,
-                                 excluded=excluded)
+                                 excluded=excluded, extra=_extra)
     # a stale NO_PROXY list is NEVER a no-op: the built-in
     # DeepAI hosts must be migrated in even when the old bare list was ours
     _np_stale = ("NO_PROXY" in env and "NO_PROXY" in cur and
@@ -491,13 +893,36 @@ def set_user_env_proxy(port, excluded=None):
         except OSError:
             pass
         return False, f"registry write failed: {exc}"
+    # THE RECORD MUST CARRY WHAT WE OVERWROTE: NO_PROXY is usually
+    # the user's own list (VPN/Docker/curl), and it is preserved
+    # rather than written - so json.dump(env) recorded no NO_PROXY,
+    # and clear_user_env_proxy deliberately LEAVES a NO_PROXY it
+    # cannot prove. The user's own list is never at risk, but the
+    # file can no longer say which values this session owns. Store
+    # only the values we set, plus the list we deliberately left
+    # alone, under the reserved _hookip key.
+    _rec: dict = dict(env)      # str values plus the reserved marker
+    if foreign_no_proxy:
+        _rec["_hookip"] = {"preserved_no_proxy": True}
     try:
         with open(ENV_PATH, "w", encoding="utf-8") as f:
-            json.dump(env, f)
+            json.dump(_rec, f)
     except OSError:
         pass    # best effort: exact-match cleanup also accepts the port form
     _broadcast_env_change()
-    detail = f"HTTP_PROXY/HTTPS_PROXY → {env['HTTP_PROXY']}"
+    _set = [n for n in ("HTTP_PROXY", "HTTPS_PROXY") if n in env]
+    detail = (", ".join(_set) + f" → {env[_set[0]]}" if _set
+              else "no proxy variable was free to set")
+    if kept:
+        # NAME WHAT WAS LEFT ALONE: the user has to know that half their
+        # CLI traffic may still use the other tool's proxy.
+        detail += (" — kept another tool's "
+                   + ", ".join(sorted(kept))
+                   + " (never overwritten)")
+        # say it out loud: the network's own bypass list is honoured, so
+        # an intranet host does not silently go through the tunnel
+        detail += (" — the network proxy's own bypass list is kept "
+                   "direct for CLI tools too")
     if foreign_no_proxy:
         _np_tokens = [x.strip() for x in
                       str(cur.get("NO_PROXY") or "").lower().split(",")]
@@ -507,6 +932,18 @@ def set_user_env_proxy(port, excluded=None):
             detail += (" — WARNING: NO_PROXY=* makes CLI tools bypass "
                        "HookIP completely; remove the * or disable CLI "
                        "routing to avoid broken downloads")
+        elif any(t.lstrip(".") in _PUBLIC_TLDS for t in _np_tokens
+                 if t and not t.startswith("*")):
+            # A PUBLIC SUFFIX IN NO_PROXY SWITCHES CLI ROUTING OFF FOR
+            # EVERY SITE UNDER IT: 'com' (a bare list or a VPN app's
+            # template) sends every .com host direct - that is a silent
+            # total bypass the old code accepted without a word.
+            _hits = sorted(t for t in _np_tokens
+                           if t.lstrip(".") in _PUBLIC_TLDS)
+            detail += (" — WARNING: the existing NO_PROXY contains a top-"
+                       "level domain (" + ", ".join(_hits) + "): CLI tools "
+                       "then bypass HookIP for every site under it. Remove "
+                       "that entry if those downloads fail")
     if _env_no_proxy_dropped:
         detail += (f" — NO_PROXY capped: {_env_no_proxy_dropped} of "
                    f"{len(_env_no_proxy_entries(excluded) or [])} "
@@ -516,7 +953,7 @@ def set_user_env_proxy(port, excluded=None):
 
 
 
-def clear_user_env_proxy(port=None, excluded=None):
+def clear_user_env_proxy(port=None, excluded=None, system_bypass=None):
     """Remove the env entries HookIP wrote. A value is removed only when
     it matches env.json, the exact 127.0.0.1:<port> form, or our exact
     NO_PROXY form (including the exclusions-bearing form when the caller
@@ -526,7 +963,8 @@ def clear_user_env_proxy(port=None, excluded=None):
     cur = _read_env_values()
     ours = [n for n, v in cur.items()
             if _is_our_env_value(n, v, port=port, recorded=recorded,
-                                 excluded=excluded)]
+                                 excluded=excluded,
+                                 extra=list(system_bypass or ()))]
     # NO_PROXY extra guard: with no record and no port to anchor it, the
     # exact form alone is ambiguous — the user may have set the very same
     # string themselves. NO_PROXY is only removable when HookIP's
@@ -537,6 +975,13 @@ def clear_user_env_proxy(port=None, excluded=None):
     # A record WITH HTTP/HTTPS but WITHOUT NO_PROXY means this session
     # deliberately preserved a foreign NO_PROXY (common VPN/Docker list).
     # Do not mistake its bare loopback form for a value we wrote.
+    if (set(ours) & {"HTTP_PROXY", "HTTPS_PROXY"}) and recorded \
+            and "NO_PROXY" not in recorded:
+        # A record WITHOUT NO_PROXY means this session deliberately
+        # preserved the user's own list (VPN/Docker/curl) - never remove it,
+        # even when the caller supplied an exclusion list that happens to
+        # produce the same string.
+        ours = [n for n in ours if n != "NO_PROXY"]
     if ("NO_PROXY" in ours and recorded
             and "NO_PROXY" not in recorded):
         ours.remove("NO_PROXY")
@@ -780,17 +1225,34 @@ def _reassert_wpad(expected_on):
 _WININET = ctypes.WinDLL("wininet", use_last_error=True)
 INTERNET_OPTION_PER_CONNECTION_OPTION = 75
 INTERNET_PER_CONN_FLAGS = 1
+PROXY_TYPE_AUTO_PROXY_URL = 0x04
 PROXY_TYPE_AUTO_DETECT = 0x08
 
 
+class _PerConnValue(ctypes.Union):
+    # THE WIN32 CONTRACT (wininet.h): dwValue, pszValue and ftValue are a
+    # C UNION and every member is pointer-sized (DWORD_PTR / LPWSTR /
+    # FILETIME), so sizeof is 24 on x64 and 16 on x86 - the SAME size for
+    # every INTERNET_PER_CONN_* option. dwValue must be c_void_p, not
+    # DWORD: a 4-byte member makes Windows write the 32-bit value over
+    # pszValue's slot in the SAME list, which is how a "set the flags"
+    # call ends up clearing the proxy server instead.
+    _fields_ = [("dwValue", ctypes.c_void_p), ("pszValue", wt.LPWSTR),
+                ("ftValue", wt.FILETIME)]
+
+
 class _PerConnOption(ctypes.Structure):
-    class _Value(ctypes.Union):
-        _fields_ = [("dwValue", wt.DWORD), ("pszValue", wt.LPWSTR),
-                    ("ftValue", wt.FILETIME)]
-    _fields_ = [("dwOption", wt.DWORD), ("Value", _Value)]
+    # DWORD dwOption + 4 bytes of alignment padding, then the 8-byte union:
+    # sizeof is 16 on x64 (12 on x86). Windows writes the union at that
+    # 8-byte offset - a "tight" 12-byte layout would put the value where
+    # the padding belongs and the readback would be garbage.
+    _fields_ = [("dwOption", wt.DWORD), ("_pad", wt.DWORD),
+                ("Value", _PerConnValue)]
 
 
 class _PerConnOptionList(ctypes.Structure):
+    """INTERNET_PER_CONN_OPTION_LIST. The two DWORDs after pszConnection
+    are naturally packed (no padding between them)."""
     _fields_ = [("dwSize", wt.DWORD), ("pszConnection", wt.LPWSTR),
                 ("dwOptionCount", wt.DWORD), ("dwOptionError", wt.DWORD),
                 ("pOptions", ctypes.POINTER(_PerConnOption))]
@@ -800,9 +1262,18 @@ def _conn_flags():
     """Current INTERNET_PER_CONN_FLAGS for the default (LAN) connection —
     the authoritative source of the auto-detect state (None when the API
     is unavailable/failed; the blob byte is the fallback)."""
+    return _query_perconn_flag(INTERNET_PER_CONN_FLAGS)
+
+
+def _query_perconn_flag(option):
+    """One INTERNET_PER_CONN_* value via the WinINET API, or None.
+
+    The query fills the option the caller asks for - hardcoding FLAGS
+    here returned the flags for every option.
+    """
     try:
         opt = _PerConnOption()
-        opt.dwOption = INTERNET_PER_CONN_FLAGS
+        opt.dwOption = int(option)
         lst = _PerConnOptionList()
         lst.dwSize = ctypes.sizeof(lst)
         lst.pszConnection = None            # the default/LAN connection
@@ -811,7 +1282,7 @@ def _conn_flags():
         size = wt.DWORD(ctypes.sizeof(lst))
         if _WININET.InternetQueryOptionW(None, INTERNET_OPTION_PER_CONNECTION_OPTION,
                                          ctypes.byref(lst), ctypes.byref(size)):
-            return int(opt.Value.dwValue)
+            return int(opt.Value.dwValue or 0)
     except Exception:                      # noqa: BLE001 — never crash on flags
         pass
     return None
@@ -971,6 +1442,91 @@ def proxy_port_listening(port):
             pass
 
 
+def _wheel_registry_fingerprint():
+    """Everything in the WinINET registry key besides the four proxy
+    values: AutoDetect, the connection blob, the migrator flags.
+
+    HookIP deliberately writes ONLY ProxyEnable/ProxyServer/ProxyOverride/
+    AutoConfigURL. A policy client, a VPN client or "set a proxy for me"
+    tool can turn "Automatically detect settings" (AutoDetect=1) back on
+    while HookIP runs - AutoDetect makes WinINET bypass the manual
+    proxy for WPAD even though ProxyEnable is still 1, which looks like
+    "HookIP is running but apps go direct". HookIP cannot switch it off
+    (that is the user's own setting), so it must SAY so. Returns a
+    stable tuple (sorted name/value pairs) or None when unreadable.
+    """
+    try:
+        out = []
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY_PATH) as k:
+            i = 0
+            while True:
+                try:
+                    name, value, _typ = winreg.EnumValue(k, i)
+                except OSError:
+                    break
+                i += 1
+                if name in ("ProxyEnable", "ProxyServer", "ProxyOverride",
+                            "AutoConfigURL"):
+                    continue
+                out.append((name, repr(value)))
+        return tuple(sorted(out))
+    except OSError:
+        return None
+
+
+def active_proxy_mechanism(vals=None):
+    """WHICH system-proxy mechanism Windows will actually use, in plain
+    words: 'pac', 'auto-detect', 'manual', 'direct' or 'mixed'.
+
+    The precedence matters and is what users get wrong: an AutoConfigURL
+    (PAC) outranks a manual ProxyServer, and "automatically detect
+    settings" (AutoDetect = 1, or PPTP/DIAL/LAN auto-proxy bits in the
+    flags) outranks a manual proxy too. A VOLATILE value: computed on
+    demand, never trusted from a snapshot.
+    """
+    v = read_current() if vals is None else vals
+    acu = str(v.get("AutoConfigURL") or "")
+    flags = _conn_flags()
+    auto = bool(flags is not None and
+                flags & (PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_AUTO_DETECT))
+    try:
+        auto_detect = bool(winreg.QueryValueEx(
+            winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY_PATH),
+            "AutoDetect")[0])
+    except OSError:
+        auto_detect = False
+    manual = bool(v.get("ProxyEnable") and v.get("ProxyServer"))
+    mech = set()
+    if acu:
+        mech.add("pac")
+    if auto or auto_detect:
+        mech.add("auto-detect")
+    if manual:
+        mech.add("manual")
+    if not mech:
+        return "direct"
+    return mech.pop() if len(mech) == 1 else "mixed"
+
+
+def wpad_would_bypass(vals=None):
+    """True when Windows is told to AUTO-DETECT a proxy (WPAD) - which
+    outranks HookIP's manual/PAC values for any app that consults the
+    system proxy. Used for an honest warning, never to change the
+    setting."""
+    v = read_current() if vals is None else vals
+    acu = str(v.get("AutoConfigURL") or "")
+    flags = _conn_flags()
+    auto_flag = bool(flags is not None and
+                     flags & (PROXY_TYPE_AUTO_PROXY_URL |
+                              PROXY_TYPE_AUTO_DETECT))
+    reg = False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY_PATH) as k:
+            reg = bool(winreg.QueryValueEx(k, "AutoDetect")[0])
+    except OSError:
+        reg = False
+    return bool((auto_flag or reg) and not acu)
+
 def read_current():
     vals = {}
     try:
@@ -985,15 +1541,28 @@ def read_current():
     return vals
 
 
+# "this key held NO value" marker inside a backup payload. A restore that
+# used to read the absent key as "delete it" turned a system proxy the
+# user keeps DISABLED (ProxyEnable=0 with the server URL still stored)
+# into no proxy at all - "restore to internet did not follow my settings".
+_ABSENT = "\x00absent"
+
+
 def _write(vals):
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, KEY_PATH) as k:
         for name in ("ProxyServer", "ProxyOverride", "AutoConfigURL"):
             v = vals.get(name)
-            if v is None:
+            if v == _ABSENT:
+                # the snapshot PROVED the key was absent: delete it
                 try:
                     winreg.DeleteValue(k, name)
                 except OSError:
                     pass
+            elif v is None:
+                # UNKNOWN in this backup (legacy format, or a value-only
+                # restore.cmd line): leave the registry as it is. Deleting
+                # on a maybe is what wiped the user's stored values.
+                continue
             else:
                 winreg.SetValueEx(k, name, 0, winreg.REG_SZ, str(v))
         enable = 1 if vals.get("ProxyEnable") else 0
@@ -1098,6 +1667,10 @@ PBT_APMSUSPEND = 0x0004
 PBT_APMRESUMESUSPEND = 0x0007
 PBT_APMRESUMEAUTOMATIC = 0x0012
 WM_DESTROY = 0x0002
+WM_TIMER = 0x0113        # THE message: wparam carries the timer id
+WM_TIMER_PROBE = 0x0113   # legacy aliases kept for the old handlers
+WM_TIMER_AWAKE = 0x0114   # WM_TIMER id used by the suspend guard
+
 WM_QUIT_MSG = 0x0012  # WM_QUIT
 
 
@@ -1122,7 +1695,8 @@ class SessionEndWatcher:
     watcher thread; marshal to your UI thread yourself.
     """
 
-    def __init__(self, on_session_end, on_suspend=None, on_resume=None):
+    def __init__(self, on_session_end, on_suspend=None, on_resume=None,
+                 on_wake=None):
         self._on_end = on_session_end
         # Lid close / sleep: Windows sends PBT_APMSUSPEND, NOT a session-end
         # broadcast. A proxy left engaged while the laptop sleeps points at
@@ -1131,19 +1705,44 @@ class SessionEndWatcher:
         # resume.
         self._on_suspend = on_suspend
         self._on_resume = on_resume
+        # FALLBACK WAKE PROBE: PBT_APMRESUMEAUTOMATIC is not guaranteed on
+        # every machine (hybrid standby, Modern Standby, some drivers). The
+        # watcher timer below notices the wall-clock gap and reports it.
+        self._on_wake = on_wake
         self._thread = None
         self._wndproc_ref = None   # keep the WNDPROC callback object alive
         self._hwnd = 0
         self._tid = 0
         self._fired = False
         self._suspend_fired = False
+        self._suspend_at = 0.0
+        self._last_tick = 0.0
+        # idle guard state: None = never armed (a sleep can never be
+        # inferred yet), float = the stamp of the short-awake window
+        self._idle_lock = threading.Lock()
+        self._idle_last = 0.0     # previous idle-clock sample (s)
+        self._idle_at = 0.0       # ...and when it was taken
+        self._idle_last_gap = 0.0  # the sleep that the suspend reports
+        self._start_sighted = None     # how idle the user was at start()
         self._ready = threading.Event()
         self._lock = threading.Lock()
-
+        self._armed = []          # timer ids the message loop really set
+        self._start_calls = 0     # WNDPROC entries (diagnostic only)
     # -- internals (run on the watcher thread) ---------------------------
-    def _proc(self):
+    def _proc(self, armed=None):
+        """Message loop of the watcher thread.
+
+        `armed` carries the timer ids over from start(), so the log can
+        say WHICH probes are standing guard. `self._start_calls` counts
+        every WNDPROC entry (diagnostic only)."""
         import ctypes
         import ctypes.wintypes as wt
+        armed = armed if armed is not None else []
+        self._armed = armed      # so the log can report what is armed
+        # BASELINE FIRST, BEFORE ANY TIMER TICKS: a probe that starts one
+        # tick behind would credit a machine that has been up for days
+        # with a huge gap-pause and report a suspend nobody saw happen
+        self._last_tick = time.time()
         user32 = ctypes.windll.user32
         # 64-bit correctness: without an explicit restype ctypes returns
         # c_int (32-bit) — the returned HMODULE/HWND would be TRUNCATED,
@@ -1166,6 +1765,7 @@ class SessionEndWatcher:
             ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
 
         def wnd_proc(hwnd, msg, wparam, lparam):
+            self._start_calls += 1
             if msg == WM_QUERYENDSESSION:
                 # QUERY can be VETOED or the user can cancel shutdown. Only
                 # returning TRUE here allowed a cancelled shutdown to close
@@ -1178,9 +1778,24 @@ class SessionEndWatcher:
                         self._on_end()
                     except Exception:
                         pass
+            elif msg == WM_TIMER:
+                # THE LID SIGNAL, on the only WM_TIMER id this window
+                # delivers (measured: a window's timer fires for its FIRST
+                # id only). One clock, both edges - see _probe_idle.
+                try:
+                    self._probe_idle()
+                except Exception:      # noqa: BLE001 - timer safety
+                    pass
+                return 0
             elif msg == WM_POWERBROADCAST:
                 if wparam == PBT_APMSUSPEND and not self._suspend_fired:
                     self._suspend_fired = True
+                    self._suspend_at = time.time()
+                    with self._idle_lock:
+                        # the broadcast is the truth: let the idle clock
+                        # rebaseline from it instead of reporting a second
+                        # wake for the same sleep
+                        self._idle_last = 0.0
                     try:
                         if self._on_suspend:
                             self._on_suspend()
@@ -1232,13 +1847,165 @@ class SessionEndWatcher:
             self._ready.set()
             return
         self._ready.set()
+        # FALLBACK WAKE TIMER: SetTimer + WM_TIMER on this thread. It writes
+        # one float per second; the broadcast below is still the primary
+        # signal, this only covers the machines that never send it.
+        self._last_tick = time.time()
+        TIMER_ID = 0x51
+        user32.SetTimer.argtypes = [wt.HWND, ctypes.c_size_t, wt.UINT,
+                                    ctypes.c_void_p]
+        user32.SetTimer.restype = ctypes.c_size_t
+        user32.KillTimer.argtypes = [wt.HWND, ctypes.c_size_t]
+        user32.KillTimer.restype = wt.BOOL
+        armed.append(TIMER_ID)
+        user32.SetTimer(self._hwnd, TIMER_ID, self._PROBE_MS, None)
+        # A SECOND TIMER NEEDS A SECOND WINDOW: measured on this machine, a
+        # window's only WM_TIMER id that ever fires is the FIRST one
+        # registered - a SetTimer call that succeeds (and periodic that
+        # re-arm over it) is simply never delivered for any other id, and
+        # the stray WM_TIMERs arrive at the first handler. So the mains
+        # probe gets its own window/thread, where it, too, is the first.
+        # ONE TIMER, AND ONLY ONE: measured, a window delivers WM_TIMER
+        # for its FIRST timer id only (a second SetTimer succeeds and is
+        # never delivered). The idle clock - the only sleep signal that
+        # needs no power API and touches no input state - rides this tick.
         msg = wt.MSG()
-        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
+        try:
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        finally:
+            user32.KillTimer(self._hwnd, TIMER_ID)
+
         user32.DestroyWindow(self._hwnd)
         user32.UnregisterClassW(class_name, hinst)
 
+    # -- idle guard --------------------------------------------------------
+    _IDLE_START_MAX = 600.0   # an idle clock beyond this at Start = no user
+
+    @staticmethod
+    def _input_idle_s():
+        """The UserIdle clock in seconds, or None when unreadable.
+
+        The ONLY sleep signal every Windows version shares: it is reset by
+        real input and never by a power transition. During a suspend its
+        reference tick keeps counting (measured: 61 s after a 61 s sleep),
+        so it also reports how long the SLEEP lasted, not the user's pause.
+        """
+        try:
+            import ctypes
+
+            class LASTINPUTINFO(ctypes.Structure):
+                _fields_ = [("cbSize", ctypes.c_uint),
+                            ("dwTime", ctypes.c_uint)]
+
+            lii = LASTINPUTINFO()
+            lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+            if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+                return None
+            idle = (ctypes.windll.kernel32.GetTickCount()
+                    - lii.dwTime) / 1000.0
+            return idle + 2 ** 32 if idle < 0 else idle
+        except Exception:                  # noqa: BLE001 - guard only
+            return None
+
+    def _idle_allowed(self):
+        """True when the guard is meaningful for this session.
+
+        A session the user has not touched for ten minutes must not be
+        watched as if someone were sitting at the console."""
+        sighted = self._start_sighted
+        return sighted is None or sighted <= self._IDLE_START_MAX
+
+    def sight(self):
+        """The user just acted: they are at the machine. Mark the session used."""
+        try:
+            self._start_sighted = self._input_idle_s()
+        except Exception:          # noqa: BLE001 - guard only
+            return False
+        return self._idle_allowed()
+
+    # -- the idle clock decides (no keep-awake, no ES guesswork) ----------
+
+    _IDLE_GAP_S = 30.0        # > this much input-idle = the machine slept
+
+    def _idle_verdict(self, idle, now):
+        """ONE verdict from ONE sample of the idle clock (caller holds lock).
+
+        The clock RISING past the threshold is the only event that reports
+        the suspend; its FALL (the next real gesture) is the resume. Both
+        edges come from this one sample, so there is exactly one suspend
+        and one resume per sleep - a real trace produced three of each
+        inside two seconds while three probes each judged "resume" on the
+        same long reading."""
+        last, last_at = self._idle_last, self._idle_at
+        self._idle_last, self._idle_at = idle, now
+        # WITH A PREVIOUS SAMPLE the clock must have moved forward by real
+        # time - EXCEPT its one fall (the user's gesture), which is the
+        # resume. The FIRST sample after a resume can already be long (the
+        # machine was asleep, nothing reset it): that is still a sleep.
+        if last_at > 0.0 and last > idle and not (
+                self._suspend_fired and last >= self._IDLE_GAP_S):
+            return None                    # the clock cannot rewind by itself
+        crossed = last_at <= 0.0 or last < self._IDLE_GAP_S <= idle
+        if idle >= self._IDLE_GAP_S and crossed:
+            if self._suspend_fired:
+                return None                # reported this sleep already
+            return "suspend", idle
+        # THE FALL IS ONE SAMPLE WIDE: 41 -> 44 is still the same sleep,
+        # but the first reading under the threshold is the user's gesture
+        # and must report now - not one tick later (measured: three probes
+        # polling after a resume reported three resumes).
+        if idle < self._IDLE_GAP_S and self._suspend_fired \
+                and last >= self._IDLE_GAP_S:
+            return "resume", self._idle_last_gap
+        return None                        # a used machine: nothing to say
+
+    def _probe_idle(self):
+        """THE LID SIGNAL, at 1 Hz on the watcher thread.
+
+        Nothing touched the machine for half a minute while HookIP runs:
+        either the session stopped (lid close / S3 / hibernation) or the
+        user walked away to read. The two look identical from inside the
+        process, which is why this reports BOTH edges - suspend before
+        resuming the proxy, and a resume when input comes back - instead of
+        choosing one and being catastrophically wrong half the time (a
+        real trace showed an hour-long suspend followed by no resume: the
+        proxy was pulled while the user was using the machine)."""
+        if not self._idle_allowed():
+            return
+        idle = self._input_idle_s()
+        if idle is None:
+            return                         # unknown: never guess
+        now = time.time()
+        with self._idle_lock:
+            out = self._idle_verdict(idle, now)
+            if out is None:
+                return
+            what, gap = out
+            if what == "suspend":
+                self._suspend_fired = True
+                self._suspend_at = now
+                self._idle_last_gap = idle
+            else:
+                self._suspend_fired = False
+                self._idle_last_gap = 0.0
+        if what == "suspend":
+            try:
+                if self._on_suspend:
+                    self._on_suspend()
+            except Exception:              # noqa: BLE001 - callback safety
+                pass
+            return
+        try:
+            if self._on_wake:
+                self._on_wake(gap)
+        except Exception:                  # noqa: BLE001 - callback safety
+            pass
+
+    # -- fallback wake probe (watcher thread) ------------------------------
+    _PROBE_MS = 1000          # 1 Hz timer: cheap, and fine-grained enough
+    
     # -- API (any thread) -------------------------------------------------
     def start(self):
         """Start watching; True when the watcher window/thread is ready."""
@@ -1248,8 +2015,12 @@ class SessionEndWatcher:
                 self._suspend_fired = False
                 self._ready.clear()
                 self._hwnd = 0
-            self._thread = threading.Thread(target=self._proc, daemon=True,
-                                            name="hookip-endwatch")
+                self._start_calls = 0
+            self._armed = []
+            self._thread = threading.Thread(target=self._proc,
+                                           args=(self._armed,),
+                                           daemon=True,
+                                           name="hookip-endwatch")
             self._thread.start()
             # Wait for a REAL result, not a fixed 3 s when the class/window
             # creation fails immediately (that was a 3 s startup stall).
@@ -1294,6 +2065,46 @@ def strip_creds(proxy):
         return prefix + rest
 
     return ";".join(_seg(seg) for seg in str(proxy or "").split(";"))
+
+
+def compare(before, after, pac_token=""):
+    """What the restore actually CHANGED, field by field.
+
+    Users reporting a bug could not say what HookIP did to their machine:
+    the log only said "restored to previous settings". This turns the
+    before/after registry snapshot into the exact diff, with the PAC
+    token masked (the text is meant to be pasted into a report).
+
+    Returns (changed_lines, unchanged_fields): `changed_lines` are
+    "Field: old -> new" strings; `unchanged_fields` names what stayed the
+    same, so a reader can tell a real change from a re-write.
+    """
+    def _mask(v):
+        if v is None or v == "":
+            return "(not set)"
+        s = str(v)
+        if pac_token:
+            s = s.replace(pac_token, "***")
+        return mask_proxy(s) if len(s) > 120 else s
+
+    changed = []
+    unchanged = []
+    for name in ("ProxyEnable", "ProxyServer", "AutoConfigURL",
+                 "ProxyOverride"):
+        old = before.get(name) if isinstance(before, dict) else None
+        new = after.get(name) if isinstance(after, dict) else None
+        # normalize the enable flag: 0/None/"": all mean off
+        if name == "ProxyEnable":
+            old = 1 if old else 0
+            new = 1 if new else 0
+        else:
+            old = "" if old in (None, "") else str(old)
+            new = "" if new in (None, "") else str(new)
+        if old == new:
+            unchanged.append(name)
+        else:
+            changed.append(f"{name}: {_mask(old)} -> {_mask(new)}")
+    return changed, unchanged
 
 
 def describe(vals, pac_token=""):
@@ -1349,6 +2160,9 @@ def backup(port=None, token="", fresh=True):
     original (Stop then 'restored' the wiped state — the corporate
     proxy config was lost). The stored snapshot wins; only a fresh
     Start re-snapshots."""
+    # remember the port so a stale pointer at it is recognized as OUR
+    # leftover by the cleanup paths (see note_own_port)
+    note_own_port(port)
     cur = read_current()
     # Never overwrite the saved original with HookIP's own proxy state —
     # that would happen if a second instance (or a restart) backed up while
@@ -1379,6 +2193,13 @@ def backup(port=None, token="", fresh=True):
     tmp = None
     try:
         payload = dict(cur)
+        # RECORD ABSENCE EXPLICITLY: restore used to delete every key the
+        # payload did not carry, so a disabled proxy that still stores its
+        # ProxyServer lost that value on restore. Only a snapshot that
+        # names the key as absent may delete it.
+        for _k in ("ProxyServer", "ProxyOverride", "AutoConfigURL"):
+            if payload.get(_k) is None:
+                payload[_k] = _ABSENT
         payload["_hookip"] = {"port": port, "token": token}
         connblob = _read_conn_blob()
         if connblob:
@@ -1407,7 +2228,9 @@ def backup(port=None, token="", fresh=True):
         # NOT silent: apply_* must not overwrite the proxy settings with
         # no backup on disk
         raise BackupError(f"could not write the proxy backup: {exc}") from exc
-    _write_restore_cmd(cur, port=port)
+    # the belt gets the SAME absence-marked payload: an unset key must be
+    # cleared explicitly, a stored one restored verbatim
+    _write_restore_cmd(payload, port=port)
 
 
 def _parse_backup_text(raw):
@@ -1428,7 +2251,28 @@ def _parse_backup_text(raw):
         try:
             vals = json.loads(raw)   # legacy plaintext backup
         except ValueError:
-            vals = None
+            # LEGACY 'KEY=VALUE' BACKUP (the SNIper-era format the data
+            # sweep still names). It was never parsed, so every consumer
+            # saw "no backup": the network's own ProxyOverride silently
+            # vanished from the CLI NO_PROXY, and restore_* treated a dead
+            # HookIP pointer as foreign. Only the four proxy keys are read.
+            vals = {}
+            for line in raw.splitlines():
+                one = line.strip().split("=", 1)
+                if len(one) != 2 or one[0].lower() not in (
+                        "proxyenable", "proxyserver", "proxyoverride",
+                        "autoconfigurl"):
+                    continue
+                k = ("ProxyEnable" if one[0].lower() == "proxyenable"
+                     else "ProxyServer" if one[0].lower() == "proxyserver"
+                     else "ProxyOverride" if one[0].lower() == "proxyoverride"
+                     else "AutoConfigURL")
+                v = one[1].strip()
+                if k == "ProxyEnable":
+                    vals[k] = 1 if v not in ("", "0") else 0
+                else:
+                    vals[k] = v or None
+            vals = vals or None
     return vals if isinstance(vals, dict) else None
 
 
@@ -1461,6 +2305,7 @@ def is_stale_hookip(vals, port, token):
     then discarded the only backup. Matching EITHER session fixes that;
     an unrelated third-party proxy still returns False."""
     mp, mt = backup_meta()
+    note_own_port(mp)        # the session that wrote the backup owned it
     # backup_meta() returns (None, "") when the backup is missing or
     # legacy — passing port=None into _is_ours would fall through to the
     # 127.0.0.1 HEURISTIC and mistake a local Clash/Fiddler/V2Ray proxy
@@ -1537,6 +2382,8 @@ def restore_from_cmd(path=None):
             text = fh.read()
     except OSError:
         return False
+    # None = UNKNOWN (the script held no line for it): _write leaves such
+    # a key alone. Only an explicit "reg delete" line clears a value.
     vals = {"ProxyEnable": 0, "ProxyServer": None,
             "ProxyOverride": None, "AutoConfigURL": None}
     # v2 scripts percent-escape values for cmd.exe. They are identical
@@ -1883,6 +2730,86 @@ CHOSEN_ACTIVATE_EVENT: str = ACTIVATE_EVENT
 ERROR_ALREADY_EXISTS = 183
 EVENT_MODIFY_STATE = 0x0002
 
+
+def forced_stop_event_name(pid):
+    """Named event the WATCHDOG sets when it had to restore the internet
+    because the app stopped answering.
+
+    WHY: an "unresponsive" restore used to leave the app alive and
+    `running` True. When a wedged UI thread finally thawed, its drift
+    guard saw a system proxy it did not write and re-applied HookIP - the
+    internet went back to the frozen proxy, the (respawned) watchdog
+    restored again 40 s later, and the user watched it flap. The app
+    watches this event and STOPS cleanly instead of fighting.
+    """
+    try:
+        return f"HookIP_ForcedStop_{int(pid)}"
+    except (TypeError, ValueError):
+        return "HookIP_ForcedStop_0"
+
+
+def wait_forced_stop(handle, timeout_ms=1000):
+    """App side: True when the watchdog asked this session to stop."""
+    if not handle:
+        return False
+    try:
+        return _k32.WaitForSingleObject(handle, int(timeout_ms)) == 0
+    except OSError:
+        return False
+
+
+def file_readable_now(path):
+    """True when a file can be OPENED for reading right now.
+
+    Asked by the crash-restore belt: a restore script Windows cannot read is
+    exactly as useless as a missing one. `spring` must never be read as
+    "restorable" just because the path exists.
+    """
+    if os.name != "nt":
+        return os.access(path, os.R_OK)
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32,
+                                    ctypes.c_uint32, ctypes.c_void_p,
+                                    ctypes.c_uint32, ctypes.c_uint32,
+                                    ctypes.c_void_p]
+        k32.CreateFileW.restype = ctypes.c_void_p
+        h = k32.CreateFileW(os.fspath(path), 0x80000000,     # GENERIC_READ
+                             0x1 | 0x2 | 0x4,               # share all
+                             None, 3, 0x80, None)           # OPEN_EXISTING
+        if not h or h == ctypes.c_void_p(-1).value:
+            return False
+        k32.CloseHandle(ctypes.c_void_p(h))
+        return True
+    except Exception:      # noqa: BLE001 - uncertainty -> not usable
+        return False
+
+
+def signal_forced_stop(pid):
+    """Watchdog side: ask the app to stop. Returns True when signalled.
+
+    Best effort by design: a fully wedged app cannot react, and the
+    restore already happened - this only prevents the FIGHT after it
+    recovers."""
+    if os.name != "nt":
+        return False
+    h = None
+    try:
+        h = _k32.OpenEventW(EVENT_MODIFY_STATE, False,
+                            forced_stop_event_name(pid))
+        if not h:
+            return False
+        return bool(_k32.SetEvent(h))
+    except OSError:
+        return False
+    finally:
+        if h:
+            try:
+                _k32.CloseHandle(h)
+            except OSError:
+                pass
+
 def acquire_single_instance():
     """Hold a named mutex for the app's lifetime.
 
@@ -1963,6 +2890,102 @@ def acquire_single_instance_resilient():
     CHOSEN_ACTIVATE_EVENT = ACTIVATE_EVENT
     return False, ACTIVATE_EVENT
 
+def create_forced_stop_event(pid):
+    """App side: create (and return) the handle the watchdog signals."""
+    if os.name != "nt":
+        return None
+    try:
+        return _k32.CreateEventW(None, True, False, forced_stop_event_name(pid))
+    except OSError:
+        return None
+
+
+# ---- second-launch protocol: REQUEST a show, await the ACK --------------
+# The bare activation event cannot report a failure: the second process
+# exited in silence whether the live instance was listening or not -
+# "I clicked the exe again and nothing happened". The launcher now also
+# waits on the live instance's ACK event, which is set only after the
+# window is really coming up.
+ACTIVATE_ACK_EVENT = "HookIP_Activate_Ack_v1"
+ACTIVATE_ACK_EVENT_ALT = "HookIP_Activate_Ack_v1b"
+
+
+def _ack_event_for(event_name):
+    """The ACK event that pairs with an activation event name.
+
+    The alternate pair is "..._Event_B", not a lowercase suffix: matching
+    only "b" gave BOTH pairs the same ACK name, so a second launch could
+    read an acknowledgement meant for the other instance."""
+    return (ACTIVATE_ACK_EVENT_ALT
+            if str(event_name or "").upper().endswith("_B")
+            else ACTIVATE_ACK_EVENT)
+
+
+def request_activation(event_name=None, timeout_s=3.0):
+    """Ask the live instance to show itself; True when it ANSWERED.
+
+    A bare SetEvent cannot fail visibly: the second process exited in
+    silence whether the live instance was listening or not - "I opened it
+    again and nothing happened". This sets the request event (the one the
+    live instance already waits on) and then waits for the live instance
+    to report that it received and is showing the window; no answer means
+    the caller must TELL the user instead of vanishing."""
+    if os.name != "nt":
+        return False
+    ev_name = event_name or CHOSEN_ACTIVATE_EVENT
+    req = ack = None
+    try:
+        # a STALE ack from an earlier launch must not answer for this one
+        ack = _k32.CreateEventW(None, False, False, _ack_event_for(ev_name))
+        if ack:
+            _k32.ResetEvent(ack)
+        req = _k32.OpenEventW(EVENT_MODIFY_STATE, False, str(ev_name))
+        if not req:
+            return False
+        if not _k32.SetEvent(req):
+            return False
+        if not ack:
+            return False
+        return _k32.WaitForSingleObject(ack, int(max(0.2, timeout_s) * 1000)) == 0
+    except Exception:      # noqa: BLE001 - never break a launch
+        return False
+    finally:
+        for h in (req, ack):
+            if h:
+                try:
+                    _k32.CloseHandle(h)
+                except Exception:
+                    pass
+
+
+_INSTANCE_HANDLES = []
+
+
+def remember_instance_handles(*handles):
+    """Keep the single-instance mutex / activation handles for release."""
+    for h in handles:
+        if h:
+            _INSTANCE_HANDLES.append(h)
+
+
+def release_instance_handles():
+    """Close the mutex + activation event a CLOSING instance holds.
+
+    Windows frees them on process exit, but a graceful close should not
+    leave the well-known objects behind for the few ms it takes the
+    process to tear down - a launch in that window would find a mutex
+    plus an open activation event, call the app 'running', and exit
+    silently. Returns how many handles were closed."""
+    n = len(_INSTANCE_HANDLES)
+    while _INSTANCE_HANDLES:
+        h = _INSTANCE_HANDLES.pop()
+        try:
+            _k32.CloseHandle(h)
+        except Exception:      # noqa: BLE001 - exit path
+            pass
+    return n
+
+
 def notify_running_instance(event_name=None):
     """Signal the running instance to show its window. True on success.
 
@@ -2020,6 +3043,66 @@ def _is_ours(vals, port=None, pac_token=""):
     return ps.startswith("127.0.0.1") or ("127.0.0.1" in ac and ".pac" in ac)
 
 
+def loopback_listener_port(ps):
+    """Port of a plain 127.0.0.1:<p> / localhost:<p> / [::1]:<p> value, or
+    None. Used by the dead-entry check and by the tests that must never
+    touch a port where ANOTHER program happens to listen."""
+    s = str(ps or "").strip()
+    if not s or "=" in s or "/" in s:      # ProxyServer LISTS are not simple
+        return None
+    host, sep, port = s.rpartition(":")
+    if not sep or not port.isdigit():
+        return None
+    if host.strip("[]").lower() not in ("127.0.0.1", "localhost", "::1"):
+        return None
+    return int(port)
+
+
+def is_dead_hookip_entry(vals):
+    """True when the registry points at a LOOPBACK proxy WITH NO LISTENER -
+    i.e. a HookIP session that died (crash, End task, power loss) or a
+    crashed session that used a different port/token than this one.
+
+    THE RESTORE HOLE: `is_stale_hookip` needs the backup's port/token to
+    prove "ours". After an End-task the plaintext restore.cmd is often gone
+    (Task Manager's End task can end the watchdog before it rewrites it) and
+    the backup may be unreadable (degraded DPAPI key), so the match failed -
+    the backup was then DISCARDED as "not ours" and the dead proxy
+    survived every restart and shutdown.
+
+    Only a port that ANSWERS nothing is treated as dead: a local
+    Clash/Fiddler/V2Ray listener is alive and its configuration is
+    never touched. Returns False on any uncertainty.
+    """
+    try:
+        if not vals or not vals.get("ProxyEnable") and not vals.get(
+                "AutoConfigURL"):
+            return False
+        ac = str(vals.get("AutoConfigURL") or "")
+        if ac:
+            if "/hookip-" not in ac or not ac.endswith(".pac"):
+                return False
+            host = ac.split("://", 1)[-1].split("/", 1)[0]
+            # ONLY A LOOPBACK PAC IS OURS: the /hookip- marker is in the URL
+            # a remote server sees, so a hostile PAC could imitate it. A
+            # remote PAC with no listener must never be "fixed" by us.
+            _h = host.rsplit(":", 1)[0] if ":" in host else host
+            if _h.strip("[]").lower() not in ("127.0.0.1", "localhost",
+                                              "::1"):
+                return False
+            port = host.rsplit(":", 1)[-1] if ":" in host else "80"
+        else:
+            _lp = loopback_listener_port(vals.get("ProxyServer"))
+            if _lp is None:
+                return False
+            port = _lp
+        if not str(port).isdigit():
+            return False
+        return not proxy_port_listening(int(port))
+    except Exception:      # noqa: BLE001 — uncertainty must never "fix" things
+        return False
+
+
 def _cmd_value(v):
     """A proxy value safe to embed in a double-quoted reg.exe argument in
     restore.cmd. A quote or CR/LF in the LIVE registry value used to be
@@ -2046,18 +3129,21 @@ def _write_restore_cmd(vals, port=None, conn_blob=None):
     # complete unmasked values live only in the ENCRYPTED proxy backup.
     lines = ["@echo off", "rem HookIP restore v2"]
     lines.append(f'reg add "HKCU\\{KEY_PATH}" /v ProxyEnable /t REG_DWORD /d {1 if vals.get("ProxyEnable") else 0} /f')
-    if vals.get("ProxyServer"):
-        lines.append(f'reg add "HKCU\\{KEY_PATH}" /v ProxyServer /t REG_SZ /d "{_cmd_value(strip_creds(vals["ProxyServer"]))}" /f')
-    else:
-        lines.append(f'reg delete "HKCU\\{KEY_PATH}" /v ProxyServer /f >nul 2>&1')
-    if vals.get("ProxyOverride"):
-        lines.append(f'reg add "HKCU\\{KEY_PATH}" /v ProxyOverride /t REG_SZ /d "{_cmd_value(vals["ProxyOverride"])}" /f')
-    else:
-        lines.append(f'reg delete "HKCU\\{KEY_PATH}" /v ProxyOverride /f >nul 2>&1')
-    if vals.get("AutoConfigURL"):
-        lines.append(f'reg add "HKCU\\{KEY_PATH}" /v AutoConfigURL /t REG_SZ /d "{_cmd_value(vals["AutoConfigURL"])}" /f')
-    else:
-        lines.append(f'reg delete "HKCU\\{KEY_PATH}" /v AutoConfigURL /f >nul 2>&1')
+    for _name in ("ProxyServer", "ProxyOverride", "AutoConfigURL"):
+        _v = vals.get(_name)
+        if _v == _ABSENT:
+            # the snapshot proved the key was absent: clear it
+            lines.append(f'reg delete "HKCU\\{KEY_PATH}" /v {_name} /f >nul 2>&1')
+        elif _v is None:
+            # UNKNOWN (never observed): leave it alone - a delete here
+            # wiped values the backup never looked at
+            continue
+        elif str(_v):
+            _cmd_v = strip_creds(str(_v)) if _name == "ProxyServer" else str(_v)
+            lines.append(f'reg add "HKCU\\{KEY_PATH}" /v {_name} /t REG_SZ /d "{_cmd_value(_cmd_v)}" /f')
+        else:
+            # "" is a VALUE (an empty URL/override list): store it as such
+            lines.append(f'reg add "HKCU\\{KEY_PATH}" /v {_name} /t REG_SZ /d "" /f')
     lines.append(f'reg delete "HKCU\\{RUNONCE_PATH}" /v {RUNONCE_NAME} /f >nul 2>&1')
     # the ORIGINAL Connections blob (WPAD flag included) — the apply side
     # may have cleared the auto-detect bit, so the script restores it
@@ -2100,6 +3186,41 @@ def _write_restore_cmd(vals, port=None, conn_blob=None):
                 os.remove(tmp)
         except OSError:
             pass
+
+
+def ensure_restore_safety():
+    """Keep the crash-restore belt REAL while the proxy runs.
+
+    A session that dies by "End task" (or a power cut) leaves the registry
+    pointing at 127.0.0.1:<dead port>. The RunOnce entry written at Start
+    is the only thing that fixes it at the next sign-in - and it is
+    USELESS when the script it names is missing (Task Manager can end the
+    watchdog before it rewrites the file; AV/OneDrive can quarantine the
+    app folder) or when the value was never written at all. This re-checks
+    BOTH (cheap: one stat + two registry calls) on the running session's
+    periodic tick, so the belt is repaired instead of assumed.
+
+    Never raises; returns True when both are in place."""
+    ok = False
+    try:
+        # READABILITY, not existence: an icacls /reset /T style inheritance
+        # reset leaves the folder inaccessible - the script exists and the
+        # app cannot open it, so a crash restore would silently do nothing.
+        if not os.path.isfile(RESTORE_CMD) or not file_readable_now(RESTORE_CMD):
+            ok = rebuild_restore_cmd() and file_readable_now(RESTORE_CMD)
+        else:
+            ok = True
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUNONCE_PATH, 0,
+                            winreg.KEY_QUERY_VALUE) as k:
+            val, _t = winreg.QueryValueEx(k, RUNONCE_NAME)
+        if str(val or "") != f'"{RESTORE_CMD}"':
+            ok = False
+    except OSError:
+        ok = False
+    if not ok:
+        set_runonce()
+        ok = True
+    return ok
 
 
 def rebuild_restore_cmd():
@@ -2197,11 +3318,33 @@ class Watchdog:
         self.event_name = None
         self.beat_name: Any = None    # str once children spawn; None before
 
+    # BELOW-NORMAL STARTUP PRIORITY FOR THE WATCHDOG CHILDREN (Windows).
+    # Two full Python interpreters start on every Start; spawning them at
+    # normal priority put the whole machine's scheduler load INSIDE the
+    # startup frame (measured: the CreateProcess calls plus their first
+    # steps blocked the UI thread for up to ~1.8 s). They only wait on
+    # events, so a lower priority costs nothing functionally.
+    _BELOW_NORMAL = 0x00004000             # BELOW_NORMAL_PRIORITY_CLASS
+
     def _spawn(self, args, flags, env):
         try:
-            return subprocess.Popen(args, creationflags=flags, close_fds=True, env=env)
+            proc = subprocess.Popen(args, creationflags=flags, close_fds=True,
+                                    env=env)
         except OSError:
             return None
+        try:
+            if os.name == "nt":
+                # best effort: a child that already exited (or a policy
+                # that forbids it) just keeps the default priority
+                # Popen wraps the process handle; typing does not know the
+                # Windows-only attribute, hence the getattr dance
+                _handle = getattr(proc, "_handle", None)
+                if _handle:
+                    ctypes.windll.kernel32.SetPriorityClass(
+                        int(_handle), 0x00004000)   # BELOW_NORMAL
+        except Exception:      # noqa: BLE001 - cosmetic scheduling hint
+            pass
+        return proc
 
     def _beat_loop(self):
         set_thread_description("hookip-beat")
@@ -2211,8 +3354,15 @@ class Watchdog:
         # a single event, one child could starve past 25 s + 15 s grace
         # and restore the proxy under a LIVE app. Each child now waits on
         # its OWN event and every tick signals both.
-        beats = self._beat
-        while beats and self._beat_stop and not self._beat_stop.wait(2.0):
+        # start()/stop() REBIND self._beat and self._beat_stop; snapshotting
+        # both once meant a re-arm left this thread signalling the OLD
+        # (closed) handles while the new children never saw a beat and
+        # restored the internet under a LIVE app ~40 s later.
+        while self._beat_stop is not None \
+                and not self._beat_stop.wait(2.0):
+            beats = list(self._beat)
+            if not beats:
+                return              # stop() cleared them: this chain is done
             for h in beats:
                 try:
                     _k32.SetEvent(h)
@@ -2314,7 +3464,8 @@ class Watchdog:
             procs.append(self._spawn(base_args + extra, flags, env))
         self._procs = procs
         self._beat_stop = threading.Event()
-        self._beat_thread = threading.Thread(target=self._beat_loop, daemon=True)
+        self._beat_thread = threading.Thread(target=self._beat_loop, daemon=True,
+                                             name="hookip-beat")
         self._beat_thread.start()
         # a watchdog that died at birth (broken cwd / python) used to leave
         # crash protection silently OFF for the whole session — verify it

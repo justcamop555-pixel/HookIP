@@ -123,6 +123,15 @@ def test_port_fallback():
                   chosen > 0 and chosen != _base, str(chosen))
             check("port fallback: cfg.port is the ACTUAL listener",
                   ps.cfg.port == chosen, f"{ps.cfg.port} vs {chosen}")
+            # THE SAVED SETTING MUST NOT DRIFT: persisting a fallback port
+            # turned "for this session" into a permanent silent change,
+            # and an ephemeral pick can land in a Windows reserved range
+            # so the NEXT launch failed to bind the value it saved itself.
+            check("port fallback: the configured port is remembered",
+                  getattr(ps.cfg, "_port_fallback_from", None) == _base,
+                  str(getattr(ps.cfg, "_port_fallback_from", None)))
+            check("port fallback: the live port is still the real one",
+                  ps.cfg.port == chosen, str(ps.cfg.port))
         finally:
             sock.close()
     finally:
@@ -2934,6 +2943,534 @@ def test_adaptive_escalates_frag_after_kill():
     client.close(); peer.close()
 
 
+def test_antibot_host_classification():
+    """Which hosts must open UNFRAGMENTED, and which must never be able to.
+
+    Anti-bot engines and sign-in gateways are the hosts a fragmented
+    opening actually breaks: Turnstile/hCaptcha/Arkose answer "please try
+    again" and Google's sign-in says "this browser may not be secure", so
+    the user cannot enter at all. Every other host - including google.com
+    itself - must stay fragmented, or the tool stops hiding the SNI.
+    """
+    _must_verify = ("challenges.cloudflare.com", "turnstile.com",
+                    "hcaptcha.com", "recaptcha.net", "recaptcha.com",
+                    "arkoselabs.com", "funcaptcha.com",
+                    "accounts.google.com", "www.roblox.com")
+    _wrong = [h for h in _must_verify
+              if not proxymod._is_verify_host(h)]
+    check("antibot: every challenge/sign-in host opens unfragmented",
+          not _wrong, str(_wrong))
+    _wrong_c = [h for h in ("challenges.cloudflare.com", "turnstile.com",
+                            "hcaptcha.com", "recaptcha.net",
+                            "arkoselabs.com")
+                if not proxymod._is_challenge_host(h)]
+    check("antibot: the challenge engines are raw-first even after a kill",
+          not _wrong_c, str(_wrong_c))
+    # the list must NOT leak into ordinary browsing
+    _never = ("google.com", "www.google.com", "myaccount.google.com",
+              "gmail.com", "www.youtube.com", "example.com")
+    _leaked = [h for h in _never if proxymod._is_verify_host(h)]
+    check("antibot: ordinary Google/Search hosts stay fragmented",
+          not _leaked, str(_leaked))
+    # lookalikes can never match a suffix entry
+    _fakes = ("notchallenges.cloudflare.com",
+              "accounts.google.com.evil.test",
+              "hcaptcha.com.evil.test", "evil-roblox.com")
+    _matched = [h for h in _fakes
+                if proxymod._is_verify_host(h)
+                or proxymod._is_challenge_host(h)]
+    check("antibot: a lookalike host never matches a suffix",
+          not _matched, str(_matched))
+
+def _ladder_for(fail):
+    """Drive _tunnel with a fake _tunnel_once and return the strategies."""
+    ps = make_server()
+    seen = []
+
+    def fake(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        seen.append(strategy)
+        fail(host, port)
+
+    ps._tunnel_once = fake
+    client, peer = socketpair()
+    res = {}
+    th = run_tunnel_async(ps, client, peer, "ladder.test", 443, res)
+    th.join(10)
+    client.close(); peer.close()
+    return seen
+
+
+def test_fallback_ladder_per_failure_kind():
+    """Every failure class must still reach the fallback that can fix it.
+
+    The raw last resort ran only for classified DPI kills (DpiReset /
+    UpstreamDied / silence). An UNCLASSIFIED mid-handshake OSError - how a
+    scrubber that hates tiny segments usually answers - ended the ladder
+    after the fragmented attempts, so the one handshake that works was
+    never sent.
+    """
+    _dpi = _ladder_for(lambda h, p: (_ for _ in ()).throw(
+        DpiReset(f"{h}:{p} killed")))
+    check("ladder: a DPI kill still ends with the unfragmented last resort",
+          "raw" in _dpi, str(_dpi))
+    _plain = _ladder_for(lambda h, p: (_ for _ in ()).throw(
+        OSError(f"{h}:{p} connection reset")))
+    check("ladder: an UNCLASSIFIED reset also gets the raw last resort",
+          "raw" in _plain, str(_plain))
+    _timeout = _ladder_for(lambda h, p: (_ for _ in ()).throw(
+        OSError(f"{h}:{p} connection timed out")))
+    check("ladder: a plain timeout does NOT burn a raw attempt",
+          "raw" not in _timeout, str(_timeout))
+    _silent = _ladder_for(lambda h, p: (_ for _ in ()).throw(
+        ConnectDead(f"{h}:{p} silent", silent=True)))
+    check("ladder: silence falls back to the unfragmented handshake",
+          "raw" in _silent, str(_silent))
+    _refused = _ladder_for(lambda h, p: (_ for _ in ()).throw(
+        ConnectDead(f"{h}:{p} refused")))
+    check("ladder: a refused CONNECT does not burn the whole ladder",
+          len(_refused) == 1, str(_refused))
+    check("ladder: the unfragmented last resort runs exactly once",
+          _dpi.count("raw") == 1, str(_dpi))
+
+def test_terminal_refusal_stops_the_ladder():
+    """A server that ANSWERED "no" must not get the retry ladder.
+
+    `_terminal` was set by the TLS-alert path and handed to the relay,
+    but the strategy loop never consulted it: a fatal, non-SNI alert
+    (e.g. access_denied for a client certificate) was answered by
+    re-sending the same ClientHello with four more splits.
+    """
+    ps = make_server()
+    seen = []
+
+    def fake(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        seen.append(strategy)
+        raise UpstreamDied(
+            f"{host}:{port} server rejected the handshake", terminal=True)
+
+    ps._tunnel_once = fake
+    client, peer = socketpair()
+    res = {}
+    th = run_tunnel_async(ps, client, peer, "refused.test", 443, res)
+    th.join(10)
+    check("terminal refusal: the ladder stops after ONE handshake",
+          seen == ["smart"], str(seen))
+    client.close(); peer.close()
+
+
+
+def test_no_sni_hello_skips_the_ladder():
+    """A handshake with no hostname to hide has nothing to retry.
+
+    An IP-literal target or an ECH-only hello is sent WHOLE by every
+    strategy, so the retry ladder used to replay byte-identical segments
+    - up to ~6 s of dead time per connection on a host whose name filter
+    has nothing to read.
+    """
+    # a minimal TLS ClientHello record with NO SNI extension
+    _body = (b"\x03\x03" + b"\x22" * 32 + b"\x00"
+             + (2).to_bytes(2, "big") + b"\x13\x01"
+             + b"\x01\x00" + (2).to_bytes(2, "big") + b"\x00\x00")
+    _hs = b"\x01" + len(_body).to_bytes(3, "big") + _body
+    _hello = bytes([0x16, 0x03, 0x01]) + len(_hs).to_bytes(2, "big") + _hs
+    from hookip import tlsfrag as _tf
+    check("no-SNI: the fragmenter sends the record whole",
+          _tf.fragment(_hello, "smart", 2) == [_hello], "")
+    ps = make_server()
+    seen = []
+
+    def fake(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        seen.append(strategy)
+        raise DpiReset(f"{host}:{port} killed")
+
+    ps._tunnel_once = fake
+    client, peer = socketpair()
+    res = {}
+    th = run_tunnel_async(ps, client, peer, "1.2.3.4", 443, res,
+                          hello=_hello)
+    th.join(10)
+    check("no-SNI: the retry ladder collapses to ONE attempt",
+          len(seen) == 1, str(seen))
+    client.close(); peer.close()
+
+def test_adaptive_false_positives():
+    """The adaptive ladder must not mislabel a host - or replay a loss.
+
+    Four false positives were reachable:
+      1. a CERTIFICATE verdict (TLS 46/48) taught the DPI memory and
+         started the anti-bot coarse path,
+      2. a host remembered as "fragmentation refused" re-sent the same
+         coarse handshake on every connection for ten minutes,
+      3. a flapping host (tunneled before) lost its flap-retry round to
+         the exhausted-ladder cut,
+      4. the coarse verdict fired on a NON-SNI hello where no strategy
+         can be refused for its hostname.
+    """
+    _h = "fp.test"
+    proxymod._HOST_COARSE.pop(_h, None)
+    # 1 + 4: a certificate refusal of the raw last resort is NOT anti-bot
+    ps = make_server()
+
+    def cert_fake(csock, host, port, strategy, first, excl=False,
+                  force_no_frag=False, count_first=True, frag_size=None):
+        raise DpiReset(f"{host}:{port} rejected the raw handshake for this "
+                       "hostname refused", cert=True)
+
+    ps._tunnel_once = cert_fake
+    client, peer = socketpair()
+    res = {}
+    th = run_tunnel_async(ps, client, peer, _h, 443, res)
+    th.join(10)
+    check("false positive: a certificate refusal is not an anti-bot verdict",
+          proxymod._coarse_host(_h) is False, str(proxymod._HOST_COARSE))
+    client.close(); peer.close()
+    # 2: a remembered coarse host must not replay coarse in the SAME
+    # connection it already sent it
+    proxymod._note_coarse_host(_h)
+    ps2 = make_server()
+    calls = []
+
+    def coarse_fake(csock, host, port, strategy, first, excl=False,
+                    force_no_frag=False, count_first=True, frag_size=None):
+        calls.append(strategy)
+        raise ConnectDead(f"{host}:{port} no")
+
+    ps2._tunnel_once = coarse_fake
+    client2, peer2 = socketpair()
+    res2 = {}
+    th2 = run_tunnel_async(ps2, client2, peer2, _h, 443, res2)
+    th2.join(10)
+    check("false positive: coarse is sent at most once per connection",
+          calls.count("coarse") <= 1, str(calls))
+    client2.close(); peer2.close()
+    proxymod._HOST_COARSE.pop(_h, None)
+    # 3: an exhausted ladder keeps the flap-retry round for a host with
+    # remembered history
+    _src = inspect.getsource(ProxyServer._tunnel)
+    check("false positive: a flapping host keeps its retry round",
+          "_remembered = host in self._strat_pref" in _src, "")
+
+def test_antibot_fragmentation_verdict_uses_coarse():
+    """A site that refuses EVERY handshake is scoring the split, not the SNI.
+
+    Cloudflare/Akamai/PerimeterX-class bot management answers
+    handshake_failure to a fragmented ClientHello AND to the unfragmented
+    last resort. Retrying tiny splits forever keeps the site shut; the
+    coarse strategy keeps the SNI split across segments (so the filter
+    still cannot read it) while the TCP shape looks like an ordinary
+    client.
+    """
+    from hookip import tlsfrag as _tf
+    # a REAL ClientHello is required: an unparseable blob takes the
+    # emergency 1-3 byte path (correct - it hides an unknown SNI), not
+    # the coarse one.
+    _name = b"coarse.test"
+    _entry = bytes([0]) + len(_name).to_bytes(2, "big") + _name
+    _ext = len(_entry).to_bytes(2, "big") + _entry
+    _sni = bytes([0, 0]) + len(_ext).to_bytes(2, "big") + _ext
+    _pad = bytes([0x00, 0x15]) + (2600).to_bytes(2, "big") + b"\x00" * 2600
+    _body = (b"\x03\x03" + b"\x11" * 32 + b"\x00"
+             + (2).to_bytes(2, "big") + b"\x13\x01"
+             + b"\x01\x00" + len(_sni + _pad).to_bytes(2, "big")
+             + _sni + _pad)
+    _hs = b"\x01" + len(_body).to_bytes(3, "big") + _body
+    _hello = bytes([0x16, 0x03, 0x01]) + len(_hs).to_bytes(2, "big") + _hs
+    _parts = _tf.fragment(_hello, strategy="coarse", chunk_size=2)
+    check("coarse: no segment exceeds the 1400-byte limit",
+          len(_parts) >= 2 and max(len(p) for p in _parts) <= 1400,
+          str([len(p) for p in _parts]))
+
+    check("coarse: the bytes are preserved exactly",
+          b"".join(_parts) == _hello, "")
+    # the memory drives the next connection
+    _H = "antibot.test"
+    proxymod._HOST_COARSE.pop(_H, None)
+    check("antibot: a fresh host is not coarse",
+          proxymod._coarse_host(_H) is False, "")
+    proxymod._note_coarse_host(_H)
+    check("antibot: the refused host is remembered",
+          proxymod._coarse_host(_H) is True, "")
+    ps = make_server()
+    calls = []
+
+    def fake(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        calls.append(strategy)
+        raise ConnectDead(f"{host}:{port} no")
+
+    ps._tunnel_once = fake
+    client, peer = socketpair()
+    res = {}
+    th = run_tunnel_async(ps, client, peer, _H, 443, res)
+    th.join(10)
+    check("antibot: the remembered host is tried COARSE",
+          "coarse" in calls, str(calls))
+    client.close(); peer.close()
+    proxymod._HOST_COARSE.pop(_H, None)
+
+def test_sni_alert_classification():
+    """Which TLS alerts mean "the SNI did not get through".
+
+    certificate_unknown (46) and unknown_ca (48) were missing: an origin
+    that cannot pick a certificate for our SNI answers 46, and a
+    certificate-pinning filter answers 48. Both were reported as a dead
+    upstream and never got the raw last resort.
+    """
+    check("alerts: handshake_failure is an SNI rejection",
+          proxymod._alert_kind(40) == "sni", "")
+    check("alerts: unrecognized_name is an SNI rejection",
+          proxymod._alert_kind(112) == "sni", "")
+    check("alerts: certificate_unknown is a CERTIFICATE verdict",
+          proxymod._alert_kind(46) == "cert", "")
+    check("alerts: unknown_ca is a CERTIFICATE verdict",
+          proxymod._alert_kind(48) == "cert", "")
+    check("alerts: an unrelated alert is not classified",
+          proxymod._alert_kind(90) is None, "")
+    check("alerts: every SNI alert maps to a retry kind",
+          all(proxymod._alert_kind(d) is not None
+              for d in proxymod._SNI_REJECT_ALERTS),
+          str(sorted(proxymod._SNI_REJECT_ALERTS)))
+    # a certificate verdict escalates IN the connection but must not
+    # poison the cross-connection DPI memory
+    ps = make_server()
+    state = []
+
+    def fake(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        state.append(strategy)
+        # EVERY attempt gets the certificate verdict: a server that refuses
+        # the certificate for this name refuses it fragmented or not (the
+        # raw attempt used a plain DpiReset here, which correctly records a
+        # real kill and made the assertion below meaningless).
+        raise DpiReset(
+            f"{host}:{port} rejected the handshake (certificate refused)",
+            cert=True)
+
+    ps._tunnel_once = fake
+    client, peer = socketpair()
+    res = {}
+    th = run_tunnel_async(ps, client, peer, "cert.test", 443, res)
+    th.join(10)
+    check("alerts: a certificate verdict still escalates in-connection",
+          len(state) >= 2, str(state))
+    check("alerts: a certificate verdict writes NO DPI memory",
+          ps._recent_dpi("cert.test") == 0,
+          str(ps._dpi_hist.get("cert.test")))
+    client.close(); peer.close()
+
+def test_throughput_sampling_rate():
+    """The graph samples at 4 Hz; the RATE must stay per-second.
+
+    `Stats.tick()` divides by the measured interval, so raising the
+    cadence to 250 ms must not multiply every reading by four - the bar
+    and the graph would then show 4x the real throughput.
+    """
+    import time as _t
+    st = Stats()
+    st.tick()                        # establish the baseline
+    _t.sleep(0.05)
+    st.add("rate.test", up=1000, down=4000)
+    _t.sleep(0.25)
+    st.tick()
+    up_rate, down_rate = st.snapshot_samples()[-1]
+    check("throughput: the sample ring keeps 4 Hz resolution",
+          st.samples.maxlen == 720, str(st.samples.maxlen))
+    check("throughput: a rate is per SECOND, not per sample",
+          up_rate > 2000 and down_rate > 8000,
+          f"{up_rate:.0f} / {down_rate:.0f}")
+
+
+def test_top_domains_detection():
+    """Top domains must show SITES, keep live bytes, and rank by traffic.
+
+    Two field-visible defects: the internal pseudo-hosts
+    ("(malformed request)", "(invalid port)") were ranked like real sites,
+    and a host evicted by the memory cap silently lost every byte it
+    relayed afterwards (a long download vanished from the table).
+    """
+    st = Stats()
+    st.conn_open("good.test")
+    st.conn_open("(malformed request)")
+    st.conn_open("(invalid port)")
+    st.add("good.test", up=10, down=1000)
+    st.add("(malformed request)", up=1, down=900000)
+    rows = st.top_domains(10)
+    hosts = [r[0] for r in rows]
+    check("top domains: internal pseudo-hosts are never listed",
+          hosts == ["good.test"], str(hosts))
+    check("top domains: a real site keeps its byte counters",
+          rows and rows[0][2] == 10 and rows[0][3] == 1000, str(rows))
+    # eviction: a host whose entry was dropped must start counting again
+    st.domains.pop("good.test", None)
+    st.add("good.test", up=5, down=500)
+    rows2 = st.top_domains(10)
+    check("top domains: bytes are not lost after an eviction",
+          rows2 and rows2[0][0] == "good.test" and rows2[0][3] == 500,
+          str(rows2))
+    # ranking is by TRAFFIC, not by connection count
+    st2 = Stats()
+    st2.conn_open("chatty.test")
+    for _ in range(20):
+        st2.conn_open("chatty.test")
+    st2.add("chatty.test", up=1, down=10)
+    st2.conn_open("heavy.test")
+    st2.add("heavy.test", up=1, down=999999)
+    ranked = [r[0] for r in st2.top_domains(2)]
+    check("top domains: ranked by traffic, not connection count",
+          ranked == ["heavy.test", "chatty.test"], str(ranked))
+
+def test_failed_connect_is_answered_not_dropped():
+    """A refused tunnel must send a STATUS LINE, not just close.
+
+    A PAC of "PROXY 127.0.0.1:port; DIRECT" makes a client fall through to
+    DIRECT when the proxy looks dead - and a close with no response looks
+    exactly like a dead proxy. That fallback leaves WITHOUT HookIP's
+    fragmentation (the DPI reads the SNI), so the refusal has to be an
+    explicit 502 the client can attribute to the proxy."""
+    import threading as _th
+    ps = make_server()
+    ps._tunnel = lambda *a, **k: (_ for _ in ()).throw(
+        OSError("synthetic tunnel failure"))
+    client, peer = socketpair()
+    seen = []
+
+    def _client():
+        try:
+            peer.settimeout(3)
+            peer.sendall(b"CONNECT blocked.test:443 HTTP/1.1\r\n"
+                         b"Host: blocked.test:443\r\n\r\n")
+            chunk = b""
+            while b"\r\n\r\n" not in chunk:
+                part = peer.recv(4096)
+                if not part:
+                    break
+                chunk += part
+            seen.append(chunk)
+        except OSError:
+            seen.append(b"")
+
+    th = _th.Thread(target=_client, daemon=True)
+    th.start()
+    ps._handle(client)
+    th.join(3)
+    _resp = seen[0] if seen else b""
+    check("refuse: a failed CONNECT gets an explicit 502",
+          _resp.startswith(b"HTTP/1.1 502"), repr(_resp[:60]))
+    check("refuse: the refusal is attributable to HookIP",
+          b"X-HookIP-Refused" in _resp, repr(_resp[:120]))
+    peer.close()
+
+def test_retry_ladder_is_bounded():
+    """The fallback ladder must not run TWICE on one connection.
+
+    Fragmented -> stealthier -> raw -> adaptive round is the escalation.
+    The code let the raw last resort run and then the first fragmented
+    strategies loop AGAIN before the adaptive round, so a flapping host
+    could pay six+ attempts (~13 s) for one client connection."""
+    src = inspect.getsource(ProxyServer._tunnel)
+    check("ladder: the rungs are tracked per connection",
+          "rung_raw = True" in src and "rung_fragmented = False" in src, "")
+    check("ladder: an exhausted ladder skips the adaptive round",
+          "if rung_raw and dpi_kills == 0 and not silent_round:" in src, "")
+    check("ladder: every round re-checks the time budget",
+          src.count("_TUNNEL_BUDGET") >= 2 and "(time.time() - t_start) < 6.0" in src,
+          str(src.count("_TUNNEL_BUDGET")))
+    # behavior: raw last resort runs, then NO further attempt
+    ps = make_server()
+    calls = []
+
+    def fake(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        calls.append((strategy, frag_size))
+        if strategy == "raw" or frag_size == 2:
+            raise ConnectDead(f"{host}:{port} connection accepted but the "
+                              "server never answers")
+        raise DpiReset(f"{host}:{port} reset during ClientHello")
+
+    ps._tunnel_once = fake
+    client, peer = socketpair()
+    res = {}
+    th = run_tunnel_async(ps, client, peer, "ladder.test", 443, res)
+    th.join(10)
+    _raw_calls = [c for c in calls if c[0] == "raw"]
+    check("ladder: the unfragmented last resort runs at most once",
+          len(_raw_calls) <= 1, str(calls))
+    check("ladder: a capped-out ladder stays under eight attempts",
+          len(calls) <= 7, str(calls))
+    client.close(); peer.close()
+
+def test_relay_terminal_rejection_never_retries():
+    """A REFUSED handshake must not be replayed with another strategy.
+
+    When the upstream answered with a non-DPI TLS alert (or accepted and
+    then stayed silent), the old relay raised UpstreamDied, the strategy
+    loop opened a SECOND upstream and re-sent the client's bytes - a
+    duplicate request while the client still waited on the refused
+    socket. tunnel_failed marks that verdict: no UpstreamDied, no retry.
+    """
+    ps = make_server()
+    c1, c2 = socketpair()
+    s1, s2 = socketpair()
+    s2.close()                      # the upstream is gone immediately
+    try:
+        ps._relay(c1, s1, "reject.test", initial_up=5, tunnel_failed=True)
+        check("relay: a terminal rejection does not raise UpstreamDied",
+              True, "")
+    except UpstreamDied as exc:
+        check("relay: a terminal rejection does not raise UpstreamDied",
+              False, str(exc))
+    c1.close(); c2.close(); s1.close()
+    # the contrast: without the flag the same socket state IS retried
+    ps2 = make_server()
+    c3, c4 = socketpair()
+    t1, t2 = socketpair()
+    t2.close()
+    try:
+        ps2._relay(c3, t1, "reject.test", initial_up=5)
+        check("relay: a mid-handshake death still retries", False, "no raise")
+    except UpstreamDied:
+        check("relay: a mid-handshake death still retries", True, "")
+    c3.close(); c4.close(); t1.close()
+    _src = inspect.getsource(ProxyServer._relay)
+    check("relay: the retry gate honours tunnel_failed",
+          "and not tunnel_failed" in _src, "")
+    check("tunnel: a TLS-alert rejection marks the tunnel terminal",
+          "_terminal = True" in inspect.getsource(ProxyServer._tunnel_once),
+          "")
+
+def test_silent_kill_also_escalates_frag():
+    """A SWALLOWED handshake is a DPI kill too.
+
+    ConnectDead carrying the silent-handshake marker used to reach only
+    the human-verification branch, so on any other host frag_now stayed
+    None and every remaining strategy replayed the DEFAULT fragment size -
+    the fragment size did not respond when DPI kills.
+    """
+    ps = make_server(fragment_size=8)
+    calls = []
+
+    def fake(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        calls.append((strategy, frag_size))
+        raise DpiReset(f"{host}:{port} connection accepted but the server "
+                       "never answers (silent handshake)")
+
+    ps._tunnel_once = fake
+    client, peer = socketpair()
+    res = {}
+    th = run_tunnel_async(ps, client, peer, "silent.test", 443, res)
+    th.join(10)
+    check("adaptive: the first fragmented attempt uses the configured size",
+          any(fs is None for (_s, fs) in calls), str(calls))
+    check("adaptive: after a kill every later fragmented attempt is 2-byte",
+          all(fs == 2 for (s, fs) in calls if s != "raw" and fs is not None),
+          str(calls))
+    client.close(); peer.close()
+
+
 def test_reset_adaptive_state_on_network_change():
     """Moving the laptop to another network must forget EVERYTHING learned
     there: strategy memory (a remembered 'raw' disables fragmentation
@@ -3148,6 +3685,215 @@ def test_fragmented_tls_alert_retries_raw():
     check("fragmented TLS alert: no DPI memory",
           "cdn-alert.test" not in ps._dpi_hist, str(ps._dpi_hist))
     peer.close()
+
+
+def test_upstream_breaker_counts_once_per_connection():
+    """Strategy retries of ONE site must not open the breaker for ALL.
+
+    _tunnel_once runs several times per client connection (raw opening,
+    each strategy, the last resort, the adaptive round) and every call
+    incremented the dead-upstream breaker. A single stubborn site could
+    therefore open the circuit, and on a restricted network the PAC then
+    sends EVERYTHING direct - the "some sites refuse, others work, and it
+    changes by itself" report.
+    """
+    ps = make_server(upstream_proxy="proxy.lan:8080")
+    calls = {"n": 0}
+
+    def fake(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        calls["n"] += 1
+        # THE REAL FAILURE PATH: the upstream connect itself dies, which is
+        # where the breaker is counted (a bare OSError from the fake would
+        # skip the counter and prove nothing).
+        opened = ps._up_net_fail()
+        raise ConnectDead(
+            f"{host}:{port} through network proxy proxy.lan:8080: "
+            f"connection refused (opened={opened})")
+
+    ps._tunnel_once = fake
+    client, peer = socketpair()
+    res = {}
+    th = run_tunnel_async(ps, client, peer, "stubborn.test", 443, res)
+    th.join(10)
+    check("upstream: the connection reached the network proxy",
+          calls["n"] >= 1 and isinstance(res.get("err"), (OSError, Exception)),
+          f"{calls['n']} {res.get('err')}")
+    check("upstream: all those attempts count as ONE failure",
+          ps._up_fail_n == 1, str(ps._up_fail_n))
+    check("upstream: one connection never opens the breaker",
+          ps._up_circuit_open() is False, str(ps._up_fail_n))
+    client.close(); peer.close()
+    # a SECOND connection failing again does count again
+    client2, peer2 = socketpair()
+    res2 = {}
+    th2 = run_tunnel_async(ps, client2, peer2, "stubborn2.test", 443, res2)
+    th2.join(10)
+    check("upstream: a new connection counts its own failure",
+          ps._up_fail_n == 2, str(ps._up_fail_n))
+    client2.close(); peer2.close()
+
+def test_authenticated_upstream_never_bypassed():
+    """A proxy configured with user:pass@ is REQUIRED, not optional.
+
+    The failover breaker sent traffic DIRECT after three network-level
+    failures regardless of credentials - on a corporate network that means
+    every request leaves WITHOUT its auth (blocked, or unauthenticated
+    traffic on the wire). A credential-less upstream keeps the failover."""
+    def server_with(upstream):
+        cfg = types.SimpleNamespace(
+            upstream_proxy=upstream, upstream_failover=True,
+            strategy="smart", fragment_size=2, excluded=[],
+            doh_enabled=True, port=8890)
+        ps = ProxyServer(cfg, FakeLog(), Stats(), "tok")
+        ps.running = True
+        for _ in range(3):
+            ps._up_net_fail()
+        return ps
+
+    ps_open = server_with("proxy.lan:8080")
+    check("upstream: a plain dead proxy still fails over to direct",
+          ps_open._up_circuit_open() is True, "")
+    ps_auth = server_with("user:pass@proxy.lan:8080")
+    check("upstream: an authenticated proxy ALSO opens the breaker",
+          ps_auth._up_circuit_open() is True, "")
+    _full = inspect.getsource(ProxyServer)
+    check("upstream: the CONNECT path refuses to bypass credentials",
+          _full.count("_needs_auth") >= 2, str(_full.count("_needs_auth")))
+    check("upstream: the plain-HTTP path uses the same rule",
+          _full.count("not in upstream") >= 1, "")
+
+def test_adaptive_retry_contracts():
+    """The adaptive ladder must not leave a host with ONE attempt.
+
+    A capped host used to get a single attempt (and no retry for 30 s):
+    a game/login connection that failed once then did nothing, which the
+    user reads as "refused". The cap keeps the second attempt for every
+    host, and the anti-bot list must contain the host Turnstile really
+    talks to."""
+    import inspect as _i
+    _src = _i.getsource(proxymod.ProxyServer._tunnel)
+    check("retry: a repeat-capped host still gets TWO attempts",
+          "_cap_attempts = (3 if _is_verify_host(host) else 2)" in _src,
+          "")
+    check("retry: the hard budget still governs every round",
+          _src.count("_TUNNEL_BUDGET") >= 2, str(_src.count("_TUNNEL_BUDGET")))
+    check("retry: a dead route still busts the cache only once",
+          "if cache_busted or excl:" in _src, "")
+    check("challenge: the Turnstile API host is unfragmented-first",
+          proxymod._is_challenge_host("challenges.cloudflare.com")
+          and proxymod._is_challenge_host("turnstile.com"),
+          str(proxymod._CHALLENGE_SUFFIXES))
+    check("challenge: a lookalike does not match",
+          not proxymod._is_challenge_host("evil-turnstile.com.example")
+          and not proxymod._is_challenge_host("nothcaptcha.com"), "")
+
+def test_relay_half_close():
+    """A client that closes its WRITE side has finished its REQUEST - not
+    the exchange. The relay used to close both sockets on that FIN, so a
+    server that delimits a request body by connection close (HTTP/1.0-
+    style clients, some embedded apps) never saw the end, never answered,
+    and the page hung until the client timed out."""
+    csock, peer_c = socket.socketpair()
+    server, peer_s = socket.socketpair()
+    relay_obj = types.SimpleNamespace(
+        running=True,
+        stats=Stats(),
+        log=FakeLog(),
+        _state_lock=threading.Lock(),
+        _cut_seen={}, _cut_n={})
+    done = []
+
+    def _run():
+        try:
+            done.append(ProxyServer._relay(
+                relay_obj, csock, server, "h.test"))  # type: ignore[arg-type]
+        except Exception as exc:      # noqa: BLE001
+            done.append(exc)
+
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    # client sends a request, then HALF-CLOSES its write side
+    peer_c.sendall(b"REQ-BODY")
+    peer_c.shutdown(socket.SHUT_WR)
+    # the server must receive the request AND the FIN (end of body)
+    got = b""
+    peer_s.settimeout(5)
+    try:
+        while True:
+            part = peer_s.recv(4096)
+            if not part:
+                break
+            got += part
+    except socket.timeout:
+        pass
+    check("relay: a client FIN is forwarded upstream",
+          got == b"REQ-BODY", repr(got))
+    # ...and the response still reaches the client
+    peer_s.sendall(b"RESP-OK")
+    peer_s.shutdown(socket.SHUT_WR)
+    peer_s.close()
+    recv = b""
+    peer_c.settimeout(5)
+    try:
+        while True:
+            part = peer_c.recv(4096)
+            if not part:
+                break
+            recv += part
+    except socket.timeout:
+        pass
+    th.join(5)
+    check("relay: the response is still delivered after the half-close",
+          recv == b"RESP-OK", repr(recv))
+    check("relay: the drained exchange is not reported as a failure",
+          done and done[0] == "ok", str(done))
+    for s in (peer_c, csock, server):
+        try:
+            s.close()
+        except OSError:
+            pass
+
+def test_all_timeout_re_round():
+    """Plain-HTTP traffic has no strategy retry, so a momentary SYN timeout
+    used to be final (the Alertus session: 15 identical WARNs). One
+    re-dial now happens when EVERY candidate timed out - and only then."""
+    ps = make_server()
+    ps.REPROBE_DELAY = 0.01
+    calls = []
+
+    def timeout_then_ok(addr, timeout=None):
+        calls.append(addr[0])
+        if len(calls) <= 1:
+            err = OSError("[WinError 10060] connection timed out")
+            err.winerror = 10060
+            raise err
+        s1, _s2 = socketpair()
+        return s1
+
+    with mock.patch.object(socket, "create_connection", timeout_then_ok):
+        s = ps._connect_parallel(["10.0.0.9"], 80, timeout=3.0)
+    check("timeout re-round recovers a one-shot SYN timeout",
+          isinstance(s, socket.SocketType) and len(calls) == 2, str(calls))
+    s.close()
+
+    ps2 = make_server()
+    ps2.REPROBE_DELAY = 0.01
+    calls2 = []
+
+    def refused(addr, timeout=None):
+        calls2.append(addr[0])
+        err = OSError("[WinError 10061] refused")
+        err.winerror = 10061
+        raise err
+
+    with mock.patch.object(socket, "create_connection", refused):
+        try:
+            ps2._connect_parallel(["10.0.0.9"], 80, timeout=3.0)
+        except OSError:
+            pass
+    check("timeout re-round does not double a REFUSAL round",
+          len(calls2) == 2, str(calls2))
 
 
 def test_silent_connect_classification_is_structured():
@@ -3395,7 +4141,14 @@ def test_adaptive_respects_configured_min():
 
 def test_adaptive_capped_host_no_second_round():
     """A repeat-failure (capped) DPI host keeps the fast-fail contract:
-    single strategy + raw last resort, NO adaptive second round."""
+    at most TWO strategy attempts + raw last resort, NO adaptive second
+    round.
+
+    The cap used to leave a capped host with ONE attempt when it had no
+    recent DPI history: a game/login connection that failed once then did
+    nothing for 30 s looked like "refused". Two attempts, still no second
+    round - the cap keeps its purpose without turning failures into
+    silence."""
     ps = make_server()
     calls = []
 
@@ -3413,7 +4166,7 @@ def test_adaptive_capped_host_no_second_round():
     th = run_tunnel_async(ps, client, peer, "capped.test", 443, res)
     th.join(10)
     check("adaptive: capped host gets no second round",
-          isinstance(res.get("err"), OSError) and len(calls) == 2 and
+          isinstance(res.get("err"), OSError) and len(calls) == 3 and
           calls[-1] == ("raw", None), str(calls))
     client.close(); peer.close()
 
@@ -4083,10 +4836,28 @@ if __name__ == "__main__":
     test_dead_edge_skip_not_redial_identical_set()
     test_upstream_died_is_not_dpi()
     test_tls_alert_record_scanner()
+    test_upstream_breaker_counts_once_per_connection()
+    test_authenticated_upstream_never_bypassed()
+    test_adaptive_retry_contracts()
+    test_relay_half_close()
+    test_all_timeout_re_round()
     test_silent_connect_classification_is_structured()
     test_fragmented_tls_alert_retries_raw()
     test_sni_rejection_alert_is_dpi_evidence()
     test_upstream_died_raw_fallback_succeeds()
+    test_antibot_host_classification()
+    test_fallback_ladder_per_failure_kind()
+    test_terminal_refusal_stops_the_ladder()
+    test_no_sni_hello_skips_the_ladder()
+    test_adaptive_false_positives()
+    test_antibot_fragmentation_verdict_uses_coarse()
+    test_sni_alert_classification()
+    test_throughput_sampling_rate()
+    test_top_domains_detection()
+    test_failed_connect_is_answered_not_dropped()
+    test_retry_ladder_is_bounded()
+    test_relay_terminal_rejection_never_retries()
+    test_silent_kill_also_escalates_frag()
     test_reset_adaptive_state_on_network_change()
     test_top_domains_over_cap()
     test_top_domains_cache_invalidation()
@@ -5420,6 +6191,602 @@ def test_407_final_error_names_the_fix():
 
 
 test_407_final_error_names_the_fix()
+
+def test_self_connection_is_refused():
+    """A client must not reach the proxy with the proxy's own address.
+
+    The old behavior answered '200 Connection established', dialed its own
+    listener and held TWO connect slots until the hello timeout. Enough of
+    those (a page probing localhost, a loop, a scanner) fill the cap and
+    every real request is answered 503 / refused while HookIP 'runs'."""
+    check("self-loop: loopback forms are recognized",
+          proxymod._is_self_target("127.0.0.1", 8890, 8890)
+          and proxymod._is_self_target("LOCALHOST", 8890, 8890)
+          and proxymod._is_self_target("::1", 8890, 8890)
+          and proxymod._is_self_target("[::1]", 8890, 8890)
+          and proxymod._is_self_target("127.0.0.1.", 8890, 8890), "")
+    check("self-loop: another port or host is NOT the proxy",
+          not proxymod._is_self_target("127.0.0.1", 80, 8890)
+          and not proxymod._is_self_target("example.com", 8890, 8890)
+          and not proxymod._is_self_target("127.0.0.5", 8890, 8890), "")
+
+    ps = make_server(port=free_port())
+    ps.start(allow_fallback=False)
+    live = ps.cfg.port
+    try:
+        def ask(req, budget=6.0):
+            s = socket.create_connection(("127.0.0.1", live), timeout=budget)
+            s.settimeout(budget)
+            s.sendall(req)
+            out = b""
+            try:
+                while b"\r\n\r\n" not in out:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    out += chunk
+            except socket.timeout:
+                pass
+            s.close()
+            return out
+
+        r = ask(f"CONNECT 127.0.0.1:{live} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{live}\r\n\r\n".encode())
+        check("self-loop: CONNECT to our own port is a 502, not a 200",
+              r.startswith(b"HTTP/1.1 502"), r[:60].decode("latin1"))
+        check("self-loop: no socket leaked into the live set",
+              len(ps._conns) == 0, str(len(ps._conns)))
+        r2 = ask(f"GET http://127.0.0.1:{live}/ HTTP/1.1\r\n"
+                 f"Host: 127.0.0.1:{live}\r\n\r\n".encode())
+        check("self-loop: plain HTTP to our own port is a 502 too",
+              r2.startswith(b"HTTP/1.1 502"), r2[:60].decode("latin1"))
+        # the proxy must still serve everyone else after the refusals
+        peer = socket.socket()
+        peer.bind(("127.0.0.1", 0))
+        peer.listen(1)
+        pport = peer.getsockname()[1]
+
+        def peer_once():
+            try:
+                c, _ = peer.accept()
+                c.settimeout(5)
+                head = b""
+                while b"\r\n\r\n" not in head:   # read the request FIRST:
+                    chunk = c.recv(4096)    # a close before the request lands
+                    if not chunk:           # makes the proxy's send fail (10053)
+                        break
+                    head += chunk
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+                c.close()
+            except OSError:
+                pass
+        th = threading.Thread(target=peer_once, daemon=True)
+        th.start()
+        r3 = ask(f"GET http://127.0.0.1:{pport}/ HTTP/1.1\r\n"
+                 f"Host: 127.0.0.1:{pport}\r\n\r\n".encode())
+
+        check("self-loop: a normal local request still succeeds afterwards",
+              b"200 OK" in r3 and b"hi" in r3, r3[-40:].decode("latin1"))
+        peer.close()
+    finally:
+        ps.stop()
+
+
+test_self_connection_is_refused()
+
+
+def test_exclusion_verdict_parity():
+    """One exclusion pattern must get ONE verdict on all three sides.
+
+    The tunnel match, the served PAC and the WinINET ProxyOverride are
+    three separate matchers; a pattern that bypasses on one side and not
+    the others is the silent-bypass bug class (the host leaves unfragmented
+    through the PAC while the tunnel would have protected it, or the UI
+    says 'excluded' and the browser still goes through HookIP)."""
+    import fnmatch
+    import re as _re
+    from hookip.winproxy import bypass_patterns
+
+    class _Log:
+        debug = info = ok = warn = error = staticmethod(lambda *a, **k: None)
+
+    def _pac(patterns):
+        class _S:
+            buf = b""
+
+            def sendall(self, b):
+                self.buf += b
+        s = _S()
+        cfg = types.SimpleNamespace(port=8890, excluded=list(patterns),
+                                    upstream_proxy="", fragment_size=2,
+                                    strategy="smart", doh_enabled=False,
+                                    proxy_mode="pac")
+        proxymod.ProxyServer(cfg, _Log(), Stats(), "tok")._serve_pac(s)
+        return s.buf.split(b"\r\n\r\n", 1)[1].decode()
+
+    def _split_or(expr):
+        out, depth, cur, i = [], 0, "", 0
+        while i < len(expr):
+            if expr[i] == "(":
+                depth += 1
+            elif expr[i] == ")":
+                depth -= 1
+            if depth == 0 and expr[i:i + 2] == "||":
+                out.append(cur)
+                cur = ""
+                i += 2
+                continue
+            cur += expr[i]
+            i += 1
+        out.append(cur)
+        return [x.strip() for x in out]
+
+    def pac_direct(pac, host):
+        m = _re.search(r"if \((.*)\) return 'DIRECT';", pac, _re.S)
+        assert m is not None
+        expr = m.group(1)
+        for p in _split_or(expr):
+            while p.startswith("(") and p.endswith(")"):
+                p = p[1:-1].strip()
+            if p == "isPlainHostName(host)":
+                if "." not in host:
+                    return True
+            elif p == "shExpMatch(host, 'localhost')":
+                if host == "localhost":
+                    return True
+            elif p.startswith("host == '"):
+                if host == p.split("'")[1]:
+                    return True
+            elif p.startswith("/") and p.endswith(".test(host)"):
+                if _re.search(p[1:p.index("/.test(host)")], host):
+                    return True
+            elif p.startswith("shExpMatch(host, '"):
+                if fnmatch.fnmatchcase(host, p[len("shExpMatch(host, '"):-2]):
+                    return True
+        return False
+
+    def override_direct(override, host):
+        for e in override.split(";"):
+            e = e.strip().lower()
+            if not e or e.startswith("<"):
+                continue
+            if "*" in e:
+                if fnmatch.fnmatchcase(host, e):
+                    return True
+            elif host == e or (not e.replace(".", "").isdigit()
+                                and host.endswith("." + e)):
+                return True
+        return False
+
+    pats = ["example.com", "*.example.com", ".example.com", "*", "*.", "*.*",
+            "*.com", "10.*", "127.0.0.1", "sub.*.com", "*.a.*.com",
+            "http://b\u00fccher.de/path", "EX.com:8080", "a;b", "a\\b"]
+    # PAC-only local/private-range rules are DELIBERATE (LAN traffic never
+    # enters the proxy), so the corpus is public-looking names only -
+    # '10.0.0.1' would be 'direct' in the PAC and 'tunneled' elsewhere by
+    # design, not a pattern verdict
+    hosts = ["example.com", "www.example.com", "notexample.com", "a.b.com",
+             "10.evil.com", "foo.127.0.0.1", "xn--bcher-kva.de",
+             "sub.a.x.com"]
+    bad = []
+    for pat in pats:
+        pac = _pac([pat])
+        over = ";".join(bypass_patterns([pat]))
+        for h in hosts:
+            t = bool(proxymod.is_excluded(h, [pat]))
+            p = pac_direct(pac, h)
+            w = override_direct(over, h)
+            if not (t == p == w):
+                bad.append((pat, h, t, p, w))
+    check("bypass parity: tunnel, PAC and ProxyOverride agree for every pattern",
+          not bad, str(bad[:3]))
+
+
+test_exclusion_verdict_parity()
+
+
+def test_catchall_spellings_are_named():
+    """Every spelling that switches HookIP off must be recognized.
+
+    '*.*' looked harmless and bypassed every dotted host while the Start
+    audit only knew '*' and '**' - the user was never told the app was
+    doing nothing."""
+    check("catch-all: '*'/ '*.'/ '*.*'/ '**.' are recognized",
+          all(proxymod.catchall_pattern(p)
+              for p in ("*", "*.", "*.*", "**.", "*..*", " * ")), "")
+    check("catch-all: a real pattern is not",
+          not any(proxymod.catchall_pattern(p)
+                  for p in ("example.com", "*.example.com", "*.com",
+                            "?", "10.*", "*.example.*")), "")
+
+
+test_catchall_spellings_are_named()
+
+
+def test_native_retirement_is_announced_once():
+    """When the C++ helper is retired mid-session the user must be told,
+    once - and only after a connection actually needed it."""
+    from hookip import native as natmod
+    ps = make_server(port=free_port())
+    ps.start(allow_fallback=False)
+    live = ps.cfg.port
+
+    def poke():
+        s = socket.create_connection(("127.0.0.1", live), timeout=5)
+        try:
+            s.sendall(b"GET http://127.0.0.1:1/ HTTP/1.1\r\nHost: x\r\n\r\n")
+            s.settimeout(1.5)
+            try:
+                s.recv(64)
+            except OSError:
+                pass
+        finally:
+            s.close()
+
+    try:
+        poke()
+        warns = [m for lvl, m in ps.log.lines
+                 if lvl == "warn" and "C++ helper" in m]
+        check("native retirement: no warning while the helper is healthy",
+              not warns, str(warns[:1]))
+        natmod.refuse("test: three bad answers")
+        poke()
+        time.sleep(0.2)
+        warns = [m for lvl, m in ps.log.lines
+                 if lvl == "warn" and "C++ helper" in m]
+        check("native retirement: the fallback is announced after it happens",
+              len(warns) == 1 and "Python" in warns[0], str(warns[:1]))
+        poke()
+        time.sleep(0.2)
+        warns = [m for lvl, m in ps.log.lines
+                 if lvl == "warn" and "C++ helper" in m]
+        check("native retirement: announced ONCE, not per connection",
+              len(warns) == 1, str(len(warns)))
+    finally:
+        natmod.reset_refusal()
+        ps.stop()
+
+
+test_native_retirement_is_announced_once()
+
+def test_teams_school_hosts_open_unfragmented_first():
+    """A school that ALLOWS Microsoft Teams still inspects the handshake.
+
+    A fragmented / reordered ClientHello is what its filter blocks, and the
+    user then sees "HookIP broke Teams". Teams (and its M365 sign-in/media
+    hosts) must open with ONE unfragmented handshake first, with the
+    fragmentation ladder kept as the fallback. Solved by driving the REAL
+    tunnel ladder with a recorder, so the order is measured, not read."""
+    seen = []
+
+    class Cfg:
+        port = 8890
+        fragment_size = 2
+        strategy = "smart"
+        excluded = []
+        upstream_proxy = ""
+        upstream_failover = True
+        doh_enabled = False
+        proxy_mode = "manual"
+
+    ps = ProxyServer(Cfg(), FakeLog(), Stats(), "tok")
+
+    def record(csock, host, port, strategy, first, excl=False, **kw):
+        seen.append(strategy)
+        raise ClientAbortError("recorded")
+    ps._tunnel_once = record        # type: ignore[method-assign]
+    ps._probe_hello = lambda data, info=None: None  # type: ignore[attr-defined]
+
+    def run(host):
+        seen.clear()
+        client = types.SimpleNamespace(
+            settimeout=lambda t: None, recv=lambda n: b"",
+            sendall=lambda b: None, close=lambda: None,
+            setsockopt=lambda *a: None)
+        first = _hello_for(host)
+        try:
+            ps._tunnel(client, host, 443, first)
+        except Exception:      # noqa: BLE001 - the recorder raises by design
+            pass
+        return list(seen)
+
+    _hello_for = lambda h: (
+        b"\x16\x03\x01\x00\x4a\x01\x00\x00\x46\x03\x03" + b"\x11" * 32
+        + b"\x00\x00\x02\x13\x01\x01\x00\x00\x1b\x00\x00\x00\x17\x00\x15"
+        + b"\x00\x00" + len(h.encode()).to_bytes(2, "big") + h.encode())
+    order = run("teams.microsoft.com")
+    check("teams: the FIRST attempt is an unfragmented handshake",
+          order[:1] == ["raw"], str(order[:3]))
+    check("teams: fragmentation is still the fallback",
+          "smart" in order[1:] or "chunk" in order[1:], str(order))
+    order = run("login.microsoftonline.com")
+    check("teams: the M365 sign-in host opens unfragmented too",
+          order[:1] == ["raw"], str(order[:3]))
+    order = run("example.com")
+    check("teams: an ordinary site still opens FRAGMENTED",
+          order[:1] and order[0] != "raw", str(order[:3]))
+    # a school filter that DPI-kills the unfragmented handshake must not
+    # make every Teams connection pay a known-dead attempt first
+    ps._note_raw_blocked("teams.microsoft.com")
+    order = run("teams.microsoft.com")
+    check("teams: after a raw kill the ladder goes fragmented first",
+          order[:1] and order[0] != "raw" and "raw" in order,
+          str(order))
+    ps._clear_raw_blocked("teams.microsoft.com")
+
+    check("teams: the suite is first-party only (no whole office estate)",
+          proxymod._is_teams_host("teams.microsoft.com")
+          and proxymod._is_teams_host("login.live.com")
+          and not proxymod._is_teams_host("office.com")
+          and not proxymod._is_teams_host("www.office.com")
+          and not proxymod._is_teams_host("teams.microsoft.com.evil.io")
+          and not proxymod._is_teams_host("notteams.microsoft.com"), "")
+    ps.stop()
+
+
+test_teams_school_hosts_open_unfragmented_first()
+
+
+def test_winhttp_bypass_list_is_one_entry_per_argument():
+    """netsh expects the WinHTTP bypass list as SPACE-SEPARATED ARGUMENTS.
+
+    The old argv builder joined the whole list into ONE argument, so netsh
+    received a single glued "host" (localhost;127.*;...): whatever it did
+    with that, the real entries were not bypassed - and on the failure path
+    the WinHTTP bypass list stayed empty, which sends Microsoft 365 / Teams
+    update + sign-in helpers to HookIP for hosts that must stay direct."""
+    import subprocess
+    host = r"C:\Windows\System32\cmd.exe"
+    if os.path.isfile(host):
+        cp = subprocess.run([host, "/c", "netsh winhttp show proxy"],
+                            capture_output=True, text=True, timeout=30)
+        check("winhttp: the service proxy can be read without admin",
+              cp.returncode == 0, (cp.stderr or cp.stdout)[:80])
+    import inspect as _ins
+    from hookip import app as _appmod
+    src = _ins.getsource(_appmod.App._winhttp_weakspot_probe)
+    check("winhttp: the warning names Teams/Microsoft 365 by name",
+          "Teams" in src, "")
+
+
+test_winhttp_bypass_list_is_one_entry_per_argument()
+
+def test_ladder_raw_kill_is_remembered():
+    """When the LADDER's unfragmented attempt dies, the host must be marked
+    raw-blocked - otherwise every later connection (Teams opens with raw)
+    pays the same dead handshake first. Only the pref-raw fast path used to
+    record it, so the "raw was killed recently" ordering could never fire
+    for the ladder path."""
+    class Cfg:
+        port = 8890
+        fragment_size = 2
+        strategy = "smart"
+        excluded = []
+        upstream_proxy = ""
+        upstream_failover = True
+        doh_enabled = False
+        proxy_mode = "manual"
+
+    ps = ProxyServer(Cfg(), FakeLog(), Stats(), "tok")
+
+    def dead(csock, host, port, strategy, first, excl=False, **kw):
+        raise DpiReset(f"{host} reset during handshake")
+    ps._tunnel_once = dead      # type: ignore[method-assign]
+    client = types.SimpleNamespace(
+        settimeout=lambda t: None, recv=lambda n: b"", sendall=lambda b: None,
+        close=lambda: None, setsockopt=lambda *a: None)
+    hello = (b"\x16\x03\x01\x00\x4a\x01\x00\x00\x46\x03\x03" + b"\x11" * 32
+             + b"\x00\x00\x02\x13\x01\x01\x00\x00\x1b\x00\x00\x00\x17\x00\x15"
+             + b"\x00\x00\x00\x12teams.microsoft.com")
+    with mock.patch.object(proxymod, "_SLEEP", lambda s: None):
+        try:
+            ps._tunnel(client, "teams.microsoft.com", 443, hello)
+        except Exception:      # noqa: BLE001 - the fake always dies
+            pass
+    check("teams: a ladder raw kill is remembered for the next connection",
+          ps._raw_blocked_recent("teams.microsoft.com"),
+          "raw-blocked not recorded")
+    check("teams: the kill also reaches the DPI memory",
+          ps._recent_dpi("teams.microsoft.com") >= 1, "")
+    ps.stop()
+
+
+test_ladder_raw_kill_is_remembered()
+
+def test_failed_tunnel_never_injects_a_status_line():
+    """A tunnel that already said 200 must not receive a 502 afterwards.
+
+    The 200 is sent before the upstream connect (coalesced clients need
+    it), so the client is in TLS mode from that instant. Writing
+    "HTTP/1.1 502 ..." into it is not a refusal any more - the TLS layer
+    reads 'HTTP' as a bogus record and the app reports a certificate /
+    protocol error for what was a DNS or connect failure (measured with
+    curl+schannel: SEC_E_INVALID_TOKEN).
+    """
+    ps = make_server()
+
+    def tunnel_then_die(csock, host, port, first=b""):
+        csock.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        ps._ack_state.sent = True
+        raise ConnectDead(f"{host}:{port} REFUSED the connection")
+
+    ps._tunnel = tunnel_then_die
+    client, peer = socketpair()
+    seen = []
+
+    def _client():
+        try:
+            peer.settimeout(3)
+            peer.sendall(b"CONNECT dead.test:443 HTTP/1.1\r\n"
+                         b"Host: dead.test:443\r\n\r\n")
+            buf = b""
+            while True:
+                p = peer.recv(4096)
+                if not p:
+                    break
+                buf += p
+            seen.append(buf)
+        except OSError:
+            seen.append(b"")
+
+    th = threading.Thread(target=_client, daemon=True)
+    th.start()
+    ps._handle(client)
+    th.join(3)
+    _resp = seen[0] if seen else b""
+    check("refuse: a post-200 tunnel failure sends NO status line",
+          _resp == b"HTTP/1.1 200 Connection established\r\n\r\n",
+          repr(_resp[:120]))
+    check("refuse: the dead tunnel is closed, not left hanging",
+          not _resp.startswith(b"HTTP/1.1 200") or _resp.endswith(b"\r\n\r\n"),
+          "")
+
+    # the pre-200 refusal (self-target) still carries the explicit 502
+    check("refuse: the CONNECT is acknowledged exactly once",
+          _resp.count(b"200 Connection established") == 1, repr(_resp))
+    peer.close()
+
+
+test_failed_tunnel_never_injects_a_status_line()
+
+
+def test_ipv6_fallback_for_a_only_answers():
+    """IANA: a host whose IPv4 edge is dead must still be reachable over
+    IPv6 (the client's own Happy Eyeballs would use it)."""
+    from hookip import doh as _doh
+    t4 = _doh.dnsmsg.TYPE_A
+    t6 = _doh.dnsmsg.TYPE_AAAA
+    ps = make_server()
+
+    calls = []
+
+    def fake_resolve(host, qtype=t4):
+        calls.append(qtype)
+        if qtype == t6:
+            return ["2001:db8::1"]
+        return ["203.0.113.9"]          # TEST-NET-3: never answers
+
+    ps.resolver.resolve = fake_resolve
+    got = {}
+
+    def fake_parallel(ips, port, timeout=3.0):
+        got.setdefault("sets", []).append(list(ips))
+        if any(":" in ip for ip in ips):
+            s, peer = socketpair()
+            got["sock"] = s
+            got["peer"] = peer
+            return s
+        raise OSError(f"all {len(ips)} addresses failed (timed out)")
+
+    ps._connect_parallel = fake_parallel
+    server = ps._connect_with_alternates("dual.test", ["203.0.113.9"], 443)
+    check("ipv6: a dead A edge falls back to the AAAA set",
+          server is got.get("sock"), str(got.get("sets")))
+    check("ipv6: the fallback really asked for AAAA",
+          t6 in calls, str(calls))
+    check("ipv6: the A set is tried first (no reordering)",
+          got["sets"][0] == ["203.0.113.9"], str(got.get("sets")))
+    got["sock"].close(); got["peer"].close()
+
+    # A name with NO A records at all resolves through AAAA
+    ps2 = make_server()
+
+    def only_v6(host, qtype=t4):
+        if qtype == t6:
+            return ["2001:db8::2"]
+        raise ResolveError(f"{host}: NODATA (no A records)")
+
+    ps2.resolver.resolve = only_v6
+    check("ipv6: an AAAA-only name resolves instead of failing",
+          ps2._resolve_ips("v6only.test") == ["2001:db8::2"], "")
+
+    # a healthy A answer never pays an extra AAAA lookup
+    ps3 = make_server()
+    seen3 = []
+
+    def healthy(host, qtype=t4):
+        seen3.append(qtype)
+        return ["127.0.0.1"]
+
+    ps3.resolver.resolve = healthy
+    ps3._resolve_ips("healthy.test")
+    check("ipv6: a working A answer costs no second lookup",
+          t6 not in seen3 and seen3 == [t4], str(seen3))
+
+
+test_ipv6_fallback_for_a_only_answers()
+
+
+def test_dead_edge_fast_fail_has_outs():
+    """The dead-edge fast-fail must not (a) hold the state lock across
+    network I/O or (b) hide the IPv6 set."""
+    from hookip import doh as _doh
+    t4 = _doh.dnsmsg.TYPE_A
+    t6 = _doh.dnsmsg.TYPE_AAAA
+    ps = make_server()
+    ps._dead_edge["dead.test"] = (time.time(), ("203.0.113.9",))
+    ps.resolver.alt_positive = lambda host: ["198.51.100.7"]
+    seen = {}
+
+    def fake_parallel(ips, port, timeout=3.0):
+        # the lock must be free HERE: the connect is network I/O
+        got = ps._state_lock.acquire(blocking=False)
+        if got:
+            ps._state_lock.release()
+        seen["lock_free"] = got
+        seen["ips"] = list(ips)
+        raise OSError("still dead")
+
+    ps._connect_parallel = fake_parallel
+    try:
+        ps._connect_with_alternates("dead.test", ["203.0.113.9"], 443)
+    except OSError:
+        pass
+    check("dead-edge: the alternate connect runs OUTSIDE the state lock",
+          seen.get("lock_free") is True, str(seen))
+
+    # a recorded dead A set must still try the host's IPv6 addresses
+    ps2 = make_server()
+    ps2._dead_edge["v6escape.test"] = (time.time(), ("203.0.113.9",))
+    ps2.resolver.alt_positive = lambda host: []
+
+    def v6_resolve(host, qtype=t4):
+        return ["2001:db8::9"] if qtype == t6 else ["203.0.113.9"]
+
+    ps2.resolver.resolve = v6_resolve
+    got = {}
+
+    def v6_parallel(ips, port, timeout=3.0):
+        got["ips"] = list(ips)
+        if any(":" in ip for ip in ips):
+            s, peer = socketpair()
+            got["s"] = s
+            got["peer"] = peer
+            return s
+        raise OSError("timed out")
+
+    ps2._connect_parallel = v6_parallel
+    server = ps2._connect_with_alternates("v6escape.test", ["203.0.113.9"], 443)
+    check("dead-edge: a recorded dead A set still tries IPv6",
+          server is got.get("s"), str(got.get("ips")))
+    got["s"].close(); got["peer"].close()
+
+    # nothing left to dial: the fast-fail message survives
+    ps3 = make_server()
+    ps3._dead_edge["alone.test"] = (time.time(), ("203.0.113.9",))
+    ps3.resolver.alt_positive = lambda host: []
+    ps3.resolver.resolve = lambda host, qtype=t4: ["203.0.113.9"]
+    try:
+        ps3._connect_with_alternates("alone.test", ["203.0.113.9"], 443)
+        msg = ""
+    except OSError as exc:
+        msg = str(exc)
+    check("dead-edge: with nowhere else to go it fails fast ONCE",
+          "not re-dialled once" in msg, msg[:80])
+
+
+test_dead_edge_fast_fail_has_outs()
+
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

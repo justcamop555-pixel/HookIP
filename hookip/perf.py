@@ -122,7 +122,12 @@ class Profile:
             self.tier = "mid"
 
         if self.tier == "low":
-            self.max_connections = 96
+            # A BROWSER HOLDS ~6 KEEP-ALIVE SOCKETS PER HOST: a page with
+            # 20 hosts needs ~120 slots before any tab does anything. The
+            # old 96 sent HTTP 503 to the overflow - pages loaded half-way
+            # and then "refused" on a small machine while HookIP looked
+            # healthy. 160 still bounds the thread count on 4 GB.
+            self.max_connections = 160
             self.doh_pool_per_resolver = 1
             self.cache_cap = 1024
             self.neg_cache_cap = 512
@@ -131,7 +136,7 @@ class Profile:
             self.idle_dash_interval_ms = 3000
             self.log_buffer = 1200           # in-memory history entries
             self.log_screen_lines = 1000     # max lines in the on-screen log
-            self.accept_backlog = 64         # pending accepts before refusal
+            self.accept_backlog = 128        # pending accepts before refusal
         elif self.tier == "high":
             self.max_connections = 512
             self.doh_pool_per_resolver = 4
@@ -145,7 +150,7 @@ class Profile:
             self.log_render_batch = 240
             self.accept_backlog = 256
         else:  # mid
-            self.max_connections = 256
+            self.max_connections = 320
             self.doh_pool_per_resolver = 2
             self.cache_cap = 4096
             self.neg_cache_cap = 2048
@@ -155,7 +160,7 @@ class Profile:
             self.log_buffer = 2500
             self.log_screen_lines = 900
             self.log_render_batch = 120
-            self.accept_backlog = 128
+            self.accept_backlog = 192
 
     def describe(self):
         # physical + logical — os.cpu_count() counts SMT threads; a

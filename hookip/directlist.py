@@ -21,9 +21,18 @@ ALWAYS_DIRECT_SUFFIXES = (
 
 
 def _host(host):
-    """Comparable host: lowercase, no trailing dot, no :port, no IPv6
-    brackets. CONNECT targets and PAC hosts arrive in these shapes."""
-    s = str(host or "").strip().lower().rstrip(".")
+    """Comparable host: lowercase, no scheme/path, no trailing dot, no
+    :port, no IPv6 brackets. CONNECT targets and PAC hosts arrive in the
+    host shapes; an absolute URL is tolerated so a future caller cannot
+    silently miss the bypass (the failure mode this list exists to stop)."""
+    s = str(host or "").strip().lower()
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    if "/" in s:
+        s = s.split("/", 1)[0]
+    if "@" in s:
+        s = s.rsplit("@", 1)[1]
+    s = s.rstrip(".")
     if s.startswith("[") and "]" in s:
         s = s[1:].split("]", 1)[0]
     elif s.count(":") == 1 and s.rsplit(":", 1)[1].isdigit():

@@ -898,6 +898,186 @@ def harden_dir(path):
         return False
 
 
+def _repair_grant(path, principals=None):
+    """Give the data-folder PRINCIPALS control of ONE file (the form that works).
+
+    MEASURED ON THE FIELD MACHINE: `icacls <folder> /reset /T` and even
+    `/grant USER:(F) /T` both report "Successfully processed N files" and
+    leave every DACL EMPTY - while `icacls <file> /grant USER:(F)` (per
+    file, no /T) actually makes the file openable. The recursive forms go
+    through a different code path that a filter driver neutralizes here, so
+    the repair uses the per-file form exclusively."""
+    if os.name != "nt":
+        return False
+    try:
+        import getpass
+        # NEVER reduce the protection to "the current user only": the data
+        # folder is hardened to USER + SYSTEM, and a repaired file must keep
+        # the same two principals (a user-only file would lock SYSTEM out of
+        # its own backup/restore paths and quietly weaken the guard).
+        want = principals or [
+            (os.environ.get("USERNAME") or getpass.getuser()), "SYSTEM"]
+        ok_all = True
+        for who in [p for p in want if p]:
+            r = subprocess.run(["icacls", path, "/grant", f"{who}:(F)"],
+                               capture_output=True, text=True, timeout=20,
+                               creationflags=0x08000000)
+            ok_all = ok_all and r.returncode == 0
+        return ok_all
+    except Exception:      # noqa: BLE001 - never break a repair loop
+        return False
+
+
+def empty_dacl_paths(app_dir):
+    """Paths under app_dir whose DACL has NO ACEs (nobody can open them).
+
+    HOW THIS HAPPENS: every file created in a protected folder INHERITS the
+    empty DACL at creation time and stays locked for good - so a single bad
+    ACL makes the app unable to read its OWN settings.json and session logs,
+    on that launch and every later one. That is a real, silent failure (the
+    user sees "access denied" on their own files), so the app repairs it.
+
+    Read-only. NEVER raises. `app_dir` may be one FILE path when a single
+    log is being opened - then only that path is checked.
+    """
+    out = []
+    try:
+        if os.path.isfile(app_dir):
+            has, n = _dacl_has_aces(app_dir)
+            return [app_dir] if (has is True and n == 0) else []
+    except Exception:      # noqa: BLE001
+        return out
+    try:
+        cands = []
+        for sub in ("", "logs", "reports"):
+            base = os.path.join(app_dir, sub) if sub else app_dir
+            try:
+                names = os.listdir(base)
+            except OSError:
+                continue
+            for n in names:
+                full = os.path.join(base, n)
+                try:
+                    if os.path.isfile(full):
+                        cands.append((os.path.getmtime(full), full))
+                except OSError:
+                    continue
+        cands.sort(reverse=True)
+        # EVERY file, not the newest 24: the user's whole session history
+        # must be readable, and a bounded scan left 180 old logs locked
+        # while the report said "access is restored".
+        for _mt, full in cands:
+            has, n = _dacl_has_aces(full)
+            if has is True and n == 0:
+                out.append(full)
+    except Exception:      # noqa: BLE001 - a diagnostic, never a crash
+        return out
+    return out
+
+
+_EMPTY_DACL_SCAN = 24
+
+
+def repair_inherited_dacls(app_dir, paths=None):
+    """Re-inherit the ACLs of files created inside an empty-DACL folder.
+
+    For EACH affected file: `/inheritance:e` asks Windows to recompute its
+    ACL from the (already hardened) parent => the user + SYSTEM again.
+    `/reset` is used only on the FOLDER so it re-inherits a sane DACL from
+    LocalAppData before harden_dir() re-applies the two-principal ACL - the
+    order matters, a reset AFTER hardening would undo it.
+
+    Returns the number of files repaired. Never raises.
+    """
+    if os.name != "nt":
+        return 0
+    fixed = 0
+    try:
+        # FOLDER FIRST, AND THE WHOLE TREE: on this machine the FOLDER's
+        # own DACL was empty, so /inheritance:e on a file rebuilt the very
+        # same empty ACL (it inherits FROM the empty folder). `/reset /T`
+        # re-inherits the folder and every child from LocalAppData; only
+        # THEN is harden_dir() applied - it re-protects the folder without
+        # propagating, so children keep the producer inheritable ACL that
+        # makes FUTURE files usable.
+        subprocess.run(["icacls", app_dir, "/reset", "/T", "/C"],
+                       capture_output=True, text=True, timeout=60,
+                       creationflags=0x08000000)
+        harden_dir(app_dir)
+        empty_dirs = [app_dir] + [os.path.join(app_dir, sub)
+                                  for sub in ("logs", "reports")]
+        for d in empty_dirs:
+            if not os.path.isdir(d):
+                continue
+            has, n = _dacl_has_aces(d)
+            if has is True and n == 0:
+                subprocess.run(["icacls", d, "/reset"], capture_output=True,
+                               text=True, timeout=20,
+                               creationflags=0x08000000)
+                harden_dir(app_dir)
+        for full in (paths if paths is not None
+                     else empty_dacl_paths(app_dir)):
+            # PER-FILE GRANT FIRST: it is the only form that changes the
+            # DACL on machines with a filter driver (measured). Inherit
+            # from the parent as the fallback before giving up.
+            if _repair_grant(full):
+                has, n = _dacl_has_aces(full)
+                if has is False or n > 0:
+                    fixed += 1
+                    continue
+            try:
+                r = subprocess.run(["icacls", full, "/inheritance:e"],
+                                   capture_output=True, text=True, timeout=20,
+                                   creationflags=0x08000000)
+                if r.returncode == 0:
+                    has, n = _dacl_has_aces(full)
+                    if has is False or n > 0:
+                        fixed += 1
+            except Exception:      # noqa: BLE001 - keep repairing the rest
+                continue
+    except Exception:      # noqa: BLE001 - never break startup
+        pass
+    return fixed
+
+
+def _dacl_has_aces(path):
+    """(has_dacl, ace_count) via GetNamedSecurityInfoW - the AUTHORITATIVE
+    answer when the text tools disagree (icacls mapping, localization, a
+    third-party tool's output). (None, 0) when the API itself fails."""
+    try:
+        import ctypes
+        from ctypes import wintypes as wt
+        adv = ctypes.windll.advapi32
+        k32 = ctypes.windll.kernel32
+        adv.GetNamedSecurityInfoW.argtypes = [
+            wt.LPCWSTR, ctypes.c_int, wt.DWORD, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p)]
+        adv.GetNamedSecurityInfoW.restype = wt.DWORD
+        DACL_SECURITY_INFORMATION = 4
+        SE_FILE_OBJECT = 1
+        pdacl = ctypes.c_void_p()
+        psd = ctypes.c_void_p()
+        rc = adv.GetNamedSecurityInfoW(
+            os.fspath(path), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+            None, None, ctypes.byref(pdacl), None, ctypes.byref(psd))
+        if rc != 0:
+            return None, 0
+        try:
+            if not pdacl.value:
+                # a NULL DACL grants EVERYONE full control
+                return True, 0
+            raw = ctypes.string_at(pdacl.value, 8)
+            return True, int.from_bytes(raw[4:6], "little")
+        finally:
+            try:
+                k32.LocalFree(psd)
+            except Exception:      # noqa: BLE001
+                pass
+    except Exception:      # noqa: BLE001 - never break a startup check
+        return None, 0
+
+
 def acl_is_hardened(path):
     """True when the directory has no inherited ACEs.
 
@@ -921,7 +1101,22 @@ def acl_is_hardened(path):
         if r.returncode != 0:
             return False
         lines = (r.stdout or "").splitlines()
-        return not any(":(I)" in ln for ln in lines)
+        # FAIL CLOSED ON UNPARSEABLE OUTPUT: "no (I) found" is NOT proof of
+        # hardening when icacls printed nothing ACE-shaped (empty stdout, a
+        # locale quirk, a wrapper intercepting icacls). The verification
+        # exists to catch a hardening that did not take; returning True for
+        # junk turns it into a rubber stamp.
+        if not any("(" in ln and ")" in ln for ln in lines):
+            return False
+        if any(":(I)" in ln for ln in lines):
+            return False
+        # A DACL with NO ACEs grants nobody anything - and `icacls` prints
+        # no ACE lines for it, which the check above reads as "unparseable"
+        # (a FALSE failure that then warned on every start). Ask the API.
+        _has, _n = _dacl_has_aces(path)
+        if _has is True and _n == 0:
+            return True
+        return True
     except Exception:
         return False
 

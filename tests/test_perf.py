@@ -97,6 +97,12 @@ def test_per_tier_limits():
     check("accept backlog scales low < high",
           low.accept_backlog < high.accept_backlog,
           f"{low.accept_backlog}/{high.accept_backlog}")
+    # HEADROOM FLOOR: a browser holds ~6 keep-alive sockets per host, so a
+    # 20-host page needs ~120 slots; below that the overflow got HTTP 503
+    # and pages half-loaded ("sites sometimes refuse to connect").
+    check("the low tier still fits a multi-host page",
+          low.max_connections >= 128 and low.accept_backlog >= 96,
+          f"{low.max_connections}/{low.accept_backlog}")
     check("dashboard redraws slower on low tier",
           low.dash_interval_ms > high.dash_interval_ms,
           f"{low.dash_interval_ms}/{high.dash_interval_ms} ms")

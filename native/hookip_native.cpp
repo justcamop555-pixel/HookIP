@@ -283,8 +283,21 @@ HOOKIP_API int hookip_plan(
     uint32_t i = s;
     std::uniform_int_distribution<uint32_t> pick(1, n);
     while (i < e) {
+        uint32_t remain = e - i;
         uint32_t part = pick(rng_s);
-        if (part > e - i) part = e - i;
+        if (part > remain) part = remain;
+        // NEVER THE WHOLE HOSTNAME IN ONE PIECE: the comment above has
+        // always promised it, but the LAST piece was "the rest of the
+        // hostname", so with a configured chunk size >= the hostname
+        // length (64, 255 - the compatibility knob) the FIRST piece was
+        // the entire name: the plan violated the contract and the Python
+        // validator (_parts_keep_sni) threw it away, silently disabling
+        // the native fast path for every large chunk size. Cut at a
+        // random point INSIDE the hostname instead (never at a fixed one
+        // - a deterministic cut is itself a fingerprint).
+        if (part == remain && i == s && remain >= 2) {
+            part = 1 + (rng_s() % (remain - 1));   // 1 .. remain-1
+        }
         if (!add(i, part)) return 1;
         i += part;
     }
@@ -342,4 +355,145 @@ HOOKIP_API int hookip_plan_load(const unsigned char* data, uint32_t len,
     return (int)(count + 1);        // parsed + plan
 }
 
+// ---- SELF-TEST -----------------------------------------------------------
+// A loadable DLL that is DAMAGED, or a DIFFERENT project's DLL that happens
+// to expose the same ABI, passes a symbol check and then silently returns
+// garbage plans. This runs the parser, the planner and the ease curve
+// against a built-in ClientHello (no allocation, no I/O) so Python can
+// refuse a broken helper instead of trusting it.
+namespace {
 
+// One server_name entry, or the ZERO-LENGTH sentinel when host_len == 0.
+static size_t build_selftest_hello(unsigned char* out, size_t cap,
+                                   size_t host_len) {
+    const size_t ext_payload = 5 + host_len;   // list(2)+type(1)+len(2)+host
+    const size_t body = 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + 4 + ext_payload;
+    const size_t total = 5 + 4 + body;
+    if (cap < total) return 0;
+    size_t p = 0;
+    out[p++] = 0x16; out[p++] = 0x03; out[p++] = 0x01;
+    out[p++] = (unsigned char)((4 + body) >> 8);
+    out[p++] = (unsigned char)((4 + body) & 0xFF);
+    out[p++] = 0x01;
+    out[p++] = (unsigned char)(body >> 16);
+    out[p++] = (unsigned char)((body >> 8) & 0xFF);
+    out[p++] = (unsigned char)(body & 0xFF);
+    out[p++] = 0x03; out[p++] = 0x03;
+    for (int i = 0; i < 32; ++i) out[p++] = (unsigned char)(0x40 + i);
+    out[p++] = 0x00;
+    out[p++] = 0x00; out[p++] = 0x02;
+    out[p++] = 0x13; out[p++] = 0x01;
+    out[p++] = 0x01; out[p++] = 0x00;
+    const size_t ext_len = 4 + ext_payload;
+    out[p++] = (unsigned char)(ext_len >> 8);
+    out[p++] = (unsigned char)(ext_len & 0xFF);
+    out[p++] = 0x00; out[p++] = 0x00;
+    out[p++] = (unsigned char)(ext_payload >> 8);
+    out[p++] = (unsigned char)(ext_payload & 0xFF);
+    out[p++] = 0x00; out[p++] = (unsigned char)((3 + host_len) & 0xFF);
+    out[p++] = 0x00;
+    out[p++] = (unsigned char)(host_len >> 8);
+    out[p++] = (unsigned char)(host_len & 0xFF);
+    for (size_t i = 0; i < host_len; ++i)
+        out[p++] = (unsigned char)(97 + (int)(i % 26));
+    return p;
+}
+
+}  // namespace
+
+HOOKIP_API int hookip_selftest(void) {
+    unsigned char buf[512];
+    HookipHelloInfo info{};
+    uint32_t offs[64]{};
+    uint32_t lens[64]{};
+
+    const size_t n = build_selftest_hello(buf, sizeof(buf), 16);
+    if (!n) return 11;
+    if (hookip_parse_client_hello(buf, (uint32_t)n, 0, &info) != 1) return 12;
+    if (!info.has_sni || info.sni_end - info.sni_start != 16) return 13;
+    if (info.total != n) return 14;
+    for (uint32_t i = 0; i < 16; ++i)
+        if (buf[info.sni_start + i] != (unsigned char)(97 + (int)(i % 26)))
+            return 15;
+
+    const int got = hookip_plan(0, buf, (uint32_t)n, 0, 2, &info,
+                                offs, lens, 64);
+    if (got < 2) return 16;
+    uint32_t pos = 0;
+    const int parts = got - 1;
+    for (int i = 0; i < parts; ++i) {
+        if (lens[i] == 0 || offs[i] != pos || offs[i] + lens[i] > n)
+            return 18;
+        if (offs[i] <= info.sni_start && offs[i] + lens[i] >= info.sni_end)
+            return 19;
+        pos = offs[i] + lens[i];
+    }
+    if (pos != n) return 20;
+
+    const size_t z = build_selftest_hello(buf, sizeof(buf), 0);
+    if (!z) return 21;
+    HookipHelloInfo zinfo{};
+    if (hookip_parse_client_hello(buf, (uint32_t)z, 0, &zinfo) != 1) return 22;
+    if (!zinfo.has_sni || zinfo.sni_start != zinfo.sni_end) return 23;
+
+    if (hookip_spring01(0.0) < -1e-9 || hookip_spring01(0.0) > 1e-9) return 24;
+    if (hookip_spring01(1.0) < 1.0 - 1e-9 || hookip_spring01(1.0) > 1.0 + 1e-9)
+        return 25;
+
+    // GIL-FREE COPY: the one path that writes into a CALLER buffer. A
+    // build where this copies the wrong bytes (or overruns) would pass
+    // every check above, so the reassembled chunks are compared byte for
+    // byte with the original hello.
+    {
+        // `buf` now holds the ZERO-length-SNI hello from the check above;
+        // rebuild the 16-byte one so the plan and the bytes agree.
+        if (!build_selftest_hello(buf, sizeof(buf), 16)) return 26;
+        if (!info.has_sni || (info.sni_end - info.sni_start) != 16)
+            return 26;
+        unsigned char out[512];
+        uint32_t opos[64]{};
+        uint32_t olen[64]{};
+        const uint32_t copied = hookip_split_copy(
+            buf, (uint32_t)n, offs, lens, (uint32_t)parts, out,
+            (uint32_t)sizeof(out), opos, olen);
+        if (copied != n) return 26;
+        uint32_t seen = 0;
+        for (int i = 0; i < parts; ++i) {
+            if (opos[i] != seen || olen[i] != lens[i]) return 27;
+            if (olen[i] > copied || seen > copied - olen[i]) return 28;
+            // the plan is contiguous, so the copy MUST reproduce the record
+            if (std::memcmp(out + opos[i], buf + offs[i], olen[i]) != 0)
+                return 29;
+            seen += olen[i];
+        }
+        if (seen != copied) return 30;
+        // a plan that is out of bounds or empty is REFUSED, not attempted
+        uint32_t bad_off[2] = {0u, 0u};
+        uint32_t bad_len[2] = {0u, 0u};
+        if (hookip_split_copy(buf, (uint32_t)n, bad_off, bad_len, 2, out,
+                              (uint32_t)sizeof(out), opos, olen) != 0)
+            return 31;
+        bad_off[0] = (uint32_t)n;
+        bad_len[0] = 8u;                      // starts at the end: refused
+        if (hookip_split_copy(buf, (uint32_t)n, bad_off, bad_len, 1, out,
+                              (uint32_t)sizeof(out), opos, olen) != 0)
+            return 32;
+        // a destination smaller than the plan must be refused too
+        if (hookip_split_copy(buf, (uint32_t)n, offs, lens, (uint32_t)parts,
+                              out, 4u, opos, olen) != 0)
+            return 33;
+    }
+
+    // TRUNCATED INPUT: the parser must reject, not read past the buffer.
+    {
+        HookipHelloInfo ti{};
+        if (hookip_parse_client_hello(buf, 3u, 0, &ti) != 0) return 34;
+        if (hookip_parse_client_hello(buf, (uint32_t)n - 1u, 0, &ti) != 0)
+            return 35;
+        if (hookip_parse_client_hello(nullptr, 0u, 0, &ti) != 0) return 36;
+        // an over-declared record length is not a ClientHello
+        unsigned char bogus[8] = {0x16, 0x03, 0x01, 0xFF, 0xFF, 0x01, 0, 0};
+        if (hookip_parse_client_hello(bogus, 8u, 0, &ti) != 0) return 37;
+    }
+    return 0;
+}

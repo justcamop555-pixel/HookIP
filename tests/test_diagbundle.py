@@ -122,6 +122,116 @@ finally:
 
 
 
+# ---- redactor hardening (real weak spots) ------------------------------
+_short = diagbundle.redact("A normal sentence about api.example.com",
+                           username="a", hostname="PC")
+check("redact: a 1-char username does not shred the report",
+      "<user>" not in _short and "api.example.com" in _short, _short)
+_sh2 = diagbundle.redact("admin ran alice2.test", username="ali",
+                         hostname="PC")
+check("redact: a 3-char username is not replaced inside words",
+      _sh2 == "admin ran alice2.test", _sh2)
+_long = diagbundle.redact("C:\\Users\\alice\\x alice alice2",
+                          username="alice", hostname="PC")
+check("redact: a real username is still redacted as a whole token",
+      "C:\\Users\\<user>\\x <user> alice2" == _long, _long)
+_bare = diagbundle.redact("network proxy user:secret@10.0.0.1:8080",
+                          username="alice", hostname="PC")
+check("redact: bare user:pass@host credentials are removed",
+      "secret" not in _bare and "<redacted>@10.0.0.1:8080" in _bare, _bare)
+_mail = diagbundle.redact("mail alice@example.com now",
+                          username="alice", hostname="PC")
+check("redact: an e-mail is still tagged, not mangled by the cred rule",
+      "alice@example.com" not in _mail, _mail)
+
+# ---- the report carries the environment it needs ----------------------
+import tempfile as _tf2
+_d4 = _tf2.mkdtemp(prefix="hookip_db4_")
+try:
+    _p4 = diagbundle.build_bundle(_log("started"), _cfg(), _d4)
+    with zipfile.ZipFile(_p4) as _z:
+        _body4 = _z.read("report.txt").decode("utf-8")
+    check("bundle: the OS/platform line is present",
+          '"platform":' in _body4 and '"os":' in _body4, _body4[:200])
+    check("bundle: the machine tier is recorded",
+          '"tier":' in _body4 and '"max_connections":' in _body4, "")
+    check("bundle: the native parser state is recorded",
+          '"native":' in _body4 and '"usable":' in _body4, "")
+    check("bundle: the always-direct list is recorded",
+          '"always_direct":' in _body4 and "deepai.org" in _body4, "")
+finally:
+    import shutil as _sh4
+    _sh4.rmtree(_d4, ignore_errors=True)
+
+# ---- pruning survives a file that vanished mid-list -------------------
+_d5 = _tf2.mkdtemp(prefix="hookip_db5_")
+try:
+    _paths5 = []
+    for i in range(7):
+        _x = os.path.join(_d5, "hookip_report_2026010%d_00000_abc.zip" % i)
+        with open(_x, "w", encoding="utf-8") as _fh:
+            _fh.write("x")
+        os.utime(_x, (time.time() + i, time.time() + i))
+        _paths5.append(_x)
+    _gone = _paths5[0]
+    _real_getmtime = os.path.getmtime
+
+    def _boom(p):
+        if p == _gone:
+            raise OSError("vanished")
+        return _real_getmtime(p)
+
+    with __import__("unittest.mock", fromlist=["patch"]).patch(
+            "os.path.getmtime", _boom):
+        diagbundle.prune_bundles(_d5)
+    _left5 = [n for n in os.listdir(_d5) if n.endswith(".zip")]
+    check("prune: a vanished file does not abort the whole prune",
+          len(_left5) == diagbundle._MAX_BUNDLES, str(sorted(_left5)))
+finally:
+    import shutil as _sh5
+    _sh5.rmtree(_d5, ignore_errors=True)
+
+# ---- extra sections + per-part redaction ------------------------------
+_d6 = _tf2.mkdtemp(prefix="hookip_db6_")
+try:
+    _p6 = diagbundle.build_bundle(
+        _log("started cleanly"), _cfg(), _d6, username="alice",
+        hostname="ALICE-PC",
+        extra_logs=[("previous session ended",
+                     "reason: crash\twhen: 2026-01-01 00:00:00"),
+                    ("previous session log (tail)",
+                     "C:\\Users\\alice\\x\nalice@example.com line")])
+    with zipfile.ZipFile(_p6) as _z6:
+        _b6 = _z6.read("report.txt").decode("utf-8")
+    check("bundle: the crash marker reaches the report",
+          "previous session ended" in _b6 and "reason: crash" in _b6, "")
+    check("bundle: the previous session tail reaches the report",
+          "previous session log (tail)" in _b6 and "line" in _b6, "")
+    check("bundle: supplementary sections are redacted too",
+          "C:\\Users\\alice" not in _b6 and "alice@example.com" not in _b6,
+          "")
+    check("bundle: the redaction placeholder is not itself rewritten",
+          _b6.count("<user>") >= 1 and "\"<user>\"" not in _b6, "")
+    check("bundle: the header still marks this session's log",
+          "--- log (this session) ---" in _b6, "")
+finally:
+    import shutil as _sh6
+    _sh6.rmtree(_d6, ignore_errors=True)
+
+# a username that LOOKS like the placeholder must not corrupt the report
+_d7 = _tf2.mkdtemp(prefix="hookip_db7_")
+try:
+    _p7 = diagbundle.build_bundle(_log("started"), _cfg(), _d7,
+                                  username="user", hostname="host")
+    with zipfile.ZipFile(_p7) as _z7:
+        _b7 = _z7.read("report.txt").decode("utf-8")
+    check("bundle: an account literally named user/host is handled once",
+          "HookIP diagnostic report" in _b7 and "<user><host>" not in _b7,
+          _b7[:120])
+finally:
+    import shutil as _sh7
+    _sh7.rmtree(_d7, ignore_errors=True)
+
 print()
 print("Summary: %d/%d passed" % (sum(1 for _, c in RESULTS if c), len(RESULTS)))
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

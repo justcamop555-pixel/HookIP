@@ -236,6 +236,22 @@ def _run_cli_text(argv, timeout=4):
     return txt
 
 
+def _warp_cli():
+    """Absolute path of warp-cli, or None.
+
+    WARP does NOT put warp-cli on PATH - it lives in its install folder -
+    so a bare ["warp-cli", "status"] raised FileNotFoundError, the confirm
+    returned "unknown", and a CONNECTED WARP was never reported. That is
+    the "installed and turned on, but HookIP says nothing" report: every
+    other confirmation here already goes through _cli_path. The bare name
+    stays in the list so a manual PATH entry still wins.
+    """
+    return _cli_path(("warp-cli",), (
+        r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe",
+        r"C:\Program Files (x86)\Cloudflare\Cloudflare WARP\warp-cli.exe",
+        r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe",
+    ))
+
 def _warp_status():
     """'connected' | 'disconnected' | None (CLI missing / unknown output).
 
@@ -249,9 +265,12 @@ def _warp_status():
     'Status: Connected'); the bare word is only trusted when no status
     line exists, and always with word boundaries so a substring inside
     some URL or compound word cannot decide the verdict."""
+    exe = _warp_cli()
+    if exe is None:
+        return None
     try:
         out = subprocess.run(
-            ["warp-cli", "status"], capture_output=True, text=True,
+            [exe, "status"], capture_output=True, text=True,
             timeout=4, errors="replace", creationflags=CREATE_NO_WINDOW)
         txt = (out.stdout or "") + "\n" + (out.stderr or "")
     except (subprocess.SubprocessError, OSError, ValueError):
@@ -284,9 +303,12 @@ def _warp_mode():
     be determined' explanation, never a guess stated as fact. The
     why_text for proxy mode says SOCKS5 — verify against Cloudflare's
     current documentation before relying on that detail."""
+    exe = _warp_cli()
+    if exe is None:
+        return None
     try:
         out = subprocess.run(
-            ["warp-cli", "settings"], capture_output=True, text=True,
+            [exe, "settings"], capture_output=True, text=True,
             timeout=4, errors="replace", creationflags=CREATE_NO_WINDOW)
         if out.returncode != 0:
             return None
@@ -436,8 +458,13 @@ _CONFIRMS = {
 # pass; an adapter block with a usable IPv4 address means the tunnel
 # interface is UP, a branded block with none means installed but idle.
 # (169.254 APIPA media-disconnected addresses do not count.)
+# ADAPTER-NAME VARIANTS MATTER: ipconfig shows the CONNECTION name, and
+# WARP's is "CloudflareWARP" on most builds (no space) while its
+# installer shows "Cloudflare WARP". Requiring the space made a CONNECTED
+# WARP invisible whenever warp-cli could not be read - the exact "turned
+# on but not detected" report.
 _ADAPTER_MARKERS = {
-    "cloudflare-warp": ("cloudflare warp",),
+    "cloudflare-warp": ("cloudflare warp", "cloudflarewarp"),
     "wireguard": ("wireguard",),
     "mullvad": ("mullvad",),
     "tailscale": ("tailscale",),
@@ -449,6 +476,64 @@ _ADAPTER_MARKERS = {
     "openvpn": ("openvpn", "tap-windows"),
 }
 
+
+# VPN VENDORS WITH NO REGISTRY ENTRY: a tunnel adapter carries the vendor
+# name, so an UP adapter with one of these keywords is a live tunnel even
+# when the product is not in _VPNS at all. This is what "some users have a
+# VPN HookIP did not detect" needed: the registry can never list every
+# client (Windscribe, CyberGhost, IVPN, GlobalProtect, Zscaler, ...).
+# ONLY A LAST RESORT: the registry + its confirmations run first, so a
+# known VPN keeps its precise wording and this can never override it.
+_VENDOR_KEYWORDS = (
+    "windscribe", "cyberghost", "ivpn", "hide.me", "hideme", "astrill",
+    "tunnelbear", "speedify", "ipvanish", "purevpn", "vyprvpn",
+    "hotspot shield", "softether", "globalprotect", "anyconnect",
+    "forticlient", "fortinet", "zscaler", "netbird", "twingate",
+    "zerotier", "psiphon", "outline", "torguard", "airvpn",
+    "perfect privacy", "azirevpn", "speedify", "opera vpn", "surfeasy",
+    "vpn",  # a generic adapter name that still says VPN
+)
+
+
+def _vendor_adapter_up():
+    """(display name, True) for an UP adapter of an UNREGISTERED VPN.
+
+    Reads `ipconfig /all` once more ONLY when the registry found nothing,
+    which keeps the usual case at one pass. Never raises: any failure is
+    "no evidence" and the probe stays honest about not knowing.
+    """
+    try:
+        out = subprocess.run(
+            ["ipconfig", "/all"], capture_output=True, text=True,
+            timeout=6, errors="replace",
+            creationflags=CREATE_NO_WINDOW)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+    if out.returncode != 0:
+        return None
+    lines = (out.stdout or "").splitlines()
+    for i, line in enumerate(lines):
+        if line[:1].isspace() or not line.rstrip().endswith(":"):
+            continue            # only an adapter HEADER starts a block
+        header = line.strip().rstrip(":").lower()
+        if not any(k in header for k in _VENDOR_KEYWORDS):
+            continue
+        # the block must be UP: a usable address, never a DNS/gateway line
+        for nxt in lines[i + 1:i + 40]:
+            if nxt.strip() and not nxt[:1].isspace():
+                break
+            low = nxt.lower()
+            if any(label in low for label in (
+                    "dns servers", "default gateway", "subnet mask",
+                    "dhcp server")):
+                continue
+            for ip in re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", nxt):
+                if ip == "0.0.0.0" or ip.startswith(("169.254.", "255.")):
+                    continue
+                # strip the trailing colon of "Adapter name:" headers
+                name = header.replace("adapter", "").strip()
+                return (name or header).title(), True
+    return None
 
 def _adapter_states():
     """kind -> True/False from ONE `ipconfig /all` pass, or {} when
@@ -620,6 +705,15 @@ def _probe():
                                       # something is unreadable
     if off_answer is not None:
         return off_answer, True
+    # LAST RESORT - an UNREGISTERED VPN: its branded adapter is up. The
+    # registry can never list every client, and "no VPN detected" while a
+    # tunnel interface is live was the report from those users.
+    vendor = _vendor_adapter_up()
+    if vendor is not None:
+        name, _up = vendor
+        return {"kind": "vendor-adapter", "name": name, "mode": None,
+                "detail": "tunnel interface up (vendor adapter)",
+                "connected": True}, True
     return None, not unresolved       # nothing in the registry answered
 
 

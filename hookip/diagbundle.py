@@ -5,6 +5,7 @@ and writes one LOCAL ZIP. Bundles never leave the machine.
 """
 import json
 import os
+import platform
 import re
 import secrets
 import socket
@@ -43,6 +44,13 @@ def redact(text, username=None, hostname=None):
         txt = re.sub(
             r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@",
             r"\1<redacted>@", txt)
+        # BARE "user:pass@host" (no scheme) is how an upstream proxy is
+        # TYPED in Settings and how some tools log it. Only the scheme
+        # form was redacted, so a credentials string could survive into a
+        # report that users attach to bug reports.
+        txt = re.sub(
+            r"(?i)(?<![\w.@-])[^\s/@:]+:[^\s/@]+@(?=[A-Za-z0-9\[.])",
+            "<redacted>@", txt)
         txt = re.sub(
             r"(?i)\b(Proxy-Authorization|Authorization|Bearer|"
             r"password|passwd|token|secret|api[_-]?key)"
@@ -54,7 +62,15 @@ def redact(text, username=None, hostname=None):
         if user:
             txt = re.sub(re.escape("C:\\Users\\" + user),
                          r"C:\\Users\\<user>", txt, flags=re.I)
-            txt = txt.replace(user, "<user>")
+            # A SHORT USERNAME MUST NOT SHRED THE REPORT: `txt.replace`
+            # with a 1-2 char name ("a", "ad") rewrote every occurrence
+            # INSIDE words - "A normal sentence" became
+            # "A norm<user>l sentence" and the hostnames that make the
+            # report useful disappeared. Only a name long enough to be
+            # distinctive is replaced, and only as a whole token.
+            if len(user) >= 4:
+                txt = re.sub(r"(?<![\w.-])" + re.escape(user)
+                             + r"(?![\w.-])", "<user>", txt, flags=re.I)
         txt = re.sub(r"(?i)(C:\\Users\\)[^\\\s\"']+",
                      r"\1<user>", txt)
         if host:
@@ -86,9 +102,25 @@ def _safe_cfg(cfg):
     return out
 
 
-def _report_text(log, cfg, username, hostname):
+def _report_text(log, cfg, username, hostname, extra_logs=None):
+    """Full report text: manifest + THIS session's INFO+ log.
+
+    extra_logs (optional) is a list of (label, text) SUPPLEMENTARY
+    sections - the crash marker and the tail of the previous session - so
+    "it crashed before you looked" is answerable from one bundle.
+
+    REDACTION ORDER MATTERS: every piece is redacted BEFORE it is
+    assembled. The old code redacted only the FINAL blob, and the
+    username/hostname are replaced with the literal strings "<user>" and
+    "<host>" - so a second pass replaced the "<user>" text it had just
+    written whenever the account name looked like it. Each part now
+    passes through redact() exactly once."""
+
+    def _red(t):
+        return redact(t, username=username, hostname=hostname)
+
     try:
-        body = log.export_text(min_rank=1)
+        body = _red(log.export_text(min_rank=1))
     except Exception:
         body = ""
     if len(body) > _MAX_TEXT:
@@ -102,20 +134,66 @@ def _report_text(log, cfg, username, hostname):
         "platform": sys.platform,
         "config": _safe_cfg(cfg),
     }
+    # ENVIRONMENT: a report without the OS build / hardware tier / native
+    # parser state cannot answer "is this the same machine class?" or "is
+    # the C++ helper even loaded?". All values are non-identifying.
+    try:
+        meta["os"] = {"platform": platform.platform(),
+                      "machine": platform.machine()}
+    except Exception:      # noqa: BLE001 - a report must still be written
+        pass
+    try:
+        from . import perf as _perf
+        _p = _perf.profile()
+        meta["machine"] = {
+            "tier": _p.tier,
+            "cores": _p.cores,
+            "physical_cores": _p.physical,
+            "ram_gb": round(_p.ram_gb) if _p.ram_gb else 0,
+            "max_connections": _p.max_connections,
+        }
+    except Exception:      # noqa: BLE001
+        pass
+    try:
+        from . import native as _native
+        _nat = _native.selfcheck()
+        meta["native"] = {"usable": bool(_nat.get("ok")),
+                          "state": _nat.get("state")}
+        _unwrapped = _native.api_report().get("unwrapped") or []
+        if _unwrapped:
+            # a C++ export nothing wraps is a BUILD problem the report
+            # should carry, not something to rediscover by hand
+            meta["native"]["unwrapped"] = list(_unwrapped)
+    except Exception:      # noqa: BLE001
+        pass
+    try:
+        from . import directlist as _dl
+        meta["always_direct"] = list(_dl.ALWAYS_DIRECT_SUFFIXES)
+    except Exception:      # noqa: BLE001
+        pass
     head = ("HookIP diagnostic report\n"
             "(INFO and above only; username/computer/credentials redacted; "
             "hostnames are kept for diagnosis)\n"
-            + json.dumps(meta, sort_keys=True, indent=2)
-            + "\n\n--- log ---\n")
-    return redact(head + body, username=username, hostname=hostname)
+            + _red(json.dumps(meta, sort_keys=True, indent=2))
+            + "\n\n--- log (this session) ---\n")
+    parts = [head + body]
+    for label, text in (extra_logs or ()):
+        if not text:
+            continue
+        _t = _red(str(text))
+        if len(_t) > _MAX_TEXT:
+            _t = "...[truncated]...\n" + _t[-_MAX_TEXT:]
+        parts.append(f"\n\n--- {label} ---\n" + _t)
+    return "".join(parts)
 
 
-def build_bundle(log, cfg, out_dir, username=None, hostname=None):
+def build_bundle(log, cfg, out_dir, username=None, hostname=None,
+                 extra_logs=None):
     """Write one redacted report ZIP into out_dir. Returns the path."""
     try:
         user = str(username if username is not None else _user_name())
         host = str(hostname if hostname is not None else _computer_name())
-        text = _report_text(log, cfg, user, host)
+        text = _report_text(log, cfg, user, host, extra_logs)
         try:
             os.makedirs(out_dir, exist_ok=True)
         except OSError:
@@ -135,7 +213,17 @@ def prune_bundles(out_dir, keep=_MAX_BUNDLES):
     try:
         paths = [os.path.join(out_dir, n) for n in os.listdir(out_dir)
                  if n.startswith("hookip_report_") and n.endswith(".zip")]
-        paths.sort(key=os.path.getmtime, reverse=True)
+
+        def _mtime(p):
+            # ONE vanished/AV-locked file used to raise out of the sort and
+            # abort the WHOLE prune, so bundles grew without bound. A file
+            # that cannot be stat-ed sorts last (it is the least useful).
+            try:
+                return os.path.getmtime(p)
+            except OSError:
+                return 0.0
+
+        paths.sort(key=_mtime, reverse=True)
         for p in paths[keep:]:
             try:
                 os.remove(p)
@@ -145,9 +233,14 @@ def prune_bundles(out_dir, keep=_MAX_BUNDLES):
         pass
 
 
-def auto_collect(log, cfg, out_dir):
-    """Automatic LOCAL bundle after a detected crash - never uploads."""
-    path = build_bundle(log, cfg, out_dir)
+def auto_collect(log, cfg, out_dir, extra_logs=None):
+    """Automatic LOCAL bundle after a detected crash - never uploads.
+
+    extra_logs carries the crash CONTEXT (marker + previous session tail),
+    so the bundle explains what preceded the restart instead of starting
+    at the line "HookIP started".
+    """
+    path = build_bundle(log, cfg, out_dir, extra_logs=extra_logs)
     if path:
         prune_bundles(out_dir)
         try:

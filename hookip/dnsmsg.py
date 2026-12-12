@@ -52,6 +52,16 @@ def encode_query(name, qtype=TYPE_A, randomize_case=False):
     return header + labels + struct.pack(">HH", qtype, 1)
 
 
+def is_truncated(data):
+    """True when the TC bit is set: the answer was CUT at the transport.
+
+    A truncated answer section still parses (whatever records fit), so
+    accepting it means silently using a PARTIAL address list - and over
+    plaintext UDP a spoofed TC is a cheap way to shove the resolver onto a
+    weaker channel. Callers retry over TCP or the next server instead."""
+    return len(data) >= 3 and bool(data[2] & 0x02)
+
+
 def _question(data, off=12):
     """Read exactly one question -> (name, qtype, qclass, next_off)."""
     name, off = _read_name(data, off)

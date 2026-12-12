@@ -156,8 +156,14 @@ for i in range(2000):
             break
         if m.group(3):
             x, y = int(m.group(3)), int(m.group(4))
-            vx, vy = plan["virt_x"], plan["virt_y"]
-            vw, vh = plan["virt_w"], plan["virt_h"]
+            # the launch window is CENTRED, and the centre is clamped INTO
+            # this monitor's work area (it can grow past the virtual
+            # desktop when the monitor's work area sits at its edge), so
+            # the honest bound is the work area itself
+            vx = plan["work_x"]
+            vy = plan["work_y"]
+            vw = plan["work_w"]
+            vh = plan["work_h"]
             if (x + 120 < vx or x > vx + vw - 120
                     or y + 60 < vy or y > vy + vh - 60):
                 bad5.append((i, saved, got, "off-screen", plan))

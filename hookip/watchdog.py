@@ -453,7 +453,23 @@ def main(backup_path, parent_pid, event_name, beat_event_name=None):
                         # beat verdict is unknown; re-arm, never fire on
                         # evidence a suspension erased
                         continue
-                    # parent alive but silent for ~40 s: wedged — restore
+                    # A CLEAN STOP DURING THE GRACE is not a freeze: the
+                    # parent handle is signalled, and the restore is the
+                    # ordinary crash path (no "the app froze" toast).
+                    if _k32.WaitForSingleObject(h_parent, 0) == 0:
+                        _restore_and_notify(backup_path, mem_backup,
+                                            parent_pid, mem_vals=mem_vals)
+                        return 0
+                    # parent alive but silent for ~40 s: wedged — restore,
+                    # then ASK IT TO STOP. Without the signal a recovered
+                    # UI thread re-applies HookIP (its drift guard sees a
+                    # proxy it did not write), and the user gets a
+                    # restore/reapply flap every ~40 s.
+                    try:
+                        from .winproxy import signal_forced_stop
+                        signal_forced_stop(parent_pid)
+                    except Exception:      # noqa: BLE001
+                        pass
                     _restore_and_notify(backup_path, mem_backup, parent_pid,
                                         reason="unresponsive",
                                         mem_vals=mem_vals)

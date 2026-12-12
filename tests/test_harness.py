@@ -41,6 +41,68 @@ def test_summary_parsing():
     check("garbage summary parses to 0/0", f("Summary: ??") == (0, 0))
 
 
+def test_summary_integrity():
+    """The runner must not trust a summary that contradicts the output.
+
+    A suite that prints FAIL lines and then summarizes "5/5 passed" used
+    to pass the whole battery (exit 0 + a == b was all the guard checked
+    before the PASS/FAIL line count was compared)."""
+    f = run_all._summary_integrity
+    ok, note = f("PASS a\nPASS b\nSummary: 2/2 passed",
+                 "Summary: 2/2 passed")
+    check("integrity: matching PASS lines agree", ok and note == "",
+          note)
+    ok, note = f("PASS a\nFAIL b\nSummary: 2/2 passed",
+                 "Summary: 2/2 passed")
+    check("integrity: a printed FAIL cannot hide behind 2/2",
+          ok is False and "suite bug" in note, note)
+    ok, note = f("PASS a\nFAIL b\nPASS c\nSummary: 2/2 passed",
+                 "Summary: 2/2 passed")
+    check("integrity: a count mismatch is named with both numbers",
+          ok is False and "2 PASS" in note and "1 FAIL" in note, note)
+    ok, note = f("", "Summary: 0/0 (SKIP)")
+    check("integrity: an empty suite output is not a mismatch",
+          ok is True, note)
+    ok, note = f("SKIP: no node\nSummary: 0/0 passed",
+                 "Summary: 0/0 passed")
+    check("integrity: a SKIP line is not counted as a check",
+          ok is True, note)
+    # PowerShell wraps a program's native stderr in four lines of its own
+    # ("python : Traceback", "At line:...", "+ CategoryInfo", "+ Fully
+    # QualifiedErrorId"). A suite that redirects its output into a file
+    # gets Tk's "invalid command name" noise merged in, and those four
+    # lines made a GREEN suite fail the battery.
+    noisy = ("PASS a\nPASS b\n"
+             "python : invalid command name \"123_timer\"\n"
+             "At line:1 char:181\n"
+             "+ ... python tests\\test_faq.py *> \"$env:TEMP\\out.txt\";\n"
+             "+ CategoryInfo : NotSpecified: (...) [], RemoteException\n"
+             "+ FullyQualifiedErrorId : NativeCommandError\n"
+             "Summary: 2/2 passed")
+    ok, note = f(noisy, "Summary: 2/2 passed")
+    check("integrity: PowerShell's wrapper lines are not checks",
+          ok is True, note)
+    ok, note = f("PASS a\npython : boom\nSummary: 1/2 passed",
+                 "Summary: 1/2 passed")
+    check("integrity: the wrapper no longer hides a short count",
+          ok is False and "summary says 1/2" in note, note)
+    ok, note = f("PASS a\nFAIL b\npython : noise\nAt line:1 char:1\n"
+                 "+ CategoryInfo : x\n+ FullyQualifiedErrorId : y\n"
+                 "Summary: 2/2 passed", "Summary: 2/2 passed")
+    check("integrity: a failing suite is still caught through the noise",
+          ok is False and "1 FAIL" in note, note)
+    # a suite that STATES its count is believed even when the merged
+    # stream carries extra PASS-looking lines (native noise, PS suffixes)
+    ok, note = f("PASS a\nPASS b\nPASS c\nChecks: 3\nSummary: 3/3 passed",
+                 "Summary: 3/3 passed")
+    check("integrity: a suite's own 'Checks: N' is believed",
+          ok is True, note)
+    ok, note = f("PASS a\nPASS b\nPASS c\nChecks: 9\nSummary: 3/3 passed",
+                 "Summary: 3/3 passed")
+    check("integrity: a stated count that disagrees is a suite bug",
+          ok is False and "9 checks" in note, note)
+
+
 def test_timeout_path():
     """A hung suite must be recorded as a FAIL, not crash the runner —
     and every later suite plus the canary restore must still run."""
@@ -83,6 +145,18 @@ def test_suites_exist():
     for s in run_all.SUITES:
         check(f"suite file exists: {s}",
               os.path.isfile(os.path.join(HERE, s)), s)
+    # THE OTHER DIRECTION: a test_*.py written but never listed in SUITES
+    # runs NOWHERE — its checks never execute and the battery still says
+    # green. Only real suites count (helpers/tools are not test_*).
+    listed = set(run_all.SUITES)
+    orphans = sorted(
+        n for n in os.listdir(HERE)
+        if n.startswith("test_") and n.endswith(".py") and n not in listed)
+    check("every test_*.py in tests/ is in the battery", not orphans,
+          str(orphans))
+    check("the battery list has no duplicate suite",
+          len(run_all.SUITES) == len(listed),
+          str(len(run_all.SUITES) - len(listed)))
 
 
 def _mkproc(stdout, rc):
@@ -241,8 +315,8 @@ if shutil.which("npx") or shutil.which("npx.cmd"):
 else:
     print("SKIP test_types evidence guard: no npx/node on PATH")
 
-for fn in (test_summary_parsing, test_timeout_path, test_no_match,
-           test_suites_exist, test_wpad_restore_uses_wininet):
+for fn in (test_summary_parsing, test_summary_integrity, test_timeout_path,
+           test_no_match, test_suites_exist, test_wpad_restore_uses_wininet):
     fn()
 
 print()

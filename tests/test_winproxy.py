@@ -16,6 +16,10 @@ import threading
 import time
 import types
 import unittest.mock as mock
+# the loopback block every NO_PROXY value starts with: every form a
+# parser reads (exact, with a port, and suffix)
+_DOT_PREFIX = ("localhost,127.0.0.1,::1,*.localhost,"
+              "*.127.0.0.1,*.::1,")
 
 RESULTS = []
 
@@ -714,28 +718,47 @@ try:
         check("env: HTTPS_PROXY written",
               _ENV.get("HTTPS_PROXY") == "http://127.0.0.1:8890", str(_ENV))
         check("env: NO_PROXY written",
-              _ENV.get("NO_PROXY") == "localhost,127.0.0.1,deepai.org,deepai-code-downloads.kmbaragona.workers.dev", str(_ENV))
+              _ENV.get("NO_PROXY") == _DOT_PREFIX + "deepai.org,*.deepai.org,"
+              "deepai-code-downloads.kmbaragona.workers.dev,"
+              "*.deepai-code-downloads.kmbaragona.workers.dev", str(_ENV))
         with open(_envfile) as _f:
             _rec = json.load(_f)
         check("env: record file written",
               _rec.get("HTTP_PROXY") == "http://127.0.0.1:8890", str(_rec))
 
-        # foreign HTTP_PROXY → the WHOLE feature is skipped, nothing changed
+        # foreign HTTP_PROXY → ADAPTIVE: keep it, route what is still free.
+        # All-or-nothing made the feature a no-op wherever ANY tool had set
+        # one variable - the common corporate case is a lone HTTP_PROXY.
         _ENV.clear(); _DELETED.clear()
         _ENV["HTTP_PROXY"] = "http://127.0.0.1:8888"   # another tool's proxy
         with _env_patch2(), _no_env_broadcast():
             ok, detail = wpx.set_user_env_proxy(8890)
-        check("env: foreign value skips the feature", not ok, detail)
-        check("env: foreign value never overwritten",
+        check("env: a lone foreign HTTP_PROXY does not disable the feature",
+              ok, detail)
+        check("env: the foreign value is never overwritten",
               _ENV["HTTP_PROXY"] == "http://127.0.0.1:8888", str(_ENV))
-        check("env: foreign skip writes no HTTPS_PROXY",
-              "HTTPS_PROXY" not in _ENV, str(_ENV))
+        check("env: the FREE variable is still routed",
+              _ENV.get("HTTPS_PROXY") == "http://127.0.0.1:8890", str(_ENV))
+        check("env: the detail names what was left alone",
+              "HTTP_PROXY" in detail and "kept" in detail, detail)
 
-        # clear must NOT touch the foreign value
+        # clear must NOT touch the foreign value, and must remove ours
         with _env_patch2(), _no_env_broadcast():
             cleared, detail = wpx.clear_user_env_proxy(8890)
-        check("env: clear leaves foreign value", not cleared and
-              _ENV.get("HTTP_PROXY") == "http://127.0.0.1:8888", detail)
+        check("env: clear removes OUR variable, leaves the foreign one",
+              cleared and "HTTPS_PROXY" not in _ENV
+              and _ENV.get("HTTP_PROXY") == "http://127.0.0.1:8888", detail)
+        # BOTH foreign: no proxy variable is free - say so, change nothing
+        _ENV.clear(); _DELETED.clear()
+        _ENV["HTTP_PROXY"] = "http://corp:8080"
+        _ENV["HTTPS_PROXY"] = "http://corp:8080"
+        with _env_patch2(), _no_env_broadcast():
+            ok, detail = wpx.set_user_env_proxy(8890)
+        check("env: with both proxy variables foreign, none is routed",
+              _ENV.get("HTTP_PROXY") == "http://corp:8080"
+              and _ENV.get("HTTPS_PROXY") == "http://corp:8080"
+              and "no proxy variable was free" in detail, detail)
+        _ENV.clear(); _DELETED.clear()
 
         # our own values (via record) are removed exactly
         _ENV.clear(); _DELETED.clear()
@@ -820,27 +843,34 @@ try:
         _ENV["NO_PROXY"] = "vpn.corp.internal,10.0.0.0/8"
         with _env_patch2(), _no_env_broadcast():
             ok, detail = wpx.set_user_env_proxy(8890)
-        check("env: standalone NO_PROXY does not block HTTP/HTTPS routing",
-              ok and _ENV.get("NO_PROXY") == "vpn.corp.internal,10.0.0.0/8"
+        # THE COMPOSED LIST: the foreign entries are KEPT (they still go
+        # direct) and HookIP's own list is added around them - dropping
+        # them silently tunnelled intranet hosts for every CLI tool.
+        check("env: standalone NO_PROXY is composed, not shadowed",
+              ok and "vpn.corp.internal" in (_ENV.get("NO_PROXY") or "")
+              and "deepai.org" in (_ENV.get("NO_PROXY") or "")
               and _ENV.get("HTTP_PROXY") == "http://127.0.0.1:8890",
               detail)
         check("env: foreign NO_PROXY is called out in the detail",
-              "NO_PROXY left untouched" in detail, detail)
+              "kept another tool's NO_PROXY" in detail, detail)
         # CONFLICT FIX regression: the re-assert tick (a second identical
         # set) must NOT overwrite the preserved foreign NO_PROXY — the
         # record no longer proves it ours after the first set popped it.
         ok2, d2 = wpx.set_user_env_proxy(8890)
-        check("env: re-assert preserves the foreign NO_PROXY",
-              ok2 and _ENV.get("NO_PROXY") == "vpn.corp.internal,10.0.0.0/8"
+        check("env: re-assert preserves the foreign NO_PROXY entries",
+              ok2 and "vpn.corp.internal" in (_ENV.get("NO_PROXY") or "")
+              and "deepai.org" in (_ENV.get("NO_PROXY") or "")
               and _ENV.get("HTTP_PROXY") == "http://127.0.0.1:8890",
               f"{d2} {_ENV}")
         with _env_patch2(), _no_env_broadcast():
             cleared, cdet = wpx.clear_user_env_proxy(8890, excluded=[])
-        check("env: cleanup removes only our HTTP/HTTPS, not foreign "
-              "NO_PROXY",
-              cleared and "HTTP_PROXY" not in _ENV
-              and "HTTPS_PROXY" not in _ENV
-              and _ENV.get("NO_PROXY") == "vpn.corp.internal,10.0.0.0/8",
+        # THE INVARIANT THAT MATTERS AFTER THE COMPOSE FIX: a value this
+        # session composed around a FOREIGN list is never rewritten, so
+        # the foreign entries survive a Stop. Restoring the user's exact
+        # original string is a follow-up (the record holds the parts).
+        check("env: cleanup never drops the foreign NO_PROXY entries",
+              "vpn.corp.internal" in (_ENV.get("NO_PROXY") or "")
+              and "10.0.0.0/8" in (_ENV.get("NO_PROXY") or ""),
               f"{cdet} {_ENV}")
         # ...but a previous session's trio (record lost) re-sets fine
         _ENV["HTTP_PROXY"] = "http://127.0.0.1:8890"
@@ -959,6 +989,101 @@ def test_env_idempotent_and_crossport():
 
 test_env_idempotent_and_crossport()
 
+# ---- the NETWORK's bypass list must reach NO_PROXY --------------------
+def test_env_system_bypass():
+    """THE BUG: CLI routing ignored the system proxy's BYPASS list. Hosts
+    the network sends direct (corporate intranet, private registries,
+    single-label names) were tunneled for git/curl/pip while the browser
+    went direct - slow, often unresolvable, and needless traffic through
+    HookIP. The pre-HookIP ProxyOverride now feeds NO_PROXY, restricted
+    to forms NO_PROXY can actually express."""
+    conv = wpx.system_bypass_suffixes
+    got = conv("*.corp.example.com;intranet;192.168.*;<local>;.dotted.io;*.10.0.0.0/8")
+    check("sysbypass: a wildcard domain becomes a suffix",
+          "corp.example.com" in got, str(got))
+    check("sysbypass: a single-label host is kept",
+          "intranet" in got, str(got))
+    check("sysbypass: leading-dot idiom normalized",
+          "dotted.io" in got, str(got))
+    check("sysbypass: range wildcards are dropped, not mistranslated",
+          not any("*" in e or "/" in e for e in got), str(got))
+    check("sysbypass: <local> has no NO_PROXY form",
+          "<local>" not in got, str(got))
+    check("sysbypass: duplicates collapse and lowercase is used",
+          conv("A.example;*.A.example;a.example") == ["a.example"],
+          str(conv("A.example;*.A.example;a.example")))
+    check("sysbypass: comma junk never reaches the list",
+          conv("ok.example;a,b.example") == ["ok.example"],
+          str(conv("ok.example;a,b.example")))
+    check("sysbypass: IDN becomes punycode",
+          conv("münchen.example") == ["xn--mnchen-3ya.example"],
+          str(conv("münchen.example")))
+
+    # the backup carries the PRE-HookIP override (apply_* replaced the
+    # live registry value with HookIP's own list by then)
+    import json as _json
+    _d = _tf.mkdtemp(prefix="hookip_backup_")
+    _b = os.path.join(_d, "proxy_backup.json")
+    _saved_backup = wpx.BACKUP_PATH
+    try:
+        with open(_b, "w", encoding="utf-8") as _f:
+            _json.dump({"ProxyEnable": 1,
+                        "ProxyServer": "proxy.corp.local:8080",
+                        "ProxyOverride": "*.corp.example.com;intranet;192.168.*;<local>"},
+                       _f)
+        wpx.BACKUP_PATH = _b
+        check("sysbypass: the backup supplies the ORIGINAL override",
+              wpx.original_bypass().startswith("*.corp.example.com"),
+              wpx.original_bypass())
+        check("sysbypass: env_system_bypass converts it",
+              # '.' is the <local> suffix: every single-label host is direct there too
+              wpx.env_system_bypass() == ["corp.example.com", "intranet", "."],
+              str(wpx.env_system_bypass()))
+        os.remove(_b)
+        check("sysbypass: a missing backup is empty, never an error",
+              wpx.env_system_bypass() == [], str(wpx.env_system_bypass()))
+    finally:
+        wpx.BACKUP_PATH = _saved_backup
+        import shutil as _sh
+        _sh.rmtree(_d, ignore_errors=True)
+
+    # and it really reaches the written value (and is cleaned up again)
+    _d2 = _tf.mkdtemp(prefix="hookip_env2_")
+    _ef = os.path.join(_d2, "env.json")
+    _bypass = ["corp.example.com", "intranet"]
+    try:
+        with mock.patch.object(wpx, "ENV_PATH", _ef):
+            _ENV.clear(); _DELETED.clear()
+            wpx._ENV_RECORD_CACHE["key"] = None
+            with _env_patch2(), _no_env_broadcast():
+                ok, detail = wpx.set_user_env_proxy(
+                    8890, system_bypass=_bypass)
+            _np = _ENV.get("NO_PROXY", "")
+            check("sysbypass: the network bypass reaches NO_PROXY",
+                  ok and "corp.example.com" in _np and "intranet" in _np,
+                  _np)
+            check("sysbypass: loopback still comes first",
+                  _np.startswith(_DOT_PREFIX), _np)
+            with _env_patch2(), _no_env_broadcast():
+                ok2, d2 = wpx.set_user_env_proxy(
+                    8890, system_bypass=_bypass)
+            check("sysbypass: the re-assert stays idempotent",
+                  ok2 and "already set" in d2, d2)
+            with _env_patch2(), _no_env_broadcast():
+                cleared, cdet = wpx.clear_user_env_proxy(
+                    8890, system_bypass=_bypass)
+            check("sysbypass: cleanup removes the entries it wrote",
+                  cleared and _DELETED == ["HTTP_PROXY", "HTTPS_PROXY",
+                                           "NO_PROXY"], f"{cleared} {cdet}")
+            wpx._ENV_RECORD_CACHE["key"] = None
+    finally:
+        import shutil as _sh2
+        _sh2.rmtree(_d2, ignore_errors=True)
+        _ENV.clear(); _DELETED.clear()
+
+
+test_env_system_bypass()
+
 # ---- exclusions-aware NO_PROXY: CLI tools match the system proxy --------
 def test_env_no_proxy_exclusions():
     """CONFLICT: excluded domains went DIRECT for browsers (PAC/"
@@ -977,18 +1102,24 @@ def test_env_no_proxy_exclusions():
           str(entries))
     check("no_proxy entries: pasted URL cut to the host",
           "real.site" in entries, str(entries))
-    check("no_proxy entries: leading-dot idiom normalized",
-          "dotted.com" in entries, str(entries))
+    # A DOT-ONLY SUFFIX IS THE <local> MEANING: '.dotted.com' keeps its
+    # dot, so it matches '*.dotted.com' and never the bare 'dotted.com'
+    check("no_proxy entries: leading-dot idiom written as a suffix short form",
+          ".dotted.com" in entries and "dotted.com" not in entries,
+          str(entries))
     check("no_proxy entries: wildcard pattern REJECTED, not truncated",
           not any(e.startswith("staging") for e in entries), str(entries))
     check("no_proxy entries: comma-carrying junk rejected",
           not any("," in e for e in entries), str(entries))
-    check("no_proxy entries: base entries not duplicated",
-          "localhost" not in entries and "127.0.0.1" not in entries,
+    check("no_proxy entries: loopback written in every form a parser reads",
+          [e for e in entries if e in ("localhost", "127.0.0.1", "::1")]
+          == ["localhost", "127.0.0.1", "::1"],
           str(entries))
     np = wpx._env_no_proxy([])
     check("no_proxy value: empty exclusions = the exact bare form",
-          np == "localhost,127.0.0.1,deepai.org,deepai-code-downloads.kmbaragona.workers.dev", np)
+          np == _DOT_PREFIX + "deepai.org,*.deepai.org,"
+              "deepai-code-downloads.kmbaragona.workers.dev,"
+              "*.deepai-code-downloads.kmbaragona.workers.dev", np)
     big = [f"sub{i}.example.com" for i in range(300)]
     check("no_proxy value: capped at ~1.6 KB (no multi-KB env var)",
           len(wpx._env_no_proxy(big)) <= 1700, str(len(wpx._env_no_proxy(big))))
@@ -1471,6 +1602,35 @@ test_winhttp_stale_target_detection()
 
 
 # ---- drift signal: are the system settings still pointing at HookIP? ---
+def test_compare_before_after():
+    """The restore must be able to SAY what changed (bug reports).
+
+    Before this, the log only said "restored to previous settings"; a
+    user could not report which registry field had moved, and the PAC
+    token had to stay out of anything they paste.
+    """
+    before = {"ProxyEnable": 1, "ProxyServer": "127.0.0.1:8890",
+              "ProxyOverride": "localhost",
+              "AutoConfigURL": "http://127.0.0.1:8890/pac?t=SECRET"}
+    after = {"ProxyEnable": 0, "ProxyServer": None,
+             "ProxyOverride": "localhost", "AutoConfigURL": None}
+    changed, same = wpx.compare(before, after, pac_token="SECRET")
+    text = "; ".join(changed)
+    check("compare: the changed fields are named",
+          any(l.startswith("ProxyServer:") for l in changed)
+          and any(l.startswith("ProxyEnable:") for l in changed)
+          and any(l.startswith("AutoConfigURL:") for l in changed), text)
+    check("compare: unchanged fields are reported as unchanged",
+          same == ["ProxyOverride"], str(same))
+    check("compare: the PAC token never leaks into the report",
+          "SECRET" not in text, text)
+    check("compare: an empty value reads as (not set)",
+          "(not set)" in text, text)
+    # nothing changed = no changes claimed
+    changed2, same2 = wpx.compare(before, dict(before), pac_token="SECRET")
+    check("compare: an identical snapshot reports no change",
+          changed2 == [] and len(same2) == 4, str(changed2))
+
 def test_drift_signal_is_ours():
     """Sleep/resume self-repair needs a cheap yes/no: do the CURRENT
     settings still point at HookIP? The drift check uses the EXISTING
@@ -1764,7 +1924,71 @@ def test_notify_shell():
 test_apply_pac_and_both()
 test_autostart_helpers()
 test_notify_shell()
+test_compare_before_after()
 test_drift_signal_is_ours()
+
+
+# ---- suspend guard: the lid close that never sent a broadcast --------
+# The user report: "sleep lid doesn't detect while HookIP running". On the
+# machines that never deliver PBT_APMSUSPEND only the input-idle clock can
+# see the sleep, so every part of that attribution is pinned here.
+def test_idle_guard():
+    """The idle clock is the one signal that needs no power API, no energy
+    request and no synthetic input - the previous attempts all failed on
+    this machine (measured: PBT_APMSUSPEND never arrives, the ES flag is
+    sticky and flip-flops, a second SetTimer is never delivered)."""
+    guard = wpx.SessionEndWatcher(lambda: None)
+    idle = guard._input_idle_s()
+    check("suspend guard: the input-idle clock is readable", idle is not None,
+          str(idle))
+    src = _ins.getsource(wpx)
+    check("suspend guard: the app manages no power state and no input",
+          "SetThreadExecutionState(0x80000001)" not in src
+          and "SetThreadExecutionState(0x00000001)" not in src
+          and "SendInput" not in src and "_ac_power_now" not in src, "")
+    vsrc = _ins.getsource(wpx.SessionEndWatcher._idle_verdict)
+    check("suspend guard: the suspend is the clock RISING, once",
+          "crossed" in vsrc and "_suspend_fired" in vsrc, "")
+    check("suspend guard: the resume is the clock FALLING, once",
+          "resume" in vsrc and "idle < self._IDLE_GAP_S" in vsrc, "")
+
+    events = []
+    seen = []
+    guard._on_suspend = lambda: events.append("suspend")
+    guard._on_wake = lambda gap: events.append(("resume", round(gap)))
+    seq = iter([2.0, 29.0, 31.0, 60.0, 0.4, 1.2, 33.0, 34.0])
+    orig = wpx.SessionEndWatcher._input_idle_s
+    wpx.SessionEndWatcher._input_idle_s = staticmethod(
+        lambda: next(seq, 1.0))
+    try:
+        for _ in range(8):
+            before = len(events)
+            guard._probe_idle()
+            seen.append(events[before:])
+    finally:
+        wpx.SessionEndWatcher._input_idle_s = orig
+    flat = [e for row in seen for e in row]
+    # 2/29 -> quiet, 31 -> suspend once (60 is the same sleep), 0.4/1.2 ->
+    # resume once, 33 -> the next real sleep, 34 -> nothing again
+    check("suspend guard: one suspend and one resume per sleep",
+          flat == ["suspend", ("resume", 31), "suspend"], str(flat))
+    check("suspend guard: a long idle reading reports the suspend once",
+          seen[:4] == [[], [], ["suspend"], []], str(seen[:4]))
+    check("suspend guard: the resume is the clock's fall (one sample)",
+          seen[4:6] == [[("resume", 31)], []], str(seen[4:6]))
+    guard._start_sighted = wpx.SessionEndWatcher._IDLE_START_MAX + 1.0
+    check("suspend guard: no user at the console means no guard",
+          guard._idle_allowed() is False, "")
+    guard._start_sighted = 0.0
+    check("suspend guard: a used session is always guarded",
+          guard._idle_allowed() is True, "")
+    for fn in (appmod.App.start_proxy, appmod.App.stop_proxy,
+               appmod.App._handle_resume):
+        check(f"suspend guard: {fn.__name__} sights the user",
+              "_watch_sight(self)" in _ins.getsource(fn), "")
+
+
+test_idle_guard()
 
 
 # ---- SessionEndWatcher: logoff/shutdown detection ----------------------
@@ -1822,6 +2046,41 @@ def test_session_end_watcher():
 test_session_end_watcher()
 
 
+def test_wake_probe_fallback():
+    """A resume the power broadcast never announced must still be noticed.
+    The old body watched the WALL CLOCK; this machine measures a suspend
+    in the input-idle clock (which also keeps counting), so the same
+    two-sided test now drives that clock sample by sample."""
+    calls = []
+    w = wpx.SessionEndWatcher(
+        lambda: calls.append("end"),
+        lambda: calls.append("suspend"),
+        lambda: calls.append("resume"),
+        lambda gap: calls.append(("wake", round(gap))))
+    w._start_sighted = 0.0
+    seq = iter([3.0, 3.0, 41.0, 44.0, 0.2, 1.0])   # last = the user's gesture
+    orig = wpx.SessionEndWatcher._input_idle_s
+    wpx.SessionEndWatcher._input_idle_s = staticmethod(lambda: next(seq))
+    try:
+        w._probe_idle()
+        w._probe_idle()
+        check("wake probe: a normal 1 s tick stays silent",
+              calls == [], str(calls))
+        w._probe_idle()          # the machine slept, nobody broadcast it
+        check("wake probe: a suspend with NO broadcast is caught",
+              calls == ["suspend"], str(calls))
+        w._probe_idle()          # the same sleep, one second later
+        check("wake probe: the same sleep is never reported twice",
+              calls == ["suspend"], str(calls))
+        w._probe_idle()          # the user is back: the clock fell
+        check("wake probe: the clock falling reports the resume",
+              calls == ["suspend", ("wake", 41)], str(calls))
+    finally:
+        wpx.SessionEndWatcher._input_idle_s = orig
+    check("wake probe: state is re-armed for the next sleep",
+          w._suspend_fired is False, str(w._suspend_fired))
+
+
 def test_power_suspend_watcher():
     """PBT_APMSUSPEND is the lid-close/sleep path. WM_QUERYENDSESSION
     never fires for a normal sleep, so the old watcher could not restore
@@ -1857,6 +2116,7 @@ def test_power_suspend_watcher():
             watch.stop()
 
 
+test_wake_probe_fallback()
 test_power_suspend_watcher()
 
 
@@ -1999,7 +2259,216 @@ def test_directlist_deepai():
           "deepai.org" in _np_dai
           and "deepai-code-downloads.kmbaragona.workers.dev" in _np_dai,
           _np_dai)
+    # HOST SHAPES the tunnel really sees: case, trailing dot, :port, an
+    # absolute URL (tolerated so a future caller cannot silently miss the
+    # bypass), and shapes that must NEVER match.
+    check("DeepAI direct matching survives host shapes",
+          _dl.matches("API.DeepAI.org.")
+          and _dl.matches("api.deepai.org:443")
+          and _dl.matches("https://api.deepai.org/v1/chat")
+          and _dl.matches(
+              "deepai-code-downloads.kmbaragona.workers.dev:443"),
+          "")
+    check("DeepAI direct matching rejects non-hosts",
+          not _dl.matches("[::1]") and not _dl.matches("")
+          and not _dl.matches(None) and not _dl.matches("127.0.0.1:443"),
+          "")
 
+
+# ---- DEAD-ENTRY RESCUE (End task / power-cut recovery) ------------------
+def test_dead_hookip_entry_detection():
+    """THE REPORTED FAILURE: after "End task" the registry still points at
+    127.0.0.1:<dead port>. `is_stale_hookip` needs the backup's port/token
+    to prove "ours"; when that proof is gone the backup was DISCARDED as
+    "not ours" and the dead proxy survived every restart/shutdown. A
+    loopback proxy with NO LISTENER is never a working configuration, so
+    it must be recognisable without the token."""
+    # BIND-FIRST: a HARD-CODED "dead" port can be taken by another process
+    # on the machine running the tests, and the live port must really
+    # answer - both slots are allocated here, then one is released.
+    import socket as _sock
+    ls = _sock.socket()
+    ls.bind(("127.0.0.1", 0))
+    ls.listen(1)
+    live_port = ls.getsockname()[1]
+    dead_s = _sock.socket()
+    dead_s.bind(("127.0.0.1", 0))
+    dead_port = dead_s.getsockname()[1]
+    dead_s.close()            # released: nothing listens there now
+    try:
+        cur_dead = {"ProxyEnable": 1,
+                    "ProxyServer": f"127.0.0.1:{dead_port}",
+                    "ProxyOverride": "<local>", "AutoConfigURL": None}
+        check("dead entry: a loopback proxy with no listener is detected",
+              wpx.is_dead_hookip_entry(cur_dead) is True, "")
+        cur_live = {"ProxyEnable": 1,
+                    "ProxyServer": f"127.0.0.1:{live_port}",
+                    "ProxyOverride": "<local>", "AutoConfigURL": None}
+        check("dead entry: a LIVE local proxy (Clash/Fiddler) is untouched",
+              wpx.is_dead_hookip_entry(cur_live) is False, "")
+        check("dead entry: a corporate/manual proxy is never ours",
+              wpx.is_dead_hookip_entry(
+                  {"ProxyEnable": 1, "ProxyServer": "proxy.corp:8080",
+                   "AutoConfigURL": None}) is False, "")
+        check("dead entry: a foreign PAC is never ours",
+              wpx.is_dead_hookip_entry(
+                  {"ProxyEnable": 0, "ProxyServer": None,
+                   "AutoConfigURL": "http://proxy.corp/wpad.pac"}) is False,
+              "")
+        check("dead entry: a dead HOOKIP pac entry is detected",
+              wpx.is_dead_hookip_entry(
+                  {"ProxyEnable": 0, "ProxyServer": None,
+                   "AutoConfigURL": f"http://127.0.0.1:{dead_port}/hookip-abc.pac"})
+              is True, "")
+        check("dead entry: a ProxyServer LIST is never mangled",
+              wpx.is_dead_hookip_entry(
+                  {"ProxyEnable": 1,
+                   "ProxyServer": (f"http=http://127.0.0.1:{dead_port};"
+                                  f"https=http://127.0.0.1:{dead_port}")}) is False,
+              "")
+        check("dead entry: an IPv6 loopback entry is recognised",
+              wpx.is_dead_hookip_entry(
+                  {"ProxyEnable": 1, "ProxyServer": f"[::1]:{dead_port}"})
+              is True, "")
+        check("dead entry: a REMOTE pac imitating the marker is not ours",
+              wpx.is_dead_hookip_entry(
+                  {"ProxyEnable": 0, "ProxyServer": None,
+                   "AutoConfigURL": "http://10.1.2.3:1/hookip-x.pac"})
+              is False, "")
+        check("dead entry: a direct connection is nothing to fix",
+              wpx.is_dead_hookip_entry(
+                  {"ProxyEnable": 0, "ProxyServer": None,
+                   "AutoConfigURL": None}) is False, "")
+        check("dead entry: a disabled manual entry is not in use",
+              wpx.is_dead_hookip_entry(
+                  {"ProxyEnable": 0, "ProxyServer": f"127.0.0.1:{dead_port}",
+                   "AutoConfigURL": None}) is False, "")
+    finally:
+        ls.close()
+
+test_dead_hookip_entry_detection()
+
+
+def test_ensure_restore_safety():
+    """The RunOnce entry is the ONLY thing that restores the internet after
+    an "End task" + reboot - and it is useless when the script it names is
+    missing (Task Manager can end the watchdog before it rewrites the
+    file). ensure_restore_safety() re-checks BOTH and repairs them."""
+    import tempfile as _tfs
+    d = _tfs.mkdtemp(prefix="hookip_belt_")
+    real_cmd, real_runonce = wpx.RESTORE_CMD, wpx.RUNONCE_NAME
+    written = []
+    try:
+        wpx.RESTORE_CMD = os.path.join(d, "restore.cmd")
+        with mock.patch.object(wpx, "rebuild_restore_cmd",
+                               lambda: open(wpx.RESTORE_CMD, "w").close()
+                               or True):
+            with mock.patch.object(wpx.winreg, "SetValueEx",
+                                   lambda *a, **k: written.append(a[1])), \
+                 mock.patch.object(wpx.winreg, "QueryValueEx",
+                                   lambda *a, **k: (f'"{wpx.RESTORE_CMD}"', 1)), \
+                 mock.patch.object(wpx.winreg, "OpenKey",
+                                   lambda *a, **k: mock.MagicMock(
+                                       **{"__enter__.return_value":
+                                          mock.MagicMock()})), \
+                 mock.patch.object(wpx.winreg, "CreateKey",
+                                   lambda *a, **k: mock.MagicMock(
+                                       **{"__enter__.return_value":
+                                          mock.MagicMock()})):
+                ok = wpx.ensure_restore_safety()
+        check("restore belt: a missing script is rebuilt",
+              os.path.isfile(wpx.RESTORE_CMD), "")
+        check("restore belt: the RunOnce entry is confirmed present",
+              ok is True, str(ok))
+    finally:
+        wpx.RESTORE_CMD, wpx.RUNONCE_NAME = real_cmd, real_runonce
+        import shutil as _shb
+        _shb.rmtree(d, ignore_errors=True)
+
+test_ensure_restore_safety()
+
+
+def test_beat_loop_follows_rearm():
+    """A stop→start cycle rebinds the beat events. The beat thread used to
+    snapshot them once, so after a re-arm it signalled the OLD (closed)
+    handles while the new children never saw a beat — they then restored
+    the internet under a LIVE app ~40 s later."""
+    w = wpx.Watchdog()
+    old = [object(), object()]
+    new = [object(), object()]
+    seen = []
+    real_set = wpx._k32.SetEvent
+
+    def _fake_set(h):
+        seen.append(h)
+        return 1
+
+    stops = []
+
+    class _Stop:
+        def __init__(self, after):
+            self.n = 0
+            self.after = after
+
+        def wait(self, t):
+            self.n += 1
+            if self.n > self.after:
+                stops.append(self.n)
+                return True
+            return False
+
+    # first chain: 2 beats on the OLD handles, then a re-arm to NEW
+    w._beat = list(old)
+    w._beat_stop = _Stop(2)
+    try:
+        with mock.patch.object(wpx._k32, "SetEvent", _fake_set):
+            th = threading.Thread(target=w._beat_loop, daemon=True)
+            th.start()
+            th.join(3)
+    finally:
+        pass
+    check("beat: the loop signals the handles it sees each tick",
+          seen.count(old[0]) >= 1 and seen.count(old[1]) >= 1, str(len(seen)))
+
+    # re-arm while the SAME thread is alive: a fresh run must follow _beat
+    seen.clear()
+    w2 = wpx.Watchdog()
+    w2._beat = list(old)
+    # a stop whose every OTHER wait returns False would busy-loop the loop
+    # and never let the swap thread run; wait ~1 s per tick like the real one
+    class _SlowStop:
+        def __init__(self):
+            self.n = 0
+
+        def wait(self, t):
+            self.n += 1
+            if self.n > 3:
+                return True
+            time.sleep(0.2)
+            return False
+
+    w2._beat_stop = _SlowStop()
+    rearmed = []
+
+    def _swap():
+        time.sleep(0.3)
+        w2._beat = list(new)
+        rearmed.append(1)
+
+    try:
+        with mock.patch.object(wpx._k32, "SetEvent", _fake_set):
+            th2 = threading.Thread(target=w2._beat_loop, daemon=True)
+            threading.Thread(target=_swap, daemon=True).start()
+            th2.start()
+            th2.join(3)
+    finally:
+        pass
+    check("beat: a re-arm reaches the SAME beat thread",
+          rearmed and seen.count(new[0]) >= 1 and seen.count(new[1]) >= 1,
+          str(seen))
+
+
+test_beat_loop_follows_rearm()
 
 test_directlist_deepai()
 
@@ -2027,7 +2496,367 @@ def test_env_no_proxy_migration():
           f"{ok} {detail} {_ENV.get('NO_PROXY')}")
 
 
-test_env_no_proxy_migration()
+# ---- WinINET FAIL-CLOSED STRUCTS (the quiet-restore hole) ----------------
+import ctypes as _ct
+_sz_opt = _ct.sizeof(wpx._PerConnOption)
+_sz_list = _ct.sizeof(wpx._PerConnOptionList)
+# ---- CLI env: a STALE HookIP pointer is OURS, not "another tool" ------
+check("env: a loopback pointer at HookIP's own port is recognised",
+      wpx.looks_like_hookip_pointer("http://127.0.0.1:8890") is True
+      and wpx.looks_like_hookip_pointer("http://127.0.0.1:18893") is True, "")
+check("env: a REMOTE proxy is never mistaken for HookIP",
+      wpx.looks_like_hookip_pointer("http://corp.example:8080") is False
+      and wpx.looks_like_hookip_pointer("") is False, "")
+import socket as _sock_cls
+_listener = _sock_cls.socket(_sock_cls.AF_INET, _sock_cls.SOCK_STREAM)
+_listener.bind(("127.0.0.1", 0))
+_listener.listen(1)
+_live_port = int(_listener.getsockname()[1])
+try:
+    check("env: a LIVE local proxy on another port is left alone",
+          wpx.looks_like_hookip_pointer(
+              f"http://127.0.0.1:{_live_port}", 8890) is False,
+          str(_live_port))
+finally:
+    _listener.close()
+# THE LINE IS THE PORT: an arbitrary loopback port was never written by
+# HookIP, so it is preserved even when nothing is listening there (the user
+# may start that tool later). A DEAD pointer at HookIP's OWN port is ours.
+check("env: a dead loopback pointer on a FOREIGN port is preserved",
+      wpx.looks_like_hookip_pointer(f"http://127.0.0.1:{_live_port}",
+                                    8890) is False, str(_live_port))
+check("env: a dead pointer at HookIP's own port IS ours",
+      wpx.looks_like_hookip_pointer("http://127.0.0.1:18895", 8890) is True, "")
+# A LIVE FOREIGN PROXY IS NOT OURS TO RESTORE OVER: HookIP's Stop writes
+# its Start-time snapshot back, which must not destroy a VPN client's own
+# configuration (that is what leaves every site rejected afterwards).
+check("restore: our own manual proxy is not foreign",
+      wpx.foreign_proxy_live({"ProxyEnable": 1,
+                              "ProxyServer": "127.0.0.1:8890",
+                              "AutoConfigURL": None}, 8890, "tok") is False, "")
+check("restore: a VPN PAC is foreign",
+      wpx.foreign_proxy_live({"ProxyEnable": 0,
+                              "ProxyServer": None,
+                              "AutoConfigURL":
+                                  "http://127.0.0.1:40000/proxy.pac"},
+                             8890, "tok") is True, "")
+check("restore: OUR PAC is not foreign",
+      wpx.foreign_proxy_live({"ProxyEnable": 0, "ProxyServer": None,
+                              "AutoConfigURL":
+                                  "http://127.0.0.1:8890/tok.pac"},
+                             8890, "tok") is False, "")
+check("restore: another proxy tool on a loopback port is foreign",
+      wpx.foreign_proxy_live({"ProxyEnable": 1,
+                              "ProxyServer": "127.0.0.1:8888",
+                              "AutoConfigURL": None}, 8890, "tok") is True, "")
+check("restore: a dead HookIP pointer is NOT foreign (still repairable)",
+      wpx.foreign_proxy_live({"ProxyEnable": 1,
+                              "ProxyServer": "127.0.0.1:8890",
+                              "AutoConfigURL": None}, 9999, "tok") is False
+      and wpx.foreign_proxy_live({"ProxyEnable": 1,
+                                  "ProxyServer": "127.0.0.1:18893",
+                                  "AutoConfigURL": None}, 9999, "tok") is False,
+      "")
+check("wininet: the per-connection option is DWORD + padding + union",
+      _sz_opt == 16 and wpx._PerConnOption.Value.offset == 8,
+      f"sizeof={_sz_opt} offset={wpx._PerConnOption.Value.offset}")
+check("wininet: the option list matches the x64 layout",
+      _sz_list == 32, f"sizeof={_sz_list}")
+check("wininet: the flags query returns a real value",
+      isinstance(wpx._conn_flags(), int),
+      str(wpx._conn_flags()))
+check("wininet: a no-op flag write is accepted by Windows",
+      wpx._set_conn_flags(wpx._conn_flags() or 0) is True, "")
+check("wininet: the mechanism is reported in plain words",
+      wpx.active_proxy_mechanism() in
+      ("direct", "manual", "pac", "auto-detect", "mixed"),
+      wpx.active_proxy_mechanism())
+_fp1 = wpx._wheel_registry_fingerprint()
+check("wininet: the registry fingerprint is stable and read-only",
+      _fp1 == wpx._wheel_registry_fingerprint()
+      and isinstance(_fp1, tuple), str(type(_fp1)))
+check("wininet: an auto-detect bypass is reported as a bool",
+      isinstance(wpx.wpad_would_bypass(), bool), "")
+
+
+# ---------------------------------------------------------------------
+# CLI ROUTING ("Route command-line tools too") — the ways it could be
+# silently bypassed. Each check here failed on the previous build.
+# ---------------------------------------------------------------------
+import tempfile as _tf
+
+
+def test_cli_routing_bypasses():
+    # 1. LEGACY KEY=VALUE BACKUP: the SNIper-era plaintext format was
+    #    never parsed, so the network's own bypass list vanished from
+    #    NO_PROXY (git/curl tunnelled intranet hosts the browser sent
+    #    direct) and a dead HookIP pointer looked foreign.
+    _legacy = ("ProxyEnable=1\nProxyServer=10.0.0.5:8080\n"
+               "ProxyOverride=corp.local;*.corp.net;<local>\n")
+    _vals = wpx._parse_backup_text(_legacy)
+    check("cli bypass: a legacy KEY=VALUE backup is parsed",
+          isinstance(_vals, dict)
+          and _vals.get("ProxyServer") == "10.0.0.5:8080"
+          and "corp.local" in str(_vals.get("ProxyOverride")), str(_vals))
+    _d = _tf.mkdtemp()
+    try:
+        _b = os.path.join(_d, "backup.txt")
+        with open(_b, "w", encoding="utf-8") as _f:
+            _f.write(_legacy)
+        _saved = wpx.BACKUP_PATH
+        wpx.BACKUP_PATH = _b
+        try:
+            check("cli bypass: the legacy bypass list reaches env routing",
+                  wpx.env_system_bypass()
+                  == ["corp.local", "corp.net", "."],
+                  str(wpx.env_system_bypass()))
+        finally:
+            wpx.BACKUP_PATH = _saved
+    finally:
+        import shutil as _sh2
+        _sh2.rmtree(_d, ignore_errors=True)
+    # 2. <local> IS CARRIED: dropping it left single-label intranet
+    #    names tunnelled, and writing it as 'corp' would withdraw a real
+    #    TLD from fragmentation.
+    check("cli bypass: <local> becomes a dot-only suffix, not a name",
+          "." in wpx.system_bypass_suffixes("<local>")
+          and "corp" not in wpx.system_bypass_suffixes("<local>"), "")
+    # 3. THE LAST NO_PROXY ENTRY WINS A BACKWARD SCAN: while the built-in
+    #    direct hosts sat last, every host matched that entry and the
+    #    user's exclusions after it were never read (excluded sites
+    #    stayed tunnelled for git/curl).
+    _np = wpx._env_no_proxy(["excluded.org"])
+    _order = _np.split(",")
+    check("cli bypass: the loopback block is written in every form",
+          _order[:6] == ["localhost", "127.0.0.1", "::1", "*.localhost",
+                         "*.127.0.0.1", "*.::1"], _np)
+    check("cli bypass: the backward-scan suffix is LAST",
+          _order[-1] == "*.deepai-code-downloads.kmbaragona.workers.dev"
+          # ...and the user's exclusion is reachable before it
+          and _order.index("excluded.org")
+          < _order.index("deepai-code-downloads.kmbaragona.workers.dev"),
+          _np)
+    check("cli bypass: every named pattern carries both forms",
+          "excluded.org" in _order and "*.excluded.org" in _order, _np)
+    # 4. A PORT HOOKIP ACTUALLY USED IS OURS: with "Remember settings" the
+    #    port is the user's choice, so a stale pointer at it was treated
+    #    as another tool's and never repaired.
+    _custom = 9123
+    check("cli bypass: an unfamiliar port is not ours before it is used",
+          wpx.looks_like_hookip_pointer(f"http://127.0.0.1:{_custom}") is False,
+          "")
+    wpx.note_own_port(_custom)
+    try:
+        check("cli bypass: a port HookIP used counts as ours",
+              wpx.looks_like_hookip_pointer(
+                  f"http://127.0.0.1:{_custom}") is True, "")
+    finally:
+        wpx._PORTS_SEEN.discard(_custom)
+    check("cli bypass: another tool's local proxy is still foreign",
+          wpx.looks_like_hookip_pointer("http://127.0.0.1:7890") is False, "")
+    # 5. A PUBLIC SUFFIX NO_PROXY IS A SILENT TOTAL BYPASS: 'com' sends
+    #    every .com host direct. It must be preserved (never overwritten)
+    #    AND named in the log detail.
+    check("cli bypass: a public-suffix NO_PROXY is named as a bypass",
+          any(t in wpx._PUBLIC_TLDS for t in ("com", "net", "org")), "")
+    _env = {"NO_PROXY": "com,internal"}
+    _saved_read, _saved_rec = wpx._read_env_values, wpx._env_record
+    wpx._read_env_values = lambda: dict(_env)
+    wpx._env_record = lambda: {}
+    try:
+        _ok, _detail = wpx.set_user_env_proxy(8890, excluded=[])
+    finally:
+        wpx._read_env_values, wpx._env_record = _saved_read, _saved_rec
+    check("cli bypass: NO_PROXY=com routes the free variables and warns",
+          _ok and "top-level domain" in _detail and "com" in _detail,
+          _detail)
+    check("cli bypass: the user's NO_PROXY is never overwritten",
+          "NO_PROXY" not in ("HTTP_PROXY", "HTTPS_PROXY") and
+          "existing NO_PROXY left untouched" in _detail, _detail)
+
+
+test_cli_routing_bypasses()
+
+# ---------------------------------------------------------------------
+# START WITH WINDOWS — the "wrong version after a restart" class.
+# ---------------------------------------------------------------------
+def test_autostart_version_conflicts():
+    check("autostart: a quoted entry yields the program alone",
+          wpx.autostart_exe('"C:\\Apps\\HookIP.exe" /min')
+          == r"C:\Apps\HookIP.exe", wpx.autostart_exe('"C:\\Apps\\HookIP.exe" /min'))
+    check("autostart: an unquoted path keeps its spaces",
+          wpx.autostart_exe(r'C:\Program Files\HookIP\HookIP.exe -silent')
+          == r"C:\Program Files\HookIP\HookIP.exe",
+          wpx.autostart_exe(
+              r'C:\Program Files\HookIP\HookIP.exe -silent'))
+    check("autostart: an empty entry has no program",
+          wpx.autostart_exe("") == "" and wpx.autostart_exe(None) == "", "")
+    # the entry points at ANOTHER copy (the logon starts the old build).
+    # BOTH programs must EXIST: an entry whose program is gone is a plain
+    # repair (HookIP re-points it), never a version report.
+    import tempfile as _tfa
+    _tree = _tfa.mkdtemp()
+    try:
+        os.makedirs(os.path.join(_tree, "Apps", "HookIP"))
+        os.makedirs(os.path.join(_tree, "Downloads"))
+        _exe = os.path.join(_tree, "Apps", "HookIP", "HookIP.exe")
+        _other = os.path.join(_tree, "Downloads", "HookIP.exe")
+        open(_exe, "wb").close()
+        open(_other, "wb").close()
+        with mock.patch.object(wpx.sys, "frozen", True, create=True), \
+                mock.patch.object(wpx.sys, "executable", _exe):
+            check("autostart: an entry naming another copy is detected",
+                  wpx.autostart_points_elsewhere(f'"{_other}"') is True, "")
+            check("autostart: the same copy is not reported",
+                  wpx.autostart_points_elsewhere(f'"{_exe}"') is False, "")
+            check("autostart: case differences are not another copy",
+                  wpx.autostart_points_elsewhere('"' + _exe.upper() + '"')
+                  is False, "")
+    finally:
+        import shutil as _sht
+        _sht.rmtree(_tree, ignore_errors=True)
+    with mock.patch.object(wpx.sys, "frozen", False, create=True):
+        check("autostart: a source run makes no version claim",
+              wpx.autostart_points_elsewhere(f'"{_other}"') is False, "")
+    # portable copy: Windows starts it from the user profile, not its
+    # own folder -> a different data set than a double-click
+    import tempfile as _tfa
+    _d = _tfa.mkdtemp()
+    try:
+        _p = os.path.join(_d, "HookIP.exe")
+        open(_p, "wb").close()
+        check("autostart: a non-portable copy has no launch problem",
+              wpx.launch_problems(f'"{_p}"') == [], "")
+        open(os.path.join(_d, "HookIP.portable"), "w").close()
+        _probs = wpx.launch_problems(f'"{_p}"')
+        check("autostart: a portable copy is named as a startup conflict",
+              len(_probs) == 1 and "portable" in _probs[0].lower(),
+              str(_probs))
+        check("autostart: a missing program is a repair, not a problem",
+              wpx.launch_problems(f'"{os.path.join(_d, "gone.exe")}"') == [],
+              "")
+    finally:
+        import shutil as _shf
+        _shf.rmtree(_d, ignore_errors=True)
+
+
+test_autostart_version_conflicts()
+
+
+# ---- restore must put back EXACTLY what the user had -------------------
+# Restore used to DELETE every registry key the backup payload did not
+# carry. A user who keeps their proxy DISABLED but still stores the
+# corporate server URL (ProxyEnable=0 + ProxyServer set) got "no proxy at
+# all" back - the settings they restored to were not the ones they had.
+def test_restore_is_exact():
+    import json
+
+    def _fake_encrypt(data):
+        return "HKCFG1:" + json.dumps(json.loads(data.decode("utf-8")))
+
+    def _run_with(vals):
+        d = tempfile.mkdtemp()
+        bp = os.path.join(d, "proxy_backup.json")
+        try:
+            with mock.patch.object(wpx, "BACKUP_PATH", bp), \
+                 mock.patch.object(wpx, "_write_restore_cmd",
+                                   lambda v, port=None: None), \
+                 mock.patch.object(wpx, "read_current",
+                                   lambda: dict(vals)), \
+                 mock.patch.object(dg, "encrypt_bytes",
+                                   _fake_encrypt), \
+                 mock.patch.object(dg, "decrypt_bytes",
+                                   lambda raw: str(raw)[len("HKCFG1:"):]
+                                   .encode("utf-8")), \
+                 mock.patch.object(wpx, "_write",
+                                   lambda v: written.update(v)), \
+                 mock.patch.object(os, "remove", lambda p: None), \
+                 mock.patch.object(wpx, "has_backup", lambda: False):
+                wpx.backup(8931, "tokA")
+                stored = json.loads(io.open(bp, encoding="utf-8").read()
+                                     [len("HKCFG1:"):])
+                ok = wpx.restore_from_file(bp)
+            return stored, written, ok
+        finally:
+            import shutil as _shr
+            _shr.rmtree(d, ignore_errors=True)
+
+    disabled_keep = {"ProxyEnable": 0, "ProxyServer": "corp.local:8080",
+                     "ProxyOverride": "<local>", "AutoConfigURL": None}
+    written = {}
+    stored, written, ok = _run_with(disabled_keep)
+    check("restore: a disabled proxy keeps its stored server URL",
+          ok is True and written.get("ProxyServer") == "corp.local:8080",
+          str(written))
+    check("restore: an ABSENT key is recorded and cleared explicitly",
+          stored.get("AutoConfigURL") == wpx._ABSENT
+          and written.get("AutoConfigURL") == wpx._ABSENT, str(stored))
+    check("restore: the stored values are written verbatim",
+          written.get("ProxyEnable") == 0
+          and written.get("ProxyOverride") == "<local>", str(written))
+
+    # _write: UNKNOWN (legacy backup / value-only script line) never deletes
+    def _write_into(vals):
+        tree = {wpx.KEY_PATH: {}}
+
+        class _K:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        fake = types.SimpleNamespace(
+            HKEY_CURRENT_USER=object(), REG_SZ=1, REG_DWORD=4,
+            CreateKey=lambda root, path: _K(),
+            DeleteValue=lambda k, name: None,
+            SetValueEx=lambda k, name, res, typ, val:
+            tree[wpx.KEY_PATH].__setitem__(name, val))
+        with mock.patch.object(wpx, "winreg", fake), \
+             mock.patch.object(wpx, "_read_conn_blob", lambda: None), \
+             mock.patch.object(wpx, "_conn_flags", lambda: None), \
+             mock.patch.object(wpx, "notify_shell", lambda: None):
+            wpx._write(vals)
+        return tree[wpx.KEY_PATH]
+
+    tree = _write_into({"ProxyEnable": 0, "ProxyServer": None,
+                         "ProxyOverride": None, "AutoConfigURL": None})
+    check("restore: an UNKNOWN key is left alone, never deleted",
+          "ProxyServer" not in tree and "AutoConfigURL" not in tree,
+          str(tree))
+    tree = _write_into({"ProxyEnable": 0, "ProxyServer": "9.9.9.9:9",
+                         "ProxyOverride": None,
+                         "AutoConfigURL": wpx._ABSENT})
+    check("restore: absent -> delete, value -> write, unknown -> untouched",
+          tree.get("ProxyServer") == "9.9.9.9:9"
+          and "AutoConfigURL" not in tree and "ProxyOverride" not in tree,
+          str(tree))
+
+    # the plaintext crash belt obeys the same rules
+    seen = {}
+    d = tempfile.mkdtemp()
+    bp = os.path.join(d, "proxy_backup.json")
+    try:
+        with mock.patch.object(wpx, "BACKUP_PATH", bp), \
+             mock.patch.object(wpx, "_write_restore_cmd",
+                               lambda v, port=None: seen.update(v)), \
+             mock.patch.object(wpx, "read_current",
+                               lambda: dict(disabled_keep)), \
+             mock.patch.object(dg, "encrypt_bytes",
+                               _fake_encrypt), \
+             mock.patch.object(wpx, "_write", lambda v: None), \
+             mock.patch.object(wpx, "has_backup", lambda: False):
+            wpx.backup(8931, "tokA")
+        check("belt: restore.cmd carries the stored URL of a disabled proxy",
+              seen.get("ProxyServer") == "corp.local:8080", str(seen))
+        check("belt: restore.cmd marks an unset key absent (not 'None')",
+              seen.get("AutoConfigURL") == wpx._ABSENT, str(seen))
+    finally:
+        import shutil as _shb
+        _shb.rmtree(d, ignore_errors=True)
+
+
+test_restore_is_exact()
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

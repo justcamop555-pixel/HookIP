@@ -75,14 +75,41 @@ if not defined FAST (
 rem ---- native C++ helper (x64 release) --------------------------------
 rem The Python app keeps a pure-Python parser fallback, but the published
 rem x64 exe ships HookIPNative.dll and uses it by default.
+rem build_native.bat is INCREMENTAL: an up-to-date DLL costs ~0 s, so a
+rem code-only rebuild no longer pays ~10 s of MSVC for nothing. A build
+rem failure leaves NO DLL behind (the script deletes stale output first),
+rem so the exe can never silently bundle a previous binary.
 set NATIVE_DATA=
 if /i "%ARCH%"=="x64" (
   call packaging\build_native.bat
-  if errorlevel 1 exit /b 4
-  if exist "native\build\HookIPNative.dll" (
-    set NATIVE_DATA=--add-binary "native\build\HookIPNative.dll;assets"
+  if errorlevel 1 (
+    echo FAILED: the native helper did not build. The exe is NOT built,
+    echo        because shipping it without HookIPNative.dll would fall
+    echo        back to the slow Python parser on every connection.
+    exit /b 4
   )
-) else (
+  if not exist "native\build\HookIPNative.dll" (
+    echo FAILED: native\build\HookIPNative.dll is missing after the build.
+    exit /b 4
+  )
+  set NATIVE_DATA=--add-binary "native\build\HookIPNative.dll;assets"
+  rem dumpbin lives with cl.exe. build_native.bat exports the tool DIRECTORY
+  rem (PATH changes never reach the parent shell); put it on THIS PATH for
+  rem the export-manifest check.
+)
+rem EXPORT MANIFEST CHECK - OUTSIDE the if-block on purpose: %-expanded
+rem variables inside a ( ) block are expanded when the WHOLE block is parsed,
+rem so %VC_BIN_DIR% (set by build_native.bat DURING the block) would still
+rem read empty there and the check silently degraded to "dumpbin
+rem unavailable". It runs here, where delayed expansion is not needed.
+if defined NATIVE_DATA (
+  if defined VC_BIN_DIR if exist "%VC_BIN_DIR%dumpbin.exe" set "PATH=%VC_BIN_DIR%;%PATH%"
+  call :manifest_check "native\build\HookIPNative.dll"
+  if errorlevel 2 (
+    echo NOTE: dumpbin unavailable - export names not verified in the build.
+  ) else if errorlevel 1 exit /b 5
+)
+if not defined NATIVE_DATA (
   echo NOTE: no native helper built for %ARCH%; using the Python parser.
 )
 
@@ -95,6 +122,19 @@ taskkill /F /IM "%EXE_NAME%.exe" >nul 2>&1
 if not errorlevel 1 (
   echo Killed the running %EXE_NAME%.exe so the build can overwrite it...
   timeout /t 1 /nobreak >nul
+)
+
+rem STALE-ARTIFACT GUARD: a failed PyInstaller can leave the PREVIOUS exe
+rem in dist\, and every later "it did not change" report traces back to
+rem exactly that. The PREVIOUS artifact is moved aside and restored on any
+rem failure, so dist\ always holds the LAST GOOD build instead of a
+rem half-written file.
+rem (The "PermissionError ... _append_data_to_exe, attempt #1 / 20"
+rem warnings below are harmless: PyInstaller appends the PKG to a fresh
+rem exe while AV/indexing still has the previous file open, and it retries
+rem by design. The build still exits 0 and the exe is verified below.)
+if exist "dist\%EXE_NAME%.exe" (
+  move /y "dist\%EXE_NAME%.exe" "dist\%EXE_NAME%.exe.prev" >nul 2>&1
 )
 
 rem ---- version resource (generated from the LIVE __version__) -----------
@@ -136,18 +176,85 @@ python -m PyInstaller --onefile --windowed %CLEAN% --noconfirm ^
   --add-data "assets\hookip_test.ico;assets" ^
   --add-data "assets\hookip_32.png;assets" ^
   --add-data "assets\hookip_test_32.png;assets" ^
+  --add-data "FAQ.txt;." ^
   run_hookip.py
 if errorlevel 1 (
   echo.
-  echo FAILED: PyInstaller exited with an error — no exe was updated.
+  echo FAILED: PyInstaller exited with an error - no exe was updated.
+  if exist "dist\%EXE_NAME%.exe.prev" (
+    move /y "dist\%EXE_NAME%.exe.prev" "dist\%EXE_NAME%.exe" >nul 2>&1
+    echo Restored the previous dist\%EXE_NAME%.exe.
+  )
   exit /b 1
 )
 if not exist "dist\%EXE_NAME%.exe" (
   echo.
   echo FAILED: dist\%EXE_NAME%.exe was not produced.
+  if exist "dist\%EXE_NAME%.exe.prev" (
+    move /y "dist\%EXE_NAME%.exe.prev" "dist\%EXE_NAME%.exe" >nul 2>&1
+    echo Restored the previous dist\%EXE_NAME%.exe.
+  )
   exit /b 1
+)
+if exist "dist\%EXE_NAME%.exe.prev" del /q "dist\%EXE_NAME%.exe.prev" >nul 2>&1
+rem ---- FAQ.txt beside the exe (the FAQ tab reads it at RUN time) --------
+rem It is bundled too (--add-data above) so the tab works from a bare exe,
+rem but a visible copy is what the user can read, correct and replace
+rem without a rebuild - and it keeps the FAQ tab and the GitHub copy one
+rem file. A missing copy is copied here; an EXISTING one is never
+rem overwritten unless it is an exact copy of the shipped one.
+if exist "FAQ.txt" (
+  if exist "dist\FAQ.txt" (
+    fc /b "FAQ.txt" "dist\FAQ.txt" >nul 2>&1
+    if errorlevel 1 (
+      echo Note: dist\FAQ.txt is your local copy - left untouched.
+    ) else (
+      copy /y "FAQ.txt" "dist\FAQ.txt" >nul
+    )
+  ) else (
+    copy /y "FAQ.txt" "dist\FAQ.txt" >nul
+  )
+)
+if exist "dist\FAQ.txt" (
+  for %%f in ("dist\FAQ.txt") do set "FAQ_BYTES=%%~zf"
+  echo FAQ: dist\FAQ.txt  !FAQ_BYTES! bytes
+) else (
+  echo WARNING: FAQ.txt was not placed beside the exe - the FAQ tab will
+  echo          fall back to the copy inside the exe.
 )
 echo.
 echo Done: dist\%EXE_NAME%.exe
+rem ---- one-line build summary (size, hash, native status) --------------
+rem Saves the manual follow-up ("how big is it? which hash? is the DLL
+rem inside?") on every publish and every smoke test.
+for %%f in ("dist\%EXE_NAME%.exe") do set "EXE_BYTES=%%~zf"
+if exist "dist\FAQ.txt" for %%f in ("dist\FAQ.txt") do set "FAQ_BYTES=%%~zf"
+for /f "skip=1 tokens=* delims=" %%h in ('certutil -hashfile "dist\%EXE_NAME%.exe" SHA256') do if not defined EXE_SHA set "EXE_SHA=%%h"
+set "NATIVE_STATE=python-only"
+if defined NATIVE_DATA set "NATIVE_STATE=HookIPNative.dll bundled"
+echo Summary: %EXE_NAME%.exe  %EXE_BYTES% bytes  %NATIVE_STATE%
+if defined FAQ_BYTES echo FAQ beside it: dist\FAQ.txt  !FAQ_BYTES! bytes
+if defined EXE_SHA echo SHA-256: !EXE_SHA!
 endlocal
+exit /b 0
+
+rem ---- helper: does the DLL export what the Python bridge calls? --------
+rem A renamed/mangled export used to surface only at RUNTIME (the app fell
+rem back to the Python parser silently, and "the DLL is bundled" looked
+rem true). dumpbin runs here, where a link problem belongs, and a missing
+rem symbol fails the build before PyInstaller spends two minutes.
+:manifest_check
+where dumpbin >nul 2>&1
+if errorlevel 1 exit /b 2
+set "MISSING="
+for %%e in (hookip_native_abi hookip_parse_client_hello hookip_fragment_chunk ^
+            hookip_plan hookip_split_copy hookip_selftest) do (
+  dumpbin /nologo /exports "%~1" 2>nul | findstr /r /c:" %%e$" >nul 2>&1
+  if errorlevel 1 set "MISSING=!MISSING! %%e"
+)
+if defined MISSING (
+  echo FAILED: HookIPNative.dll is missing exports:!MISSING!
+  exit /b 1
+)
+echo Native exports verified: abi, parse_client_hello, fragment_chunk, plan, split_copy, selftest
 exit /b 0

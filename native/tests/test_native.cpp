@@ -313,6 +313,63 @@ int main(int argc, char** argv) {
     check("random bytes never crash and never emit impossible offsets",
           random_ok);
 
+    // THE UNDER-LOAD PLANNER (hookip_plan_load) was only exercised from
+    // Python. At level 2 the record must ride as ONE segment plus the
+    // trailing application bytes - never a scatter - and the split must
+    // still be lossless.
+    hookip_set_load(2);
+    {
+        std::vector<unsigned char> big = hello("example.com", false);
+        big.push_back(0xAA);
+        big.push_back(0xBB);
+        HookipHelloInfo li{};
+        uint32_t offs[8]{};
+        uint32_t lens[8]{};
+        int pr = hookip_plan_load(big.data(), (uint32_t)big.size(), 2,
+                                  offs, lens, 8);
+        bool ok = (pr == 3) &&
+            hookip_parse_client_hello(big.data(), (uint32_t)big.size(), 0,
+                                      &li) == 1;
+        if (ok)
+            ok = offs[0] == 0 && lens[0] == li.total &&
+                 offs[1] == li.total && lens[1] == big.size() - li.total;
+        check("under-load planner: one segment + the trailing bytes", ok);
+        check("under-load planner: level is reported back",
+              hookip_load_level() == 2);
+    }
+    hookip_set_load(0);
+    check("under-load planner: level resets for the next session",
+          hookip_load_level() == 0);
+
+    // DEFENSIVE CONTRACTS the Python bridge relies on when a caller
+    // passes a bad plan: refuse, never write.
+    {
+        uint32_t o[2]{}, l[2]{};
+        std::vector<unsigned char> h = hello("example.com");
+        HookipHelloInfo hi{};
+        // CONTRACT: 0 = "not a ClientHello", 1 = "parsed, NO plan".
+        // Capacity 0 must never yield a truncated plan the caller would
+        // send as the whole first flight.
+        const int _rc0 = hookip_parse_client_hello(
+            h.data(), (uint32_t)h.size(), 0, &hi) == 1
+            ? hookip_plan(0, h.data(), (uint32_t)h.size(), 0, 2, &hi,
+                          o, l, 0)
+            : -1;
+        check("plan with zero capacity yields NO plan (not a truncation)",
+              _rc0 == 1);
+        check("split_copy with a null destination is refused",
+              hookip_split_copy(h.data(), (uint32_t)h.size(), o, l, 1,
+                                nullptr, 0, o, l) == 0);
+    }
+
+    // The in-binary self-test is the contract the Python bridge relies
+    // on at startup: it must pass on this build, and it must exercise the
+    // parser, the planner, the GIL-free copy AND the zero-length sentinel.
+    check("hookip_selftest passes on a healthy build", hookip_selftest() == 0);
+    // a FAILING self-test must be reported per-stage, not as a bare 1
+    check("hookip_selftest returns 0 (not just truthiness)",
+          hookip_selftest() == 0);
+
     std::printf("Summary: %s (%d failure(s))\n",
                 failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;

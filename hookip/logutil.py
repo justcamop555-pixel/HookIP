@@ -12,6 +12,17 @@ from .perf import profile
 LEVEL_RANK = {"debug": 0, "info": 1, "ok": 1, "warn": 2, "error": 3}
 
 
+def _mtime_or_zero(path):
+    """mtime for a sort key; 0 when the file vanished or is unreadable.
+
+    Never raises: this feeds sorting/retention loops above directories the
+    user (or another process) can change underneath us."""
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0.0
+
+
 def purge_old_logs(log_dir, days, keep=""):
     """Delete session log files older than `days` (mtime-based).
 
@@ -49,6 +60,76 @@ def purge_old_logs(log_dir, days, keep=""):
     return removed
 
 
+def _create_file_rw():
+    """(ctypes, CreateFileW bound to a use_last_error DLL) - CACHED.
+
+    attach_file() runs once per session, but open_shared() is also the
+    reader used by every .hlog export; re-declaring argtypes on each
+    call was measurable noise, and the plain kernel32 binding cannot
+    report WHY an open was refused (ctypes.GetLastError() observes 0).
+    use_last_error=True makes ctypes.get_last_error() the real code.
+    """
+    global _CFW
+    if _CFW is not None:
+        return _CFW
+    import ctypes
+    cfw = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+    cfw.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                    ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+                    ctypes.c_void_p]
+    cfw.restype = ctypes.c_void_p
+    _CFW = (ctypes, cfw)
+    return _CFW
+
+
+_CFW = None
+
+
+def open_shared(path, mode="a"):
+    """Open a session log so OTHER readers can still open it.
+
+    Python's open() on Windows uses a CRT share mode that denies every
+    other opener (even the same user): a session .hlog could not be read,
+    copied or exported while the app owned it - "PermissionError:
+    [Errno 13]" on the user's OWN file. This requests
+    FILE_SHARE_READ | WRITE | DELETE and falls back to the plain open()
+    (and its honest error) only when the sharing open itself fails."""
+    if os.name != "nt":
+        return open(path, mode, encoding="utf-8")
+    import msvcrt
+    ctypes, cfw = _create_file_rw()
+    k32 = ctypes.windll.kernel32
+    GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
+    OPEN_ALWAYS = 4
+    SHARE_ALL = 0x1 | 0x2 | 0x4
+    FILE_ATTRIBUTE_NORMAL = 0x80
+    access = GENERIC_WRITE | GENERIC_READ
+    h = cfw(os.fspath(path), access, SHARE_ALL, None,
+            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, None)
+    if not h or h == ctypes.c_void_p(-1).value:
+        # the sharing open was REFUSED (an empty/denied ACL is the usual
+        # cause - see dataguard.empty_dacl_paths). Say WHICH Win32 error
+        # instead of folding it into the CRT's generic EACCES: the app
+        # surfaces this string once per session and it is the only clue a
+        # user has before the next start repairs the folder.
+        err = int(ctypes.get_last_error()) or 0
+        try:
+            return open(path, mode, encoding="utf-8")
+        except OSError as exc:
+            if err:
+                raise OSError(exc.errno or err,
+                              f"{exc.strerror} (shared open refused: "
+                              f"Windows error {err})") from exc
+            raise
+    try:
+        fd = msvcrt.open_osfhandle(h, os.O_APPEND | os.O_WRONLY
+                                   | os.O_BINARY | os.O_NOINHERIT)
+    except OSError:
+        k32.CloseHandle(ctypes.c_void_p(h))
+        return open(path, mode, encoding="utf-8")
+    return open(fd, "a", encoding="utf-8")
+
 class Log:
     def __init__(self, maxlen=None):
         # default buffer scales with the hardware tier (perf.py): a 2-core
@@ -60,6 +141,9 @@ class Log:
         self._lock = threading.Lock()
         self._buf = deque(maxlen=maxlen)
         self._subs = []
+        # called (no args) after every SCREEN-visible write: the app uses
+        # it to wake a sleeping log pump instead of polling for it
+        self.on_write: Any = None
         # real .hlog handle, or a duck-typed fake in tests — hence Any
         self._file: Any = None
         self.file_error = None     # last file-sink failure, surfaced once
@@ -102,7 +186,7 @@ class Log:
                 if path.endswith(".log"):
                     path = path[:-4] + ".hlog"
                 os.makedirs(os.path.dirname(path), exist_ok=True)
-                fh = open(path, "a", encoding="utf-8")
+                fh = open_shared(path, "a")
                 fh.write(dataguard.encrypt_line(
                     f"# HookIP session log started {time.strftime('%Y-%m-%d %H:%M:%S')}",
                     magic=dataguard.LOG_MAGIC) + "\n")
@@ -150,7 +234,12 @@ class Log:
         try:
             files = [p for pat in ("hookip_*.log", "hookip_*.hlog")
                      for p in glob.glob(os.path.join(log_dir, pat))]
-            files = sorted(files, key=os.path.getmtime, reverse=True)
+            # A FILE THAT VANISHES BETWEEN glob() AND stat() USED TO ABORT
+            # THE WHOLE SWEEP (the OSError escaped the sort key, so no
+            # retention ran that session and every file stayed). A missing
+            # mtime sorts as 0 = oldest, which is the safe direction for a
+            # delete-the-old-ones sweep.
+            files = sorted(files, key=_mtime_or_zero, reverse=True)
             for old in files[keep:]:
                 os.remove(old)
         except OSError:
@@ -199,6 +288,14 @@ class Log:
                         self.file_error = str(exc)
             # ALWAYS buffered — a failed write used to lose the entry too
             self._buf.append(entry)
+            # WAKE THE VIEW: a stopped app's log pump sleeps between reads
+            # (see App._pump_log); whoever writes says so instead of the
+            # pump polling an empty queue four times a second forever.
+            if self.on_write is not None and screen:
+                try:
+                    self.on_write()
+                except Exception:      # noqa: BLE001 - a wake-up hook
+                    pass
             if level == "warn":
                 self._n_warn += 1
             elif level == "error":
@@ -244,6 +341,10 @@ class Log:
         """
         with self._lock:
             return (self._n_warn, self._n_error)
+
+    def has_pending(self):
+        """True when a screen reader has entries to take (cheap)."""
+        return bool(self._buf)
 
     def drain(self):
         """Atomically return and clear all buffered entries."""

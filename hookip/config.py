@@ -107,11 +107,15 @@ DEFAULTS = {
     "proxy_mode": "manual",       # manual | pac | both
     "excluded": ["localhost", "*.local", "*.lan", "127.0.0.1"],
     "remember": True,
+    "fullscreen_allowed": False,   # maximize / fullscreen of the main
+                                   # window (off = fixed-size frame)
     "minimize_to_tray": True,
     "start_with_windows": False,  # HKCU Run-key autostart (Settings → Startup)
-    "env_proxy": False,           # also set HTTP_PROXY/HTTPS_PROXY (HKCU env) while running — for CLI tools that ignore the system proxy
     "pac_token": "",              # stable PAC URL token (generated once)
     "upstream_proxy": "",         # network's own mandatory proxy (restricted Wi-Fi), "" = none
+    "auto_moving_proxy": True,    # re-apply the proxy when the network
+                                   # swaps it / re-addresses us mid-session
+    "env_proxy": False,           # (see below)
     "upstream_failover": True,    # when the network's proxy is DEAD (not refusing): try direct so the outage does not kill the whole session
     "strat_memory": {},           # host -> ClientHello strategy that last worked (persisted)
     "log_retention_days": 14,     # session logs older than this are purged; 0 = keep forever
@@ -173,7 +177,8 @@ class Config:
         if clean.get("proxy_mode") not in ("manual", "pac", "both"):
             clean["proxy_mode"] = DEFAULTS["proxy_mode"]
         for k in ("doh_enabled", "verbose", "remember", "minimize_to_tray",
-                  "start_with_windows", "env_proxy", "upstream_failover"):
+                  "start_with_windows", "env_proxy", "upstream_failover",
+                  "fullscreen_allowed"):
             if not isinstance(clean.get(k), bool):
                 clean[k] = DEFAULTS[k]
         if not isinstance(clean.get("excluded"), list) or \
@@ -412,6 +417,38 @@ class Config:
             return c                 # to preserve, leave it alone
         return cls(loaded)
 
+    def _persist_view(self):
+        """The dict that is actually WRITTEN to disk.
+
+        LIVE IS NOT THE SAME AS SAVED. Two fields hold a runtime value
+        that must never survive a restart:
+
+          * `port` after a fallback bind (the listener moved to 18890/…
+            because the configured port was taken; saving it silently
+            replaced the user's choice, and an OS-assigned port can sit
+            inside a Windows reserved range so the NEXT launch failed to
+            bind what HookIP had saved for itself);
+          * `upstream_proxy` when it came from NETWORK DETECTION (a
+            corporate/hotel proxy); persisting it chains HookIP through
+            a dead LAN proxy on the next launch at home.
+
+        This lives HERE, not in the UI's save helper, because the proxy
+        ticker also saves (strategy memory, every 5 minutes and on stop)
+        and used to write both runtime values straight to disk - the
+        "settings changed by themselves" report.
+        """
+        data = dict(self._data)
+        pf = self.__dict__.get("_port_fallback_from")
+        if pf:
+            try:
+                data["port"] = int(pf)
+            except (TypeError, ValueError):
+                pass
+        if self.__dict__.get("_persist_upstream_set", False):
+            data["upstream_proxy"] = str(
+                self.__dict__.get("_persist_upstream") or "")
+        return data
+
     def save(self):
         tmp = None
         try:
@@ -452,7 +489,7 @@ class Config:
             # the recovery path when a cleanup/security tool later deletes
             # or truncates the primary file.
             payload = dataguard.encrypt_bytes(
-                json.dumps(self._data, indent=2).encode("utf-8"))
+                json.dumps(self._persist_view(), indent=2).encode("utf-8"))
             # atomic write: settings.json is replaced only after the temp
             # file is fully on disk — a crash or power loss mid-save can no
             # longer corrupt the settings file (it used to truncate it)

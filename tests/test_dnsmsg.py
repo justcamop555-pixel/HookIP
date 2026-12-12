@@ -1,4 +1,4 @@
-"""Tests for hookip.dnsmsg — wire format, no network.
+﻿"""Tests for hookip.dnsmsg â€” wire format, no network.
 Run: python tests/test_dnsmsg.py"""
 import os
 import struct
@@ -103,7 +103,7 @@ def test_qname_filter():
           and "9.9.9.9" in [v for (_n, t, _ttl, v) in answers if t == dm.TYPE_A],
           str(answers))
 
-    # A record BEFORE the CNAME in the answer section — the old single-pass
+    # A record BEFORE the CNAME in the answer section â€” the old single-pass
     # filter dropped it (alias still unknown) and the domain looked dead
     resp4 = build_resp("chain.test", [
         ("alias.test", dm.TYPE_A, 60, b"\x0c\x0c\x0c\x0c"),   # before CNAME!
@@ -129,7 +129,7 @@ def test_qname_filter():
           rcode == 0 and a == ["15.15.15.15"] and len(aaaa) == 1
           and "unrelated" not in str(answers), str(answers))
 
-    # no qname -> old behaviour (all records), tests keep working
+    # no qname -> old behavior (all records), tests keep working
     rcode, answers = dm.parse_response(resp)
     check("no qname: all records returned (back-compat)", len(answers) == 3)
 
@@ -141,7 +141,7 @@ def test_qname_filter():
 
 # ---- 3. compression pointers + record shapes -------------------------
 def test_compression_pointers():
-    """Real resolvers pointer-compress owner names — the answer records
+    """Real resolvers pointer-compress owner names â€” the answer records
     must decode through 0xC0 pointers (with the resume position right)."""
     q = enc_name("ptr.test")
     # header(12) + question(name+qtype+qclass); answer owner = pointer to
@@ -236,11 +236,11 @@ for label, bad in [
         check(f"invalid: {label} raises ValueError", False, repr(exc))
 
 # round trip: hand-built response where the CNAME appears AFTER its A record
-# (order-independent chain, then extract_ips) — plus qname filter drops
+# (order-independent chain, then extract_ips) â€” plus qname filter drops
 # unrelated A records
 resp = (b"\xab\xcd\x81\x80\x00\x01\x00\x03\x00\x00\x00\x00"
         b"\x07example\x03com\x00\x00\x01\x00\x01"
-        # answer 1: unrelated A (web.test) — must be DROPPED
+        # answer 1: unrelated A (web.test) â€” must be DROPPED
         b"\x03web\x04test\x00\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x09\x09\x09\x09"
         # answer 2: A for example.com (appears BEFORE the CNAME)
         b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04"

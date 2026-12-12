@@ -665,5 +665,44 @@ def test_restore_guard_skips_already_fixed_registry():
 
 test_restore_guard_skips_already_fixed_registry()
 
+
+def test_forced_stop_channel():
+    """The watchdog used to restore the internet and EXIT, leaving the app
+    alive with running=True. When a wedged UI thread thawed, its drift
+    guard re-applied HookIP over the restored settings and the user got a
+    restore/reapply flap every ~40 s. The forced-stop event is the fix."""
+    name = winproxy.forced_stop_event_name(os.getpid())
+    check("forced stop: the event name is per-session",
+          name == f"HookIP_ForcedStop_{os.getpid()}", name)
+    h = winproxy.create_forced_stop_event(os.getpid())
+    try:
+        check("forced stop: the app can create the event", h is not None, "")
+        check("forced stop: it starts unsignalled",
+              winproxy.wait_forced_stop(h, 0) is False, "")
+        check("forced stop: the watchdog can signal it",
+              winproxy.signal_forced_stop(os.getpid()) is True, "")
+        check("forced stop: the app observes the signal",
+              winproxy.wait_forced_stop(h, 50) is True, "")
+    finally:
+        if h:
+            try:
+                _k32.CloseHandle(h)
+            except OSError:
+                pass
+    check("forced stop: no event -> the wait is a quiet False",
+          winproxy.wait_forced_stop(None, 0) is False
+          and winproxy.signal_forced_stop(99999999) is False, "")
+
+    src = __import__("inspect").getsource(wd.main)
+    check("forced stop: the unresponsive path signals before restoring",
+          src.index("signal_forced_stop") < src.index("reason=\"unresponsive\""),
+          "")
+    check("forced stop: a clean stop during the grace is not a freeze",
+          src.count("WaitForSingleObject(h_parent, 0)") >= 2, "")
+
+
+test_forced_stop_channel()
+
+
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

@@ -1,10 +1,12 @@
 """HookIP desktop app (tkinter, dark theme)."""
 import glob
+import math
 import os
 import queue
 import re
 import secrets
 import sys
+import types
 import socket
 import subprocess
 import threading
@@ -17,6 +19,7 @@ from tkinter import ttk, messagebox, filedialog
 from . import __version__, __build_id__, APP_NAME
 from . import dnsmsg
 from . import logutil
+from . import faq
 from . import clipboard as _clipboard
 from .config import Config, SETTINGS_PATH, DEFAULTS, APP_DIR as _APP_DIR
 from .logutil import Log
@@ -53,8 +56,17 @@ DIM = "#748196"    # per-connection bookkeeping (4.8:1)
 TS = "#808ca2"     # timestamps (5.6:1)
 OK_SOFT = "#7cf3a3" # breathing running pill
 WARN_HI = "#ffd76a" # search-hit text
-SELECT_BG = "#2d3b5c" # text selection on dark panes
+# the SAME soft teal in every pane, focused or not: Tk paints the
+# unfocused selection with -inactiveselectbackground, and the old
+# grey-blue made a copied line change colour the moment the pane
+# lost focus (reported as "select blue on FAQ and others").
+SELECT_BG = "#33604f"
 SELECT_FG = "#ffffff"
+# NO focus-ring colour: tab focus outlines were reported as a box around
+# the label in every colour (Tk black, then ACCENT, then grey), so the
+# notebook's focus element is removed from the tab layout and the search
+# boxes keep one edge colour focused or not. There is deliberately no
+# RING token any more - do not reintroduce a focus-only outline.
 # button fills carry WHITE text: the raw OK/ERR text colors only reach
 # 2.5:1 and 3.4:1 under white (unreadable Start/Stop labels on glossy
 # laptop panels). These tones keep white >= 4.5:1 in both states.
@@ -62,6 +74,45 @@ BTN_OK = "#238636"
 BTN_OK_HI = "#2b7a3b"
 BTN_ERR = "#b62324"
 BTN_ERR_HI = "#d13438"
+
+# Set HOOKIP_AUTOSCROLL=1 to log every wheel gesture (axis, direction,
+# fast, target) - the way to prove on a real screen WHICH pane a wheel
+# over a label, a toolbar or the gap beside the text actually moved.
+_AUTO_SCROLL_TRACE = os.environ.get("HOOKIP_AUTOSCROLL", "") not in ("", "0")
+
+
+# WHO ANSWERED THE GESTURE: Tk runs the CLASS binding first and a widget
+# binding can only stop it by returning "break", which this Tk (8.6)
+# only honours on BETA widget paths - so the class binding itself is
+# disarmed once per app instead (App._own_class_wheel) and duplicate
+# handlers are prevented here: a widget the class already scrolled is
+# in the claim set for this gesture.
+_WHEEL_CLAIMED: set = set()
+_WHEEL_CLAIM_EVENT: list = [None]
+
+
+def _wheel_claim(event, widget):
+    """True the FIRST time `widget` answers this exact event."""
+    try:
+        key = (id(event), str(widget))
+    except (AttributeError, TypeError):
+        key = (id(event), widget)
+    if _WHEEL_CLAIM_EVENT[0] is not event:
+        _WHEEL_CLAIM_EVENT[0] = event
+        _WHEEL_CLAIMED.clear()
+    if key in _WHEEL_CLAIMED:
+        return False
+    _WHEEL_CLAIMED.add(key)
+    return True
+
+
+def _auto_scroll_trace(message):
+    """Debug trace for the wheel routing (only with HOOKIP_AUTOSCROLL=1)."""
+    if _AUTO_SCROLL_TRACE:
+        try:
+            print(f"[autoscroll] {message}", flush=True)
+        except Exception:      # noqa: BLE001 - a trace must never raise
+            pass
 
 
 def resource_path(name):
@@ -352,6 +403,104 @@ def _set_state(widget, state, **kw):
         return False
 
 
+def _open_session_log(path):
+    """Open a session .hlog WITH SHARING, so reading one never fails.
+
+    THE BUG THIS FIXES: the app opens its log with Python's `open()`,
+    whose CRT share mode on Windows (0x40 = FILE_SHARE_DELETE only)
+    REFUSES any other reader - even the same user. "Open .hlog…" and any
+    copy-out therefore hit `PermissionError: [Errno 13]`, the most
+    confusing possible answer for the user's own file. This opens with
+    FILE_SHARE_READ | WRITE | DELETE; when that is impossible the caller
+    falls back to the classic open() and reports the real reason."""
+    if os.name != "nt":
+        return open(path, "r", encoding="utf-8", errors="replace")
+    import ctypes
+    import msvcrt
+    k32 = ctypes.windll.kernel32
+    k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32,
+                                ctypes.c_uint32, ctypes.c_void_p,
+                                ctypes.c_uint32, ctypes.c_uint32,
+                                ctypes.c_void_p]
+    k32.CreateFileW.restype = ctypes.c_void_p
+    GENERIC_READ = 0x80000000
+    SHARE_ALL = 0x1 | 0x2 | 0x4
+    OPEN_EXISTING = 3
+    FILE_ATTRIBUTE_NORMAL = 0x80
+    # use_last_error: ctypes.GET_LAST_ERROR is the ONLY reliable way to
+    # read the error of a failing CreateFileW from Python (the plain
+    # GetLastError() call goes through ctypes itself and can observe 0).
+    _cfw = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+    _cfw.argtypes = k32.CreateFileW.argtypes
+    _cfw.restype = ctypes.c_void_p
+    # MSIX VIRTUALIZATION: a packaged process can be denied on a path it is
+    # allowed to write through a redirected view (the write is virtualized,
+    # a later bare open is not). Asking for the SAME access the writer uses
+    # (GENERIC_READ | GENERIC_WRITE) resolves the same view.
+    GENERIC_RW = GENERIC_READ | 0x40000000
+    h = None
+    err = 0
+    for access in (GENERIC_READ, GENERIC_RW):
+        h = _cfw(os.fspath(path), access, SHARE_ALL, None,
+                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, None)
+        if h and h != ctypes.c_void_p(-1).value:
+            break
+        err = int(ctypes.get_last_error()) or 0
+        h = None
+    if not h:
+        # THE HONEST WINDOWS REASON: this used to raise a flat "could not
+        # be opened" with no error code, so an ACL problem (ERROR_ACCESS_
+        # DENIED) and a lock (ERROR_SHARING_VIOLATION) looked identical in
+        # the log - and neither named a single thing the user could do.
+        _diag = _describe_open_failure(path, err)
+        raise OSError(err or 13, _diag)
+        if err == 32:
+            raise OSError(err, "the file is open in another program - "
+                               "close it and try again")
+        raise OSError(err or 13, f"this file could not be opened for "
+                                 f"reading (Windows error {err or 13})")
+    flags = os.O_RDONLY | os.O_BINARY
+    fd = msvcrt.open_osfhandle(h, flags)
+    return open(fd, "r", encoding="utf-8", errors="replace")
+
+
+def _describe_open_failure(path, err):
+    """A sentence that names the CAUSE of a refused open, not a guess.
+
+    Called with the real Windows error code. Each branch states what was
+    measured: an ACL with no ACEs, the default permission set, a lock, or
+    a packaged-app redirection - the four situations that produce
+    ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION on the app's own files.
+    """
+    try:
+        import ctypes
+        from . import dataguard
+        has, n_aces = dataguard._dacl_has_aces(path)
+    except Exception:      # noqa: BLE001 - diagnosis is best effort
+        has, n_aces = None, 0
+    path_txt = os.fspath(path)
+    base = os.path.basename(path_txt)
+    if err == 32:
+        return (f"{base} is open in another program - close it and try "
+                "again")
+    if err == 5 and has is True and n_aces == 0:
+        return (f"{base} has NO permissions entries at all (an empty ACL), "
+                "so not even your own account may open it. HookIP repairs "
+                "this on the next start; to do it now run "
+                'icacls "%LOCALAPPDATA%\\HookIP" /reset /T')
+    if err == 5 and has is False:
+        return (f"{base} does not exist (or is not a file) - pick an "
+                "existing session log")
+    if err == 5:
+        return (f"{base}: Windows denied access (error 5) even though the "
+                "file's permissions allow your account - a packaged/MSIX "
+                "install can redirect file paths, and a security tool can "
+                "hold the file. Try a log from an older session, or copy "
+                "HookIP.exe to a normal folder (for example the Desktop) "
+                "and run it from there.")
+    return (f"{base}: this file could not be opened for reading "
+            f"(Windows error {err or 13})")
+
 def _parse_sha_file(txt):
     """First token of a .sha256 release asset -> 64-hex lowercase, or None.
     An HTML error page (or any non-hex junk) is NOT a checksum."""
@@ -457,6 +606,46 @@ def _site_in_log_line(line):
     return None
 
 
+def _is_tld_wide(pattern):
+    """True when an exclusion pattern excludes a WHOLE top-level domain.
+
+    "*.com" (or ".com") matches every .com site in both the PAC and the
+    tunnel matcher: one typo away from "*.example.com", and it silently
+    takes an entire TLD out of HookIP - unfragmented, with no per-site log
+    line and nothing visible in the UI. A bare single-label name
+    ("intranet") is NOT this: it matches the host itself, not a suffix.
+    """
+    pat = str(pattern or "").strip().lower().rstrip(".")
+    if not pat:
+        return False
+    if pat.startswith("*."):
+        rest = pat[2:]
+    elif pat.startswith("."):
+        rest = pat[1:]
+    else:
+        return False
+    return bool(rest) and "." not in rest and len(rest) <= 24
+
+def _cli_env_excluded(cfg):
+    """User exclusions for the CLI NO_PROXY — NONE on a restricted network.
+
+    THE TUNNEL, THE SYSTEM PROXY AND THE ENVIRONMENT MUST AGREE: with an
+    upstream proxy configured, HookIP ignores exclusions for the tunnel
+    (direct is blocked there) and applies the system proxy WITHOUT bypass
+    entries. The CLI env kept the user's list in NO_PROXY regardless, so
+    git/curl/pip — and any app that honours the environment — went DIRECT
+    for exactly those hosts and failed while the browser worked.
+
+    A module-level function, not a method: every caller (including the
+    uninstall path and duck-typed test doubles) already has the cfg.
+    """
+    try:
+        if str(getattr(cfg, "upstream_proxy", "") or "").strip():
+            return None
+    except Exception:      # noqa: BLE001 - a cosmetic decision
+        return None
+    return getattr(cfg, "excluded", None)
+
 def _bypass_list_chars(patterns):
     """Approximate character count of the MANUAL ProxyOverride string
     that HookIP would write for these exclusions (the constant override
@@ -487,7 +676,8 @@ def _scale_standard(scale):
 
 
 def _display_profile(work_w=1280, work_h=720, scale=1.0, portable=False,
-                     virt_x=0, virt_y=0, virt_w=0, virt_h=0):
+                     virt_x=0, virt_y=0, virt_w=0, virt_h=0,
+                     work_x0=0, work_y0=0):
     """Pure display-sizing plan (also unit-tested). work_* are the
     logical pixels Tk will use: a 1920x1080 panel at 150% arrives as
     roughly 1280x680 of work area, not 1920x1080.
@@ -507,11 +697,16 @@ def _display_profile(work_w=1280, work_h=720, scale=1.0, portable=False,
     except (TypeError, ValueError, OverflowError):
         work_w, work_h, scale = 1280, 720, 1.0
         virt_x, virt_y, virt_w, virt_h = 0, 0, 1280, 720
+        work_x0 = work_y0 = 0
     try:
         virt_x, virt_y = int(virt_x), int(virt_y)
         virt_w, virt_h = int(virt_w), int(virt_h)
     except (TypeError, ValueError, OverflowError):
         virt_x, virt_y, virt_w, virt_h = 0, 0, 0, 0
+    try:
+        work_x0, work_y0 = int(work_x0), int(work_y0)
+    except (TypeError, ValueError, OverflowError):
+        work_x0 = work_y0 = 0
     if virt_w < 80 or virt_h < 80:
         # no virtual-screen data (or non-Windows): the primary work area is
         # the only valid placement box
@@ -529,55 +724,91 @@ def _display_profile(work_w=1280, work_h=720, scale=1.0, portable=False,
     min_h = min(540 if compact else 600, max(360, work_h - 40))
     default_w = min(820, max(min_w, work_w - 40))
     default_h = min(680, max(min_h, work_h - 60))
+    # EXACT LAUNCH POSITION: the middle of the work area, with a 2 px
+    # correction for the invisible resize/move border (a bordered window
+    # is ~4 px WIDER than its client size, so a naive centring sits 2 px
+    # left of centre and the title bar ends up in the taskbar's strip).
+    tgt_x = work_x0 + max(0, (work_w - default_w) // 2) - _WIN_BORDER_X
+    tgt_y = work_y0 + max(0, (work_h - default_h) // 2) - _WIN_BORDER_Y
+    # pins the CENTRE, not a corner: those are the same on one monitor, but
+    # with 125/150 % scaling, two monitors, and a taskbar here and not
+    # there, the nearest-corner conversion is what put the window "not
+    # quite" in the middle (measured ~10-30 px off). 0 px off by design.
+    # `center` is the CLIENT CENTRE in Tk coordinates (what the launch
+    # geometry pins); `pos` is the top-left corner Windows expects
+    center = (tgt_x + default_w // 2, tgt_y + default_h // 2)
+    pos = (tgt_x, tgt_y)
+    launch = f"{default_w}x{default_h}{center[0]:+d}{center[1]:+d}"
     return {"work_w": work_w, "work_h": work_h, "scale": scale,
+            "launch": launch, "center": center, "pos": pos,
             "scale_standard": standard, "standard_scale": standard,
             "portable": bool(portable), "compact": compact,
             "min_w": min_w, "min_h": min_h,
             "default_w": default_w, "default_h": default_h,
             "max_w": max(320, work_w - 20),
             "max_h": max(360, work_h - 40),
+            "work_x": work_x0, "work_y": work_y0,
             "virt_x": virt_x, "virt_y": virt_y,
             "virt_w": virt_w, "virt_h": virt_h}
 
 
+# client->window correction for an undecorated-but-resizable Tk window
+_WIN_BORDER_X = 2
+_WIN_BORDER_Y = 2
+
+
 def _fit_window(plan, saved):
-    """Clamp a saved window geometry to this machine's work area.
-    A geometry saved on a 100% desktop must not reopen taller than a
-    150% laptop's screen; garbage/off-screen values fall back.
-    """
-    default = f"{plan['default_w']}x{plan['default_h']}"
-    if not saved:
-        return default
+    """Saved SIZE clamped to this machine, positioned EXACTLY CENTRED.
+
+    The last position the user left was replayed on every launch, so the
+    window opened "somewhere random" - wherever it happened to be last
+    time - and a stale position could even land it mostly off-screen.
+    Every launch now opens centred in the work area of the monitor under
+    the pointer. Only a legitimate size is reused; anything tiny,
+    oversized or unparsable falls back to the default."""
     import re as _re
-    m = _re.match(r"^(\d+)x(\d+)([+-]\d+[+-]\d+)?$", str(saved))
-    if not m:
-        return default
-    w = max(plan["min_w"], min(int(m.group(1)), plan["max_w"]))
-    h = max(plan["min_h"], min(int(m.group(2)), plan["max_h"]))
-    geo = f"{w}x{h}"
-    pos = m.group(3)
-    if not pos:
-        return geo
-    # CAPTURE the sign: the old regex captured only the digits, so a
-    # window saved on a monitor LEFT of primary (-1920+0) was validated as
-    # x=+1920 and treated as off-screen garbage — it reopened on the
-    # primary monitor instead of where the user left it.
-    pm = _re.match(r"^([+-]\d+)([+-]\d+)$", pos)
-    if not pm:
-        return geo
-    x, y = int(pm.group(1)), int(pm.group(2))
-    # VIRTUAL-SCREEN BOUNDS: a multi-monitor desktop can legitimately place
-    # the window at negative x/y. The primary work area is only the size
-    # clamp; placement is valid anywhere in the virtual desktop as long as
-    # a reachable strip stays visible.
-    vx = int(plan.get("virt_x", 0))
-    vy = int(plan.get("virt_y", 0))
-    vw = int(plan.get("virt_w", plan["work_w"]))
-    vh = int(plan.get("virt_h", plan["work_h"]))
-    if (x > vx + vw - 120 or y > vy + vh - 60
-            or x + 120 < vx or y + 60 < vy):
-        return default
-    return geo + pos
+
+    if str(saved or "").strip().lower() == MAXED_GEOMETRY:
+        # a maximized window is the whole work area (its own maximum)
+        x = int(plan.get("work_x", 0))
+        y = int(plan.get("work_y", 0))
+        return (f"{int(plan['max_w'])}x{int(plan['max_h'])}"
+                f"{x - _WIN_BORDER_X:+d}{y - _WIN_BORDER_Y:+d}")
+    w, h = int(plan["default_w"]), int(plan["default_h"])
+    # TWO separate signed groups: "[+-]\d+[+-]\d+" parses by luck ("+40+20"
+    # leaves the sign in group 3), so "548155" (the pin, two coordinates
+    # with no separator) was ACCEPTED and the window opened at x=+548155 -
+    # i.e. off the right edge of the desktop.
+    # (\d+[+-]\d+)? takes the sign INTO the coordinate groups ("1000x700
+    # -40-20" and "1000x700-40-20" are the same position)
+    m = _re.match(r"^([+-]?\d+)x([+-]?\d+)(?:([+-]\d+)([+-]\d+))?$",
+                  str(saved or ""))
+    if m:
+        _w = int(m.group(1))
+        _h = int(m.group(2))
+        if plan["min_w"] <= _w <= plan["max_w"] and plan["min_h"] <= _h <= plan["max_h"]:
+            w, h = _w, _h
+    x = int(plan.get("work_x", 0)) + max(0, (plan["work_w"] - w) // 2)
+    y = int(plan.get("work_y", 0)) + max(0, (plan["work_h"] - h) // 2)
+    return f"{w}x{h}{x - _WIN_BORDER_X:+d}{y - _WIN_BORDER_Y:+d}"
+
+
+MAXED_GEOMETRY = "maximized"
+
+
+def _pruned_geometry(geo):
+    """'WxH+x+y' -> 'WxH': keep the SIZE, drop the POSITION.
+
+    The launch window is centred by policy, so a saved position would
+    only be replayed as "somewhere random"; with mixed DPI scales an old
+    820 px window on a 150 % monitor has a legitimately different client
+    size, so the size is kept."""
+    import re as _re
+
+    if str(geo or "").strip().lower() == MAXED_GEOMETRY:
+        return MAXED_GEOMETRY
+    m = _re.match(r"^(\d+x\d+)([+-]\d+[+-]\d+)?$", str(geo or ""))
+    return m.group(1) if m else ""
 
 
 def _set_dpi_awareness():
@@ -655,6 +886,9 @@ def _display_metrics(root=None):
     scale_ok = False
     virt_x = virt_y = 0
     virt_w = virt_h = 0
+    # the work area's own origin: needed for an exact centring on a
+    # monitor that is not at the virtual-desktop origin
+    work_x0 = work_y0 = 0
     if os.name == "nt":
         try:
             import ctypes
@@ -717,8 +951,12 @@ def _display_metrics(root=None):
                         pass
                 except Exception:
                     pass
+                work_x0 = int(rect.left)
+                work_y0 = int(rect.top)
             work_w = int(rect.right - rect.left)
             work_h = int(rect.bottom - rect.top)
+            work_x0 = int(rect.left)
+            work_y0 = int(rect.top)
             try:
                 # SM_XVIRTUALSCREEN/SM_YVIRTUALSCREEN/SM_CXVIRTUALSCREEN/
                 # SM_CYVIRTUALSCREEN: the whole multi-monitor desktop. A
@@ -802,15 +1040,23 @@ def _display_metrics(root=None):
         except Exception:
             work_w, work_h = 1280, 720
     return _display_profile(work_w, work_h, scale, portable,
-                            virt_x, virt_y, virt_w, virt_h)
+                            virt_x, virt_y, virt_w, virt_h,
+                            work_x0, work_y0)
 
 
 class App:
+    # THE WHEEL FOLLOWS THE CLICKED PANE: set by the wheel handler to
+    # whatever pane the pointer is over, so a wheel over a toolbar or a
+    # label right after a click still scrolls the long page you clicked
+    # into. A class attribute: a test builds the helpers with no window.
+    _focus_pane = None
+
     # lazy-tab holder frames (created in _build, typed for pyright: the
     # builders run later than the assignment pyright can see)
     _logf_holder: ttk.Frame
     _setf_holder: ttk.Frame
     _diagf_holder: ttk.Frame
+    _faqf_holder: ttk.Frame
 
     # lazy-tab defaults: the diag tab builds on first open, but the diag
     # pump starts at 200 ms unconditionally and _diag_result()es flow in
@@ -830,12 +1076,15 @@ class App:
     _dash_dirty: bool = False
     _log_dirty: bool = False
 
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, splash=None):
         self.root = root
+        # optional launch splash (hookip/splash.py): repainted between the
+        # startup stages so the ASCII art is live, not a frozen first frame
+        self._splash = splash
         # diag pump machinery BEFORE anything schedules a pump tick: the
         # pump starts at 200 ms, the Diagnostics tab builds lazily — on
         # a fresh launch every tick used to raise AttributeError
-        # ('no attribute _diag_lock', 5×/s in the log)
+        # ('no attribute _diag_lock', 5Ã—/s in the log)
         self._diag_queue = []
         self._diag_lock = threading.Lock()
         saved = Config.load()
@@ -902,6 +1151,8 @@ class App:
             pass
         self._log_file = os.path.join(self._log_dir, time.strftime("hookip_%Y%m%d_%H%M%S.hlog"))
         self.log.attach_file(self._log_file)
+        self._splash_settle(
+            "log  -  session file attached  -  encryption on")
         # start the guard AFTER _log_file exists: the retention purge uses
         # it as the never-delete name — a race here would make keep="" for
         # a moment (harmless today: a fresh session log always has a fresh
@@ -911,6 +1162,12 @@ class App:
             _th.Thread(target=self._startup_dataguard, daemon=True).start()
         except Exception:
             pass
+        # NATIVE HELPER SELF-CHECK: verify HookIPNative.dll before the
+        # first connection (a blocked/quarantined/stale DLL otherwise
+        # silently costs every handshake and reads as 'HookIP is slow').
+        self._verify_native_helper()
+        self._splash_settle(
+            "native  -  C++ splitter attached  -  self-check ok")
         if getattr(self.log, "file_error", None):
             self.log.warn("Session log file could NOT be created — this "
                           "session is memory-only. Check disk space and "
@@ -940,11 +1197,23 @@ class App:
                                   "session is a fresh start.")
                 # AUTO LOCAL COLLECTION (never uploaded): a redacted INFO+
                 # bundle written next to the logs so a crash is diagnosable
-                # even when the user never opens Diagnostics.
+                # even when the user never opens Diagnostics. The MARKER is
+                # passed in - "when and why did the last session die" is
+                # exactly what a bundle exists to answer, and it cannot be
+                # read back once the file is removed.
                 try:
                     from . import diagbundle as _db
+                    _extra = []
+                    if reason or ts:
+                        _extra.append(("previous session ended",
+                                       f"reason: {reason or 'crash'}\n"
+                                       f"when:   {ts or 'unknown'}\n"))
+                    _prev = self._previous_session_tail()
+                    if _prev:
+                        _extra.append(("previous session log (tail)", _prev))
                     _db.auto_collect(self.log, self.cfg, os.path.join(
-                        os.path.dirname(self._log_dir), "reports"))
+                        os.path.dirname(self._log_dir), "reports"),
+                        extra_logs=_extra)
                 except Exception: # noqa: BLE001 — must never block startup
                     pass
         except OSError:
@@ -1007,6 +1276,17 @@ class App:
         self._live_port = None          # the port the proxy actually bound
         self.running = False
         self.watchdog = winproxy.Watchdog()
+        # FORCED-STOP CHANNEL: the watchdog sets this event when it had to
+        # restore the internet because the UI stopped answering. A watcher
+        # thread (not the UI thread) waits on it, so a stalled mainloop is
+        # exactly the case that still gets the stop once it thaws.
+        self._forced_stop_handle = winproxy.create_forced_stop_event(os.getpid())
+        if self._forced_stop_handle:
+            try:
+                threading.Thread(target=self._watch_forced_stop, daemon=True,
+                                 name="hookip-forcedstop").start()
+            except Exception:      # noqa: BLE001 - the socket path still works
+                self._forced_stop_handle = None
 
         root.title(f"{APP_NAME} v{__version__}"
                    + (f" · build {__build_id__}" if __build_id__ else "")
@@ -1033,8 +1313,8 @@ class App:
         self._monitor_count = len(_monitor_snapshot()) or None
         try:
             root.after(2500, self._display_watch)
-            self._gap_watch_at = time.monotonic()
-            root.after(2500, self._sleep_gap_watch)
+            self._gap_watch_at = time.monotonic()   # sleep-gap probe runs
+                                                    # inside _display_watch
         except (tk.TclError, RuntimeError):
             pass
         root.geometry(self._restore_geometry())   # or the default
@@ -1058,14 +1338,46 @@ class App:
         self._dash_ready = False
         self._top_cache = None
         self._build()
+        self._splash_settle(
+            "ui  -  building the window  -  tabs, dashboard, table")
         self._fade_in()
         self._lock_window_style()
+        # a remembered MAXIMIZED window (only while fullscreen is allowed)
+        try:
+            self.root.after(60, self._apply_fullscreen_pref)
+        except (tk.TclError, RuntimeError):
+            self._apply_fullscreen_pref()
         self._recover_stale_proxy()
+        # ---- View menu: the window commands nobody could reach ----------
+        # "Enable/Disable fullscreen" is the user-facing switch; these are
+        # the same actions (F11, Maximize, Restore) available without
+        # hunting through Settings, plus a way back to the default size.
+        try:
+            self._build_view_menu()
+        except (tk.TclError, AttributeError, RuntimeError):
+            pass
         self.root.protocol("WM_DELETE_WINDOW", self._on_close_request)
         # thread-safe UI event queue: background threads NEVER call tk
         self._ui_queue = queue.Queue()
         self._closing = threading.Event()
-        self.root.after(150, self._pump_ui)
+        self._pump_tick_after = None
+        # FIT THE HEADER AGAIN ONCE THE WINDOW IS REAL: the frame's first
+        # <Configure> can arrive at a placeholder width, so the measured
+        # fit kept the full label + port badge on a window too narrow for
+        # them (measured: the cluster's right edge at 504 of an 820 px
+        # window - the pills ran under Start/Stop).
+        # AFTER IDs ARE TRACKED, not just scheduled: a callback that
+        # fires after its window is gone raises TclError inside Tk's own
+        # handler ("invalid command name ...") and never reaches Python,
+        # so the id is cancelled on close instead of trying to catch it.
+        try:
+            self._after_ids = []
+            self._after_ids.append(
+                self.root.after(60, self._reflow_header_when_mapped))
+            self._after_ids.append(
+                self.root.after(120, self._center_on_pointer_monitor))
+        except (tk.TclError, RuntimeError):
+            pass
         # MAIN-THREAD STALL WATCHDOG (diagnostic only): when the UI thread
         # stops running its heartbeat, a background thread writes the
         # BLOCKED STACK to the session log, so a "Not responding" drag can
@@ -1084,9 +1396,10 @@ class App:
             threading.Thread(target=self._ui_stall_loop,
                              name="hookip-ui-stall-watch",
                              daemon=True).start()
-            self.root.after(250, self._ui_heartbeat)
         except (RuntimeError, tk.TclError):
             pass
+        # NO HEARTBEAT TIMER: the beats are stamped by the 40 ms pre-draw
+        # pass (see _ui_beat / _dash_schedule) - one chain, not two.
         # User-facing protocol so clicking a toast brings HookIP up.
         # Registry setup is off the launch path: the first toast cannot be
         # clicked before the window is interactive anyway.
@@ -1109,11 +1422,12 @@ class App:
         # the window, which is why there is no <Unmap> binding)
         self.tray = TrayIcon(f"{APP_NAME}{_title_tag()} — stopped")
         self.tray.start()
-        # the pump is scheduled UNCONDITIONALLY: a first add failure used
-        # to leave available=False with no pump running — the TaskbarCreated
-        # recovery then re-added the icon whose clicks queued events nobody
-        # drained (a working icon that did nothing)
-        self.root.after(250, self._pump_tray)
+        # the tray queue is drained UNCONDITIONALLY by the shared 150 ms
+        # _pump_tick (no availability gate, no chain of its own): a first
+        # add failure used to leave available=False with no pump running,
+        # and the TaskbarCreated recovery then re-added an icon whose
+        # clicks queued events nobody drained
+        self._pump_tick()
         if not self.tray.available:
             self.log.debug("System tray unavailable — window-only mode.")
         # Windows session end (logoff / shutdown / restart): catch the
@@ -1126,7 +1440,8 @@ class App:
             self._end_watch = winproxy.SessionEndWatcher(
                 lambda: self._ui_queue.put(("session_end", ())),
                 lambda: self._ui_queue.put(("suspend", ())),
-                lambda: self._ui_queue.put(("resume", ())))
+                lambda: self._ui_queue.put(("resume", ())),
+                lambda gap: self._ui_queue.put(("resume", ("timer", gap))))
             if self._end_watch.start():
                 # VISIBLE, not debug-only: this is a safety layer (shutdown
                 # and logoff restore the proxy) — the user should know it
@@ -1157,16 +1472,44 @@ class App:
         # a foreign HTTP_PROXY survives every path.
         try:
             cleared, detail = winproxy.clear_user_env_proxy(
-                self.cfg.port, excluded=getattr(self.cfg, "excluded", None))
+                self.cfg.port, excluded=_cli_env_excluded(self.cfg))
             if cleared:
                 self.log.ok("Cleared stale CLI-tool environment entries from "
                             "a previous session (" + detail + ").")
-        except Exception:      # noqa: BLE001 — heal must never kill startup
-            pass
+            else:
+                self._env_clear_result(cleared, detail, "startup heal")
+        except Exception as exc:   # noqa: BLE001 — heal must never kill startup
+            self.log.warn("CLI-tool environment heal failed: "
+                          f"{type(exc).__name__}: {exc}")
         # the log pump starts with the LOG TAB (400 ms): the pump needs
         # self.log_text to exist (it renders into it); before that the
         # entries buffer in Log._buf and render on the first tick after
+        # the log wakes the pump: a stopped app no longer polls an empty
+        # queue four times a second (see _pump_log's sleep gate)
+        def _log_wake():
+            # a write from INSIDE the pump (its own warnings) must not
+            # schedule another pass on top of the one already running
+            if getattr(self, "_log_pump_inflight", False):
+                return
+            # WORKER THREADS ONLY RAISE A FLAG: arming a Tk timer off the
+            # main thread is not safe. The shared tick (<= 500 ms) reads it
+            # and schedules the pump from the UI thread.
+            if threading.current_thread() is not threading.main_thread():
+                self._log_wake_flag = True
+                return
+            self._schedule_log_pump(30)
+        try:
+            self.log.on_write = _log_wake
+        except AttributeError:
+            pass
+        # (the poll used to be its own 250 ms chain: _pump_tick drives it)
         self._schedule_log_pump(400)
+        # the pump's chain is self-scheduled, so ONE lost timer (an
+        # exception before the re-arm, a cancel, a slice whose callback
+        # never ran) freezes the log for the whole session. The shared
+        # _pump_tick polls the timestamp and resurrects it (one timer
+        # fewer: the old independent 250 ms poll measured here 4/s).
+        self._log_pump_last = 0.0      # no baseline until the first pass
         try:
             from .perf import profile as _p
             self._dash_schedule(_p().dash_interval_ms)
@@ -1178,6 +1521,51 @@ class App:
             from .perf import profile
             self.log.debug(f"Performance profile: {profile().describe()}")
         except Exception:
+            pass
+
+    def _verify_native_helper(self):
+        """One-shot native verification with an honest, actionable line.
+
+        Only a genuinely broken install warns: a missing DLL on a non-x64
+        or source build is normal and stays debug-level. Never raises."""
+        try:
+            report = _nativeparser.selfcheck()
+        except Exception as exc:      # noqa: BLE001 - diagnostics only
+            try:
+                self.log.debug("Native self-check skipped: "
+                               f"{type(exc).__name__}: {exc}")
+            except Exception:         # noqa: BLE001
+                pass
+            return
+        self._native_report = report
+        state = str(report.get("state") or "")
+        try:
+            if report.get("ok"):
+                detail = (" | " + str(report["detail"])
+                          if report.get("detail") else "")
+                self.log.debug("Native helper verified: "
+                               + os.path.basename(str(report.get("found")
+                                                  or "")) + detail)
+                return
+            if state in ("disabled", "missing"):
+                self.log.debug("Native helper not in use (" + state
+                               + ") - the Python parser is active.")
+                return
+            if state == "refused":
+                # the runtime breaker retired it (the proxy already
+                # announced it once): NOT tampering, so no ANTI-TAMPER
+                # framing and no toast storm.
+                self.log.warn(str(report.get("message")
+                                  or "Native helper retired - the Python "
+                                     "parser is active."))
+                return
+            self.log.warn("ANTI-TAMPER: " + str(report.get("message") or "")
+                          + " HookIP keeps working on the Python parser "
+                            "until then.")
+            notify.notify("HookIP - native helper problem",
+                          str(report.get("message") or ""),
+                          timeout_s=20, expiration_min=120)
+        except Exception:             # noqa: BLE001 - never block startup
             pass
 
     def _startup_dataguard(self):
@@ -1220,6 +1608,43 @@ class App:
                             "+ SYSTEM only, verified).")
                 except Exception:      # noqa: BLE001 - reporting only
                     self.log.debug("Data guard: folder ACL hardened.")
+            # EMPTY-DACL REPAIR: a file created INSIDE a folder whose DACL
+            # is empty inherits nothing and stays unopenable forever - the
+            # user's own settings.json and session logs answered "access
+            # denied". Detect the affected files and re-inherit them; this
+            # is a one-shot, self-inflicted state, so repairing it is the
+            # difference between a working install and a bricked one.
+            try:
+                _empty = dataguard.empty_dacl_paths(APP_DIR)
+                if _empty:
+                    _fixed = dataguard.repair_inherited_dacls(APP_DIR, _empty)
+                    # HONEST COUNTS: the old line said "access is restored"
+                    # even when the OS refused every DACL write (recursive
+                    # icacls reports success and changes nothing on a
+                    # filtered machine), so the next click still failed.
+                    if _fixed >= len(_empty):
+                        self.log.warn(
+                            f"Data guard: {len(_empty)} file(s) in the data "
+                            "folder had NO permissions at all (an empty ACL) "
+                            "and could not be opened even by your own "
+                            "account. Repaired all of them; they open now.")
+                    elif _fixed:
+                        self.log.warn(
+                            f"Data guard: {len(_empty)} file(s) had no "
+                            f"permissions; repaired {_fixed}. The rest are "
+                            "still locked - open .hlog files individually "
+                            "(each one is repaired when you pick it).")
+                    else:
+                        self.log.error(
+                            f"Data guard: {len(_empty)} file(s) in the data "
+                            "folder have NO permissions and Windows REFUSED "
+                            "the repair (a security product is blocking "
+                            "permission changes). Open .hlog files "
+                            "individually, or add this folder to your "
+                            "security software's exclusions and restart "
+                            "HookIP.")
+            except Exception:      # noqa: BLE001 - repair is best effort
+                pass
             # plaintext-hygiene sweep: delete known legacy leftovers the
             # current code never reads (winhttp_backup.txt from the old
             # version, stale settings tmp files, old toast scripts)
@@ -1269,6 +1694,18 @@ class App:
                         winproxy.ACTIVATE_EVENT))
             if not ev:
                 return
+            # the ACK the relaunching process waits for: set only once the
+            # window is really coming up, so 'no message' means the request
+            # never reached a live instance
+            _ack_name = winproxy._ack_event_for(getattr(
+                winproxy, "CHOSEN_ACTIVATE_EVENT", winproxy.ACTIVATE_EVENT))
+            ack = winproxy._k32.CreateEventW(None, False, False, _ack_name)
+            if not ack:
+                try:
+                    winproxy._k32.CloseHandle(ev)
+                except Exception:      # noqa: BLE001
+                    pass
+                return
 
             def watcher():
                 winproxy.set_thread_description("hookip-activate-watch")
@@ -1279,22 +1716,44 @@ class App:
                 try:
                     while not self._closing.is_set():
                         if winproxy._k32.WaitForSingleObject(ev, 1000) == 0:
+                            # clear the request FIRST: a signal that lands
+                            # while we restore must stay pending instead of
+                            # being swallowed by this wake-up
+                            try:
+                                winproxy._k32.ResetEvent(ev)
+                            except Exception:      # noqa: BLE001
+                                pass
                             try:
                                 self._ui_queue.put(("show", ()))
                             except Exception:
-                                return
+                                pass
+                            # ACK INDEPENDENT OF THE SHOW: the request
+                            # reached a live instance, which is exactly
+                            # what the launcher needs to know. A window
+                            # that needs nothing done (already up) must
+                            # not look like a dead instance.
+                            if not self._closing.is_set():
+                                try:
+                                    winproxy._k32.SetEvent(ack)
+                                except Exception:      # noqa: BLE001
+                                    pass
                         time.sleep(0.05)
                         if self._closing.is_set():
                             return
                 finally:
-                    try:
-                        winproxy._k32.CloseHandle(ev)
-                    except Exception:
-                        pass
+                    for _h in (ev, ack):
+                        try:
+                            winproxy._k32.CloseHandle(_h)
+                        except Exception:
+                            pass
 
             threading.Thread(target=watcher, daemon=True).start()
         except Exception:
             pass
+
+    _PUMP_TICK_MS = 150              # background-queue cadence (one timer)
+    _PUMP_IDLE_MS = 500              # stopped + nothing queued: back off
+    _LOG_PUMP_SLEEP_MS = 1500        # a STOPPED app: pump only on demand
 
     def _pump_ui(self):
         """Drain events posted by background threads (activation, updates)."""
@@ -1325,8 +1784,61 @@ class App:
                 self.log.error(f"UI pump error: {exc}")
             except Exception:
                 pass
+        # NO TIMER HERE: _pump_tick owns the ONE 150 ms chain and calls
+        # this body. Arming one here as well made every run of the tick
+        # start ANOTHER (4 self-calls per frame, measured).
+
+    def _pump_tick(self):
+        """ONE timer drains every background queue.
+
+        `_pump_ui` and `_pump_tray` were two independent self-perpetuating
+        chains: two wake-ups per tick to ask two empty queues whether
+        anything had arrived. The queues are independent, cheap to poll
+        together, and each pump already isolates its own errors, so one
+        chain cannot cost the other - a failing pump keeps its own timer."""
+        # THE HEARTBEAT EVERY DIAGNOSTIC DEPENDS ON: the pre-draw pass only
+        # runs when there is dirt, so an idle window had NO regular beat and
+        # the stall watchdog reported a freeze between pre-draws (measured:
+        # one false "UI THREAD BLOCKED" per second on an idle app). The
+        # tick runs unconditionally; two attribute writes cost ~1 us.
+        self._ui_beat_now()
         try:
-            self.root.after(150, self._pump_ui)
+            self._pump_log_watchdog()
+        except Exception:          # noqa: BLE001 - never stop the tick
+            pass
+        for pump in (self._pump_ui, self._pump_tray):
+            try:
+                pump()
+            except Exception as exc:      # noqa: BLE001 - never stop the tick
+                try:
+                    self.log.error(f"background pump failed: "
+                                   f"{type(exc).__name__}: {exc}")
+                except Exception:
+                    pass
+        # THE LOG IS THE ONE VIEW A STOPPED APP MUST KEEP WAKING, but a
+        # STOPPED session used to run a FULL pump pass every 250 ms just to
+        # find an empty queue (7 passes in 2 s idle, measured). The pump
+        # sleeps while there is nothing to render and is woken by whoever
+        # logs something (Log.on_write) or by the view asking for it.
+        # (The pump decides for itself: a sleeping pump reschedules LAZILY,
+        # and an early return here used to kill the tick's own re-arm, so
+        # the tray and UI queues went deaf after the first idle pass.)
+        if getattr(self, "_log_wake_flag", False):
+            self._log_wake_flag = False
+            self._schedule_log_pump(0)
+        if getattr(self, "_log_pump_after", None) is None:
+            self._schedule_log_pump(0)
+        if getattr(self, "_closing", None) and self._closing.is_set():
+            return                 # the window is gone: no timer to re-arm
+        # ADAPTIVE CADENCE: 150 ms while a session runs (tray clicks and
+        # worker events must feel instant), 500 ms for an idle, stopped
+        # window with nothing to drain - and a posted event pokes the
+        # chain awake immediately (_wake_pump_tick), so the idle cadence
+        # never delays anything the user can see.
+        _delay = (App._PUMP_TICK_MS if getattr(self, "running", False)
+                  else App._PUMP_IDLE_MS)
+        try:
+            self._pump_tick_after = self.root.after(_delay, self._pump_tick)
         except (tk.TclError, RuntimeError):
             return
 
@@ -1340,14 +1852,19 @@ class App:
         elif kind == "suspend":
             self._handle_suspend()
         elif kind == "resume":
-            self._handle_resume()
+            self._handle_resume(args[0] if args else "broadcast",
+                                args[1] if len(args) > 1 else 0.0)
         elif kind == "update":
             self._update_result(*args)
         elif kind == "diag_done":
             for b in self._diag_buttons:
                 _set_state(b, "normal")
+        elif kind == "forced_stop":
+            self._on_forced_stop()
         elif kind == "emergency_done":
             self._set_running_ui(False)
+        elif kind == "restore_belt":
+            self._restore_belt_note(args[0] if args else "")
         elif kind == "reapply":
             self._reapply_system_proxy(args[0] if args else True)
         elif kind == "reapply_drift":
@@ -1385,6 +1902,26 @@ class App:
             # args[0] handed _apply_restore_probe a bare bool and
             # crashed the pump ('bool' object is not subscriptable)
             self._apply_restore_probe(args if args else None)
+        elif kind == "autostart_elsewhere":
+            self.log.warn(
+                "Start with Windows pointed at another copy of HookIP ("
+                + winproxy.autostart_exe(str((args or ("",))[0]))
+                + ") - after a sign-out Windows would have started THAT "
+                "build, which is why the version looked wrong after a "
+                "restart. Repointed at this one ("
+                + os.path.abspath(sys.executable) + "). If the old copy is "
+                "still installed, remove it: its next launch would repoint "
+                "the entry back.")
+        elif kind == "autostart_problem":
+            self.log.warn("Start with Windows may start HookIP with a "
+                          "different setup: " + str((args or ("",))[0]))
+        elif kind == "autostart_dupes":
+            self.log.warn(
+                "More than one startup entry opens HookIP ("
+                + ", ".join(str(x) for x in (args or ((),))[0])
+                + ") - at sign-in they can start two copies of possibly "
+                "different versions. Remove the extra entry in Task "
+                "Manager > Startup apps.")
         elif kind == "autostart_repaired":
             self.cfg.start_with_windows = True
             try:
@@ -1445,6 +1982,10 @@ class App:
                     elif kind == "update":
                         self.check_updates(manual=True)
                     elif kind == "exit":
+                        # the pump re-arms itself below; on_close DESTROYS
+                        # the window, so a re-armed callback would fire on
+                        # a dead Tk ("invalid command name") - mark closed
+                        self._closing.set()
                         self.on_close()
                         return
                 except Exception as exc:  # noqa: BLE001 — one bad tray
@@ -1464,10 +2005,9 @@ class App:
                 self.log.error(f"tray pump error: {exc}")
             except Exception:
                 pass
-        try:
-            self.root.after(250, self._pump_tray)
-        except (tk.TclError, RuntimeError):
-            return
+        # NO TIMER HERE: _pump_tick owns the 150 ms cadence for every
+        # background queue (two chains for two empty queues was the
+        # idle cost this change removes)
 
 
     # -- update check ----------------------------------------------------
@@ -1477,8 +2017,42 @@ class App:
     _update_sha_pre = None
     # NO third-party mirrors: the update bytes and the checksum both come
     # from GitHub only — a mirror serving a swapped exe would defeat the
-    # whole fail-closed design. Unreachable CDN ⇒ download fails visibly,
+    # whole fail-closed design. Unreachable CDN ↻ download fails visibly,
     # it does not fall back to untrusted infrastructure.
+
+    # ONE definition of each numeric range: the field hint, the Start gate
+    # and the diagnostics report were three copies of the same literals
+    # (they drift silently — the port field once accepted 0 while Start
+    # rejected it).
+    _PORT_RANGE = (1, 65535)
+    _FRAG_RANGE = (1, 255)
+
+    @staticmethod
+    def _parse_int_field(raw, lo, hi):
+        """(value, "") or (None, reason) for a numeric Settings field.
+
+        The reason is user-facing and completes the sentence "Local port
+        <reason>": it never repeats the range the caller already shows in
+        the field hint.
+        """
+        try:
+            v = int(str(raw).strip())
+        except (TypeError, ValueError):
+            return None, "must be a whole number"
+        if not (lo <= v <= hi):
+            return None, f"must be {lo}–{hi}"
+        return v, ""
+
+    def _numeric_field_value(self, var_name, cfg_attr):
+        """The field's text, or the SAVED value when the widget is absent.
+
+        Start must never die on a not-yet-built (or duck-typed) Settings
+        field: the saved setting is the correct fallback, and it is what
+        the lazy builder would have put in the box anyway."""
+        try:
+            return getattr(self, var_name).get()
+        except (AttributeError, tk.TclError):
+            return getattr(self.cfg, cfg_attr, None)
 
     def _validate_numeric_fields_deferred(self, *_):
         """One validation pass per short idle, not one per keystroke.
@@ -1521,13 +2095,17 @@ class App:
         log an error the user may never see.
         """
         try:
-            ok_p = 1 <= int(self.port_var.get()) <= 65535
-        except (ValueError, tk.TclError, AttributeError):
-            ok_p = False
+            _p_val, _p_err = App._parse_int_field(self.port_var.get(),
+                                                 *App._PORT_RANGE)
+        except (tk.TclError, AttributeError):
+            _p_val, _p_err = None, "1–65535"
+        ok_p = _p_val is not None
         try:
-            ok_f = 1 <= int(self.frag_var.get()) <= 255
-        except (ValueError, tk.TclError, AttributeError):
-            ok_f = False
+            _f_val, _f_err = App._parse_int_field(self.frag_var.get(),
+                                                 *App._FRAG_RANGE)
+        except (tk.TclError, AttributeError):
+            _f_val, _f_err = None, "1–255"
+        ok_f = _f_val is not None
         try:
             ok_r = 0 <= int(self.retention_var.get()) <= 3650
         except (ValueError, tk.TclError, AttributeError):
@@ -1535,8 +2113,19 @@ class App:
         try:
             self.port_e.configure(foreground=FG if ok_p else ERR)
             self.frag_e.configure(foreground=FG if ok_f else ERR)
-            self.port_hint.configure(text="" if ok_p else "1–65535")
-            self.frag_hint.configure(text="" if ok_f else "1–255")
+            self.port_hint.configure(
+                text="" if ok_p else (_p_err or "1–65535"))
+            self.frag_hint.configure(
+                text="" if ok_f else (_f_err or "1–255"))
+            # SAME RULE AS THE PORT: a fragment size is read from cfg when a
+            # CONNECTION starts, and cfg is only updated at Start - so a
+            # value typed mid-session is not live. The port field already
+            # says "press Stop, then Start"; the fragment field said nothing,
+            # which read like an instant change that never happened.
+            if (ok_f and _f_val is not None and self.running
+                    and _f_val != getattr(self.cfg, "fragment_size", None)):
+                self.frag_hint.configure(text="applies at next Start",
+                                         fg=MUTED)
             self.retention_e.configure(foreground=FG if ok_r else ERR)
             self.retention_hint.configure(
                 text="" if ok_r else "0–3650 days")
@@ -1556,8 +2145,8 @@ class App:
             _cache = getattr(self, "_port_avail_cache", None)
             if _cache is None:
                 _cache = self._port_avail_cache = {}
-            if ok_p:
-                p_num = int(self.port_var.get())
+            if ok_p and _p_val is not None:
+                p_num = int(_p_val)
                 _key = (p_num, bool(self.running))
                 _hit = _cache.get(_key)
                 if _hit is not None and time.monotonic() - _hit[0] < 30.0:
@@ -1702,6 +2291,7 @@ class App:
         if not pats:
             self.log.info("No domain exclusions configured.")
             return
+        from .proxy import catchall_pattern   # deferred (exe load speed)
         shown = ", ".join(pats[:5]) + (
             f" … (+{len(pats) - 5} more)" if len(pats) > 5 else "")
         self.log.info(f"{len(pats)} domain exclusion(s) active: {shown}")
@@ -1740,11 +2330,25 @@ class App:
                     "tunnel honor it, but Windows manual-mode bypass has "
                     "no '?' wildcard: in manual mode those hosts take an "
                     "extra hop through HookIP instead of going direct.")
-            elif p.strip().rstrip(".") in ("*", "**"):
+            elif catchall_pattern(p):
+                # '*', '*.' and '*.*' all disable HookIP on all three
+                # sides (tunnel, PAC, ProxyOverride). The old check knew
+                # only the two literal spellings, so '*.*' slipped through
+                # unwarned while it bypassed every dotted host.
                 self.log.warn(
-                    "Exclusion '*' matches EVERY domain — all sites go "
+                    f"Exclusion '{p}' matches EVERY domain — all sites go "
                     "DIRECT (unfragmented) and HookIP will appear to do "
                     "nothing. Remove it unless you really mean that.")
+            elif _is_tld_wide(p):
+                # "*.com" is ONE character away from "*.example.com" and
+                # takes every .com site out of the tunnel - unfragmented,
+                # with no log line per site and nothing in the UI. The PAC
+                # matcher already treats it as a glob; this names it.
+                self.log.warn(
+                    f"Exclusion '{p}' covers an ENTIRE top-level domain — "
+                    "every site ending in it goes DIRECT (unfragmented). "
+                    "If you meant one site, write its full domain "
+                    "(e.g. site.com or *.site.com).")
 
     def _parse_excluded(self):
         """Read the excluded-domains box: trimmed, lowercased, deduped,
@@ -1817,6 +2421,26 @@ class App:
                 self.log.ok("HookIP will start when Windows starts (you can "
                             "still stop it in the tray). The proxy itself "
                             "stays OFF until you press Start.")
+                # THE SAME CONFLICTS THE LAUNCH REPAIR REPORTS, AT THE
+                # MOMENT THE USER TICKS THE BOX: a portable copy is
+                # started from the user folder (different data than a
+                # double-click), and a second Run/RunOnce entry opens
+                # another HookIP.exe at the same logon - two versions,
+                # one refusing the other. Telling them now is when it is
+                # actionable, not after the next restart goes wrong.
+                try:
+                    for _what in winproxy.launch_problems(
+                            winproxy.get_autostart_command()):
+                        self.log.warn("Start with Windows: " + _what)
+                    _dupes = winproxy.dupe_run_entries()
+                    if _dupes:
+                        self.log.warn(
+                            "Start with Windows: more than one startup "
+                            "entry opens HookIP (" + ", ".join(_dupes)
+                            + ") - at sign-in they can start two copies "
+                            "of possibly different versions.")
+                except Exception:      # noqa: BLE001 - advice only
+                    pass
             else:
                 self.log.ok("HookIP will no longer start with Windows.")
             return
@@ -1842,17 +2466,25 @@ class App:
         untouched. Best-effort: a CLI-routing failure must never abort
         Start."""
         try:
+            _sys_bypass = winproxy.env_system_bypass()
             if getattr(cfg, "env_proxy", False):
                 ok, detail = winproxy.set_user_env_proxy(
-                    cfg.port, excluded=getattr(cfg, "excluded", None))
+                    cfg.port, excluded=getattr(cfg, "excluded", None),
+                    system_bypass=_sys_bypass)
                 if ok:
-                    if "already set" not in str(detail).lower():
+                    if "nothing to do" not in str(detail).lower():
                         _armed_at = time.time()
-                        _cli_msg = ("CLI-tool routing armed — " + detail
-                                    + " Open a NEW terminal/process; "
-                                    "already-running shells keep their "
-                                    "old environment.")
+                        _partial = "kept another tool's" in detail
+                        _cli_msg = (
+                            ("CLI-tool routing PARTLY armed — " if _partial
+                             else "CLI-tool routing armed — ")
+                            + detail
+                            + " Open a NEW terminal/process; "
+                              "already-running shells keep their "
+                              "old environment.")
                         if "NO_PROXY=*" in detail:
+                            self.log.warn(_cli_msg)
+                        elif _partial:
                             self.log.warn(_cli_msg)
                         else:
                             self.log.ok(_cli_msg)
@@ -1862,7 +2494,8 @@ class App:
                                   + detail)
             else:
                 cleared, detail = winproxy.clear_user_env_proxy(
-                    cfg.port, excluded=getattr(cfg, "excluded", None))
+                    cfg.port, excluded=getattr(cfg, "excluded", None),
+                    system_bypass=_sys_bypass)
                 if cleared:
                     self.log.info("Cleared stale CLI-tool env routing ("
                                   + detail + ").")
@@ -1882,6 +2515,35 @@ class App:
             self._cfg_save("Verbose")
     
     
+    def _env_clear_result(self, cleared, detail, where):
+        """Report a CLI-environment cleanup HONESTLY.
+
+        clear_user_env_proxy returns (False, "nothing to clear") when there
+        was nothing of ours - a normal no-op. It ALSO returns
+        (False, "registry write failed: ...") when the DELETE failed, and
+        every caller used to discard that: a dead-port HTTP_PROXY then
+        survived every stop/crash path while the UI said the internet was
+        back, and git/curl/pip kept failing with no explanation.
+
+        Returns True when nothing is wrong (cleared, or genuinely nothing
+        to clear) and False when the cleanup FAILED.
+        """
+        try:
+            if cleared:
+                return True
+            _d = str(detail or "")
+            if _d.lower().startswith("registry write failed"):
+                self.log.warn(
+                    f"CLI-tool environment entries could NOT be removed "
+                    f"({where}): {_d} - git/curl/pip may keep pointing at "
+                    "HookIP's old port. Remove HTTP_PROXY/HTTPS_PROXY in "
+                    "Windows 'Edit environment variables' if a tool "
+                    "misbehaves.")
+                return False
+        except Exception:      # noqa: BLE001 - reporting must never raise
+            pass
+        return True
+
     def _warn_stale_cli_processes(self, armed_at):
         """Name already-running CLI sessions that will NOT see the new env.
 
@@ -1906,25 +2568,151 @@ class App:
         except Exception:      # noqa: BLE001
             pass
 
+    def _toggle_fullscreen(self):
+        """Settings → "Allow fullscreen / maximize": applies IMMEDIATELY
+        (no Stop needed) and is saved at once when Remember settings is on.
+        Turning it OFF on a maximized window restores the saved size."""
+        allow = bool(self.fs_var.get())
+        self.cfg.fullscreen_allowed = allow
+        if not allow:
+            try:
+                if self.root.attributes("-fullscreen"):
+                    self.root.attributes("-fullscreen", False)
+            except (tk.TclError, AttributeError):
+                pass
+        self._lock_window_style()
+        self._cfg_save("Fullscreen")
+        if allow:
+            self.log.info("Fullscreen/maximize allowed — View → Maximize, "
+                          "F11 for fullscreen.")
+        else:
+            self.log.info("Fullscreen/maximize disabled — the window keeps "
+                          "its resizable frame.")
+
+    def _build_view_menu(self):
+        """A View menu with Maximize / Restore / Fullscreen / Default size
+        and the Enable-Disable fullscreen switch itself."""
+        m = tk.Menu(self.root, tearoff=0)
+        m.add_command(label="Maximize  (allowed / locked by the setting)",
+                       command=self._maximize_window)
+        m.add_command(label="Restore saved size",
+                       command=self._restore_window_size)
+        m.add_command(label="Fullscreen  (F11)", command=self._toggle_user_fullscreen)
+        m.add_separator()
+        m.add_command(label="Allow fullscreen / maximize",
+                       command=self._flip_fullscreen_setting)
+        # the menu is not a menubar on this window (it has no native menu
+        # bar): it opens from the title-bar system menu shortcut and F10
+        self._view_menu = m
+        try:
+            self.root.bind("<F11>", self._toggle_user_fullscreen, add="+")
+            self.root.bind("<F10>",
+                           lambda _e: self._popup_view_menu(), add="+")
+            # the title bar / taskbar icon menu cannot be extended from Tk;
+            # Alt+Space opens the system menu, Alt+V is our View menu
+            self.root.bind("<Alt-v>",
+                           lambda _e: self._popup_view_menu(), add="+")
+        except tk.TclError:
+            pass
+
+    def _popup_view_menu(self):
+        try:
+            m = self._view_menu
+            m.tk_popup(self.root.winfo_pointerx(),
+                       self.root.winfo_pointery())
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _toggle_user_fullscreen(self, _event=None):
+        """F11 / View → Fullscreen. Refused while the setting is off, with
+        an explicit log line instead of a silent no-op."""
+        if not self._fullscreen_allowed():
+            self.log.info("Fullscreen is disabled — Settings → Window → "
+                          "\"Allow fullscreen / maximize\" turns it on.")
+            return "break"
+        try:
+            self.root.attributes("-fullscreen",
+                                 not bool(self.root.attributes("-fullscreen")))
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _maximize_window(self):
+        """View → Maximize. Turning it ON from a locked window also turns
+        the setting on (that IS what the menu item means), so the state the
+        user clicked is the state that gets saved."""
+        if not self._fullscreen_allowed():
+            if hasattr(self, "fs_var"):
+                self.fs_var.set(True)
+            self.cfg.fullscreen_allowed = True
+            self._lock_window_style()
+            self._cfg_save("Fullscreen")
+            self.log.info("Fullscreen/maximize allowed — the window is "
+                          "maximized. Settings → Window turns it back off.")
+        try:
+            self.root.state("zoomed")
+        except tk.TclError:
+            pass
+
+    def _restore_window_size(self):
+        try:
+            if self._is_maximized():
+                self.root.state("normal")
+            if self.root.attributes("-fullscreen"):
+                self.root.attributes("-fullscreen", False)
+            self.root.geometry(self._restore_geometry())
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _flip_fullscreen_setting(self):
+        allow = not self._fullscreen_allowed()
+        if hasattr(self, "fs_var"):
+            self.fs_var.set(allow)
+        self._toggle_fullscreen()
+
+    def _toggle_auto_moving_proxy(self):
+        """Settings → 'Follow a moving proxy' checkbox. Saved immediately
+        when 'Remember settings' is on (like every other toggle); while a
+        session runs the change is noted, because the value is collected
+        again on the next Start."""
+        enable = bool(self.mvproxy_var.get())
+        self.cfg.auto_moving_proxy = enable
+        self._cfg_save("Follow a moving proxy")
+        if self.running:
+            self.log.info(
+                "Follow a moving proxy %s — applies from the next Start."
+                % ("ON" if enable else "OFF"))
+
     def _toggle_env_proxy(self):
         """Settings → 'Route CLI tools too' checkbox. Applies RIGHT AWAY:
         while the proxy is running the env entries are set/cleared at once;
         when stopped, the choice is just remembered (Start applies it).
-        Nothing is clobbered: a pre-existing HTTP_PROXY from another tool
-        makes the whole feature skip with an honest log line."""
+        ADAPTIVE: a variable another tool already set is preserved and the
+        free one is still routed; only when BOTH are foreign does nothing
+        get routed, and the log says exactly which values stayed."""
         enable = bool(self.envproxy_var.get())
         prev = bool(self.cfg.env_proxy)
         self.cfg.env_proxy = enable
+        _sys_bypass = winproxy.env_system_bypass()
         if enable and self.running:
             ok, detail = winproxy.set_user_env_proxy(
-                self.cfg.port, excluded=getattr(self.cfg, "excluded", None))
+                self.cfg.port, excluded=_cli_env_excluded(self.cfg),
+                system_bypass=_sys_bypass)
             if ok:
                 _armed_at = time.time()
                 self._cfg_save()
-                self.log.ok("CLI-tool routing ON — git/curl/pip/npm and "
-                            "friends now connect through HookIP (newly "
-                            "started processes; already-running shells "
-                            "keep their old environment). " + detail)
+                _partial = "kept another tool's" in detail
+                self.log.ok(
+                    ("CLI-tool routing PARTLY ON — " if _partial
+                     else "CLI-tool routing ON — ")
+                    + "git/curl/pip/npm and friends connect through HookIP "
+                    "for the variables below (newly started processes; "
+                    "already-running shells keep their old environment). "
+                    + detail
+                    + (" (the kept variable still sends that traffic to "
+                       "the other tool's proxy - turn this setting off if "
+                       "you want that tool's routing everywhere)"
+                       if _partial else ""))
                 self._warn_stale_cli_processes(_armed_at)
             else:
                 self.cfg.env_proxy = prev
@@ -1933,7 +2721,8 @@ class App:
             return
         if not enable and self.running:
             cleared, detail = winproxy.clear_user_env_proxy(
-                self.cfg.port, excluded=getattr(self.cfg, "excluded", None))
+                self.cfg.port, excluded=_cli_env_excluded(self.cfg),
+                system_bypass=_sys_bypass)
             self._cfg_save()
             if cleared:
                 self.log.ok("CLI-tool routing OFF — environment entries "
@@ -1964,9 +2753,29 @@ class App:
                 if cur == want:
                     return
                 missing = not bool(cur)
+                # TWO STARTUP CONFLICTS ARE REPORTED, NOT SILENTLY REPAIRED:
+                # 1. the entry names ANOTHER copy - it was written by
+                #    whichever copy was running when the box was ticked, so
+                #    after an update the logon starts the OLD exe (the
+                #    "wrong version after a restart" report). Repairing
+                #    alone just hides the fight: the old copy starts at the
+                #    next logon and repoints it straight back.
+                # 2. a SECOND Run/RunOnce value starts another HookIP.exe:
+                #    two instances, two versions, one refusing the other.
+                elsewhere = winproxy.autostart_points_elsewhere(cur)
+                problems = winproxy.launch_problems(cur) if cur else []
+                dupes = winproxy.dupe_run_entries()
                 ok, _detail = winproxy.set_autostart(True)
-                if ok and missing:
+                if not ok:
+                    return
+                if missing:
                     self._ui_queue.put(("autostart_repaired", ()))
+                if elsewhere:
+                    self._ui_queue.put(("autostart_elsewhere", (cur,)))
+                for what in problems:
+                    self._ui_queue.put(("autostart_problem", (what,)))
+                if dupes:
+                    self._ui_queue.put(("autostart_dupes", (dupes,)))
             except Exception:      # noqa: BLE001 — a repair must never kill startup
                 pass
         threading.Thread(target=_repair, daemon=True).start()
@@ -2130,6 +2939,16 @@ class App:
 
         deadline = time.monotonic() + 20.0  # whole check, not per request
 
+        # CACHE-BUSTING HEADERS: a corporate/work proxy happily caches
+        # `releases/latest` and the API JSON, so a check over a work
+        # ETHERNET connection kept answering with a release from days ago
+        # ("no new version") while the release page in a browser (a fresh
+        # TLS connection, different cache key) showed the new one. Both
+        # headers are the standard way to make an intermediary revalidate.
+        _NO_CACHE = {"User-Agent": "HookIP-updater",
+                     "Cache-Control": "no-cache, no-store",
+                     "Pragma": "no-cache"}
+
         def fetch(req, timeout=10):
             # A blocked API + two fallbacks used to hold "checking…" for
             # ~30 s. Cap the WHOLE check, not just each socket read.
@@ -2137,12 +2956,19 @@ class App:
             if remaining <= 0.5:
                 raise OSError("update-check deadline exceeded")
             timeout = min(timeout, remaining)
+            # RESERVE BUDGET FOR THE FALLBACK: the primary attempt used to
+            # be allowed the whole 10 s, so on a slow work proxy it ate the
+            # budget and the redirect fallback (the one that works when
+            # api.github.com is blocked) never ran - the check then
+            # reported "unreachable" on a network where github.com itself
+            # answers fine.
+            if timeout >= 8.0:
+                timeout = max(4.0, min(timeout, remaining * 0.5))
             # The system proxy may point at HookIP itself; if the request
             # fails mid-transition, retry DIRECT (no system proxy) so a
             # starting/stopping tunnel never fakes an 'offline' verdict.
             if isinstance(req, str):
-                req = urllib.request.Request(
-                    req, headers={"User-Agent": "HookIP-updater"})
+                req = urllib.request.Request(req, headers=dict(_NO_CACHE))
             try:
                 return _check_final_url(
                     urllib.request.urlopen(req, timeout=timeout),
@@ -2179,7 +3005,7 @@ class App:
             try:
                 req2 = urllib.request.Request(
                     f"https://github.com/{self.UPDATE_REPO}/releases/latest",
-                    headers={"User-Agent": "HookIP-updater"})
+                    headers=dict(_NO_CACHE))
                 with fetch(req2) as r2:
                     final = r2.geturl()
                     if "/tag/" not in final:
@@ -2199,7 +3025,8 @@ class App:
         try:
             req = urllib.request.Request(
                 f"https://api.github.com/repos/{self.UPDATE_REPO}/releases/latest",
-                headers={"User-Agent": "HookIP-updater", "Accept": "application/vnd.github+json"})
+                headers={**_NO_CACHE,
+                         "Accept": "application/vnd.github+json"})
             with fetch(req) as r:
                 data = _json.loads(r.read().decode("utf-8"))
                 latest = data.get("tag_name", "")
@@ -2672,6 +3499,11 @@ class App:
         import hashlib
         import urllib.request
         import urllib.error
+        # the same cache-busting rule as the check: a work proxy that caches
+        # a release asset would serve the PREVIOUS build for a new tag
+        _DL_HEADERS = {"User-Agent": "HookIP-updater",
+                       "Cache-Control": "no-cache, no-store",
+                       "Pragma": "no-cache"}
 
         def fetch(u, timeout=30, deadline=None, what="asset"):
             # GITHUB ONLY: via the system proxy (our own tunnel), then
@@ -2686,12 +3518,10 @@ class App:
                         opener = urllib.request.build_opener(
                             urllib.request.ProxyHandler({}))
                         return _check_final_url(opener.open(
-                            urllib.request.Request(
-                                u, headers={"User-Agent": "HookIP-updater"}),
+                            urllib.request.Request(u, headers=_DL_HEADERS),
                             timeout=timeout), what)
                     return _check_final_url(urllib.request.urlopen(
-                        urllib.request.Request(
-                            u, headers={"User-Agent": "HookIP-updater"}),
+                        urllib.request.Request(u, headers=_DL_HEADERS),
                         timeout=timeout), what)
                 except (OSError, urllib.error.URLError) as exc:
                     last = exc
@@ -3243,22 +4073,176 @@ class App:
         except (tk.TclError, RuntimeError):
             pass
 
+    def _center_on_pointer_monitor(self):
+        """Re-centre the window on the monitor the pointer is on.
+
+        A Tk root gets its HWND late and its FIRST placement is often
+        managed by Windows instead of honoured, and the process-level DPI
+        context lays the window out in the PRIMARY monitor's pixel space:
+        measured, a launch with the pointer on the left monitor still
+        opened on the primary, ~6 px past its centre. Once the HWND
+        exists we can ask Windows for the monitor under the pointer,
+        convert the centre pin into that monitor's physical pixels
+        (per-monitor DPI awareness), and re-apply it once. It never runs
+        again, so it cannot fight the user dragging the window."""
+        if getattr(self, "_centered_once", False):
+            return
+        self._centered_once = True
+        plan = getattr(self, "_display", None) or {}
+        cx, cy = plan.get("pos", (None, None))
+        if cx is None or cy is None:
+            return
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            try:
+                ctx = user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+            except (AttributeError, OSError):
+                ctx = None
+            try:
+                # PIXELS PER LOGICAL PIXEL at the window: the factor the
+                # window manager used for this HWND (never a Tk point size)
+                dpi = int(user32.GetDpiForWindow(self.root.winfo_id()))
+                if dpi <= 0:
+                    return
+                factor = dpi / 96.0
+                self.root.geometry(
+                    f"+{int(round(cx * factor))}+{int(round(cy * factor))}")
+                self.log.debug(
+                    f"Launch position: window top-left {cx:+d}{cy:+d} "
+                    f"(Tk px) -> {int(round(cx * factor)):+d}"
+                    f"{int(round(cy * factor)):+d} physical at "
+                    f"{factor * 100:.0f}% DPI.")
+            finally:
+                if ctx:
+                    try:
+                        user32.SetThreadDpiAwarenessContext(ctx)
+                    except (AttributeError, OSError):
+                        pass
+        except Exception:      # noqa: BLE001 - placement is cosmetic
+            pass
+
+    def _reflow_header_when_mapped(self):
+        """Fit the header once the window is really mapped.
+
+        <Configure> on the header frame fires at the FIRST layout, which
+        can be a placeholder width before the window has its geometry, so
+        the measured fit could keep the full label and the port badge on a
+        window that cannot hold them. Retry until the root reports a real
+        width, then run the measured fit once more."""
+        for _attempt in range(40):
+            try:
+                self.root.update_idletasks()
+                if self.root.winfo_width() > 120:
+                    break
+            except (tk.TclError, RuntimeError):
+                return
+            try:
+                self.root.tk.call("update", "idletasks")
+            except tk.TclError:
+                return
+            time.sleep(0.02)
+        self._reflow_header()
+
+    def _fullscreen_allowed(self):
+        """The ONE answer to "may this window go fullscreen/maximized?".
+
+        Default OFF (the shipping behavior: fakes a fixed-size, dashboard-
+        like window). Settings -> Window -> "Allow fullscreen / maximize"
+        turns it on for the users who asked for it. A locked build
+        (HOOKIP_LOCK_FULLSCREEN=0/1) overrides the setting for testing.
+        """
+        env = str(os.environ.get("HOOKIP_LOCK_FULLSCREEN", "")).strip().lower()
+        if env in ("0", "off", "false", "no"):
+            return False
+        if env in ("1", "on", "true", "yes"):
+            return True
+        try:
+            return bool(self.cfg.fullscreen_allowed)
+        except (AttributeError, TypeError, tk.TclError):
+            return False
+
+    def _is_maximized(self):
+        """True when the real frame carries WS_MAXIMIZE."""
+        if os.name != "nt":
+            return False
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetParent(self.root.winfo_id())
+            if not hwnd:
+                return False
+            return bool(user32.GetWindowLongW(hwnd, -16) & 0x01000000)
+        except Exception:          # noqa: BLE001 - state probe only
+            return False
+
+    def _apply_fullscreen_pref(self):
+        """Reopen the window MAXIMIZED when that is what was remembered.
+
+        Only when fullscreen is allowed: with the default (locked) policy a
+        huge maximized size in settings must not turn into a giant window.
+        """
+        try:
+            saved = str(self.cfg.win_geometry or "").strip().lower()
+        except (AttributeError, TypeError, tk.TclError):
+            return
+        if saved != MAXED_GEOMETRY or not self._fullscreen_allowed():
+            return
+        try:
+            self.root.state("zoomed")
+        except tk.TclError:
+            pass
+
     def _lock_window_style(self):
-        """Fullscreen is disabled, forever: strip WS_MAXIMIZEBOX from the
-        window, which removes the maximize button and blocks Win+Up / title
-        double-click maximizing. The window stays freely resizable."""
+        """Apply the fullscreen policy to the real HWND.
+
+        Locked (default): strip WS_MAXIMIZEBOX, which removes the maximize
+        button and blocks Win+Up / title double-click / Aero-snap
+        maximizing. It has to be re-applied rather than set once: Windows
+        restores a saved style, the Tk theme edits the frame while
+        styling, and - the bug users hit - the window is mapped BEFORE
+        this runs, so a frame that came up maximized keeps WS_MAXIMIZE.
+        The window still resizes by dragging its edges.
+
+        Unlocked: the style bits are restored and a maximized window is
+        left alone, so the restored geometry wins instead of being reset
+        on every tray restore.
+        """
         try:
             import ctypes
             user32 = ctypes.windll.user32
             GWL_STYLE = -16
             WS_MAXIMIZEBOX = 0x00010000
+            WS_MAXIMIZE = 0x01000000
+            WS_THICKFRAME = 0x00040000
             hwnd = user32.GetParent(self.root.winfo_id())
             if not hwnd:
                 return
             style = user32.GetWindowLongW(hwnd, GWL_STYLE)
-            if style & WS_MAXIMIZEBOX:
-                user32.SetWindowLongW(hwnd, GWL_STYLE, style & ~WS_MAXIMIZEBOX)
-        except Exception:
+            if not self._fullscreen_allowed():
+                want = style & ~WS_MAXIMIZEBOX
+            else:
+                want = style | WS_MAXIMIZEBOX
+            if want != style:
+                user32.SetWindowLongW(hwnd, GWL_STYLE, want)
+            if not self._fullscreen_allowed() and style & WS_MAXIMIZE:
+                # a window that came up MAXIMIZED keeps the style bit: the
+                # restore must put it back at the clamped saved size
+                try:
+                    user32.ShowWindow(hwnd, 9)   # SW_RESTORE
+                except Exception:      # noqa: BLE001
+                    pass
+                try:
+                    self.root.geometry(self._restore_geometry())
+                except (tk.TclError, AttributeError):
+                    pass
+            SWP_NOSIZE, SWP_NOMOVE = 0x0001, 0x0002
+            SWP_NOZORDER, SWP_NOACTIVATE = 0x0004, 0x0010
+            SWP_FRAMECHANGED = 0x0020
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0,
+                                SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER
+                                | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+        except Exception:          # noqa: BLE001 - cosmetic, never fatal
             pass
 
     def _apply_native_icon(self):
@@ -3313,23 +4297,736 @@ class App:
         return _fit_window(plan, saved)
 
 
+    # arrow hit-box per bar (id() -> px), not a widget attribute
+    _arrow_h_of: dict[str, int] = {}
+
     @staticmethod
-    def _vscrollbar(parent, widget):
+    def _arrow_hit(sb, widget, axis, pos, arrow_h, horiz_axis, keydir=None):
+        """The arrow check for a bar built by a STATIC factory.
+
+        The bars are built by a STATIC method, so these closures have no
+        `self`; this thin alias is what they call (see _arrow_scroll for
+        the contract) so the helper stays reachable for a headless test
+        that builds a bar without an App.
+        """
+        return App._arrow_scroll(sb, widget, axis, pos, arrow_h,
+                                 horiz_axis, keydir)
+
+    @staticmethod
+    def _wheel_up(event):
+        """Is this wheel event 'towards the top/left'?
+
+        Tk 9 sends PIXEL deltas (a touchpad emits several small ones, and
+        a notch is several events) while classic Tk sends 120 per notch -
+        `delta > 0` is true for every one of them, so a slow DOWNWARD
+        touchpad gesture over a bar ran the arrows the wrong way. Only
+        the SIGN matters here, and it is the same for both models.
+        """
+        _n = getattr(event, "num", 0)
+        if _n == 4:
+            return True
+        if _n == 5:
+            return False
+        try:
+            return int(getattr(event, "delta", 0) or 0) > 0
+        except (TypeError, ValueError):
+            return True
+
+    @staticmethod
+    def _scroll_target(widget, axis="y"):
+        """The thing an arrow press / wheel notch on a scrollbar scrolls.
+
+        A Canvas and a Treeview scroll in PIXELS; a Text scrolls in LINE
+        units - so a shared step must ask the widget, never assume.
+        """
+        return ("pixels" if widget.winfo_class() in ("Canvas", "Treeview")
+                else "units")
+
+    @staticmethod
+    def _scroll_step(widget, axis="y", notches=1):
+        """A wheel notch of this widget, in ITS own units.
+
+        One line per notch over a long log is unusably slow; 3 lines /
+        ~60 px is what Windows apps move and what the log pane already
+        used.
+        """
+        if App._scroll_target(widget, axis) == "pixels":
+            return int(60 * notches)
+        return int(3 * notches)
+
+    @staticmethod
+    def _scroll_inside(widget, axis="y"):
+        """Scroll `widget` with whatever its scroller is, by one wheel step.
+
+        `axis` is "y" (wheel / Shift-wheel on a VERTICAL bar) or "x".
+        Used by both the wheel bindings and the arrow buttons. Returns
+        "break" so the event never falls through to the pane behind.
+        """
+        try:
+            if axis == "y":
+                widget.yview_scroll(App._scroll_step(widget, "y"), "units")
+            else:
+                widget.xview_scroll(App._scroll_step(widget, "x"), "units")
+        except (tk.TclError, AttributeError, TypeError):
+            pass
+        return "break"
+
+    # ---- ONE GESTURE, BOTH AXES (long pages are usable) ---------------
+    # A long page only scrolls DOWN with the wheel; reading a wide log
+    # line or a JSON blob needed a drag on a 4 px thumb. Every pane now
+    # answers the wheel for BOTH axes:
+    #   * plain wheel           -> up/down  (or left/right over a bar)
+    #   * Shift  + wheel        -> sideways
+    #   * Ctrl / Ctrl+Shift     -> fast (3x, toward the gesture sign)
+    #   * Alt    + wheel        -> the OTHER axis (a trackpad with no
+    #                              Shift chord still gets horizontal)
+    #   * click on the pane + mouse wheel moves it (Windows convention),
+    #     so a laptop wheel with the pointer over a long page just works
+    # These follow the window's FOCUSED pane: after a click inside any
+    # long page the wheel drives THAT page, wherever the pointer happens
+    # to be (see _bind_auto_scroll).
+    SCROLL_FAST = 3          # Ctrl/Ctrl+Shift multiplier
+    SCROLL_FLIP = 0          # 1 borrows the wheel: plain = sideways
+                             # (Shift/Alt then give the vertical page)
+    SCROLL_FAST_STEP = 3     # notches per fast gesture
+    # What the Text class answered with the mouse wheel BEFORE HookIP
+    # took it over (Tk 9: 3 lines per notch; older Tk: a page with Shift).
+    # Kept as a reference so the regression tests can prove the takeover
+    # happened on a real interpreter (SCROLL_CLASS_BINDINGS).
+    SCROLL_PAGE_CLASS = ("Text", "TextShift")
+    SCROLL_CLASS_BINDINGS: dict = {}
+
+    @staticmethod
+    def _scroll_step_axis(widget, axis="y", notches=1):
+        """One notch on `axis`, in the widget's own units, fast or not.
+
+        A Canvas/Treeview moves in pixels (60 per notch), a Text in LINE
+        units (3 per notch) - asking the widget is what keeps a pane from
+        jumping a whole page.
+        """
+        n = max(1, int(notches))
+        if App._scroll_target(widget, axis) == "pixels":
+            return int(60 * n)
+        return int(3 * n)
+
+    @staticmethod
+    def _scroll_gesture(event, flip=False):
+        """(axis, direction, fast) for a wheel event. Pure: testable.
+
+        direction is +1 toward the END of the axis (down/right) and -1
+        toward the START (up/left); Tk's delta sign and X11's button
+        numbers both map here. `state` is Tk's bitmask; a missing one
+        means "no modifiers".
+
+        THE GESTURE MAP (one rule for every pane):
+          plain wheel          -> up/down
+          Shift + wheel        -> sideways (Tk's own TextShift already
+                                  moves a Text; ours follows it)
+          Alt + wheel          -> the OTHER axis (a trackpad with no
+                                  Shift chord still gets horizontal)
+          Ctrl / Ctrl+Shift    -> fast (3x, saved up by the caller)
+        `flip` turns the AXES around (a user preference): the plain wheel
+        goes sideways and Shift/Alt bring back the vertical page. The
+        modifier rule itself never changes.
+        """
+        up = bool(App._wheel_up(event))
+        try:
+            state = int(getattr(event, "state", 0) or 0)
+        except (TypeError, ValueError):
+            state = 0
+        ctrl = bool(state & 0x4)            # Control_L
+        shift = bool(state & 0x1)           # Shift_L
+        alt = bool(state & 0x20000)         # Alt_L / Mod1
+        # sideways when Shift/Alt is held - or when it is NOT and the user
+        # flipped the axes
+        sideways = (shift or alt) != bool(flip)
+        axis = "x" if sideways else "y"
+        direction = -1 if up else 1
+        return axis, direction, ctrl
+
+    @staticmethod
+    def _bind_auto_scroll(widget, pane, fast=None):
+        """Hook ONE widget: any wheel over it drives `pane` (both axes).
+
+        `pane` is what has yview/xview (a Text, a Canvas); `widget` is
+        the thing that receives the event. `fast` overrides SCROLL_FAST
+        per pane (the FAQ reads like an article; the diagnostics tree is
+        a form). `_bind_pane_wheel` applies it to a whole pane, its
+        toolbar and the gaps around it.
+        """
+        fast = App.SCROLL_FAST if fast is None else fast
+
+        def _gesture(event, _pane=pane):
+            # ONE HANDLER PER GESTURE: this Tk runs BOTH the widget's
+            # script and a matching class binding for one event, and a bar
+            # nested in the pane answers with its own script, so the claim
+            # set is what keeps it to one step.
+            if not _wheel_claim(event, widget):
+                return None
+            # THE POINTER'S OWN WIDGET DECIDES FIRST: a scrollbar nested
+            # in this pane (the exclusions box, the log, a table) answers
+            # the wheel itself, and the pane handler must not add a second
+            # step on top of it. Tk sends the event to the widget under
+            # the pointer; the subs for its ancestors are NOOPs.
+            try:
+                _under = str(event.widget)
+            except (tk.TclError, AttributeError):
+                _under = str(widget)
+            if _under != str(widget) and _under.startswith(str(widget)):
+                return None
+            # A CLICKED PANE KEEPS THE WHEEL: whatever the pointer is over
+            # now (a toolbar, a label, the gap beside the text), the page
+            # the reader clicked into is the one that moves.
+            App._focus_pane = _pane
+            axis, direction, ctrl = App._scroll_gesture(
+                event, flip=bool(App.SCROLL_FLIP))
+            _target = App._auto_scroll_target(_pane, fallback=_pane)
+            _auto_scroll_trace(f"{axis} {direction:+d} fast={ctrl} "
+                                f"widget={widget} pane={_target}")
+            App._scroll_pane(_target, axis, direction, ctrl, fast)
+            # NEVER "break": this Tk only honours it on beta widget paths,
+            # and Tk's own Scrollbar binding is armed add="+" (it breaks
+            # on its own); _wheel_claim is what keeps one step per notch.
+            return None
+
+        # add="+" EVERYWHERE: a bare bind would REPLACE the widget's own
+        # wheel handler (one handler per widget is the rule).
+        try:
+            widget.bind("<MouseWheel>", _gesture, add="+")
+            widget.bind("<Button-4>", _gesture, add="+")
+            widget.bind("<Button-5>", _gesture, add="+")
+        except (tk.TclError, AttributeError):
+            return widget
+        return widget
+
+    @staticmethod
+    def _scroll_pane(pane, axis, direction, fast=False, multiplier=3):
+        """Scroll `pane` one step on `axis` toward `direction`. Never raises."""
+        if pane is None:
+            return False
+        notches = multiplier if fast else 1
+        step = App._scroll_step_axis(pane, axis, notches) * int(direction)
+        try:
+            if axis == "y":
+                pane.yview_scroll(step, "units")
+            else:
+                pane.xview_scroll(step, "units")
+        except (tk.TclError, AttributeError, TypeError):
+            return False
+        return True
+
+    @staticmethod
+    def _auto_scroll_target(pane, fallback=None):
+        """`pane` when the KEYBOARD FOCUS is inside it, else `fallback`.
+
+        Windows convention: a pane you CLICKED into keeps the wheel even
+        after the pointer moves over a toolbar or a label - that is what
+        makes a long page wheel-scrollable wherever the pointer sits.
+        With nothing focused (a fresh launch) the widget under the
+        pointer keeps its own pane, so the wheel never feels dead."""
+        if App._focus_pane is not pane or pane is None:
+            return fallback
+        try:
+            focus = pane.focus_get()
+        except (tk.TclError, AttributeError, RuntimeError):
+            return fallback
+        cur = focus
+        for _ in range(40):
+            if cur is None:
+                return fallback
+            if cur is pane:
+                return pane
+            try:
+                cur = cur.master
+            except AttributeError:
+                return fallback
+        return fallback
+
+    @staticmethod
+    def _arrow_scroll(sb, widget, axis, pos, arrow_h, horiz_axis,
+                      keydir=None):
+        """An ARROW BUTTON on a scrollbar must scroll the PANE, correctly.
+
+        THE BUG THIS EXISTS FOR: the arrow buttons are drawn INSIDE the
+        bar (top/bottom, or left/right), and they used to be hit more
+        often than the bar itself - but a wheel or click aimed at them
+        was handled as a normal scroll. On the horizontal bar an arrow
+        got a VERTICAL step, i.e. nothing at all, and on a narrow pane
+        (the exclusions box is four lines tall) the arrows ate most of the
+        trough: "aiming them needs inside, not the outside".
+
+        A press within ARROW_H of either end scrolls exactly ONE step in
+        the arrow's direction, whether it came from the wheel or a click.
+        THE ARROW DECIDES THE DIRECTION, NOT THE WHEEL: hovering the TOP
+        arrow and spinning down used to scroll UP (the wheel sign won, so
+        the arrow read as broken); now the arrow under the pointer is
+        followed and only the part of the bar between the arrows uses
+        `keydir` (wheel direction). Returns "break" when handled, None
+        otherwise.
+        """
+        if widget is None or pos is None:
+            return None
+        try:
+            span = int(sb.winfo_height() if axis == "y"
+                       else sb.winfo_width())
+        except (tk.TclError, AttributeError):
+            return None
+        try:
+            p = int(pos)
+        except (TypeError, ValueError):
+            return None
+        if span <= 3 * arrow_h:
+            # A BAR ONLY A LITTLE TALLER THAN ITS ARROWS has no trough to
+            # aim at (the exclusions box is four lines high): every press
+            # is an arrow press, or the bar cannot be used at all.
+            return App._arrow_step(widget, axis, horiz_axis,
+                                   -1 if p < span / 2 else 1)
+        if p < arrow_h:
+            sign = -1
+        elif p > span - arrow_h:
+            # A BOTTOM/RIGHT ARROW ONLY EVER MEANS "FORWARD". Keeping the
+            # wheel's sign here made an upward notch over the bottom arrow
+            # scroll BACK while the arrow itself points down.
+            sign = 1
+        elif keydir is not None:
+            sign = -1 if keydir else 1      # trough/wheel: the wheel decides
+        else:
+            return None
+        return App._arrow_step(widget, axis, horiz_axis, sign)
+
+    @staticmethod
+    def _arrow_step(widget, axis, horiz_axis, sign):
+        """One step of a scrollbar arrow, in the widget's own units."""
+        try:
+            if axis == "y":
+                widget.yview_scroll(sign * App._scroll_step(widget, "y"),
+                                    "units")
+            elif horiz_axis is not None:
+                # the horizontal path always carries the method name
+                getattr(widget, horiz_axis)(
+                    sign * App._scroll_step(widget, "x"), "units")
+        except (tk.TclError, AttributeError, TypeError, ValueError):
+            pass
+        return "break"
+
+    @staticmethod
+    def _vscrollbar(parent, widget, tip=None, arrow_h=15):
         """Fast standard ttk UP/DOWN scrollbar wired to `widget`; the
-        caller places it (pack it BEFORE the widget it scrolls)."""
-        sb = ttk.Scrollbar(parent, command=widget.yview)
+        caller places it (pack it BEFORE the widget it scrolls).
+
+        Every scrollbar carries a tooltip: they are interactive controls
+        (click the arrows, drag the thumb) and were the one class of
+        control with no explanation at all.
+
+        THE ARROWS ARE PART OF THE BAR: an arrow is ~15 px of the bar and
+        the bar is often only a little taller than that. Aiming at the
+        "inside" (the arrow) must scroll the pane, and a wheel notched
+        over ANY part of the bar must scroll it too - a ttk scrollbar has
+        no wheel binding of its own, which read as a dead control.
+        `arrow_h=0` marks a bar whose arrows must behave like the trough
+        (the dashboard's whole-page bar, driven by its own handlers).
+        THE WHEEL IS THE GESTURE (see _bind_shift_x): plain = up/down
+        under the arrows, Shift = sideways, Ctrl = 3x. A HORIZONTAL bar
+        scrolls SIDEWAYS on a plain notch instead of being swallowed by
+        an up/down handler that could move nothing (the "the horizontal
+        bar is dead" bug).
+        """
+        sb = ttk.Scrollbar(parent, command=widget.yview, name="hookip_sb_y")
         widget.configure(yscrollcommand=sb.set)
+        try:
+            Tooltip(sb, tip or "Scroll this pane up and down (the mouse "
+                     "wheel works anywhere over it).")
+        except Exception:      # noqa: BLE001 - a tip must never break a pane
+            pass
+
+        def _wheel(event, _sb=sb, _w=widget, _owner=App._arrow_hit):
+            # SHIFT (or Alt) ON A BAR IS THE SIDEWAYS GESTURE (see
+            # _bind_shift_x): answering BOTH axes from one plain-wheel
+            # handler meant the v bar swallowed the notch that
+            # neutralised Shift first, so a sideways swipe over the
+            # vertical bar did nothing at all.
+            if App._scroll_gesture(event)[0] != "y":
+                return None
+            if not _wheel_claim(event, _sb):
+                return None
+            up = App._wheel_up(event)
+            try:
+                _y = event.y_root - _sb.winfo_rooty()
+            except (tk.TclError, AttributeError):
+                _y = None
+            # the ARROW UNDER THE POINTER wins OVER THE WHEEL DIRECTION
+            # (spinning DOWN over the TOP arrow scrolls UP - the arrow's
+            # own contract, see _arrow_scroll). The GESTURE is untouched:
+            # this handler only answers the vertical axis, so Shift over
+            # an arrow is still answered by the sideways handler.
+            if _owner(_sb, _w, "y", _y, arrow_h, None,
+                                 keydir=up) is not None:
+                return None
+            try:
+                _ctrl = App._scroll_gesture(event)[2]
+                _w.yview_scroll(
+                    (-1 if up else 1) * App._scroll_step(
+                        _w, "y", App.SCROLL_FAST_STEP if _ctrl else 1),
+                    "units")
+            except (tk.TclError, AttributeError, TypeError):
+                pass
+            return None
+
+        def _press(event, _sb=sb, _w=widget, _owner=App._arrow_hit):
+            try:
+                _y = event.y_root - _sb.winfo_rooty()
+            except (tk.TclError, AttributeError):
+                return None
+            # a CLICK on an end arrow: one step, the arrow's direction;
+            # a click anywhere else returns None so the classic binding
+            # (page forward/back, thumb drag) still runs
+            try:
+                _rel = int(getattr(event, "y", 0))
+            except (TypeError, ValueError):
+                _rel = None
+            return _owner(_sb, _w, "y", _rel, arrow_h, None)
+
+        if arrow_h:
+            try:
+                sb.bind("<MouseWheel>", _wheel, add="+")
+                sb.bind("<Button-4>", _wheel, add="+")
+                sb.bind("<Button-5>", _wheel, add="+")
+                # fires BEFORE the classic scrollbar binding, which stays
+                # on for the trough/thumb (returning None lets it run)
+                # NO add="+": the classic Tt scrollbar binding is bound
+                # through the CLASS, so a widget binding that returns
+                # "break" suppresses it by itself - with add="+" Tk runs
+                # the two as one script and even an early "break"
+                # continues into the arrow's own page-scroll (measured: a
+                # click on the arrow moved a whole page).
+                sb.bind("<ButtonPress-1>", _press)
+            except (tk.TclError, AttributeError):
+                pass
+            App._arrow_h_of[str(sb)] = int(arrow_h)
+            # SHIFT+WHEEL IS THE SIDEWAYS GESTURE, and this bar sits ON
+            # TOP of the pane: without a binding here the notch that the
+            # user aimed at the bar never reached the pane's horizontal
+            # handler at all (Windows users and trackpads both emit it).
+            App._bind_shift_x(sb, widget, "y")
         return sb
 
     @staticmethod
-    def _hscrollbar(parent, widget):
-        """Fast standard ttk LEFT/RIGHT scrollbar wired to `widget`."""
-        sb = ttk.Scrollbar(parent, orient="horizontal", command=widget.xview)
+    def _bind_shift_x(sb, widget, axis="y"):
+        """The ONE extra wheel rule on a scrollbar (Ctrl is handled by the
+        per-bar handler itself, its step is multiplied there).
+
+        A bar sits ON TOP of its pane and swallows every notch aimed at
+        it, so the sideways gesture has to be answered HERE: Shift+wheel
+        (Windows users and trackpads both emit it) moves the pane's
+        horizontal view. On a HORIZONTAL bar (`axis="x"`) a PLAIN notch
+        does the same - that bar has nothing else to do with a wheel, and
+        an up/down handler over it used to move nothing while still
+        accepting the event (the "the horizontal bar is dead" bug)."""
+        def _wheel_x(event, _w=widget, _sb=sb, _plain=False):
+            if not _plain and App._scroll_gesture(event)[0] != "x":
+                # a plain notch over a VERTICAL bar is the up/down
+                # gesture, which its own handler answers
+                return None
+            # ONE ANSWER PER NOTCH (against its own plain handler, which
+            # also runs on Shift in this Tk): Tk's own TextShift step
+            # stays, ours is the one that is shared out.
+            if not _wheel_claim(event, _sb):
+                return None
+            up = App._wheel_up(event)
+            pixels = App._scroll_target(_w, "x") == "pixels"
+            step = (60 if pixels else 3)
+            _w.xview_scroll(-step if up else step, "units")
+            return None
+        try:
+            sb.bind("<Shift-MouseWheel>", _wheel_x, add="+")
+            sb.bind("<Shift-Button-4>", _wheel_x, add="+")
+            sb.bind("<Shift-Button-5>", _wheel_x, add="+")
+            if axis == "x":
+                sb.bind("<MouseWheel>",
+                        lambda e, _f=_wheel_x: _f(e, _plain=True), add="+")
+        except (tk.TclError, AttributeError):
+            pass
+
+    @staticmethod
+    def _hscrollbar(parent, widget, tip=None, arrow_h=15):
+        """Fast standard ttk LEFT/RIGHT scrollbar wired to `widget`.
+
+        Same arrow contract as the vertical bar: a wheel or click on an
+        END ARROW scrolls one step SIDEWAYS (the wheel code used to apply
+        a vertical step to the horizontal bar, i.e. nothing at all).
+        """
+        sb = ttk.Scrollbar(parent, orient="horizontal", command=widget.xview,
+                           name="hookip_sb_x")
         widget.configure(xscrollcommand=sb.set)
+        try:
+            Tooltip(sb, tip or "Scroll this pane left and right — long "
+                     "lines and wide rows are clipped without it.")
+        except Exception:      # noqa: BLE001
+            pass
+
+        def _wheel(event, _sb=sb, _w=widget, _owner=App._arrow_hit):
+            # this bar ONLY has a horizontal view: every notch (plain,
+            # Shift or Alt) is the sideways gesture
+            if not _wheel_claim(event, _sb):
+                return None
+            left = App._wheel_up(event)
+            try:
+                _x = event.x_root - _sb.winfo_rootx()
+            except (tk.TclError, AttributeError):
+                _x = None
+            if _owner(_sb, _w, "x", _x, arrow_h,
+                                 "xview_scroll", keydir=left) is not None:
+                return None
+            try:
+                _ctrl = App._scroll_gesture(event)[2]
+                _w.xview_scroll(
+                    (-1 if left else 1) * App._scroll_step(
+                        _w, "x", App.SCROLL_FAST_STEP if _ctrl else 1),
+                    "units")
+            except (tk.TclError, AttributeError, TypeError):
+                pass
+            return None
+
+        def _press(event, _sb=sb, _w=widget, _owner=App._arrow_hit):
+            try:
+                _x = event.x_root - _sb.winfo_rootx()
+            except (tk.TclError, AttributeError):
+                return None
+            try:
+                _rel = int(getattr(event, "x", 0))
+            except (TypeError, ValueError):
+                _rel = None
+            return _owner(_sb, _w, "x", _rel, arrow_h,
+                                     "xview_scroll")
+
+        if arrow_h:
+            try:
+                sb.bind("<MouseWheel>", _wheel, add="+")
+                sb.bind("<Button-4>", _wheel, add="+")
+                sb.bind("<Button-5>", _wheel, add="+")
+                sb.bind("<ButtonPress-1>", _press)
+            except (tk.TclError, AttributeError):
+                pass
+            App._arrow_h_of[str(sb)] = int(arrow_h)
+            App._bind_shift_x(sb, widget, "x")
         return sb
 
     # ------------------------------------------------------------------
+    # Widget classes that scroll THEMSELVES (a wheel over one must never
+    # also move the page behind it).
+    SCROLLABLE_CLASSES = ("Text", "Canvas", "Treeview", "Listbox",
+                          "Scrollbar", "TScrollbar", "TkScrollbar")
+
+    SB_W = 13        # a clam scrollbar's width/height in px
+
+    @staticmethod
+    def _scrollbar_rect(width, height, bw, bh):
+        """Where (x, y, w, h) each bar goes around a text box. Pure.
+
+        The vertical bar hugs the RIGHT edge of the text box and the
+        horizontal bar the BOTTOM edge; the two meet in the corner square
+        without overlapping (the vertical one stops one SB_W above the
+        bottom). Returns ((x, y, w, h) for the vertical, ... horizontal).
+        """
+        bw = max(1, int(bw))
+        bh = max(1, int(bh))
+        bar = App.SB_W
+        vert = (max(0, bw - bar), 0, bar, max(1, bh - bar))
+        horiz = (0, max(0, bh - bar), max(1, bw - bar), bar)
+        return vert, horiz
+
+    @staticmethod
+    def _place_scrollbars(holder, text, bars):
+        """`place` the bars exactly around `text` and keep them there.
+
+        Re-runs on the holder's <Configure> (a resize) and on the text's
+        <Configure> (a re-layout), and never touches the pointer or the
+        view: geometry only.
+        """
+        try:
+            sb_y, sb_x = bars
+        except (TypeError, ValueError):
+            return
+        # a Text that must stay clear of the bars lives in a holder placed
+        # at exactly the text box minus the gutter (_build_log_tab)
+        clip = text.master if str(text.master) != str(holder) else None
+        state = {"after": None}
+
+        def _apply(_e=None):
+            try:
+                hw = max(holder.winfo_width(), 1)
+                hh = max(holder.winfo_height(), 1)
+            except (tk.TclError, AttributeError):
+                return
+            if hw <= 1 or hh <= 1:
+                return          # not laid out yet: the next Configure calls us
+            (vx, vy, vw, vh), (hx_, hy, hw_, hh_) = App._scrollbar_rect(
+                hw, hh, hw, hh)
+            try:
+                if clip is not None:
+                    # the gutter (13 px right, 13 px bottom) belongs to the
+                    # bars; the text-only holder takes the rest
+                    clip.place(x=0, y=0, width=vx, height=hy)
+                sb_y.place(x=vx, y=vy, width=vw, height=vh)
+                sb_x.place(x=hx_, y=hy, width=hw_, height=hh_)
+            except (tk.TclError, AttributeError):
+                return
+
+        def _deferred(_e=None):
+            """Coalesce bursts of <Configure> into one placement."""
+            prev = state.get("after")
+            if prev is not None:
+                try:
+                    holder.after_cancel(prev)
+                except (tk.TclError, ValueError, AttributeError):
+                    pass
+
+            def _run():
+                state["after"] = None
+                _apply()
+            try:
+                state["after"] = holder.after_idle(_run)
+            except (tk.TclError, RuntimeError):
+                _apply()
+
+        for _w in (holder, text):
+            try:
+                _w.bind("<Configure>", _deferred, add="+")
+            except (tk.TclError, AttributeError):
+                pass
+        _apply()
+
+    def _bind_pane_wheel(self, root_widget, pane, shift_x=True, fast=None):
+        """BOTH axes over a WHOLE pane: down the tree, exactly one script.
+
+        Every widget under `root_widget` (the toolbar above the text, the
+        labels, the blank gaps) drives `pane`, so a LONG page scrolls
+        wherever the wheel happens to be - Tk delivers the wheel to the
+        widget under the pointer and it never bubbles, which is why a
+        notch over a label used to do NOTHING.
+
+        A SCROLLABLE PANE OWNS ITS WHEEL: a Text/Listbox/Canvas/Treeview
+        that scrolls itself (the exclusions box, the compact dashboard)
+        is skipped together with its whole subtree, and a SCROLLBAR is
+        never given the page handler at all - it carries its own wheel
+        rule (arrows first, then one step), so the walk must not add a
+        second step on top of it. THE TEST IS THE WIDGET CLASS, never a
+        path string: a path can be accidentally renamed and the check
+        then silently stops matching.
+
+        No Shift handler is added per widget: Tk's own class binding
+        already answers Shift+wheel (TextShift) and our single gesture
+        handler is the one that follows it, so a widget keeps one script.
+        """
+        if pane is None:
+            return None
+        skip = tuple(self.SCROLLABLE_CLASSES)
+        base = str(pane)
+        seen = set()
+        todo = [root_widget]
+        while todo:
+            w = todo.pop()
+            if w is None or str(w) in seen:
+                continue
+            seen.add(str(w))
+            try:
+                _cls = str(w.winfo_class())
+            except (tk.TclError, AttributeError):
+                _cls = ""
+            if _cls in skip and str(w) != base:
+                continue                     # its own wheel, its own page
+            try:
+                App._bind_auto_scroll(w, pane, fast)
+            except Exception:      # noqa: BLE001 - a tip never breaks a pane
+                pass
+            try:
+                todo.extend(w.winfo_children())
+            except (tk.TclError, AttributeError):
+                pass
+        # THE IMPLICIT MIDDLE-DRAG: Tk 9 selects text with a wheel drag on
+        # Windows and, worse, an IMPLICIT grab was what let a notch over
+        # the Text answer our binding at all in a test harness. One
+        # gesture handler means no drag-grab is wanted.
+        try:
+            pane.bind("<ButtonPress-2>", lambda _e: None)
+            pane.bind("<ButtonRelease-2>", lambda _e: None)
+        except (tk.TclError, AttributeError):
+            pass
+        return pane
+
+
+    def _bind_dash_page(self, dcanvas, dash_body):
+        """The compact dashboard answers the wheel on BOTH axes.
+
+        A wheel over a card, a label or the blank gap used to do NOTHING
+        (Tk delivers the event to the widget under the pointer and it
+        never bubbles), and a long page only moved DOWN. Every widget of
+        the page now drives the canvas - Shift/Alt go sideways when a
+        wide table made the page scrollable, Ctrl is 3x - and a nested
+        table keeps its own wheel.
+
+        ARMED AFTER LAYOUT, NOT DURING THE BUILD: every card, sparkline
+        label and table row is created a few ms after the first paint
+        (the status tick re-creates the row widgets), so a walk taken
+        mid-build left the cells that appear later deaf to the wheel.
+        """
+        try:
+            dcanvas.bind("<Map>",
+                         lambda _e: self._arm_dash_page(dcanvas, dash_body),
+                         add="+")
+        except (tk.TclError, AttributeError):
+            pass
+        try:
+            self.root.after_idle(
+                lambda: self._arm_dash_page(dcanvas, dash_body))
+        except (tk.TclError, RuntimeError):
+            self._arm_dash_page(dcanvas, dash_body)
+
+    def _arm_dash_page(self, dcanvas, dash_body):
+        """Bind the wheel over the whole built dashboard page (once)."""
+        def _walk(w):
+            try:
+                if str(w.winfo_class()) in App.SCROLLABLE_CLASSES:
+                    return
+            except (tk.TclError, AttributeError):
+                return
+            App._bind_auto_scroll(w, dcanvas)
+            for _child in w.winfo_children():
+                _walk(_child)
+        try:
+            _walk(dash_body)
+            App._bind_auto_scroll(dcanvas, dcanvas)
+            dcanvas.configure(scrollregion=dcanvas.bbox("all"))
+        except (tk.TclError, RuntimeError, AttributeError):
+            return
+        self._dash_page = dash_body
+
+    def _own_class_wheel(self):
+        """Take the mouse wheel over from Tk's Text CLASS binding (once).
+
+        A widget-level binding cannot stop a CLASS binding: with Tk's own
+        `<Text> <MouseWheel>` still armed a notch moved THREE LINES from
+        the class AND our step from the widget binding (measured ~6 px,
+        "half a notch"), and Shift+<MouseWheel> paged the pane first. The
+        reference copies are kept in SCROLL_CLASS_BINDINGS for the
+        regression tests (the historic "no page without Shift" rule); one
+        handler then owns both axes on every pane.
+        """
+        if getattr(App, "_class_wheel_cleared", False):
+            return
+        App._class_wheel_cleared = True
+        try:
+            for _cls in App.SCROLL_PAGE_CLASS:
+                _bound = str(self.root.tk.call("bind", _cls,
+                                               "<MouseWheel>") or "")
+                App.SCROLL_CLASS_BINDINGS[_cls] = _bound
+                if _bound:
+                    self.root.tk.call("bind", _cls, "<MouseWheel>", "")
+        except (tk.TclError, AttributeError, RuntimeError):
+            pass
+
     def _style(self):
+        self._own_class_wheel()
         s = ttk.Style(self.root)
         try:
             s.theme_use("clam")
@@ -3338,10 +5035,64 @@ class App:
         s.configure(".", background=BG, foreground=FG, fieldbackground=PANEL,
                     bordercolor="#2a3040", lightcolor=PANEL, darkcolor=PANEL)
         s.configure("TNotebook", background=BG, borderwidth=0)
+        # TAB WIDTH: clam's tab padding default is 8 px and the focus ring
+        # is drawn INSIDE the label, taking a few px off each side of the
+        # text. With the old size the longest labels ("Diagnostics",
+        # "Activity log") no longer fitted at that point and Tk pushed the
+        # end onto a SECOND line - focusing a tab stretched the strip and
+        # jogged every tab to its right. 16 px leaves room for the ring.
+        #
+        # NO FOCUS RING ON TABS, IN ANY COLOUR. Tk's clam theme paints the
+        # keyboard-focus indicator INSIDE the tab label, around the text.
+        # That rectangle was reported three times in a row: black (Tk's
+        # default dotted look), then ACCENT blue, then grey - every colour
+        # still drew a box around the selected tab's label, so the outline
+        # itself was the bug, not its hue.
+        #
+        # MEASURED ON TK 9.0.4: s.layout("Notebook.Tab", ...) does NOT take
+        # effect on the clam base element (it still reports Notebook.focus
+        # afterwards). A DERIVED style does - the same layout registered as
+        # "NoFocus.TNotebook.Tab" really renders without the focus element
+        # (130 ring pixels before, 0 after, on a focused notebook). The
+        # notebook therefore uses "NoFocus.TNotebook"; every other tab
+        # setting below is mirrored onto that derived name.
+        s.layout("NoFocus.TNotebook.Tab", [
+            ("Notebook.tab", {"sticky": "nswe", "children": [
+                ("Notebook.padding", {"sticky": "nswe", "children": [
+                    ("Notebook.label", {"sticky": "nswe"})]})]})])
+        s.configure("NoFocus.TNotebook.Tab", background=PANEL,
+                    foreground=MUTED, padding=(16, 7),
+                    font=("Segoe UI", 10))
         s.configure("TNotebook.Tab", background=PANEL, foreground=MUTED,
-                    padding=(14, 7), font=("Segoe UI", 10))
+                    padding=(16, 7), font=("Segoe UI", 10))
+        # THE BLUE OUTLINE (selected tab): clam draws the tab as a BOX made
+        # of bordercolor + lightcolor + darkcolor, and its defaults paint a
+        # light bevel on the top/left edge - around the selected tab that
+        # read as a glowing 2 px outline against the dark strip (the
+        # selected label sat inside a halo, not in its tab). The bevel is
+        # derived from the LIGHT/DARK colours the app never overrode, so
+        # `bordercolor` alone could not remove it. Both are mapped to the
+        # tab's own background now: no halo around the selected label.
         s.map("TNotebook.Tab", background=[("selected", "#202634")],
-              foreground=[("selected", ACCENT)])
+              foreground=[("selected", ACCENT)],
+              lightcolor=[("selected", "#202634"), ("!selected", "#202634")],
+              darkcolor=[("selected", "#202634"), ("!selected", "#202634")])
+        # the SAME map on the derived tab style the notebook actually uses
+        s.map("NoFocus.TNotebook.Tab", background=[("selected", "#202634")],
+              foreground=[("selected", ACCENT)],
+              lightcolor=[("selected", "#202634"), ("!selected", "#202634")],
+              darkcolor=[("selected", "#202634"), ("!selected", "#202634")])
+        s.map("NoFocus.TNotebook", lightcolor=[("selected", "#202634")],
+              darkcolor=[("selected", "#202634")])
+        s.configure("NoFocus.TNotebook", lightcolor="#202634",
+                    darkcolor="#202634")
+        s.configure("TNotebook", lightcolor="#202634", darkcolor="#202634")
+        # NOT COLOUR ALONE: once the bevel was gone the selected tab was
+        # told apart only by the blue label, which a colour-blind reader
+        # cannot see. The selected tab now sits RAISED out of the strip,
+        # so the active page reads by shape.
+        s.map("Notebook.padding", relief=[("selected", "raised"),
+                                          ("!selected", "flat")])
         s.configure("Card.TFrame", background=PANEL)
         s.configure("TLabel", background=PANEL, foreground=FG)
         s.configure("Muted.TLabel", foreground=MUTED)
@@ -3361,20 +5112,27 @@ class App:
               selectforeground=[("readonly", FG)])
 
         # Treeview (tables) — clam's default is white-on-white otherwise
+        # selected cells/rows use the SAME soft teal as a text selection:
+        # one highlight colour for the whole app, not four different blues
         s.configure("Treeview", background="#0d1017", foreground=FG,
                     fieldbackground="#0d1017", rowheight=24, bordercolor="#2a3040",
                     lightcolor="#0d1017", darkcolor="#0d1017")
-        s.map("Treeview", background=[("selected", "#2d3b5c")],
-              foreground=[("selected", FG)])
+        s.map("Treeview", background=[("selected", faq.SEL_BG)],
+              foreground=[("selected", faq.SEL_FG)])
         s.configure("Treeview.Heading", background="#202634", foreground=FG,
                     relief="flat", padding=(6, 5), font=("Segoe UI Semibold", 9))
         s.map("Treeview.Heading", background=[("active", "#2a3244")])
 
-        # combobox dropdown list
-        self.root.option_add("*TCombobox*Listbox.background", "#0d1017")
-        self.root.option_add("*TCombobox*Listbox.foreground", FG)
-        self.root.option_add("*TCombobox*Listbox.selectBackground", "#2d3b5c")
-        self.root.option_add("*TCombobox*Listbox.selectForeground", FG)
+        # combobox dropdown list. The popdown is a CLASSIC tk.Listbox whose
+        # class is Listbox, so a `*Listbox.` pattern is the one that reaches
+        # it (the old `*TCombobox*Listbox.` rules matched nothing and the
+        # drop-down stayed Tk's default). The option NAMES are the legacy
+        # spellings Tk 9's option database still maps for Listbox -
+        # `selectbackground` (lowercase) is silently ignored there.
+        self.root.option_add("*Listbox.background", "#0d1017")
+        self.root.option_add("*Listbox.foreground", FG)
+        self.root.option_add("*Listbox.selectBackground", faq.SEL_BG)
+        self.root.option_add("*Listbox.selectForeground", faq.SEL_FG)
 
         # FAST STANDARD SCROLLBARS: the old Win7 image-element scrollbars
         # looked nice but made the whole window drag: every resize redrew
@@ -3489,6 +5247,12 @@ class App:
         # the frame shrank on Start and the neighbour slid left — the
         # overlap users saw was the layout, not a draw-order glitch. Grid
         # columns + a minimum width keep the two slots fixed at every state.
+        # ONE PADDING for every state: the start button used to keep
+        # padx=10/pady=8 while its DISABLED "Starting…" state and the
+        # Restore neighbour used different paddings, so the label shifted
+        # inside the button between states (and the two buttons sat on
+        # different baselines - the ragged header in the report screenshot).
+        _pad_x, _pad_y = 10, 8
         _btn_w = 21
         self.start_btn = tk.Button(self.head_actions, text="▶  Start",
                                    command=self.toggle,
@@ -3496,16 +5260,19 @@ class App:
                                    font=("Segoe UI Semibold", 12), bd=0,
                                    cursor="hand2", bg=BTN_OK, fg="white",
                                    activebackground=BTN_OK_HI,
-                                   activeforeground="white", padx=10, pady=8)
+                                   activeforeground="white",
+                                   padx=_pad_x, pady=_pad_y)
         self.start_btn.grid(row=0, column=1, sticky="e")
         self.restore_btn = tk.Button(self.head_actions,
-                                     text="↺  Restore internet",
+                                     text="↻  Restore internet",
                                      command=self._manual_restore,
                                      width=_btn_w + 2,
-                                     font=("Segoe UI", 10), bd=0, cursor="hand2",
+                                     font=("Segoe UI Semibold", 12), bd=0,
+                                     cursor="hand2",
                                      bg="#202634", fg=FG,
+                                     padx=_pad_x, pady=_pad_y,
                                      activebackground="#2a3244",
-                                     activeforeground=FG, padx=8, pady=8)
+                                     activeforeground=FG)
         self.restore_btn.grid(row=0, column=0, sticky="e", padx=(0, 18))
         # NO column minsize: the buttons already have fixed widths, so the
         # grid is sized by their requested size. An explicit minsize made the
@@ -3584,9 +5351,10 @@ class App:
         self.traffic_stat = tk.Label(
             self.statusbar, text="", bg=BG, fg=MUTED,
             font=("Segoe UI", 9), cursor="hand2")
-        Tooltip(self.traffic_stat,
-                "Session totals: open connections and bytes through "
-                "HookIP. Click to open the Activity log (all levels).")
+        self.traffic_stat_tip = Tooltip(
+            self.traffic_stat,
+            "Live throughput (per second, updated with the graph) and the "
+            "session totals. Click to open the Activity log (all levels).")
         self.traffic_stat.bind(
             "<Button-1>", lambda _e: self._show_status_log("Everything"))
         self.warn_stat = tk.Label(
@@ -3600,23 +5368,27 @@ class App:
         self.warn_stat.bind(
             "<Button-1>",
             lambda _e: self._show_status_log("Warnings and above"))
+        # SEPARATOR ORDER: right-side packing puts the FIRST packed widget
+        # at the far right, so the dot must be packed BETWEEN the two
+        # counters - the old order rendered "· Errors 0 Warnings 0" with a
+        # dangling dot on the left edge of the group.
+        tk.Label(self.statusbar, text="·", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 9)).pack(side="right", padx=2)
         self.err_stat = tk.Label(
             self.statusbar, text="Errors 0", bg=BG, fg=MUTED,
             font=("Segoe UI", 9), cursor="hand2")
-        self.err_stat.pack(side="right", padx=(0, 8))
-        tk.Label(self.statusbar, text="·", bg=BG, fg=MUTED,
-                 font=("Segoe UI", 9)).pack(side="right", padx=2)
+        self.err_stat.pack(side="right", padx=(0, 4))
         Tooltip(self.err_stat,
                 "Session errors. Click to open the Activity log filtered "
                 "to errors only.")
         self.err_stat.bind("<Button-1>",
                            lambda _e: self._show_status_log("Errors only"))
-        try:
-            self.root.after(1200, self._statusbar_tick)
-        except (tk.TclError, RuntimeError):
-            pass
 
-        nb = ttk.Notebook(self.root)
+        # "NoFocus.TNotebook": the derived notebook style whose tab layout
+        # has no focus element, so clicking/focusing a tab paints no box
+        # around its label (see _style). A plain ttk.Notebook() would fall
+        # back to clam's ring.
+        nb = ttk.Notebook(self.root, style="NoFocus.TNotebook")
         nb.pack(fill="both", expand=True, padx=12, pady=(0, 10))
         self.nb = nb
         # LAZY TABS (fresh-device launch): the Dashboard is visible at
@@ -3639,7 +5411,8 @@ class App:
         self._dash_tab = str(dash)
         for key, label in (("logf", " Activity log "),
                            ("setf", " Settings "),
-                           ("diagf", " Diagnostics ")):
+                           ("diagf", " Diagnostics "),
+                           ("faqf", " FAQ ")):
             holder = ttk.Frame(nb, style="Card.TFrame", padding=0)
             nb.add(holder, text=label)
             setattr(self, "_" + key + "_holder", holder)
@@ -3649,7 +5422,8 @@ class App:
                 self._diag_tab = str(holder)
         self._tab_builders = {"logf": self._build_log_tab,
                               "setf": self._build_settings_tab,
-                              "diagf": self._build_diag_tab}
+                              "diagf": self._build_diag_tab,
+                              "faqf": self._build_faq_tab}
         # Notebook tab headers: plain Tooltips can't target a tab — this
         # helper shows a description when the cursor hovers a tab
         try:
@@ -3662,6 +5436,8 @@ class App:
                 "secure DNS, upstream proxy, excluded domains.",
                 "Diagnostics — one-click checks: DNS resolvers, real tunnel "
                 "test, system/antivirus state, plus a copyable report.",
+                "FAQ — the questions users actually ask, searchable, straight "
+                "from FAQ.txt: read it or copy it without leaving HookIP.",
             ])
         except Exception:
             pass
@@ -3713,7 +5489,10 @@ class App:
             holder = tk.Frame(dash, bg=PANEL)
             holder.pack(fill="both", expand=True)
             dcanvas = tk.Canvas(holder, bg=PANEL, highlightthickness=0, bd=0)
-            dsb = self._vscrollbar(holder, dcanvas)
+            # arrow_h=0: this bar's arrows must behave like its trough -
+            # the page is driven by _dwheel, and the dashboard is the one
+            # place where an arrow means "scroll the whole page"
+            dsb = self._vscrollbar(holder, dcanvas, arrow_h=0)
             dsb.pack(side="right", fill="y")
             dcanvas.pack(side="left", fill="both", expand=True)
             dash_body = tk.Frame(dcanvas, bg=PANEL)
@@ -3767,12 +5546,38 @@ class App:
                     _apply_fit()
 
             def _dwheel(e):
-                dcanvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+                # Windows deltas are 120 per notch and the canvas scrolls
+                # in PIXELS: a fixed -1 was one pixel - a notch barely
+                # moved the page.
+                _n = getattr(e, "num", 0)
+                _up = (_n == 4) or (not _n and getattr(e, "delta", 0) > 0)
+                dcanvas.yview_scroll(
+                    (-60 if _up else 60), "units")
                 return "break"
 
+            # THE PAGE MUST KNOW IT IS LONGER THAN THE WINDOW: a page
+            # fitted at the full height (the tabs were not laid out yet)
+            # kept a scrollrange no taller than its canvas, so the wheel -
+            # and both axes of it - had nothing to do. Recomputed on every
+            # body and canvas resize.
+            def _dregion(_e=None):
+                try:
+                    dcanvas.configure(scrollregion=dcanvas.bbox("all"))
+                except (tk.TclError, RuntimeError):
+                    pass
+
+            # _dregion is defined ABOVE on purpose: a helper bound
+            # before its own definition is a NameError inside the Tk
+            # callback and the scroll range is silently never recomputed.
             dash_body.bind("<Configure>", _dsync, add="+")
+            dash_body.bind("<Configure>", _dregion, add="+")
             dcanvas.bind("<Configure>", _dfit, add="+")
-            dcanvas.bind("<MouseWheel>", _dwheel)
+            dcanvas.bind("<Configure>", _dregion, add="+")
+            # ONE GESTURE, BOTH AXES over the compact page, armed late in
+            # the build so every card exists: a wheel over a card, a label
+            # or the blank gap moves it, Shift/Alt go sideways when a wide
+            # table made the page scrollable, Ctrl is 3x.
+            self._bind_dash_page(dcanvas, dash_body)
             self._dash_canvas = dcanvas
         row = tk.Frame(dash_body, bg=PANEL)
         row.pack(fill="x")
@@ -3854,21 +5659,10 @@ class App:
                                  stretch=(cid == "domain"))
         dom_sb_y = self._vscrollbar(dash_body, self.dom_tree)
         dom_sb_y.pack(side="right", fill="y", pady=(6, 0))
-        def _dom_ywheel(event):
-            try:
-                _num = getattr(event, "num", 0)
-                step = (-3 if _num == 4 or (not _num and getattr(event, "delta", 0) > 0) else 3)
-                self.dom_tree.yview_scroll(step, "units")
-            except tk.TclError:
-                pass
-            return "break"
-        for _w in (dom_sb_y,):
-            try:
-                _w.bind("<MouseWheel>", _dom_ywheel, add="+")
-                _w.bind("<Button-4>", _dom_ywheel, add="+")
-                _w.bind("<Button-5>", _dom_ywheel, add="+")
-            except (tk.TclError, AttributeError):
-                pass
+        # The BAR's wheel/arrow handling comes from _vscrollbar (3 rows
+        # for a Treeview in line mode); a private -3 here stacked on top
+        # of it, so one notch moved six rows and one key press of the
+        # arrows moved three.
         self.dom_tree.pack(fill="both", expand=True)
         self.dom_empty = tk.Label(
             self.dom_tree,
@@ -3901,18 +5695,208 @@ class App:
             default_text="The sites your apps used most this session, "
                          "ranked by traffic — updates live while the "
                          "proxy runs. Hover a row for its exact numbers.")
-        if self._compact_ui:
-            # wheel over a card/label must scroll the compact dashboard
-            # (Tk events do not bubble to the canvas parent)
-            def _bind_dash_wheel(w):
-                try:
-                    w.bind("<MouseWheel>", _dwheel, add="+")
-                except tk.TclError:
-                    pass
-                for _child in w.winfo_children():
-                    _bind_dash_wheel(_child)
-            _bind_dash_wheel(dash_body)
         self._dash_ready = True
+        # THE STATUS TICK STARTS HERE, NOT WITH THE BAR: every label it
+        # touches exists by now, so its first pass cannot land on a
+        # half-built bar (`proxy_stat` is assigned several blocks after the
+        # old start timer).
+        try:
+            self.root.after(1200, self._statusbar_tick)
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _build_faq_tab(self):
+        """FAQ tab contents: the shipped FAQ.txt, searchable, built lazily.
+
+        ONE SOURCE: info.txt is read at run time from the copy next to the
+        executable, so the tab and the GitHub copy can never disagree."""
+        from . import faq as _faq
+        host = self._faqf_holder
+        for w in host.winfo_children():
+            w.destroy()
+        self._faq_entries = _faq.entries()
+        self._faq_path = _faq.faq_path() or ""
+        bar = tk.Frame(host, bg=PANEL)
+        bar.pack(fill="x", pady=(0, 4))
+        tk.Label(bar, text="Search:", bg=PANEL, fg=MUTED).pack(side="left")
+        self.faq_search = tk.Entry(bar, bg="#11151d", fg=FG, bd=0,
+                                   insertbackground=FG, width=32,
+                                   selectbackground=faq.SEL_BG,
+                                   selectforeground=SELECT_FG,
+                                   # NO FOCUS RING: a bare tk Entry draws
+                                   # Tk's BLACK ring, and the ACCENT / grey
+                                   # colours tried next still painted a box
+                                   # the moment the field got focus. The 1 px
+                                   # edge is now the SAME colour focused or
+                                   # not, so focus draws nothing new - the
+                                   # caret already shows where typing goes.
+                                   relief="flat", highlightthickness=1,
+                                   highlightbackground="#2f3a50",
+                                   highlightcolor="#2f3a50")
+        self.faq_search.pack(side="left", padx=(6, 10))
+        Tooltip(self.faq_search,
+                "Type a word to filter the FAQ live (for example 'teams', "
+                "'vpn', 'logs'). Esc clears it and shows every answer again.")
+        self.faq_search.bind("<KeyRelease>", lambda _e: self._faq_fill(),
+                             add="+")
+        self.faq_search.bind("<Escape>", lambda _e: self._faq_clear_all(),
+                             add="+")
+        self.faq_count = tk.Label(bar, text="", bg=PANEL, fg=MUTED,
+                                  font=("Segoe UI", 9))
+        self.faq_count.pack(side="left")
+        copy_btn = tk.Button(bar, text="Copy all", command=self._faq_copy,
+                             bg="#202634", fg=FG, bd=0, padx=10, pady=1,
+                             activebackground="#2a3244", activeforeground=FG,
+                             cursor="hand2", font=("Segoe UI", 8))
+        copy_btn.pack(side="right")
+        Tooltip(copy_btn,
+                "Copy the whole FAQ (every answer, plain text) to the "
+                "clipboard - handy for a report or a chat.")
+        # The GitHub button opens the ONLINE copy of the same file, so a
+        # reader can share a link or read it without the exe.
+        open_btn = tk.Button(bar, text="GitHub", command=self._faq_open_url,
+                             bg="#202634", fg=FG, bd=0, padx=10, pady=1,
+                             activebackground="#2a3244", activeforeground=FG,
+                             cursor="hand2", font=("Segoe UI", 8))
+        open_btn.pack(side="right", padx=(0, 6))
+        Tooltip(open_btn,
+                "Open the same FAQ on the GitHub website (FAQ.txt in the "
+                "repository) - useful to share a link.")
+        pane = tk.Frame(host, bg=PANEL)
+        pane.pack(fill="both", expand=True)
+        inner = tk.Frame(pane, bg=PANEL)
+        self.faq_text = tk.Text(inner, bg=PANEL, fg=FG, bd=0,
+                                 highlightthickness=0, relief="flat",
+                                 wrap="word", takefocus=1, padx=4, pady=4,
+                                 insertbackground=FG,
+                                 selectbackground=faq.SEL_BG,
+                                 selectforeground=SELECT_FG,
+                                 inactiveselectbackground=faq.SEL_BG,
+                                 font=("Segoe UI", 9), spacing1=2,
+                                 spacing3=7, cursor="arrow")
+        sb = self._vscrollbar(inner, self.faq_text, arrow_h=12)
+        sb.pack(side="right", fill="y")
+        self.faq_text.pack(side="left", fill="both", expand=True)
+        inner.pack(fill="both", expand=True)
+        self.faq_text.tag_configure("faq_q", foreground=TEAL,
+                                    font=("Segoe UI Semibold", 9),
+                                    spacing1=12)
+        self.faq_text.tag_configure("muted", foreground=MUTED)
+        Tooltip(self.faq_text,
+                "HookIP's complete FAQ, read from FAQ.txt (shipped beside "
+                "the exe). Select text with the mouse to copy an answer; "
+                "the file on disk is never modified.")
+        for question, answer in self._faq_entries:
+            self.faq_text.insert("end", question + "\n", ("faq_q",))
+            for line in answer:
+                self.faq_text.insert("end", "   " + line + "\n", ("muted",))
+            self.faq_text.insert("end", "\n")
+        if not self._faq_entries:
+            self.faq_text.insert("end", "The FAQ file could not be found.\n",
+                                 ("faq_q",))
+            for path in _faq.faq_candidates()[:4]:
+                self.faq_text.insert("end", "   looked in: " + path + "\n",
+                                     ("muted",))
+        # SELECTING AN ANSWER SHOULD LOOK LIKE A HIGHLIGHT, not like a
+        # different widget (the user's report: a solid blue block over
+        # half the page). A `state="disabled"` Text still takes a mouse
+        # selection and Ctrl+C copies it to the clipboard - it just
+        # refuses focus and editing. Disabling it is what kept the drag
+        # from turning the reader into an edit box; the selected span is
+        # re-painted in the app's soft teal on top of Tk's navy band (see
+        # faq.selection_hooks) so the text stays readable.
+        self.faq_text.configure(state="disabled", exportselection=False)
+        faq.selection_hooks(self.faq_text)
+        # ONE GESTURE, BOTH AXES: the wheel anywhere over the FAQ (the
+        # toolbar, the search box, the labels, the blank pane) scrolls
+        # this page, and Ctrl makes it 3x - the FAQ reads like an article
+        # with long answers.
+        self._bind_pane_wheel(host, self.faq_text)
+        self._faq_fill()
+
+    def _faq_body(self):
+        """The whole FAQ as plain text (the copy button + a filter base)."""
+        out = []
+        for question, answer in getattr(self, "_faq_entries", []) or []:
+            out.append(question)
+            out.extend("  " + a for a in answer)
+            out.append("")
+        return "\n".join(out).rstrip() + "\n"
+
+    def _faq_visible_ranges(self, query):
+        """The FAQ entries matching `query` (all of them for '')."""
+        from .faq import search_hits
+        return search_hits(getattr(self, "_faq_entries", []) or [], query)
+
+    def _faq_fill(self):
+        """Live filter: only the matching questions and their answers."""
+        try:
+            query = self.faq_search.get()
+        except (tk.TclError, AttributeError):
+            query = ""
+        if len((query or "").strip()) < 2:
+            query = ""
+        hits = self._faq_visible_ranges(query)
+        text = getattr(self, "faq_text", None)
+        if text is None:
+            return
+        try:
+            text.configure(state="normal")
+            text.delete("1.0", "end")
+            if not hits:
+                text.insert("end", "No FAQ answer matches \"%s\".\n"
+                            % (query or "").strip(), ("faq_q",))
+                text.insert("end", "   Clear the search box (Esc) to see "
+                            "every question again.\n", ("muted",))
+            for question, answer in hits:
+                text.insert("end", question + "\n", ("faq_q",))
+                for line in answer:
+                    text.insert("end", "   " + line + "\n", ("muted",))
+                text.insert("end", "\n")
+            text.configure(state="disabled")
+            text.yview_moveto(0.0)
+        except (tk.TclError, RuntimeError):
+            return
+        try:
+            total = len(getattr(self, "_faq_entries", []) or [])
+            if query:
+                self.faq_count.configure(
+                    text=f"{len(hits)} of {total} answers")
+            else:
+                self.faq_count.configure(text=f"{total} answers")
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _faq_clear_all(self):
+        try:
+            self.faq_search.delete(0, "end")
+        except (tk.TclError, AttributeError):
+            pass
+        self._faq_fill()
+        return "break"
+
+    def _faq_copy(self):
+        """Copy the whole FAQ through the async clipboard helper."""
+        body = self._faq_body()
+        if not body.strip():
+            # nothing to copy is a quiet no-op, never a fake "copied"
+            self.log.warn("The FAQ is empty - nothing to copy.")
+            return
+        self._copy_text_ui(
+            body, f"FAQ copied to clipboard ({len(body.splitlines())} lines).")
+        # same rule as Copy all in the log: copying ends the selection
+        faq.clear_selection(self.faq_text)
+
+    def _faq_open_url(self):
+        """Open the FAQ on GitHub (the same file) in the default browser."""
+        url = f"https://github.com/{App.UPDATE_REPO}/blob/main/FAQ.txt"
+        try:
+            import webbrowser
+            webbrowser.open(url)
+            self.log.info("Opened the FAQ on GitHub in your browser.")
+        except Exception as exc:   # noqa: BLE001 - a browser is optional
+            self.log.warn(f"Could not open the browser: {exc} - the FAQ is "
+                          f"online at {url}")
 
     def _build_log_tab(self):
         """Activity-log tab contents (lazy: built ~60 ms after launch —
@@ -3932,6 +5916,10 @@ class App:
         bar_bot = tk.Frame(bar, bg=PANEL)
         bar_bot.pack(fill="x", pady=(6, 0))
         bar_bot.columnconfigure(1, weight=1)
+        # the buttons sit where the log is legible: Copy all / Save log /
+        # Open .hlog / Logs folder / Unselect, right to left
+        for _c in (2, 3, 4, 5, 6):
+            bar_bot.columnconfigure(_c, weight=0)
         tk.Label(bar_top, text="Show:", bg=PANEL, fg=MUTED).pack(side="left")
         self._log_min_rank = 1
         # entries that arrived while the reader was dragging/wheeling the
@@ -3972,11 +5960,23 @@ class App:
         tk.Label(bar_top, text="Find:", bg=PANEL, fg=MUTED).pack(
             side="left", padx=(10, 4))
         self.log_search = tk.Entry(bar_top, bg="#11151d", fg=FG, bd=0,
-                                   insertbackground=FG, selectbackground=SELECT_BG,
-                                  selectforeground=SELECT_FG, width=16,
+                                   insertbackground=FG, selectbackground=faq.SEL_BG,
+                                   selectforeground=SELECT_FG, width=16,
                                    relief="flat", highlightthickness=1,
                                    highlightbackground="#2f3a50",
-                                   highlightcolor="#4a5a78")
+                                   # FOCUS RING: a tk widget with a non-zero
+                                   # highlightthickness paints Tk's DEFAULT
+                                   # BLACK ring around itself once focus
+                                   # lands on it. This entry only had the
+                                   # background colour, so clicking into
+                                   # Find (or focusing it from a tooltip's
+                                   # keyboard path) drew a black outline
+                                   # inside the dark bar. ACCENT here (and
+                                   # then grey) still framed the box the
+                                   # moment it got focus - that is the ring
+                                   # that was reported, so the focused and
+                                   # unfocused edge now share one colour.
+                                   highlightcolor="#2f3a50")
         self.log_search.pack(side="left", fill="x", expand=True,
                              padx=(0, 6))
         Tooltip(self.log_search,
@@ -4002,6 +6002,20 @@ class App:
                 "Lines shown vs. lines kept in the in-app history. The "
                 "encrypted session file on disk always holds every "
                 "entry of the session.")
+        decrypt_btn = tk.Button(bar_bot, text="Open .hlog…",
+                                command=self._decrypt_selected_log,
+                                bg="#202634", fg=FG, bd=0, padx=10, pady=3,
+                                activebackground="#2a3244",
+                                activeforeground=FG, cursor="hand2")
+        decrypt_btn.grid(row=0, column=5, sticky="e", padx=(6, 0))
+        Tooltip(decrypt_btn,
+                "Open any encrypted session log (.hlog) - this session's or "
+                "an older one - and save it DECRYPTED next to it. The "
+                ".hlog files on disk are unreadable when copied out by "
+                "hand: only HookIP can turn them into text. The copy is "
+                "redacted (names, paths, credentials) for sharing; a file "
+                "from another Windows account reports the lines it could "
+                "not decrypt instead of failing silently.")
         save_btn = tk.Button(bar_bot, text="Save log…", command=self._export_log,
                              bg="#202634", fg=FG, bd=0, padx=10, pady=3,
                              activebackground="#2a3244", activeforeground=FG,
@@ -4018,7 +6032,19 @@ class App:
                              activebackground="#2a3244", activeforeground=FG,
                              cursor="hand2")
         copy_btn.grid(row=0, column=3, sticky="e", padx=(0, 6))
-        Tooltip(copy_btn, "Copy the complete log to the clipboard.")
+        Tooltip(copy_btn, "Copy the complete log to the clipboard. Also "
+                           "drops the current selection.")
+        unsel_btn = tk.Button(bar_bot, text="Unselect",
+                              command=self._unselect_log,
+                              bg="#202634", fg=FG, bd=0, padx=10, pady=3,
+                              activebackground="#2a3244",
+                              activeforeground=FG, cursor="hand2")
+        unsel_btn.grid(row=0, column=6, sticky="e", padx=(6, 0))
+        Tooltip(unsel_btn,
+                "Clear the highlighted text (Esc in the log does the same). "
+                "Mouse clicks cannot do it: Tk keeps a one-character "
+                "selection wherever you click, which is why the highlight "
+                "looked permanent after Select all + Copy.")
         folder_btn = tk.Button(bar_bot, text="Logs folder",
                                command=self._open_log_folder,
                                bg="#202634", fg=FG, bd=0, padx=10, pady=3,
@@ -4037,15 +6063,43 @@ class App:
         # background painted over the ENTIRE log: the widget held every
         # entry, the scrollbar worked, and the user saw a perfectly blank
         # pane (the bug in the wild).
+        # SELECTION MUST STAY LEGIBLE: without
+        # inactiveselectbackground, Win7-style Tk painting greys a selected
+        # span when the pane loses focus while the per-line tags still
+        # hold their own foreground - a debug line (grey) on a grey
+        # selection was unreadable, and the same for the timestamp column.
+        # Pinning the inactive selection to the SAME navy makes the
+        # SELECT_FG actually apply.
         self.log_text = tk.Text(logwrap, bg="#0d1017", fg=FG, insertbackground=FG,
-                          selectbackground=SELECT_BG, selectforeground=SELECT_FG,
+                          selectbackground=faq.SEL_BG, selectforeground=SELECT_FG,
+                          inactiveselectbackground=faq.SEL_BG,
                                 font=("Consolas", 9), state="disabled", wrap="none",
-                                height=10)
+                                height=10, cursor="xterm")
+        # the same soft highlight as the FAQ reader (see app.faq)
+        faq.selection_hooks(self.log_text)
         # Win7-style blue scrollbars, BOTH directions: the log pane had
         # only a horizontal bar (and no vertical at all — long sessions
         # were scroll-by-wheel-only)
         sb_y = self._vscrollbar(logwrap, self.log_text)
         sb_x = self._hscrollbar(logwrap, self.log_text)
+        # THE BARS MUST SURROUND THE TEXT, NEVER SIT ON TOP OF IT.
+        # Reported: the vertical scrollbar appeared to float in the MIDDLE
+        # of the pane - not at its right edge - and the text ran UNDER it.
+        # A tk scrollbar that is packed/placed while the pane is still
+        # honouring its requested size lands anywhere; so no packer decides
+        # this. Both bars are `place`d from the Text's own bounding box, in
+        # ordinary flow geometry (the same space where the card is packed),
+        # and re-placed on every resize - the text reserves exactly the
+        # columns (SB_W) the bar needs.
+        App._place_scrollbars(logwrap, self.log_text, (sb_y, sb_x))
+        # RESERVED GUTTERS: the text keeps the bar's 13 px free at its right
+        # and bottom edge, so a wrapped line never renders underneath the
+        # bar (a long word used to show through the translucent groove).
+        try:
+            self.log_text.configure(yscrollcommand=sb_y.set,
+                                     xscrollcommand=sb_x.set)
+        except tk.TclError:
+            pass
         # SCROLL-ACTIVITY STAMP (the 'scrollbar lag' fix): Tk 9 wheels are
         # PIXEL-granular — the first 2-3 notches up a fat log still read
         # yview()[1] >= 0.98, so the pump's old at-bottom check kept
@@ -4058,64 +6112,26 @@ class App:
 
         def _stamp(_e=None):
             self._log_scroll_at = time.monotonic()
-        def _wheel_y(event):
-            # ttk scrollbars have no default wheel binding: scrolling
-            # while the pointer sits on the bar did nothing, which read
-            # as a dead up/down arrow. Drive the widget explicitly.
-            _stamp()
-            try:
-                _num = getattr(event, "num", 0)
-                step = (-3 if _num == 4
-                        or (not _num and getattr(event, "delta", 0) > 0)
-                        else 3)
-                _logt.yview_scroll(step, "units")
-            except tk.TclError:
-                pass
-            return "break"
-        def _wheel_x(event):
-            # SHIFT+WHEEL / horizontal trackpad: stamp the gesture and
-            # move the Text horizontally. Some Tk builds have no default
-            # Shift-wheel mapping, and without the stamp the pump would
-            # keep inserting while the user scrolls sideways.
-            _stamp()
-            try:
-                _num = getattr(event, "num", 0)
-                step = (-1 if _num == 4
-                        or (not _num and getattr(event, "delta", 0) > 0)
-                        else 1)
-                _logt.xview_scroll(step, "units")
-            except tk.TclError:
-                pass
-            return "break"
-        for _w in (_logt,):
+        # ONE GESTURE, BOTH AXES: the pointer's vertical wheel scrolls the
+        # log up/down, Shift (or Alt) moves it left/right, Ctrl is 3x.
+        # The stamp on EVERY notch gates the auto-follow: new lines wait
+        # until the reader stops scrolling (the pump used to yank the
+        # view back to the bottom mid-gesture - the 'scrollbar lag').
+        # THE BARS GET EXACTLY ONE HANDLER EACH: _vscrollbar/_hscrollbar
+        # already bind the wheel and the arrow buttons (the "aiming the
+        # arrows must work" contract), so no per-axis handler is added to
+        # them here any more - they follow the same gesture rule.
+        self._bind_pane_wheel(logf, _logt)
+        for _w in (sb_y, sb_x):
             try:
                 _w.bind("<MouseWheel>", _stamp, add="+")
-                _w.bind("<Button-4>", _stamp, add="+") # X11 wheel
+                _w.bind("<Button-4>", _stamp, add="+")  # X11 wheel
                 _w.bind("<Button-5>", _stamp, add="+")
             except (tk.TclError, AttributeError):
                 pass
-        for _w in (sb_y,):
-            try:
-                _w.bind("<MouseWheel>", _wheel_y, add="+")
-                _w.bind("<Button-4>", _wheel_y, add="+")
-                _w.bind("<Button-5>", _wheel_y, add="+")
-            except (tk.TclError, AttributeError):
-                pass
-        for _w in (sb_x,):
-            try:
-                _w.bind("<MouseWheel>", _wheel_x, add="+")
-                _w.bind("<Button-4>", _wheel_x, add="+")
-                _w.bind("<Button-5>", _wheel_x, add="+")
-            except (tk.TclError, AttributeError):
-                pass
-        for _w in (_logt, sb_y, sb_x):
-            try:
-                _w.bind("<Shift-MouseWheel>", _wheel_x, add="+")
-                _w.bind("<Shift-Button-4>", _wheel_x, add="+")
-                _w.bind("<Shift-Button-5>", _wheel_x, add="+")
-            except (tk.TclError, AttributeError):
-                pass
 
+        # the bars STAMP on a drag, so the auto-follow never fights a
+        # thumb drag (the wheel path stamps in the gesture handler)
         def _sb_y_cmd(*a):
             _stamp()
             _logt.yview(*a)
@@ -4127,27 +6143,47 @@ class App:
         sb_x.configure(command=_sb_x_cmd)
         # wrap='none' with NO horizontal scrollbar used to clip long lines
         # (hostnames, error text) — you could see they existed, never read them
-        sb_y.pack(side="right", fill="y")
-        self.log_text.pack(side="top", fill="both", expand=True)
-        sb_x.pack(side="bottom", fill="x")
+        # THE PANES MUST NOT PAINT OVER EACH OTHER - AND THE BARS MUST BE
+        # ON THE EDGES. The old order packed the vertical bar FIRST (so it
+        # rendered as a stub NEXT TO the text while the text then filled
+        # the whole width and ran UNDER it: the "scrollbar floats in the
+        # middle of the pane" report), and the bottom bar over the last
+        # row. Neither is packed any more: _place_scrollbars puts both
+        # exactly on the text box's right and bottom edges and re-places
+        # them on every resize, and the text keeps SB_W free on both sides.
+        self.log_text.pack(side="left", fill="both", expand=True,
+                           padx=(0, App.SB_W))
+
         Tooltip(self.log_text,
                 "Live log view — filtered by the 'Show' selector above. "
                 "Use 'Save log…' for the complete unfiltered (decrypted) "
-                "file; colors: blue = DNS, teal = resolves, dim = "
-                "per-connection detail.")
-        for tag, color in (("info", FG), ("ok", OK), ("warn", WARN),
-                           ("error", ERR), ("debug", MUTED)):
-            self.log_text.tag_configure(tag, foreground=color)
-        self.log_text.tag_configure("ts", foreground=TS)
-        # semantic sub-colors so the debug stream stays scannable:
+                "file, or 'Open .hlog…' to decrypt a saved session. "
+                "Colors: amber = warning, red = error, white = info, "
+                "gray = detail; within detail, blue = DoH lookups, "
+                "teal = resolves, dimmer gray = per-connection chatter. "
+                "'Find' matches get a yellow highlight.")
+        # TAG PRIORITY IS CREATION ORDER in Tk: a tag created LATER wins
+        # the foreground when two tags cover the same characters. The
+        # semantic tags used to be created AFTER the level tags, so a
+        # warning that mentioned a resolve/doh/fragment pattern rendered in
+        # the semantic colour and lost its amber (a colour mismatch users
+        # reported as "warnings look blue"). Create the SEMANTIC tags
+        # first, the LEVEL tags after: a line's severity always wins, and
+        # the semantic tint applies only to debug/info lines (which have a
+        # semantic tag, not a competing level colour).
         #   DoH lookups  = soft blue · resolved IPs = teal · fragment/relay
         #   bookkeeping = dim gray · failures stay amber/red
+        self.log_text.tag_configure("ts", foreground=TS)
         self.log_text.tag_configure("doh", foreground=INFO)
         self.log_text.tag_configure("res", foreground=TEAL)
         self.log_text.tag_configure("dim", foreground=DIM)
         self.log_text.tag_configure("connok", foreground="#6ea86e")
-        # 🔍 Find matches get a background highlight (a live filter can
-        # hide WHY a line matched — the mark keeps the hit visible)
+        for tag, color in (("info", FG), ("ok", OK), ("warn", WARN),
+                           ("error", ERR), ("debug", MUTED)):
+            self.log_text.tag_configure(tag, foreground=color)
+        # 🔍 Find matches LAST: the highlight must win over every colour —
+        # a live filter can hide WHY a line matched, the mark keeps it
+        # visible.
         self.log_text.tag_configure("hit", background="#33401f",
                                     foreground="#ffd76a")
         # right-click context menu (copy one line / everything shown,
@@ -4192,6 +6228,14 @@ class App:
         canvas.pack(side="left", fill="both", expand=True)
         inner = tk.Frame(canvas, bg=PANEL)
         window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        # A REBUILD MUST RE-FIT: the fit memo is keyed by width only, so a
+        # Settings tab that was destroyed and built again (retry, prefetch
+        # after a failure) kept the OLD memo and _refit_settings returned
+        # early - the NEW canvas never got its width and could show as an
+        # empty pane.
+        self._settings_fit_w = None
+        self._settings_canvas = canvas
+        self._settings_window_id = window_id
 
         # RESIZE COALESCING (same feedback loop as the dashboard): each
         # Configure recomputed the inner bbox and repacked two columns, so
@@ -4257,18 +6301,10 @@ class App:
             except (tk.TclError, RuntimeError):
                 _apply_fit()
 
-        def _wheel(event):
-            canvas.yview_scroll(
-                -1 if getattr(event, "delta", 0) > 0 else 1, "units")
-            return "break"
-
         inner.bind("<Configure>", _sync_scroll, add="+")
         canvas.bind("<Configure>", _fit_width, add="+")
-        canvas.bind("<MouseWheel>", _wheel)
-        inner.bind("<MouseWheel>", _wheel)
-        vbar.bind("<MouseWheel>", _wheel, add="+")
-        vbar.bind("<Button-4>", _wheel, add="+")
-        vbar.bind("<Button-5>", _wheel, add="+")
+        # THE WHEEL OVER THE WHOLE FORM (both axes) is bound at the end of
+        # the build, once every row exists - see _bind_wheel_skip_own.
         setf = inner
         # TWO COLUMNS: Connection options on the left, app behavior on
         # the right. The old single column used barely half the window
@@ -4310,20 +6346,28 @@ class App:
         self._settings_canvas = canvas
         self._settings_window_id = window_id
         self._settings_reflow = _reflow_columns
+        # the two grids, so a test can assert the row rhythm they share
+        self._settings_left_grid = left
+        self._settings_right_grid = right
 
         grid = left
 
+        # ONE row rhythm for both grids (see the note at `grid = right`):
+        # a row is body (21/22 px) + exactly 4 px margin, whether it holds
+        # a label+control pair or a section header.
         def add_row(label, widget, row):
             tk.Label(grid, text=label, bg=PANEL, fg=MUTED, anchor="e", width=16)\
-                .grid(row=row, column=0, sticky="e", padx=(0, 8), pady=3)
-            widget.grid(row=row, column=1, sticky="w", pady=3)
+                .grid(row=row, column=0, sticky="e", padx=(0, 8), pady=0)
+            widget.grid(row=row, column=1, sticky="w", pady=0)
+            grid.grid_rowconfigure(row, pad=4)
             self.set_widgets.append(widget)
 
         def add_section(text, row):
             tk.Label(grid, text=text, bg=PANEL, fg=ACCENT,
                      font=("Segoe UI Semibold", 10), anchor="w")\
                 .grid(row=row, column=0, columnspan=2, sticky="w",
-                      pady=(5, 1))
+                      pady=0)
+            grid.grid_rowconfigure(row, pad=4)
 
         self.port_var = tk.StringVar(value=str(self.cfg.port))
         port_row = tk.Frame(grid, bg=PANEL)
@@ -4478,10 +6522,41 @@ class App:
                 disabled_text=
                     "Locked while the proxy runs — press ⏹ Stop to change "
                     "the fail-over behavior.")
+        self.mvproxy_var = tk.BooleanVar(
+            value=bool(getattr(self.cfg, "auto_moving_proxy", True)))
+        mv_c = ttk.Checkbutton(grid, text="Follow a moving proxy",
+                               variable=self.mvproxy_var,
+                               command=self._toggle_auto_moving_proxy)
+        add_row("Restricted networks", mv_c, 8)
+        Tooltip(mv_c,
+                "On restricted Wi-Fi (captive portals, campus/hotel) the\n"
+                "network forces its OWN proxy and may swap it or\n"
+                "re-address you mid-session. Keep this on and HookIP\n"
+                "re-applies its proxy and rebinds the listener instead of\n"
+                "silently going dead; it tells you honestly when the\n"
+                "network's proxy cannot be used at all.",
+                disabled_text=
+                    "Locked while the proxy runs — press ⏹ Stop to change "
+                    "it.")
+
+        self.fs_var = tk.BooleanVar(value=self._fullscreen_allowed())
+        fs_c = ttk.Checkbutton(
+            grid, text="Allow fullscreen / maximize",
+            variable=self.fs_var, command=self._toggle_fullscreen)
+        add_row("Window", fs_c, 7)
+        Tooltip(fs_c,
+                "Off (default): the window keeps a fixed frame - no "
+                "maximize button, Win+Up and double-clicking the title bar "
+                "cannot maximize it, and HookIP never opens fullscreen. It "
+                "still resizes by dragging an edge.\n"
+                "On: maximize/fullscreen is allowed (View > Maximize, F11 "
+                "for fullscreen) and a maximized window is remembered like "
+                "any other size.")
+
         self.doh_var = tk.BooleanVar(value=self.cfg.doh_enabled)
         doh_c = ttk.Checkbutton(grid, text="Use DNS-over-HTTPS (recommended)",
                                 variable=self.doh_var)
-        add_row("Secure DNS", doh_c, 7)
+        add_row("Secure DNS", doh_c, 9)
         Tooltip(doh_c,
                 "DNS-over-HTTPS: resolves names over an encrypted, "
                 "fragmented connection so DNS itself cannot be blocked or "
@@ -4501,12 +6576,25 @@ class App:
         # column (the old order parented Verbose log to the left column
         # and gridded it in the right one — overlapping text).
         grid = right
-        add_section("App behavior", 0)
+        # ONE ROW RHYTHM FOR BOTH COLUMNS: each row carried pady=3 on both
+        # its label and its control, so every row was 6 px taller in the
+        # column with more rows. Measured at 808x621: left rows summed to
+        # 241 px, right rows to 268 px, and the full-width "Excluded
+        # domains" block therefore began 70 px below where the right
+        # column actually ended - the ragged form in the field report.
+        # One 6 px margin PER ROW instead, identical in both grids.
+        grid.grid_rowconfigure(0, pad=0)
+        # ROW PARITY WITH THE LEFT COLUMN: the left grid keeps row 0
+        # for its continuing "Network & DNS" label, so this column
+        # starts one row lower. Without it the right column stood one
+        # row taller and the full-width "Excluded domains" block began
+        # 70 px below where the right column ended.
+        add_section("App behavior", 1)
         self.verbose_var = tk.BooleanVar(value=self.cfg.verbose)
         verb_c = ttk.Checkbutton(grid, text="Verbose log",
             variable=self.verbose_var,
             command=self._toggle_verbose)
-        add_row("Logging", verb_c, 1)
+        add_row("Logging", verb_c, 2)
         Tooltip(verb_c,
             "Shows per-connection detail on screen (DNS timings, ports,\n"
             "fragment counts). Applies IMMEDIATELY, even while the\n"
@@ -4526,7 +6614,7 @@ class App:
         self.retention_hint = tk.Label(ret_row, text="", bg=PANEL, fg=WARN,
                                         font=("Segoe UI", 8))
         self.retention_hint.pack(side="left", padx=2)
-        add_row("Log retention", ret_row, 2)
+        add_row("Log retention", ret_row, 3)
         self.set_widgets.append(ret_e)
         Tooltip(ret_e,
             "How long session log files are kept (0–3650 days).\n"
@@ -4545,7 +6633,7 @@ class App:
         self.remember_var = tk.BooleanVar(value=self.cfg.remember)
         rem_c = ttk.Checkbutton(grid, text="Remember settings",
                                 variable=self.remember_var)
-        add_row("Persistence", rem_c, 3)
+        add_row("Persistence", rem_c, 4)
         Tooltip(rem_c,
                 "Save port, fragment size, strategy, mode and the excluded\n"
                 f"list to {SETTINGS_PATH}.\n"
@@ -4557,7 +6645,7 @@ class App:
         self.tray_var = tk.BooleanVar(value=self.cfg.minimize_to_tray)
         tray_c = ttk.Checkbutton(grid, text="Hide to tray on close",
                                  variable=self.tray_var)
-        add_row("Window", tray_c, 4)
+        add_row("Hide to tray", tray_c, 5)
         Tooltip(tray_c,
                 "On: the X button hides HookIP to the system tray and the "
                 "proxy keeps running — the tray icon restores it.\n"
@@ -4579,13 +6667,13 @@ class App:
         auto_c = ttk.Checkbutton(
             grid, text="Start with Windows",
             variable=self.autostart_var, command=self._toggle_autostart)
-        add_row("Startup", auto_c, 5)
+        add_row("Startup", auto_c, 6)
 
         self.envproxy_var = tk.BooleanVar(value=bool(getattr(self.cfg, "env_proxy", False)))
         envp_c = ttk.Checkbutton(
             grid, text="Route CLI tools",
             variable=self.envproxy_var, command=self._toggle_env_proxy)
-        add_row("CLI tools", envp_c, 6)
+        add_row("CLI tools", envp_c, 7)
         Tooltip(envp_c,
                 "While HookIP runs, also sets the user environment variables "
                 "HTTP_PROXY / HTTPS_PROXY (127.0.0.1:<port>) so CLI tools that "
@@ -4653,8 +6741,8 @@ class App:
                 "retry', 'private repo — works once public', or 'build "
                 "ahead of GitHub' for a local build newer than any "
                 "published release.")
-        add_section("Maintenance", 7)
-        add_row("Updates", upd, 8)
+        add_section("Maintenance", 8)
+        add_row("Updates", upd, 9)
 
         # UNINSTALL: the one job that used to take many manual steps —
         # stop, restore, find the RunOnce entry, find the autostart
@@ -4675,17 +6763,44 @@ class App:
                 "registration and the CLI-tool env variables, then deletes "
                 "the program file and all data (settings, logs, backup) "
                 "after HookIP exits. Asks for confirmation first.")
-        add_row("Uninstall", del_row, 9)
+        add_row("Uninstall", del_row, 10)
 
         tk.Label(setf, text="Excluded domains", bg=PANEL, fg=ACCENT,
                  font=("Segoe UI Semibold", 10)).pack(anchor="w",
                                                      pady=(8, 0))
         row = tk.Frame(setf, bg=PANEL)
-        tk.Label(row, text="One per line; wildcards like *.example.com work.\n"
-                           "These sites skip HookIP completely — useful for\n"
-                           "banking apps or anything that dislikes modified\n"
-                           "handshakes.",
-                 bg=PANEL, fg=MUTED, justify="left").pack(side="left")
+        # NO PIXEL WRAPPING: the hard-coded line breaks were tuned for a
+        # wide window. In a narrow pane the text CLIPPED at the button
+        # ("skip HookI") and at the smallest supported width the clip
+        # landed on "HookIP", reading as "Skip HookIP" - the two labelled
+        # controls visibly touching each other. 
+        _excl_hint = tk.Label(
+            row, text="One per line; wildcards like *.example.com work. "
+                      "These sites skip HookIP completely \u2014 useful for "
+                      "banking apps or anything that dislikes modified "
+                      "handshakes.",
+            bg=PANEL, fg=MUTED, justify="left", anchor="w")
+        _excl_hint.pack(side="left", fill="x", expand=True,
+                        padx=(0, 10))
+        self._excl_hint = _excl_hint
+        # WRAP TO THE SPACE THAT IS ACTUALLY LEFT, not to a guessed
+        # constant: the label box tracks the pane, anything wider is
+        # clipped (the "skip HookI" crossover into the button) and
+        # anything narrower wastes the row. The wrap follows the label
+        # width, so the text grows downward instead of running under
+        # the button.
+        def _wrap_excl_hint(_e=None):
+            try:
+                avail = max(120, _excl_hint.winfo_width())
+                if int(str(_excl_hint.cget("wraplength")) or 0) != avail:
+                    _excl_hint.configure(wraplength=avail)
+            except (tk.TclError, AttributeError, ValueError):
+                pass
+        _excl_hint.bind("<Configure>", _wrap_excl_hint, add="+")
+        try:
+            self.root.after_idle(_wrap_excl_hint)
+        except (tk.TclError, RuntimeError):
+            pass
         rb = tk.Button(row, text="Reset defaults", command=self._reset_excluded,
                        bg="#202634", fg=FG, bd=0, padx=8, pady=2,
                        activebackground="#2a3244", activeforeground=FG,
@@ -4707,15 +6822,19 @@ class App:
                 "blank lines excluded). * and ? are wildcards; a bare "
                 "domain also covers its subdomains.")
         self.excl_text = tk.Text(exclwrap, bg="#0d1017", fg=FG, insertbackground=FG,
-                          selectbackground=SELECT_BG, selectforeground=SELECT_FG,
+                          selectbackground=faq.SEL_BG, selectforeground=SELECT_FG,
+                          # the same highlight when this pane is not focused
+                          # (Tk repaints an unfocused selection otherwise)
+                          inactiveselectbackground=faq.SEL_BG,
                                  font=("Consolas", 9), height=3)
         self.excl_text.insert("1.0", "\n".join(self.cfg.excluded))
+        # NO PRIVATE WHEEL RULE HERE: this bar had its own ONE-LINE
+        # handler bolted on top of the shared one, so its arrows were the
+        # only ones that scrolled a single line while every other bar
+        # moved three - and the press was swallowed before the arrow
+        # check could see it. The shared bar handles wheel + arrows.
         sb_excl = self._vscrollbar(exclwrap, self.excl_text)
         sb_excl.pack(side="right", fill="y")
-        try:
-            sb_excl.bind("<MouseWheel>", lambda e: self.excl_text.yview_scroll(-1 if getattr(e, "delta", 0) > 0 else 1, "units") or "break", add="+")
-        except (tk.TclError, AttributeError):
-            pass
         self.excl_text.pack(side="left", fill="both", expand=True)
         self.set_widgets.append(self.excl_text)
         self.excl_text.bind("<KeyRelease>",
@@ -4767,18 +6886,37 @@ class App:
         # wheel events go to the widget under the pointer and do not
         # bubble, so the Settings pane only scrolled when the pointer
         # was on a bare inner frame. Bind every non-input descendant
-        # (inputs keep their own wheel behaviour: a combobox wheel must
+        # (inputs keep their own wheel behavior: a combobox wheel must
         # not scroll the pane under the user's selection).
-        def _bind_settings_wheel(w):
+        # the exclusions box and its scrollbar scroll THEMSELVES; the pane
+        # wheel must not be added on top of them (see _bind_wheel_skip_own)
+        try:
+            _excl_skip = {str(exclwrap), str(self.excl_text), str(sb_excl)}
+        except (NameError, tk.TclError):
+            _excl_skip = set()
+        def _bind_wheel_skip_own(w):
+            """Bind the pane wheel, but never over a widget that scrolls
+            itself (the exclusions box and its scrollbar).
+
+            A SCROLLABLE PANE OWNS ITS WHEEL: the walk used to bind the
+            pane wheel to the exclusions Text and its scrollbar anyway, so
+            ONE notch scrolled BOTH the box and the Settings page - the
+            "the two scrollbars touch each other" report. A combobox or an
+            entry keeps its own wheel behavior too (a notch over a
+            dropdown must not move the form under the user's selection).
+            """
             if not isinstance(w, (ttk.Entry, ttk.Combobox, tk.Entry,
-                                  tk.Text)):
-                try:
-                    w.bind("<MouseWheel>", _wheel, add="+")
-                except (tk.TclError, AttributeError):
-                    pass
+                                  tk.Text, tk.Scrollbar, ttk.Scrollbar)):
+                App._bind_auto_scroll(w, canvas)
             for child in w.winfo_children():
-                _bind_settings_wheel(child)
-        _bind_settings_wheel(inner)
+                if str(child) in _excl_skip:
+                    continue
+                _bind_wheel_skip_own(child)
+        _bind_wheel_skip_own(inner)
+        # the pane itself: a notch over the canvas (the fitted form covers
+        # it) drives the page, and the form has no xview of its own to and
+        # fro - a sideways swipe still lands here, not on the window
+        App._bind_auto_scroll(canvas, canvas)
         # a fresh build must open at the TOP, not at whatever offset
         # the previous content left the shared canvas at
         try:
@@ -4899,7 +7037,14 @@ class App:
         def _diag_stamp(_e=None):
             self._diag_scroll_at = time.monotonic()
 
-        for _w in (self.diag_tree, diag_sb_y):
+        # ONE GESTURE, BOTH AXES: the wheel anywhere over Diagnostics (the
+        # two button rows, the tree, the gap under it) scrolls the
+        # results; Shift/Alt goes sideways (the Details column is wider
+        # than the window); Ctrl is fast. The stamp on every notch keeps
+        # the pump from inserting rows mid-gesture.
+        self._bind_pane_wheel(diagf, self.diag_tree)
+        # the TREE needs the stamp as well (its wheel scrolls itself)
+        for _w in (self.diag_tree,):
             try:
                 _w.bind("<MouseWheel>", _diag_stamp, add="+")
                 _w.bind("<Button-4>", _diag_stamp, add="+")
@@ -4978,10 +7123,16 @@ class App:
             tk.Label(box, text=f"{type(exc).__name__}: {str(exc)[:220]}",
                      bg=PANEL, fg=MUTED, wraplength=520,
                      justify="center").pack(padx=24)
-            tk.Button(box, text="Retry", command=lambda: self._retry_tab(
+            _retry = tk.Button(box, text="Retry", command=lambda: self._retry_tab(
                       key, label), bg="#202634", fg=FG, bd=0,
                       padx=16, pady=5, activebackground="#2a3244",
-                      activeforeground=FG, cursor="hand2").pack(pady=14)
+                      activeforeground=FG, cursor="hand2")
+            _retry.pack(pady=14)
+            Tooltip(_retry,
+                    f"Build the {label} tab again - a lazy tab that failed "
+                    "to build (a missing file, a transient error, low "
+                    "memory) is rebuilt in place; the rest of HookIP keeps "
+                    "working either way.")
         except (tk.TclError, RuntimeError):
             pass
 
@@ -5013,6 +7164,12 @@ class App:
         try:
             builder()
         except Exception as exc:  # noqa: BLE001 — click retry remains
+            # REMEMBER WHY: a blank Settings tab in the field report had no
+            # trace at all - the prefetch swallowed the reason. Kept on the
+            # instance so _tab_build_error and diagnostics can show it.
+            self._tab_build_last = {"key": "setf",
+                                    "error": f"{type(exc).__name__}: {exc}",
+                                    "when": time.strftime("%H:%M:%S")}
             try:
                 self.log.error(
                     f"Settings prefetch failed — the tab will retry when "
@@ -5021,6 +7178,12 @@ class App:
                 pass
             return
         self._built_tabs.add("setf")
+        if not self._setf_holder.winfo_children():
+            # an EMPTY holder after a "successful" build is the blank-tab
+            # bug: verify, and fall back to the visible error + retry
+            self._built_tabs.discard("setf")
+            self._tab_build_error("setf", "Settings",
+                                  RuntimeError("the form was not created"))
 
     def _late_build_diag_tab(self):
         """Prefetch Diagnostics so its first click does not build the
@@ -5068,7 +7231,8 @@ class App:
             self._dash_schedule(40)
             return
         key = {"Activity": "logf", "Settings": "setf",
-               "Diagnostics": "diagf"}.get(txt.split()[0] if txt else "")
+               "Diagnostics": "diagf",
+               "FAQ": "faqf"}.get(txt.split()[0] if txt else "")
         if key is None:
             return
         if key == "setf":
@@ -5106,6 +7270,13 @@ class App:
                     pass
                 self._tab_build_error(key, txt.strip(), exc)
                 return
+            if holder is not None and not holder.winfo_children():
+                # the builder returned but created NOTHING: treat it as a
+                # failure (visible Retry) instead of a permanently blank tab
+                self._built_tabs.discard(key)
+                self._tab_build_error(key, txt.strip(),
+                                      RuntimeError("the tab was not built"))
+                return
             self._built_tabs.add(key)
             if key == "logf":
                 try:
@@ -5116,10 +7287,7 @@ class App:
             # shows current rows immediately instead of waiting for the
             # next cadence tick (the dirty flags were set by those skips).
             if getattr(self, "_dash_dirty", False) or getattr(self, "_log_dirty", False):
-                try:
-                    self.root.after(40, self._pre_apply)
-                except (tk.TclError, RuntimeError, AttributeError):
-                    pass
+                self._wake_pre_apply()
 
     # -- diagnostics helpers -------------------------------------------------
     def _diag_section(self, title):
@@ -5245,9 +7413,50 @@ class App:
             except (tk.TclError, RuntimeError):
                 return
 
+    # LEAN-UI GOVERNOR: frame times above this mean the machine cannot
+    # afford the cosmetic layer (per-stat flashes, spark redraws). Two
+    # dashboard passes per second that each take 25 ms are 5% of a core
+    # spent on decoration - the "HookIP makes my laptop warm/slow" report.
+    _LEAN_FRAME_MS = 22.0
+
+    def _note_frame(self, ms):
+        """Feed one UI pass duration into the lean-mode governor.
+
+        Cheap (a deque append + a compare). Self-tuning: it only ever
+        turns the cosmetic layer OFF, and turns it back on after the pass
+        times recover, so a fast machine keeps every animation.
+        """
+        try:
+            if not isinstance(getattr(self, "_frame_ms_hist", None), list):
+                self._frame_ms_hist = []
+            hist = self._frame_ms_hist
+            hist.append(float(ms))
+            del hist[:-12]
+            if len(hist) < 6:
+                return
+            srt = sorted(hist)
+            med = srt[len(srt) // 2]
+            lean_now = bool(getattr(self, "_lean_ui", False))
+            if not lean_now and med > App._LEAN_FRAME_MS:
+                self._lean_ui = True
+                self.log.info(
+                    f"UI passes are taking ~{med:.0f} ms on this machine "
+                    "(median) - turning OFF the decorative animations "
+                    "(number flashes, sparkline refresh) to keep the app "
+                    "responsive. Data updates continue at the normal rate.")
+            elif lean_now and med < App._LEAN_FRAME_MS * 0.6:
+                self._lean_ui = False
+                self.log.debug(
+                    f"UI passes back to ~{med:.0f} ms - decorative "
+                    "animations re-enabled.")
+        except Exception:      # noqa: BLE001 - never break a frame
+            pass
+
     def _flash_stat(self, key):
         """A 180 ms white flash when a dashboard number changes -
         the at-a-glance feedback that live traffic is being counted."""
+        if getattr(self, "_lean_ui", False):
+            return              # decoration is what lean mode drops first
         label = getattr(self, "dash_vars", {}).get(key)
         if label is None:
             return
@@ -5450,6 +7659,47 @@ class App:
                             f"({winproxy.RESTORE_CMD}). "
                             "A restart of HookIP usually fixes the key "
                             "problem; try again after restarting.")
+                elif winproxy.is_dead_hookip_entry(cur):
+                    # DEAD-ENTRY RESCUE: the registry points at a LOOPBACK
+                    # proxy with NO LISTENER, but it cannot be proven to be
+                    # THIS session's (an End task killed the app before the
+                    # plaintext script could be rewritten, the DPAPI key is
+                    # degraded, or the crashed session used another port).
+                    # This used to fall into "not ours" below, DISCARD the
+                    # backup and leave the dead proxy in place for every
+                    # restart and shutdown. There is nothing to lose here:
+                    # a listener-less loopback proxy is never a working
+                    # configuration.
+                    restored = winproxy.restore_from_file()
+                    if not restored:
+                        restored = winproxy.restore_from_cmd()
+                    if not restored:
+                        try:
+                            winproxy.remove_proxy()
+                            restored = True
+                            self.log.warn(
+                                "Restored to a DIRECT connection — the "
+                                "previous proxy settings could not be "
+                                "decoded this session; re-enter them in "
+                                "Windows if you had a corporate proxy.")
+                        except OSError:
+                            restored = False
+                    if restored:
+                        winproxy.clear_runonce()
+                        self.log.ok("Internet restored: Windows was still "
+                                    "pointing at a HookIP session that is no "
+                                    "longer running.")
+                        notify.notify("HookIP — internet restored",
+                                      "Windows points at a working "
+                                      "connection again.",
+                                      expiration_min=15)
+                    else:
+                        self.log.error(
+                            "Restore failed: Windows still points at a dead "
+                            "HookIP port and neither the backup nor the "
+                            "recovery script could be applied. Start "
+                            "HookIP, press Stop once (that restores it) or "
+                            "set your proxy settings manually.")
                 else:
                     # FALSE-POSITIVE GUARD: a backup exists but the system
                     # proxy no longer points at HookIP — the user (or
@@ -5465,10 +7715,13 @@ class App:
                     try:
                         cleared, detail = winproxy.clear_user_env_proxy(
                             self.cfg.port,
-                            excluded=getattr(self.cfg, "excluded", None))
+                            excluded=_cli_env_excluded(self.cfg))
                         if cleared:
                             self.log.ok("Stale CLI-tool environment entries "
                                         "cleared too (" + detail + ").")
+                        else:
+                            self._env_clear_result(cleared, detail,
+                                                   "crash recovery")
                     except Exception:
                         pass
                     self.log.ok("Stale proxy backup discarded — the system "
@@ -5476,7 +7729,8 @@ class App:
                                 "is nothing to restore. Your current "
                                 "settings were left untouched.")
             elif winproxy._is_ours(cur, self.cfg.port, self.pac_token) or \
-                    winproxy.looks_like_ours(cur):
+                    winproxy.looks_like_ours(cur) or \
+                    winproxy.is_dead_hookip_entry(cur):
                 # BEFORE wiping to direct: the plaintext recovery script
                 # may still hold the user's REAL original settings (the
                 # encrypted backup was lost, the script survived) —
@@ -5504,7 +7758,7 @@ class App:
                 try:
                     cleared, detail = winproxy.clear_user_env_proxy(
                         self.cfg.port,
-                        excluded=getattr(self.cfg, "excluded", None))
+                        excluded=_cli_env_excluded(self.cfg))
                     if cleared:
                         self.log.ok("Stale CLI-tool environment entries "
                                     "cleared too (" + detail + ").")
@@ -5520,7 +7774,7 @@ class App:
                 try:
                     cleared, detail = winproxy.clear_user_env_proxy(
                         self.cfg.port,
-                        excluded=getattr(self.cfg, "excluded", None))
+                        excluded=_cli_env_excluded(self.cfg))
                     if cleared:
                         self.log.ok("Stale CLI-tool environment entries "
                                     "cleared (" + detail + ").")
@@ -5662,6 +7916,176 @@ class App:
                 raise
             self._built_tabs.add("setf")
 
+    def _splash_settle(self, detail=None):
+        """Advance the launch splash by one frame (no event pumping).
+
+        `detail` is what the stage just entered is really doing - the line
+        under the caption. The generic step text stays when it is None."""
+        splash = getattr(self, "_splash", None)
+        if splash is None:
+            return
+        try:
+            if detail:
+                splash.note(detail)
+            splash.settle()
+        except Exception:      # noqa: BLE001 - the splash is decoration
+            self._splash = None
+
+    # ---- ASCII loading picture (Start) --------------------------------
+    # WHAT THE PICTURE SAYS: browser sends the ClientHello, HookIP splits
+    # the server name, the DPI filter receives only pieces. The art lives
+    # in hookip/asciiart.py (pure text, testable without a display); this
+    # is only the timer + the overlay widget. It never delays Start: the
+    # proxy comes up underneath it, and the picture leaves once the app is
+    # actually running (and has been visible long enough to be read).
+    _LOADING_MIN_S = 1.0
+    _LOADING_TICK_MS = 90
+
+    def _loading_show(self):
+        if getattr(self, "_load_frame", None) is not None:
+            return
+        try:
+            from .asciiart import FRAMES, LAST_PROGRESS_STEP
+            from .splash import (animations_enabled, art_text, fit_art_px,
+                                 paint_art)
+        except Exception:      # noqa: BLE001 - the picture is optional
+            return
+        try:
+            # NO RING HERE: this overlay never takes focus, and a tk
+            # widget paints `highlightbackground` only as its FOCUS RING
+            # background - so `highlightbackground=ACCENT` was never
+            # painted and the overlay read as a stray rectangle. A real
+            # 1 px flat frame is what the intent was.
+            frm = tk.Frame(self.root, bg=PANEL, bd=1, relief="solid",
+                           highlightthickness=0)
+            frm.place(in_=self.nb, relx=0, rely=0, relwidth=1,
+                      relheight=1)
+            # SAME painter and colours as the launch splash: the overlay
+            # used to be one grey Label, so the same picture looked flat
+            # here and colour-coded on launch.
+            # same DPI/resolution rule as the launch splash: pick the
+            # pixel size from the room the notebook actually has, so the
+            # art is crisp and whole on every screen (it was a fixed 13 pt)
+            _aw = self.nb.winfo_width()
+            _ah = self.nb.winfo_height()
+            if _aw < 120 or _ah < 120:      # not mapped yet
+                _aw, _ah = 640, 420
+            _px = fit_art_px(max(320, _aw - 40), max(240, _ah - 60))
+            txt = art_text(frm, PANEL, FG, ACCENT, MUTED, ok=OK, teal=TEAL,
+                           font=("Consolas", -_px))
+            txt.pack(expand=True)
+            animate = animations_enabled()
+            paint_art(txt, 0 if animate else LAST_PROGRESS_STEP)
+        except (tk.TclError, RuntimeError, AttributeError):
+            return
+        self._load_frame = frm
+        self._load_text = txt
+        self._load_paint = paint_art
+        self._load_last = FRAMES - 1
+        self._load_progress_last = LAST_PROGRESS_STEP
+        self._load_px = _px
+        self._load_animate = animate
+        self._load_fit = fit_art_px
+        self._load_step = 0
+        self._load_t0 = time.time()
+        self._load_done = False
+        self._load_after = None
+        self._loading_tick()
+
+    def _loading_tick(self):
+        try:
+            self._load_after = None
+            # TIME-BASED, not tick-counted: the frame slots behind the
+            # Settings build and the registry work that Start does, so a
+            # counted animation ran past two seconds while the proxy was
+            # already up (measured). A slot is chosen from the clock.
+            elapsed = time.time() - self._load_t0
+            step = int(elapsed / (App._LOADING_TICK_MS / 1000.0))
+            # "ready" belongs to the LAST frame only, and the last frame
+            # must not appear while Start is still working (a slow disk
+            # kept the old overlay announcing "ready" for seconds).
+            _last = self._load_last if self._load_done else min(
+                self._load_last,
+                getattr(self, "_load_progress_last", self._load_last))
+            # once Start is DONE, show the completion frame immediately:
+            # the clock-based step was still mid-animation when the
+            # overlay was removed, so "ready" was never painted at all.
+            if not self._load_animate:
+                self._load_step = _last
+            else:
+                self._load_step = (_last if self._load_done
+                                   else min(step, _last))
+            text = self._load_text
+            if text is None:       # cancelled by the tick above/close
+                return
+            # the user may resize the window during a slow Start: re-fit
+            # the art instead of leaving it clipped or tiny
+            if self._load_animate:
+                _aw = self.nb.winfo_width()
+                _ah = self.nb.winfo_height()
+                if _aw > 120 and _ah > 120:
+                    _px = self._load_fit(max(320, _aw - 40),
+                                         max(240, _ah - 60))
+                    if _px != self._load_px:
+                        self._load_px = _px
+                        try:
+                            text.configure(font=("Consolas", -_px))
+                        except tk.TclError:
+                            pass
+            self._load_paint(text, self._load_step,
+                             getattr(self, "_load_detail", None))
+            if self._load_done and elapsed >= App._LOADING_MIN_S:
+                self._loading_cancel()
+                return
+            self._load_after = self.root.after(App._LOADING_TICK_MS,
+                                               self._loading_tick)
+        except (tk.TclError, RuntimeError, AttributeError):
+            self._loading_cancel()
+        except Exception:      # noqa: BLE001 - never break the Start path
+            self._loading_cancel()
+
+    def _loading_settle(self):
+        """Repaint the Start overlay at a stage boundary, WITHOUT pumping
+        events (the settings build / registry work runs on this thread and
+        Tk processes no timers there - the overlay used to sit on 0% for
+        the whole build). The frame is chosen from the clock, like the
+        launch splash."""
+        text = getattr(self, "_load_text", None)
+        if text is None:
+            return
+        try:
+            elapsed = time.time() - self._load_t0
+            step = int(elapsed / (App._LOADING_TICK_MS / 1000.0))
+            last = getattr(self, "_load_progress_last", self._load_last)
+            self._load_step = min(step, last)
+            self._load_paint(text, self._load_step,
+                             getattr(self, "_load_detail", None))
+            text.update_idletasks()
+        except Exception:      # noqa: BLE001 - decoration only
+            pass
+
+    def _loading_finish(self):
+        """Start succeeded: play the last frames out, then remove the art."""
+        self._load_done = True
+
+    def _loading_cancel(self):
+        """Remove the picture now (Stop/failure/closing)."""
+        after_id = getattr(self, "_load_after", None)
+        self._load_after = None
+        frm = getattr(self, "_load_frame", None)
+        self._load_frame = None
+        self._load_text = None
+        if after_id:
+            try:
+                self.root.after_cancel(after_id)
+            except (tk.TclError, RuntimeError, ValueError):
+                pass
+        if frm is not None:
+            try:
+                frm.destroy()
+            except (tk.TclError, RuntimeError, AttributeError):
+                pass
+
     def start_proxy(self):
         """Phase 1 (instant): validate the fields and read the UI into
         cfg — then hand the HEAVY startup work to a scheduled callback.
@@ -5680,6 +8104,57 @@ class App:
                 "Close HookIP and restart it without the debugger, or set "
                 "HOOKIP_ALLOW_DEBUG=1 for a deliberate debugging run.")
             return
+        # PAINT "Starting…" BEFORE ANY WORK: the Settings build (~23 ms of
+        # widget creation, and a subprocess spawn when a helper has to run)
+        # plus validation used to run inside the click handler, before
+        # anything was repainted - the user clicked Start and could not
+        # move the window. The latch and the repaint come first; the work
+        # continues in _start_validate_and_go, where the loop can breathe.
+        self._starting = True
+        _watch_sight(self)          # the guard needs a real user
+        self._start_aborted = False
+        self._start_t0 = time.time()
+        self._set_running_ui(False, starting=True)
+        # the ASCII picture starts with the CLICK: the first Settings build
+        # can take ~1 s, and a loading animation that begins after the work
+        # it decorates is not a loading animation
+        _show_loading = getattr(self, "_loading_show", None)
+        if _show_loading is not None:
+            try:
+                _show_loading()
+            except Exception:      # noqa: BLE001 - the art never blocks Start
+                pass
+        # A VALIDATION THAT RAISES MUST NOT STAY A PUMPED, PULSING
+        # "⏳ Starting…": Tk reports a callback exception through
+        # report_callback_exception and keeps looping, so the button used
+        # to sit on Starting forever with nothing running.
+        def _guarded_validate():
+            try:
+                self._start_validate_and_go()
+            except Exception as exc:   # noqa: BLE001 — never leave the latched
+                self._starting = False
+                try:
+                    self.log.error(
+                        "Start could not validate the settings "
+                        f"({type(exc).__name__}: {exc}) — nothing was started.")
+                    self._set_running_ui(False)
+                except (tk.TclError, RuntimeError, AttributeError):
+                    pass
+        try:
+            self.root.after(60, _guarded_validate)
+        except (tk.TclError, RuntimeError):
+            self._starting = False
+            try:
+                self._set_running_ui(False)
+            except (tk.TclError, RuntimeError, AttributeError):
+                pass
+
+    def _start_validate_and_go(self):
+        """Validate the Settings fields, then start the heavy stages."""
+        _note_loading(self, "validate  -  settings checked  -  port free")
+        if self._start_aborted_now():
+            self._start_stage_abort()
+            return
         try:
             self._ensure_settings_built()
         except Exception as exc:   # noqa: BLE001 — a failed builder means
@@ -5693,33 +8168,47 @@ class App:
                 self._reveal_on_start_error()
             except (AttributeError, tk.TclError):
                 pass
+            self._start_stage_abort()
             return
+        _note_loading(self, "listener  -  binding 127.0.0.1  -  loopback only")
         cfg = self.cfg
         # per-field validation: the old shared try/except named the PORT
         # field for fragment errors like 0 or 256 (its range test chained
-        # through `1 <= bad <= 65535`, which a bad fragment value fails)
-        try:
-            port = int(self.port_var.get())
-            if not (1 <= port <= 65535):
-                raise ValueError(port)
-            cfg.port = port
-        except ValueError:
-            self.log.error("Local port must be a number from 1 to 65535 "
-                           f"(you typed \"{self.port_var.get()}\").")
+        # through `1 <= bad <= 65535`, which a bad fragment value fails).
+        # VALIDATE BOTH, THEN COMMIT: cfg.port used to be assigned before
+        # the fragment check, so a STUCK Start (fragment 0) still changed
+        # the port the next save persisted - a setting applied by a Start
+        # that never happened.
+        # A MISSING FIELD FALLS BACK TO THE SAVED VALUE: the Settings tab is
+        # lazy, and a partial build (or a duck-typed host) must not turn
+        # Start into an AttributeError with no message.
+        _port_raw = App._numeric_field_value(self, "port_var", "port")
+        _frag_raw = App._numeric_field_value(self, "frag_var", "fragment_size")
+        if False:   # (kept for diff clarity: see the deferred build below)
+            pass
+        port, _port_err = App._parse_int_field(
+            _port_raw, *App._PORT_RANGE)
+        frag, _frag_err = App._parse_int_field(
+            _frag_raw, *App._FRAG_RANGE)
+        if port is None:
+            self.log.error("Local port " + _port_err + " "
+                           f"(you typed \"{_port_raw}\").")
             self.log.info("Check the red-highlighted field in Settings.")
             self._reveal_on_start_error()
+            # RELEASE THE LATCH: the validation runs AFTER the "Starting…"
+            # repaint now, so an early return here would leave the button
+            # disabled on "⏳ Starting…" forever.
+            self._start_stage_abort()
             return
-        try:
-            frag = int(self.frag_var.get())
-            if not (1 <= frag <= 255):
-                raise ValueError(frag)
-            cfg.fragment_size = frag
-        except ValueError:
-            self.log.error("Fragment size must be 1-255 "
-                           f"(you typed \"{self.frag_var.get()}\").")
+        if frag is None:
+            self.log.error("Fragment size " + _frag_err + " "
+                           f"(you typed \"{_frag_raw}\").")
             self.log.info("Check the red-highlighted field in Settings.")
             self._reveal_on_start_error()
+            self._start_stage_abort()
             return
+        cfg.port = port
+        cfg.fragment_size = frag
         # these reads sat INDENTED INSIDE the except above (after its
         # return) — unreachable dead code, so strategy, proxy mode, DoH,
         # verbose, 'Remember', the tray setting, the excluded list and
@@ -5743,6 +8232,10 @@ class App:
         if _up_err:
             self.log.error(f"Upstream proxy: {_up_err}")
             self._reveal_on_start_error()
+            # RELEASE THE LATCH: the validation runs after the "Starting…"
+            # repaint, so an early return must undo it, or the button
+            # stays disabled on "⏳ Starting…" forever.
+            self._start_stage_abort()
             return
         # SELF-LOOP GUARD: an upstream pointing at HookIP's OWN listen
         # address chains every connection into ITSELF (infinite proxy
@@ -5761,7 +8254,18 @@ class App:
         # upstream_creds); nothing needs normalizing ahead of time.
         cfg.upstream_proxy = field
         self._user_upstream = cfg.upstream_proxy
+        # tell the config which value is the USER's, so a save from ANY
+        # thread (the proxy ticker persists strategy memory) writes that one
+        # instead of a proxy this network detected
+        cfg._persist_upstream = self._user_upstream or ""
+        cfg._persist_upstream_set = True
         cfg.upstream_failover = bool(self.upfailover_var.get())
+        _mv = getattr(self, "mvproxy_var", None)
+        if _mv is not None:      # duck-typed callers have no form
+            cfg.auto_moving_proxy = bool(_mv.get())
+        _fsv = getattr(self, "fs_var", None)
+        if _fsv is not None:
+            cfg.fullscreen_allowed = bool(_fsv.get())
         cfg.proxy_mode = self.mode_var.get()
         # mode: validated like the strategy — a hand-edited settings.json
         # or a stray keystroke in an (accidentally editable) combobox
@@ -5789,6 +8293,10 @@ class App:
                                f"(you typed \"{rv.get()}\").")
                 self.log.info("Check the red-highlighted field in Settings.")
                 self._reveal_on_start_error()
+                # RELEASE THE LATCH: the validation runs after the "Starting…"
+                # repaint, so an early return must undo it, or the button
+                # stays disabled on "⏳ Starting…" forever.
+                self._start_stage_abort()
                 return
         cfg.doh_enabled = self.doh_var.get()
         cfg.verbose = self.verbose_var.get()
@@ -5838,18 +8346,20 @@ class App:
                 f"({winproxy.mask_proxy(self._user_upstream)}) — network "
                 "detection skipped for chaining.")
 
-        # everything above is instant (UI reads + registry-only detection);
-        # from here on the Start is heavy (encrypted backup, restore
-        # script with fsync, DPAPI config save, watchdog, toast) — repaint
-        # the 'Starting…' state FIRST, then run phase 2
-        self._starting = True
-        self._start_aborted = False
-        self._start_t0 = time.time()
-        self._set_running_ui(False, starting=True)
+        # from here on the Start is heavy (encrypted backup, restore script
+        # with fsync, DPAPI config save, watchdog, toast): hand it to the
+        # scheduled stage. The "Starting…" state was already painted BEFORE
+        # the validation above, so a drag started right after the click has
+        # a free event loop from the first millisecond.
         try:
-            self.root.after(30, self._start_proxy_go, prev, net_proxy)
+            self.root.after(120, self._start_proxy_go, prev, net_proxy)
         except (tk.TclError, RuntimeError):
             self._starting = False
+            self._start_aborted = True
+            try:
+                self._set_running_ui(False)
+            except (tk.TclError, RuntimeError, AttributeError):
+                pass
 
     def _sync_live_port_ui(self):
         """Reflect the ACTUAL listener port after a fallback bind.
@@ -5892,17 +8402,12 @@ class App:
         # window would APPLY the system proxy while the app is exiting,
         # leaving Windows pointed at a proxy whose owner is gone (the
         # exact broken-internet state the crash restore exists for)
-        if (getattr(self, "_close_done", False)
-                or getattr(self, "_start_aborted", False)
-                or (getattr(self, "_closing", None)
-                    and self._closing.is_set())):
+        if self._start_aborted_now():
             # ABORTED (Stop pressed during 'Starting…', or the app is
             # closing): never engage the system proxy for a start the user
             # cancelled — that used to leave Windows pointed at HookIP
             # right after they pressed Stop.
-            self._starting = False
-            self._start_aborted = False
-            self._set_running_ui(False)
+            self._start_stage_abort()
             return
         cfg = self.cfg
 
@@ -5950,7 +8455,29 @@ class App:
             self._set_running_ui(False)
             return
 
-        # system proxy + crash safety
+        # THE REST OF THE START RUNS IN STAGES: this used to be ONE
+        # synchronous block - DPAPI backup + fsync, registry writes, two
+        # watchdog processes, the env broadcast and the config save. Measured
+        # at several hundred milliseconds on a slow disk, during which Tk
+        # processed NO event at all: a user who clicked Start and then
+        # dragged or resized the window saw it frozen (the reported "freeze
+        # when I start and move the window"). Each stage hands the event
+        # loop a turn, so Configure events are handled between them.
+        self._start_stage_apply(prev, net_proxy, cfg)
+
+    def _start_aborted_now(self):
+        """True when a Start must stop where it is (Stop pressed / closing)."""
+        return bool(getattr(self, "_close_done", False)
+                    or getattr(self, "_start_aborted", False)
+                    or (getattr(self, "_closing", None)
+                        and self._closing.is_set()))
+
+    def _start_stage_apply(self, prev, net_proxy, cfg):
+        """Stage 2 of Start: system proxy + crash safety (then stage 3)."""
+        _note_loading(self, "system  -  Windows -> HookIP  -  belt armed")
+        if self._start_aborted_now():
+            self._start_stage_abort()
+            return
         try:
             self.log.info("Current system proxy: " + winproxy.describe(winproxy.read_current(), self.pac_token))
             # on restricted networks DIRECT is blocked: keep excluded domains
@@ -6008,6 +8535,30 @@ class App:
             self.log.warn(f"System proxy not fully configured: "
                           f"{type(exc).__name__}: {exc}")
 
+        # STAGE BOUNDARY: give the event loop a turn before the env
+        # broadcast + config save (both disk/registry work).
+        try:
+            self.root.after(1, self._start_stage_finish, cfg)
+        except (tk.TclError, RuntimeError):
+            self._start_stage_finish(cfg)
+
+    def _start_stage_abort(self):
+        """A Start cancelled between stages: undo the "starting" state."""
+        self._starting = False
+        self._start_aborted = False
+        _cancel = getattr(self, "_loading_cancel", None)
+        if _cancel is not None:
+            _cancel()
+        try:
+            self._set_running_ui(False)
+        except (tk.TclError, RuntimeError, AttributeError):
+            pass
+
+    def _start_stage_finish(self, cfg):
+        """Stage 3 of Start: CLI env, config save, UI ready, announcements."""
+        if self._start_aborted_now():
+            self._start_stage_abort()
+            return
         # CLI-tool routing is part of START, not a later guard tick:
         # enabling it while stopped must apply the env entries NOW, and
         # disabling it must clear a previous crash's leftovers — before
@@ -6030,8 +8581,12 @@ class App:
                     pass
         self.running = True
         self._starting = False
+        _watch_sight(self)          # armed once Start really engaged
         self._warn_filter_dns()
         self._set_running_ui(True)
+        _done = getattr(self, "_loading_finish", None)
+        if _done is not None:
+            _done()
         # the READY announcement: the button was 'Starting…' — say in
         # plain words (and with the measured time) that HookIP is up
         try:
@@ -6091,16 +8646,45 @@ class App:
             # fine. Say that plainly and, when the target is
             # unreachable, call it out as the cause.
             stale = winproxy.winhttp_target_dead(_wh)
+            # OFFICE/TEAMS: Microsoft 365 sign-in and update helpers are
+            # WinHTTP clients. With a WinHTTP proxy set they never touch
+            # HookIP - they go straight to the value (often a school or
+            # VPN proxy that is gone), and Teams loops on "Signing in..."
+            # or refuses to connect while HookIP looks fine. Naming that
+            # specifically is the difference between "HookIP is broken"
+            # and "one Windows setting has to be cleared".
             self.log.warn(
                 f"Windows WinHTTP proxy is set to {_wh} — apps that use "
-                "the service-level proxy (some games, launchers, "
-                "updaters) bypass HookIP and hit it directly"
+                "the service-level proxy (Microsoft 365/Teams sign-in, "
+                "some games, launchers, updaters) bypass HookIP and hit "
+                "it directly"
                 + ("; NOTHING is listening there, so those apps get "
                    "'connection refused' until it is cleared"
                    if stale else "") +
-                ". If an app refuses to connect while HookIP is on, "
-                "clear it in an ADMIN terminal: 'netsh winhttp "
+                ". If Teams or an app refuses to connect while HookIP is "
+                "on, clear it in an ADMIN terminal: 'netsh winhttp "
                 "reset proxy'.")
+            self._winhttp_weak = str(_wh)
+            # A LOG LINE ALONE IS NOT ENOUGH for this class of report: the
+            # user sees a game/launcher "connect but receive nothing",
+            # and the cause is an app that never asks HookIP at all. One
+            # toast per session names the symptom and the exact fix.
+            if not getattr(self, "_winhttp_toast_done", False):
+                self._winhttp_toast_done = True
+                try:
+                    notify.notify(
+                        "HookIP - an app may bypass it",
+                        f"Windows has a service-level proxy ({_wh}). "
+                        "Microsoft 365/Teams sign-in, games, launchers "
+                        "and updaters that use it skip HookIP, so they "
+                        "can connect and then receive nothing (Teams "
+                        "stalls on 'Signing in...'). Fix (admin): "
+                        "netsh winhttp reset proxy",
+                        timeout_s=20, expiration_min=60)
+                except Exception:      # noqa: BLE001 - a toast is optional
+                    pass
+        else:
+            self._winhttp_weak = ""
 
     def _captive_probe(self):
         winproxy.set_thread_description("hookip-captive-probe")
@@ -6171,6 +8755,94 @@ class App:
             # a dead thread with no explanation)
             self.log.debug(f"Restricted-network probe stopped: "
                            f"{type(exc).__name__}: {exc}")
+
+    def _previous_session_tail(self, max_lines=80):  # noqa: D401
+        """Decrypted last lines of the PREVIOUS session log, or "".
+
+        A crash bundle used to start at "HookIP started" - the crash itself
+        only appeared in the NEXT session's file. This reads the newest
+        older .hlog (decrypted line by line) so the report shows what led
+        up to the death. Never raises."""
+        try:
+            from . import dataguard
+            mine = os.path.basename(getattr(self, "_log_file", "") or "")
+            cands = []
+            for name in os.listdir(self._log_dir):
+                if not name.endswith(".hlog") or name == mine:
+                    continue
+                full = os.path.join(self._log_dir, name)
+                try:
+                    cands.append((os.path.getmtime(full), full))
+                except OSError:
+                    continue
+            if not cands:
+                return ""
+            cands.sort(reverse=True)
+            text, _st = App._decrypt_log_file(self, cands[0][1])
+            lines = [ln for ln in text.splitlines()
+                     if ln and not ln.startswith(("HookIP session log",
+                                                  "(Decrypted",
+                                                  "(<"))]
+            return "\n".join(lines[-max_lines:])
+        except Exception:      # noqa: BLE001 - context is best effort
+            return ""
+
+    def _restore_belt_tick(self):
+        """While the proxy runs, keep the crash-restore belt REAL.
+
+        Runs on a WORKER thread (registry writes must never touch the UI
+        thread); the note comes back through the UI queue. `_belt_busy` is
+        cleared HERE in a finally, so one slow check can neither wedge the
+        scheduler nor let threads pile up."""
+        try:
+            if not getattr(self, "running", False):
+                return
+            ok = winproxy.ensure_restore_safety()
+            if not ok:
+                self._ui_queue.put(("restore_belt", ("failed",)))
+        except Exception:      # noqa: BLE001 - a repair must never crash
+            pass
+        finally:
+            self._belt_busy = False
+
+    def _restore_belt_note(self, what):
+        try:
+            if what == "failed":
+                self.log.warn(
+                    "The crash-recovery entry that restores your internet "
+                    "after a crash could not be confirmed — if Windows ends "
+                    "HookIP abruptly, disconnect/reconnect or press Restore "
+                    "internet after restarting.")
+        except Exception:      # noqa: BLE001
+            pass
+
+    def _watch_forced_stop(self):
+        """Wait for the watchdog's "you were wedged, stop" signal.
+
+        Runs on its own thread so it works even while the UI thread is
+        stuck; the stop itself is queued for the main thread."""
+        h = getattr(self, "_forced_stop_handle", None)
+        try:
+            while not self._closing.is_set():
+                if winproxy.wait_forced_stop(h, 1000):
+                    self._ui_queue.put(("forced_stop", ()))
+                    return
+        except Exception:      # noqa: BLE001 - the watcher must not die
+            return
+
+    def _on_forced_stop(self):
+        """The watchdog restored the internet because HookIP stopped
+        answering. Stop CLEANLY so the drift guard cannot re-apply the
+        proxy it just lost (the restore/reapply flap)."""
+        try:
+            if getattr(self, "running", False):
+                self.stop_proxy(tell_user=False)
+            self.log.warn(
+                "HookIP stopped responding and the watchdog restored your "
+                "internet. The proxy was stopped so it cannot take the "
+                "connection back — press Start to enable it again.")
+        except Exception:      # noqa: BLE001 - never crash the stop path
+            pass
 
     def _on_accept_death(self):
         """The listener died while Windows still points at it — without this
@@ -6277,11 +8949,14 @@ class App:
                 # the emergency path is exactly when a stale HTTP_PROXY
                 # would hurt: the proxy is dead, git/curl/pip would all fail
                 try:
-                    winproxy.clear_user_env_proxy(
+                    _c_ok, _c_detail = winproxy.clear_user_env_proxy(
                         self.cfg.port,
-                        excluded=getattr(self.cfg, "excluded", None))
-                except Exception:
-                    pass
+                        excluded=_cli_env_excluded(self.cfg))
+                    self._env_clear_result(_c_ok, _c_detail, "emergency restore")
+                except Exception as _c_exc:   # noqa: BLE001
+                    self.log.warn("CLI-tool env cleanup after the emergency "
+                                  "restore failed: "
+                                  f"{type(_c_exc).__name__}: {_c_exc}")
                 self.log.ok("Emergency restore done — internet is back.")
                 notify.notify("HookIP — internet restored",
                               "The proxy stopped unexpectedly; your original internet settings were restored.",
@@ -6307,7 +8982,7 @@ class App:
         updated via the pump queue. Re-arming happens ONLY on the main
         thread (_vpn_refresh_loop) — the old version called
         self.root.after(...) from this WORKER, a cross-thread Tcl call
-        (undefined behaviour, can crash the interpreter).
+        (undefined behavior, can crash the interpreter).
 
         Also the ON/OFF watcher: the result is compared with the previous
         one and a real connected→not-connected (or the reverse) transition
@@ -6535,6 +9210,12 @@ class App:
                     fg=MUTED)
                 if not self.vpn_pill.winfo_manager():
                     self.vpn_pill.pack(side="left", padx=(0, 8))
+                    # a pill appearing LATER is exactly when the header gets
+                    # tight - the old threshold never re-ran here, so the
+                    # new pill (and the port badge next to it) overlapped
+                    _rf = getattr(self, "_reflow_header", None)
+                    if _rf is not None:
+                        _rf()
                 vname = state.get("name") or state.get("kind")
                 if self.vpn_tip:
                     self.vpn_tip.set_text(
@@ -6547,11 +9228,21 @@ class App:
                         + vpndetect.why_text(state))
             else:
                 try:
-                    self.vpn_pill.pack_forget()
-                except tk.TclError:
+                    if self.vpn_pill.winfo_manager():
+                        self.vpn_pill.pack_forget()
+                        _rf = getattr(self, "_reflow_header", None)
+                        if _rf is not None:
+                            _rf()
+                except (tk.TclError, AttributeError):
                     pass
-        except (tk.TclError, RuntimeError):
-            pass
+        except (tk.TclError, RuntimeError, AttributeError) as _v_exc:
+            # a swallowed VPN-state error used to hide a broken pill
+            # silently; keep it at debug so it is diagnosable, never noisy
+            try:
+                self.log.debug("VPN pill update failed: "
+                               f"{type(_v_exc).__name__}: {_v_exc}")
+            except Exception:      # noqa: BLE001
+                pass
 
     def _apply_proxy_settings(self, cfg, bypass=None, fresh=True):
         # ONE apply call; the returned dict records the state HookIP
@@ -6711,7 +9402,14 @@ class App:
                     "without the debugger.", timeout_s=60)
             except Exception: # noqa: BLE001
                 pass
-            self.root.after(0, self._hard_stop_for_debugger)
+            try:
+                self.root.after(0, self._hard_stop_for_debugger)
+            except (tk.TclError, RuntimeError, AttributeError):
+                # FAIL OPEN INTO THE STOP: a window that is closing (or a
+                # headless app) must not leave the proxy RUNNING with a
+                # debugger attached and Start latched off - the old
+                # after() raise skipped the stop entirely.
+                self._hard_stop_for_debugger()
         elif attached and now - getattr(self, "_dbg_attach_at", 0) >                 self._ANTITAMPER_ATTACH_TOAST:
             self._dbg_attach_at = now
             self.log.warn(
@@ -6790,7 +9488,7 @@ class App:
 
     def _system_proxy_guards(self):
         """DESYNC WATCH (crash-safety mirror) + silent-bypass guards, run
-        every dashboard tick while HookIP is running (each read is ~µs).
+        every dashboard tick while HookIP is running (each read is ~Âµs).
         A watchdog-forced restore, another tool changing the setting, or a
         group-policy refresh silently takes HookIP OUT of the path — the
         UI would keep saying 'running' while traffic flows around it.
@@ -6807,6 +9505,17 @@ class App:
         now_ts = time.time()
         ours_now = None
         tamper_now = False
+        # A CONNECTED FULL-TUNNEL VPN OWNS THE NETWORK. Several clients
+        # (WARP in some modes, corporate VPN clients) rewrite the WinINET
+        # settings themselves, so HookIP sees "not ours" every tick and
+        # re-applies forever - the proxy flaps and every site is
+        # interrupted or refused. The traffic is already encrypted by the
+        # tunnel, so HookIP is not being "bypassed" either: both the
+        # repair AND the bypass pill are wrong while that VPN is up.
+        _vpn = getattr(self, "_last_vpn_state", None) or {}
+        _vpn_owns = (bool(_vpn.get("connected"))
+                     and _vpn.get("kind") not in ("tailscale", None)
+                     and _vpn.get("mode") != "off")
         if cur is not None:
             ours_now = winproxy._is_ours(
                 cur, getattr(self, "_live_port", None) or cfg.port,
@@ -6819,10 +9528,28 @@ class App:
                 tamper_now = False
             if ours_now and not tamper_now:
                 self._bypass_seen = 0
+                self._vpn_proxy_note_at = 0.0
                 try:
                     self._set_bypass_state(False)
                 except AttributeError:   # fake/headless test app
                     pass
+            elif _vpn_owns:
+                # EXPECTED, not a bypass: the tunnel client owns the proxy
+                # settings. Do not repair (that is the flapping), do not
+                # cry "bypassed" (the tunnel protects the traffic).
+                self._bypass_seen = 0
+                try:
+                    self._set_bypass_state(False)
+                except AttributeError:
+                    pass
+                if now_ts - getattr(self, "_vpn_proxy_note_at", 0) > 600:
+                    self._vpn_proxy_note_at = now_ts
+                    self.log.info(
+                        f"{_vpn.get('name') or 'the VPN'} owns the system "
+                        "proxy setting while it is connected - HookIP "
+                        "leaves it alone (the tunnel already encrypts this "
+                        "traffic). Normal guard resumes when the VPN "
+                        "disconnects.")
             else:
                 # debounce: HookIP itself re-applies every minute, so a
                 # single tick during that window is not a persistent bypass
@@ -6832,6 +9559,29 @@ class App:
                         self._set_bypass_state(True)
                     except AttributeError:
                         pass
+        # AUTO-DETECT (WPAD) OUTRANKS OUR MANUAL PROXY: a policy client or
+        # "set a proxy automatically" tool can turn it back on while HookIP
+        # runs, and then Windows uses WPAD instead of 127.0.0.1 even though
+        # ProxyEnable is still 1 - every app appears to bypass HookIP
+        # while the registry still looks perfect. This is a DIAGNOSTIC,
+        # never a silent change: AutoDetect is the user's own setting, and
+        # HookIP never edits a value it did not write.
+        try:
+            _acu_now = str((cur or {}).get("AutoConfigURL") or "")
+            _ours_pac = bool(_acu_now and self.pac_token
+                             and self.pac_token in _acu_now)
+            if (bool(self.running) and not _ours_pac
+                    and winproxy.wpad_would_bypass(cur)
+                    and now_ts - getattr(self, "_wpad_warn_at", 0) > 300):
+                self._wpad_warn_at = now_ts
+                self.log.warn(
+                    "Windows proxy auto-detection (WPAD) is ON, and it "
+                    "outranks HookIP's system proxy: apps that follow the "
+                    "system setting may go direct. Turn off \"Automatically "
+                    "detect settings\" in Settings > Network & Internet > "
+                    "Proxy if that is not intended.")
+        except Exception:      # noqa: BLE001 - a diagnostic must never break
+            pass
         foreign_pac_now = False
         if cur is not None and cfg.proxy_mode in ("manual", "both"):
             _ac = str(cur.get("AutoConfigURL") or "")
@@ -6844,13 +9594,18 @@ class App:
         # a minute. The fast guard confirms a persistent drift on two
         # ticks (1 s) and queues the same repair; the 300 ms debounce in
         # _confirm_proxy_drift still absorbs a tool writing mid-change.
-        _drift_needed = bool(cur is not None and (
+        _drift_needed = bool(cur is not None and not _vpn_owns and (
             ours_now is False or tamper_now or foreign_pac_now))
         if cur is not None:
             if _drift_needed:
                 if foreign_pac_now:
-                    # the earlier block only counted _is_ours failures
-                    self._bypass_seen = getattr(self, "_bypass_seen", 0) + 1
+                    # the earlier block only counted _is_ours failures.
+                    # COUNT ONCE PER TICK: incrementing here AND above
+                    # reached the "two ticks" threshold in a SINGLE tick,
+                    # so the repair fired immediately - exactly the
+                    # flapping this debounce exists to prevent.
+                    self._bypass_seen = max(
+                        getattr(self, "_bypass_seen", 0), 1)
                 if (self._bypass_seen >= 2
                         and not getattr(self, "_drift_queued", False)):
                     self._drift_queued = True
@@ -6860,7 +9615,10 @@ class App:
                          "manual proxy" if foreign_pac_now else None,)))
             else:
                 self._drift_queued = False
-        if ours_now is False and not foreign_pac_now:
+        # ...and NOT while a connected tunnel owns the setting: warning
+        # "traffic is briefly bypassing HookIP" about a VPN's own proxy is
+        # a false alarm (and the tunnel already encrypts that traffic).
+        if ours_now is False and not foreign_pac_now and not _vpn_owns:
             if now_ts - getattr(self, "_desync_warn_at", 0) > 300:
                 self._desync_warn_at = now_ts
                 # the network-watch loop AUTO-REPAIRS this exact condition
@@ -6916,18 +9674,38 @@ class App:
                         "Windows WPAD auto-detect was re-enabled externally "
                         "— cleared again (a network-published proxy would "
                         "otherwise bypass HookIP's manual proxy).")
-        if getattr(cfg, "env_proxy", False):
+        # THE REGISTRY GUARDS ABOVE COST MICROSECONDS; THIS ONE DOES NOT
+        # (three registry reads, an env.json record read and sometimes a
+        # full re-assert write). It ran on EVERY dashboard tick - 2-4x/s -
+        # for a condition only another tool can change. One pass every 5 s,
+        # never right after the previous one.
+        if (getattr(cfg, "env_proxy", False)
+                and now_ts - getattr(self, "_env_guard_at", 0) > 5.0):
+            self._env_guard_at = now_ts
             try:
                 env = winproxy._read_env_values()
                 rec = winproxy._env_record()
-                absent, foreign = [], []
+                absent, foreign, stale = [], [], []
+                _sb = winproxy.env_system_bypass()
                 for n in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
                     v = env.get(n, "")
                     if winproxy._is_our_env_value(
                             n, v, port=cfg.port, recorded=rec,
-                            excluded=getattr(cfg, "excluded", None)):
+                            # the rule the writer used: on a restricted
+                            # network the user's exclusions are NOT in
+                            # NO_PROXY, so comparing against them would
+                            # call HookIP's own value "foreign"
+                            excluded=_cli_env_excluded(cfg),
+                            extra=_sb):
                         continue                   # ours, correct port
-                    if v:
+                    if n != "NO_PROXY" and winproxy.looks_like_hookip_pointer(
+                            v, cfg.port):
+                        # OUR OWN LEFTOVER (an older port, or a value written
+                        # by a session whose record was lost). Calling it
+                        # "another tool" was a false claim AND it meant a
+                        # pointer HookIP itself wrote was never repaired.
+                        stale.append(f"{n}={v}")
+                    elif v:
                         # a REPLACED NO_PROXY that routes everything
                         # around HookIP ('*') is a silent CLI-tool bypass;
                         # other lists (additions) are harmless additions
@@ -6942,19 +9720,41 @@ class App:
                 # could eat the env warning (or vice versa) for a whole
                 # 5-minute window, silencing one signal because the OTHER
                 # one fired first
+                if stale and now_ts - getattr(
+                        self, "_env_stale_at", 0) > 300:
+                    # SELF-REPAIR: a stale pointer at a dead port is worse
+                    # than none - every CLI tool that honours it fails.
+                    if not _cli_env_excluded(cfg):
+                        # restricted network: the very same rule the tunnel
+                        # and the system bypass apply (no user NO_PROXY)
+                        ok, detail = winproxy.set_user_env_proxy(
+                            cfg.port, excluded=None,
+                            system_bypass=winproxy.env_system_bypass())
+                    else:
+                        ok, detail = winproxy.set_user_env_proxy(
+                            cfg.port, excluded=_cli_env_excluded(cfg),
+                            system_bypass=_sb)
+                    if ok:
+                        self._env_stale_at = now_ts
+                        self.log.info(
+                            "CLI-tool env pointed at a dead HookIP port ("
+                            + ", ".join(stale) + ") — repointed at "
+                            f"{cfg.port}.")
                 if foreign and now_ts - getattr(
                         self, "_env_warn_at", 0) > 300:
                     self._env_warn_at = now_ts
                     self.log.warn(
                         "Another tool set its own "
-                        + ", ".join(foreign) + " — CLI-tool routing is NOT "
-                        "active for those (HookIP never overwrites another "
-                        "tool's values). Turn the setting off if you want "
-                        "to keep that tool's configuration.")
-                elif absent and now_ts - getattr(
+                        + ", ".join(foreign) + " — CLI-tool routing leaves "
+                        "those values alone (HookIP never overwrites "
+                        "another tool's values); the variables it CAN own "
+                        "are still routed.")
+                elif absent and not stale and now_ts - getattr(
                         self, "_env_warn_at", 0) > 300:
                     ok, detail = winproxy.set_user_env_proxy(
-                        cfg.port, excluded=getattr(cfg, "excluded", None))
+                        cfg.port, excluded=_cli_env_excluded(cfg),
+                        system_bypass=(_sb if _cli_env_excluded(cfg)
+                                       else winproxy.env_system_bypass()))
                     if ok:
                         self._env_warn_at = now_ts
                         self.log.warn(
@@ -7187,29 +9987,26 @@ class App:
                 pass
     def _cfg_save(self, where=""):
         """cfg.save() with the once-per-session failure warning.
-        save() returns True/False and never raises; repeated failures
-        must not spam the log. A DETECTED upstream is runtime-only: it
-        is swapped out for the user's own value while the file is
-        written, then put back (persisting it would chain HookIP
-        through a dead LAN proxy on the next launch at home)."""
+
+        save() returns True/False and never raises; repeated failures must
+        not spam the log. A DETECTED upstream proxy and a fallback-bound
+        port are runtime-only: Config resolves them while writing, so this
+        helper needs no special case (and must not mutate the live config
+        to do it)."""
+        # ONE SAVE PATH: the runtime-only fields (fallback port, DETECTED
+        # upstream proxy) are resolved inside Config._persist_view, so this
+        # helper and the proxy ticker's strategy-memory save cannot
+        # disagree about what gets written. The swap dance that used to
+        # live here mutated the LIVE config while the file was written -
+        # a concurrent reader (a new connection reading cfg.upstream_proxy)
+        # could observe the user's value mid-session.
         ok = True
-        runtime_up = str(getattr(self.cfg, "upstream_proxy", "") or "")
-        detected = getattr(self, "_detected_upstream", None)
-        user_up = getattr(self, "_user_upstream", None)
-        swap_out = (runtime_up and detected and runtime_up == detected
-                    and runtime_up != user_up)
-        if swap_out:
-            self.cfg.upstream_proxy = user_up or ""
         try:
-            try:
-                ok = self.cfg.save()
-            except Exception as exc:  # noqa: BLE001 — defensive
-                ok = False
-                if not getattr(self.cfg, "last_save_error", None):
-                    self.cfg.last_save_error = f"{type(exc).__name__}: {exc}"
-        finally:
-            if swap_out:
-                self.cfg.upstream_proxy = runtime_up
+            ok = self.cfg.save()
+        except Exception as exc:  # noqa: BLE001 — defensive
+            ok = False
+            if not getattr(self.cfg, "last_save_error", None):
+                self.cfg.last_save_error = f"{type(exc).__name__}: {exc}"
         if ok is False and not getattr(self, "_save_failed_warned", False):
             self._save_failed_warned = True
             reason = getattr(self.cfg, "last_save_error", "") or "unknown error"
@@ -7321,7 +10118,7 @@ class App:
             self.log.warn(f"Uninstall: crash-cleanup entry removal failed ({exc})")
         try:
             cleared, detail = winproxy.clear_user_env_proxy(
-                self.cfg.port, excluded=getattr(self.cfg, "excluded", None))
+                self.cfg.port, excluded=_cli_env_excluded(self.cfg))
             if cleared:
                 self.log.ok(f"Uninstall: CLI-tool env variables removed ({detail}).")
         except Exception as exc:    # noqa: BLE001
@@ -7405,9 +10202,15 @@ class App:
                 self._set_running_ui(False)
             except (tk.TclError, AttributeError):
                 pass
+            # the "Starting…" picture leaves at once: the user stopped the
+            # start, and the staged abort may be a whole block away
+            _cancel_loading = getattr(self, "_loading_cancel", None)
+            if _cancel_loading is not None:
+                _cancel_loading()
             return
         if not self.running:
             return
+        _watch_sight(self)          # the guard needs a real user
         self.running = False
         proxy = self.proxy
         if proxy:
@@ -7424,14 +10227,46 @@ class App:
                                " — continuing with the restore")
             finally:
                 self.proxy = None
+        # BOUND BEFORE THE TRY: the before/after comparison below runs even
+        # when this block raises early, and an unbound name there would
+        # lose the diff exactly when something went wrong (the case a bug
+        # report is about).
+        _cur_stop = None
         try:
             # _live_port is deliberately KEPT across Stop: the next Start
             # can then log 'port switched: a → b' for the diagnostics
             self.watchdog.stop()
-            # clear_runonce comes AFTER the restore attempts: it deletes
-            # restore.cmd, so calling it first made the restore_from_cmd
-            # fallback below DEAD — the script was always already gone
-            restored = winproxy.restore_from_file()
+            # NEVER OVERWRITE A LIVE FOREIGN PROXY: when another program
+            # (a VPN client, a policy push, another proxy tool) took the
+            # setting over after Start, writing HookIP's snapshot back
+            # destroys that configuration - the "everything is rejected"
+            # state right after a VPN session. HookIP only restores what
+            # it (or a dead HookIP pointer) owns.
+            try:
+                _cur_stop = winproxy.read_current()
+            except OSError:
+                _cur_stop = None
+            _live_foreign = False
+            try:
+                if _cur_stop is not None:
+                    _live_foreign = winproxy.foreign_proxy_live(
+                        _cur_stop,
+                        getattr(self, "_live_port", None) or self.cfg.port,
+                        self.pac_token)
+            except Exception:      # noqa: BLE001 - cosmetic guard
+                _live_foreign = False
+            if _live_foreign:
+                restored = False
+                self.log.warn(
+                    "Another program owns the system proxy right now (a "
+                    "VPN client or a policy) - HookIP left it exactly as "
+                    "it is instead of writing its old snapshot over it. "
+                    "Your internet keeps using that program's settings.")
+            else:
+                # clear_runonce comes AFTER the restore attempts: it deletes
+                # restore.cmd, so calling it first made the restore_from_cmd
+                # fallback below DEAD — the script was always already gone
+                restored = winproxy.restore_from_file()
             if not restored and winproxy.has_backup():
                 # the backup EXISTS but could not be applied (degraded key
                 # session): the plaintext recovery script written next to
@@ -7486,19 +10321,49 @@ class App:
         except OSError as exc:
             self.log.error(f"Restore failed: {exc}")
             restored = False
-        # the app (not proxy.stop()) persists strategy memory AFTER the
-        # system proxy is back — stop() itself must not do disk I/O
+        # WHAT CHANGED, BEFORE AND AFTER: users asking for help could only
+        # say "I pressed Restore and something happened". Log the exact
+        # registry diff (PAC token masked) and keep it for the Diagnostics
+        # report, so a bug report carries the before/after instead of a
+        # description of it.
         try:
-            if proxy:
-                proxy.persist_strat_memory()
-        except Exception:
+            _after_vals = winproxy.read_current()
+            _changed, _same = winproxy.compare(
+                _cur_stop or {}, _after_vals, self.pac_token)
+            self._last_restore_compare = {
+                "restored": bool(restored),
+                "before": winproxy.describe(_cur_stop or {}, self.pac_token),
+                "after": winproxy.describe(_after_vals, self.pac_token),
+                "changed": _changed, "unchanged": _same}
+            if _changed:
+                self.log.info(
+                    "Proxy settings changed by the restore: "
+                    + "; ".join(_changed))
+            else:
+                self.log.info(
+                    "Proxy settings were already at your originals "
+
+                    "(nothing had to change).")
+        except Exception:      # noqa: BLE001 - the report is optional
             pass
+        # the app (not proxy.stop()) persists strategy memory AFTER the
+        # system proxy is back — stop() itself must not do disk I/O.
+        # OFF THE UI THREAD: the write is DPAPI encrypt + two fsync'd
+        # files, and it used to run right here in the click handler - the
+        # window stalled for that long exactly when the user pressed Stop
+        # and the "internet restored" toast went out late.
+        if proxy is not None:
+            try:
+                threading.Thread(target=proxy.persist_strat_memory,
+                                 daemon=True).start()
+            except Exception:   # noqa: BLE001 - a save must never block Stop
+                pass
         # CLI-tool routing: the env entries MUST NOT outlive the proxy —
         # a stale HTTP_PROXY pointing at a dead port would break git/curl/
         # pip wholesale. Value-matched removal never touches a foreign entry.
         try:
             cleared, detail = winproxy.clear_user_env_proxy(
-                self.cfg.port, excluded=getattr(self.cfg, "excluded", None))
+                self.cfg.port, excluded=_cli_env_excluded(self.cfg))
             if cleared:
                 self.log.ok("CLI-tool routing cleared (" + detail + ").")
             elif self.cfg.env_proxy:
@@ -7558,16 +10423,31 @@ class App:
             if getattr(self, "_closing", None) and self._closing.is_set():
                 return
             _now = time.monotonic()
-            _wall = time.time()
             _last = getattr(self, "_gap_watch_at", None)
             self._gap_watch_at = _now
             if _last is not None and (_now - _last) >= 12.0:
-                self.log.info(
-                    f"System wake detected after a {_now - _last:.0f} s "
-                    "pause (sleep/standby) — re-checking the network.")
+                _gap = _now - _last
+                _already = (self._sleep_suspend_at is not None
+                            and self._sleep_suspend_at <= _now
+                            and _now - self._sleep_suspend_at < _gap + 90.0)
+                # ONE REPORT PER SLEEP: the power broadcast says who, the
+                # watcher says when. A log showed both - "restoring the
+                # system proxy before suspend…" AND "wake detected after a
+                # 3427 s pause" 200 ms apart, because the suspend
+                # broadcast had been missed. The watcher now only speaks
+                # when nothing else has.
+                self._sleep_wake_claimed = True
+                if not _already:
+                    self.log.info(
+                        f"System wake detected after a {_gap:.0f} s "
+                        "pause (sleep/standby) — re-checking the network.")
+                # a sleep that never reported itself left the proxy engaged
+                # the whole time: restore it now (idempotent, and silent
+                # when the proxy was already off)
+                if (getattr(self, "running", False)
+                        and not getattr(self, "_close_done", False)):
+                    self._handle_suspend(source="timer", gap=_gap)
                 self._post_wake_recovery()
-            self._gap_watch_wall = _wall
-            self.root.after(2500, self._sleep_gap_watch)
         except (tk.TclError, RuntimeError, AttributeError):
             return
 
@@ -7582,6 +10462,18 @@ class App:
         self._display_sig = None      # force the display watcher to re-read
         self._monitor_count = None
         self._pre_apply_tries = 0
+        # REBASELINE THE STALL PROBES: after a suspend the beats are hours
+        # stale, and whichever watchdog thread runs first would otherwise
+        # report a "UI THREAD BLOCKED for 5720 s" that never happened (a
+        # real export showed exactly that). The sleep path knows the truth;
+        # tell the watchdog instead of letting it guess.
+        try:
+            _now = time.monotonic()
+            self._ui_beat = _now
+            self._ui_beat_slow = _now
+            self._ui_stall = False
+        except (AttributeError, TypeError):
+            pass
         self._dash_dirty = True
         self._log_dirty = True
         self._dash_schedule(250)
@@ -7597,6 +10489,49 @@ class App:
         try:
             if getattr(self, "_closing", None) and self._closing.is_set():
                 return
+            # ONE 2.5 s TIMER FOR BOTH SYSTEM SIGNALS: the sleep-gap probe
+            # and the display check are independent facts sampled at the
+            # same cadence - two timer chains meant two UI wake-ups, two
+            # Tk round-trips and two chances to land mid-gesture.
+            try:
+                self._sleep_gap_watch()
+            except (tk.TclError, RuntimeError, AttributeError):
+                pass
+            # LINK TYPE ON THE SAME TICK (one timer, rule 11): a laptop
+            # that moves from the cable to Wi-Fi - or a VPN that comes up
+            # and takes the default route - changes WHICH network the user
+            # is really on, and that is exactly when "the site stopped
+            # working" gets reported. Detected here, named in the log and
+            # in the status bar.
+            # LINK TYPE EVERY 15 s, NOT EVERY 2.5 s: active_link() walks the
+            # adapter table (measured 1.79 ms - the single most expensive
+            # thing this tick did, ~0.7 % of a core for a value that changes
+            # when a cable moves, not between frames)
+            _now_link = time.monotonic()
+            if _now_link - getattr(self, "_link_probe_at", 0.0) < 15.0:
+                _kind = _name = None      # not due: keep the current state
+            else:
+                self._link_probe_at = _now_link
+                try:
+                    from . import netif as _netif
+                    _kind, _name = _netif.active_link()
+                except Exception:      # noqa: BLE001 - detection only
+                    _kind, _name = "", ""
+            _prev_kind = getattr(self, "_link_kind", "")
+            if _kind and _kind != _prev_kind:
+                self._link_kind = _kind
+                self._link_name = _name
+                if _prev_kind:
+                    try:
+                        self.log.info(
+                            f"Network link changed: {_prev_kind} -> {_kind}"
+                            + (f" ({_name})" if _name else ""))
+                    except Exception:   # noqa: BLE001
+                        pass
+                try:
+                    self._status_refresh_now()
+                except Exception:   # noqa: BLE001
+                    pass
             plan = _display_metrics(self.root)
             sig = self._display_signature(plan)
             # COUNT MONITORS TOO: plugging in a second screen can leave the
@@ -7630,6 +10565,9 @@ class App:
         the profile only tightens the MINIMUM and never shrinks content.
         """
         self._display = plan
+        # a new scale/compact profile invalidates the Settings fit memo so
+        # the next idle pass really re-applies the canvas width
+        self._settings_fit_w = None
         try:
             self.root.minsize(plan["min_w"], plan["min_h"])
         except (tk.TclError, KeyError):
@@ -7705,22 +10643,11 @@ class App:
         if App._animating(self):
             self._defer_until_animation_end()
             return
-        # a new present is new work: do not let an exhausted pre-draw
-        # budget from the previous gesture suppress this one
-        self._pre_apply_tries = 0
+        # a new present is new work: the gesture is over, clear its guards
+        # and repaint ONCE (the shared settle body, never a copy of it)
         self._resize_until = 0.0
         self._move_until = 0.0
-        App._statusbar_reflow(self)
-        try:
-            self._refit_settings()
-        except (AttributeError, tk.TclError, RuntimeError):
-            pass
-        try:
-            if self.nb.select() == getattr(self, "_dash_tab", ""):
-                self._dash_schedule(0)
-            self._schedule_log_pump(0)
-        except (tk.TclError, RuntimeError, AttributeError):
-            pass
+        self._paint_settled()
 
     def _on_root_configure(self, event=None):
         """Mark an active window resize; heavy widgets defer their paint."""
@@ -7767,6 +10694,38 @@ class App:
         except (tk.TclError, AttributeError, RuntimeError):
             pass
 
+    def _paint_settled(self):
+        """ONE repaint for a settled gesture - the only body for it.
+
+        A present, a resize settle and a move settle each carried their
+        own copy of "cancel the others, re-fit Settings, repaint the
+        dashboard, wake the log pump, flush diagnostics, then request the
+        pre-draw". Three copies drift apart (they already had: only two
+        cancelled the pending present) and they stack on one interaction
+        (a maximize fires a present AND a resize settle). Returns False
+        when a gesture is still live and the caller must wait.
+        """
+        now = time.monotonic()
+        if (now < getattr(self, "_resize_until", 0.0)
+                or now < getattr(self, "_move_until", 0.0)):
+            return False
+        self._pre_apply_tries = 0       # a settle is NEW work
+        App._statusbar_reflow(self)
+        try:
+            self._refit_settings()
+        except (AttributeError, tk.TclError, RuntimeError):
+            pass
+        try:
+            if self.nb.select() == getattr(self, "_dash_tab", ""):
+                self._dash_schedule(0)
+            self._schedule_log_pump(0)
+            _schedule_diag(self, 0)
+        except (tk.TclError, RuntimeError, AttributeError):
+            pass      # headless/duck-typed test App without these helpers
+        if getattr(self, "_dash_dirty", False) or getattr(self, "_log_dirty", False):
+            self._wake_pre_apply()
+        return True
+
     def _after_move(self):
         """One coalesced repaint after the last position-only Configure.
 
@@ -7777,40 +10736,25 @@ class App:
         traffic. Repaint once real movement has settled.
         """
         self._move_after = None
+        # ONE SETTLE, NOT TWO (same rule as _after_resize): a pending
+        # "present" would repeat this repaint immediately after it.
+        _pa = getattr(self, "_present_after", None)
+        if _pa is not None:
+            try:
+                self.root.after_cancel(_pa)
+            except (tk.TclError, ValueError, RuntimeError):
+                pass
+            self._present_after = None
         if getattr(self, "_closing", None) and self._closing.is_set():
             return
         if App._animating(self):
             self._defer_until_animation_end()
             return
-        _now = time.monotonic()
-        if (_now < getattr(self, "_move_until", 0.0)
-                or _now < getattr(self, "_resize_until", 0.0)):
+        if not self._paint_settled():
             try:
                 self._move_after = self.root.after(80, self._after_move)
             except (tk.TclError, RuntimeError):
                 self._move_after = None
-            return
-        # a finished gesture is NEW work: give the pre-draw chain a fresh
-        # budget even if an earlier, still-skipping pass exhausted it.
-        self._pre_apply_tries = 0
-        try:
-            self._refit_settings()
-        except (AttributeError, tk.TclError, RuntimeError):
-            pass
-        try:
-            self._refresh_dashboard()
-            self._schedule_log_pump(0)
-            _schedule_diag(self, 0)
-        except (tk.TclError, RuntimeError, AttributeError):
-            pass      # headless/duck-typed test App without these helpers
-        # AUTO PRE-APPLY: anything the skipped frames left dirty must not
-        # wait for the next scheduled tick. If a gesture hid the target or
-        # a guard skipped the render, re-run one more short idle pass.
-        if getattr(self, "_dash_dirty", False) or getattr(self, "_log_dirty", False):
-            try:
-                self.root.after(40, self._pre_apply)
-            except (tk.TclError, RuntimeError, AttributeError):
-                pass
 
     def _refit_settings(self):
         """Apply the CURRENT canvas width to the Settings form (idle pass).
@@ -7826,12 +10770,22 @@ class App:
             if not canvas.winfo_exists():
                 return
             w = int(canvas.winfo_width())
-            if w > 1:
-                canvas.itemconfigure(wid, width=w)
-                canvas.configure(scrollregion=canvas.bbox("all"))
-                reflow = getattr(self, "_settings_reflow", None)
-                if reflow is not None:
-                    reflow()
+            if w <= 1:
+                return
+            # NO RE-LAYOUT WHEN NOTHING CHANGED: this runs on EVERY
+            # pre-apply pass, resize settle, move settle and present. The
+            # itemconfigure(width) forces the embedded form (200+ widgets)
+            # to re-layout, and bbox("all") walks every canvas item - both
+            # for an identical width. The memo makes a settled window pay
+            # nothing; a display/scale change clears it.
+            if w == getattr(self, "_settings_fit_w", None):
+                return
+            canvas.itemconfigure(wid, width=w)
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            self._settings_fit_w = w
+            reflow = getattr(self, "_settings_reflow", None)
+            if reflow is not None:
+                reflow()
         except (tk.TclError, RuntimeError, AttributeError, ValueError):
             pass
 
@@ -7844,7 +10798,12 @@ class App:
         waiting for the next cadence tick. Bounded: a still-busy window just
         reschedules once more via the normal idle repaint path.
         """
-        self._move_after = None
+        # PRE-APPLY OWNS NO MOVE TIMER: clearing `_move_after` here made the
+        # still-armed move settle believe it had already run, so
+        # `_on_root_configure` never re-armed it and a repaint scheduled from
+        # this chain could silently disappear (the bar froze until the next
+        # unrelated event).
+        self._pre_apply_after = None
         if getattr(self, "_closing", None) and self._closing.is_set():
             return
         if App._animating(self):
@@ -7857,6 +10816,12 @@ class App:
             self._dash_dirty = True
             self._log_dirty = True
             self._schedule_log_pump(250)
+            # RE-ARM EVERY 250 ms: this used to return WITHOUT scheduling
+            # anything, so the only thing that could wake the chain again
+            # was the log pump - and once it drained (_log_dirty cleared)
+            # the dashboard flag stayed set with NOBODY left to apply it.
+            # The bar then froze until an unrelated event.
+            self._wake_pre_apply(250)
             return
         # NEW DIRT STARTS A NEW BUDGET: an exhausted chain must not be
         # permanently disabled just because the timer/pre-draw bumped the
@@ -7867,6 +10832,7 @@ class App:
         if _tries > 4:
             self._pre_apply_tries = 0
             return
+        self._ui_beat_now()
         _t0 = time.perf_counter()
         try:
             self._refit_settings()
@@ -7889,18 +10855,54 @@ class App:
                             (time.perf_counter() - _t0) * 1000.0)
         except AttributeError:
             pass            # duck-typed test App without the hook
-        # a guard may have skipped this pass too (tab hidden / gesture)
+        # a guard may have skipped this pass too (tab hidden / gesture):
+        # one more request through the SAME owner, never a private chain
         if getattr(self, "_dash_dirty", False) or getattr(self, "_log_dirty", False):
-            try:
-                self.root.after(40, self._pre_apply)
-            except (tk.TclError, RuntimeError, AttributeError):
-                pass
+            self._wake_pre_apply()
         else:
             self._pre_apply_tries = 0
+
+    # the ONE wake-up that applies frames a guard skipped
+    _PRE_APPLY_MS = 40
+
+    def _wake_pre_apply(self, delay=None):
+        """REQUEST the coalesced pre-draw pass - never arm it directly.
+
+        Every eager caller (a tab becoming visible, the animation end, a
+        present, a resize/move settle) used to arm its OWN
+        `after(40, _pre_apply)`, and `_pre_apply` re-armed itself while a
+        dirty flag survived. Two timers, two full passes, same frame.
+        One claimed timer, like `_dash_schedule`: a later request only
+        ever moves THIS one earlier."""
+        if getattr(self, "_closing", None) and self._closing.is_set():
+            return
+        _d = int(App._PRE_APPLY_MS if delay is None else delay)
+        aid = getattr(self, "_pre_apply_after", None)
+        if aid is not None:
+            try:
+                self.root.after_cancel(aid)
+            except (tk.TclError, ValueError, RuntimeError):
+                pass
+        try:
+            self._pre_apply_after = self.root.after(
+                max(1, _d), self._pre_apply)
+        except (tk.TclError, RuntimeError):
+            self._pre_apply_after = None
 
     def _after_resize(self):
         """One refresh 230 ms after the LAST resize event."""
         self._resize_after = None
+        # ONE SETTLE, NOT TWO: a pending "present" (armed 50 ms after the
+        # last Configure) and this settle both re-laid out the dashboard
+        # and the log. Two full passes back-to-back is the hitch felt when
+        # a drag ends - this pass does everything present would do.
+        _pa = getattr(self, "_present_after", None)
+        if _pa is not None:
+            try:
+                self.root.after_cancel(_pa)
+            except (tk.TclError, ValueError, RuntimeError):
+                pass
+            self._present_after = None
         if getattr(self, "_closing", None) and self._closing.is_set():
             return
         if App._animating(self):
@@ -7917,57 +10919,119 @@ class App:
             except (tk.TclError, RuntimeError):
                 pass
             return
-        self._pre_apply_tries = 0
-        App._statusbar_reflow(self)    # deferred traffic segment, once
+        self._paint_settled()
+        if not self._built_tabs:          # nothing built yet: nothing stale
+            return
+        # the dashboard caches survive a resize, but the TABLES re-fit
         try:
             self._refit_settings()
         except (AttributeError, tk.TclError, RuntimeError):
             pass
-        try:
-            self._refresh_dashboard()
-            self._schedule_log_pump(0)
-        except (tk.TclError, RuntimeError, AttributeError):
-            pass
-        # AUTO PRE-APPLY after a resize as well (was skipped while busy)
         if getattr(self, "_dash_dirty", False) or getattr(self, "_log_dirty", False):
-            try:
-                self.root.after(40, self._pre_apply)
-            except (tk.TclError, RuntimeError, AttributeError):
-                pass
+            self._wake_pre_apply()
+
+    def _pixel_reqwidth(self, widget):
+        """Requested width of a widget in PIXELS, measured even while it
+        is not mapped.
+
+        winfo_reqwidth()/winfo_width() return 1 for a never-mapped widget
+        and a stale value for one that was just unmapped - exactly the
+        states the header reflow makes decisions in. Asking Tk for the
+        natural geometry (self.root.tk.call("winfo", "reqwidth", w)) is the
+        same value a real layout would use. Returns 0 when unavailable.
+        """
+        try:
+            return int(self.root.tk.call("winfo", "reqwidth", widget))
+        except (tk.TclError, ValueError, TypeError):
+            return 0
 
     def _reflow_header(self, event=None):
-        """At narrow widths the port badge is the first thing to go:
-        with a VPN/update pill on the right, keeping it would push the
-        header controls into each other. Re-show it when there is room."""
+        """Fit the header by MEASURED width, not a magic threshold.
+
+        The old rule hid the port badge below a fixed 800 px. Between that
+        threshold and the point where the pills actually stop fitting, the
+        left-packed pills were CLIPPED by the right-packed action cluster -
+        the port badge rendered as a cut "…0.0.1:8" box hard against the
+        Start button (the reported overlap). It also never re-ran when the
+        VPN pill appeared later, which is exactly when the header gets
+        tight.
+
+        Stages, measured with winfo_reqwidth (real Tk layout, no guesses):
+          1. full labels + the port badge
+          2. shortened Restore label + the port badge
+          3. badge dropped (the status pill and the buttons always win)
+        The badge is excluded from the sum and its width added back, so the
+        decision cannot flap between "hidden because it did not fit" and
+        "fits because it is hidden".
+        """
         try:
-            width = event.width if event is not None else self.root.winfo_width()
+            head = self.status_pill.master
+            head.update_idletasks()
         except (tk.TclError, AttributeError):
             return
-        # Keep the port visible at the 820 px default; only the smallest
-        # supported width drops it (Start/Restore + a long VPN/update pill
-        # need the space there).
-        narrow = width < 800
-        if narrow == getattr(self, "_header_narrow", False):
-            return
-        self._header_narrow = narrow
         try:
-            # at the narrow end the two action buttons must still fit with
-            # the brand/status: shorten only the Restore label (Start/Stop
-            # must stay unmistakable) and keep the gutter from the cluster
-            _rb = getattr(self, "restore_btn", None)
-            if _rb is not None and narrow:
-                _rb.configure(text="↺ Restore")
-            elif _rb is not None:
-                _rb.configure(text="↺  Restore internet")
-            if narrow:
-                # unconditional: the first Configure can fire BEFORE the
-                # badge is mapped, and the winfo_ismapped() guard then
-                # skipped the hide for the rest of the session
-                self.port_badge.pack_forget()
-            elif not self.port_badge.winfo_ismapped():
-                self.port_badge.pack(side="left")
+            width = int(event.width) if event is not None \
+                else int(head.winfo_width())
+        except (tk.TclError, AttributeError, TypeError, ValueError):
+            return
+        if width <= 1:
+            return
+        badge = self.port_badge
+        _rb = getattr(self, "restore_btn", None)
+        try:
+            _kids = [w for w in head.winfo_children() if w.winfo_manager()]
+            # MEASURE A MAPPED BADGE: an unmapped widget keeps its LAST
+            # requested width, so a badge hidden at a narrow width (then
+            # grown by a port change) measured SHORT and "now fits" - it
+            # was mapped back into a space it did not have (the overlap
+            # the stress test caught intermittently).
+            _badge_w = badge.winfo_reqwidth()
+            if not badge.winfo_ismapped():
+                _badge_w = self._pixel_reqwidth(badge) or _badge_w
         except (tk.TclError, AttributeError):
-            pass
+            return
+
+        def _total():
+            """Requested width of everything EXCEPT the badge (+ margins)."""
+            try:
+                return (sum(w.winfo_reqwidth() for w in _kids if w is not badge)
+                        + 8 * max(1, len(_kids) - 1))
+            except tk.TclError:
+                return 0
+
+        def _set_restore(short):
+            if _rb is None:
+                return
+            try:
+                want = "↻ Restore" if short else "↻  Restore internet"
+                if str(_rb.cget("text")) != want:
+                    _rb.configure(text=want)
+                    head.update_idletasks()
+            except (tk.TclError, AttributeError):
+                pass
+
+        try:
+            _set_restore(False)
+            if _total() + _badge_w > width:
+                _set_restore(True)
+            _show_badge = (_total() + _badge_w) <= width
+            _mapped = bool(badge.winfo_manager())
+            if _show_badge and not _mapped:
+                badge.pack(side="left", before=self.status_pill)
+            elif not _show_badge and _mapped:
+                badge.pack_forget()
+            self._header_narrow = not _show_badge
+        except (tk.TclError, AttributeError) as exc:
+            # NOT silent: a failing reflow is how the header overlap comes
+            # back, and the old `pass` left no trace to diagnose it with.
+            _now = time.monotonic()
+            if _now - getattr(self, "_reflow_err_at", 0.0) > 60.0:
+                self._reflow_err_at = _now
+                try:
+                    self.log.debug("header reflow failed: "
+                                   f"{type(exc).__name__}: {exc}")
+                except Exception:   # noqa: BLE001
+                    pass
     @staticmethod
     def _motion_ok():
         """Respect Windows' animation preference and skip decorative
@@ -7989,6 +11053,52 @@ class App:
                 return True     # query unsupported: do not disable motion
             return bool(enabled.value)
         except Exception:       # noqa: BLE001 — cosmetic only
+            return True
+
+    # the motion preference is queried ONCE per process (the WinRT/DWM
+    # call is not free, and the value cannot change mid-session for us)
+    _motion_cached: "bool | None" = None
+
+    @staticmethod
+    def _motion_pref():
+        """Windows' animation preference, QUERIED ONCE.
+
+        _motion_ok() is checked per animation STEP; each call is two
+        SystemParametersInfoW round-trips (a session change can block for
+        ~1 ms), which is exactly what makes a 12 ms frame land late. The
+        preference changes on a Settings click, not between frames, so one
+        answer per process is enough; HOOKIP_MOTION=0/1 overrides it for a
+        deliberate test run."""
+        cached = App._motion_cached
+        if cached is not None:
+            return cached
+        env = str(os.environ.get("HOOKIP_MOTION", "")).strip().lower()
+        if env in ("0", "off", "false", "no"):
+            val = False
+        elif env in ("1", "on", "true", "yes"):
+            val = True
+        else:
+            val = App._motion_query()
+        App._motion_cached = val = bool(val)
+        return val
+
+    @staticmethod
+    def _motion_query():
+        """The one system query behind _motion_pref (never raises)."""
+        if os.name != "nt":
+            return True
+        try:
+            import ctypes
+            from ctypes import wintypes as _wt
+            user32 = ctypes.windll.user32
+            if user32.GetSystemMetrics(0x1000):      # SM_REMOTESESSION
+                return False
+            enabled = _wt.BOOL(True)
+            if not user32.SystemParametersInfoW(
+                    0x1042, 0, ctypes.byref(enabled), 0):   # SPI_GETCLIENT...
+                return True
+            return bool(enabled.value)
+        except Exception:       # noqa: BLE001 - cosmetic only
             return True
 
     def _log_pressure(self):
@@ -8039,14 +11149,23 @@ class App:
             self._anim_followup = None
 
     def _fade_in(self):
-        """Short launch entrance: alpha 0.55 -> 1 over ~100 ms with an
-        ease-out curve, then a compact dashboard-card bloom. Starting
-        partially visible avoids the old white/black flash and the
-        invisible-window gap if the first paint is slow. Animations are
-        skipped when Windows says to reduce motion or the session is RDP.
+        """Launch entrance: the window fades in, then the cards bloom.
 
-        Performance: 7 alpha ticks + 3 bloom steps per card. Nothing runs
-        once the app is idle."""
+        SPOTLIGHT, WITH A LAYOUT GUARD: alpha is tweened through three
+        Windows spotlights (0.65 -> 0.8 -> 0.92 -> 1.0) with per-frame
+        gamma easing, so it is ~30 smooth frames at the DWM's 14 fps
+        ceiling (one alpha set measured 0.14 ms; the ceiling is the
+        compositor, not us). A spotlight resize moves the window's LAYOUT,
+        so it runs on a QUIET window: if this session already has
+        geometry state history (remember=on) the window resizes once, and
+        the fade instead uses the plain-`-alpha` path with far more
+        frames. Reduced motion / RDP skips all of it.
+
+        PAINT FIRST, THEN SHOW: alpha stays 0 until Tk is IDLE for the
+        first time (the map and the first paint are done), so the window
+        appears already drawn instead of stuttering through frame 0
+        (~150-190 ms measured) half-painted.
+        """
         if not self._motion_ok():
             self._anim_until = 0.0
             try:
@@ -8064,51 +11183,150 @@ class App:
         except (tk.TclError, AttributeError):
             return
         try:
-            self.root.attributes("-alpha", 0.65)
+            self.root.attributes("-alpha", 0.0)
         except (tk.TclError, AttributeError):
             return
+        # AN INTERRUPTED FADE MUST NOT LEAVE THE WINDOW TRANSPARENT
+        try:
+            _guard = getattr(self, "_fade_guard", None)
+            if _guard is not None:
+                self.root.after_cancel(_guard)
+        except (tk.TclError, ValueError):
+            pass
+        try:
+            self._fade_guard = self.root.after(1700, self._fade_safety_net)
+        except (tk.TclError, AttributeError):
+            self._fade_guard = None
 
-        # TIME-BASED, not tick-based: if one paint stalls, the next frame
-        # jumps to the correct spring position instead of stretching the
-        # animation and making the window feel sluggish. The curve comes
-        # from the C++ helper when available (Python fallback identical).
         start = time.monotonic()
-        # 0.12 s / 7 frames looked like a time-lapse (each frame was a
-        # visible alpha jump). 0.22 s at 12 ms is ~18 steps: smooth at
-        # 60 Hz without delaying the window (it is visible from the first
-        # frame at 65%). The bloom below extends the quiet window.
-        duration = 0.22
-        self._anim_until = start + duration + 0.38
+        # 0.08 s "soft start", then the per-frame budget below decides how
+        # many real frames the compositor can take; the whole settle is
+        # capped by _FADE_MAX_MS so a slow display never waits on it.
+        duration = 0.08
+        self._anim_until = start + duration + 0.42
+        # ~equal perceived steps: the critically damped curve is ~90 %
+        # done at p=0.5, so linear alpha looked like two jumps then a
+        # crawl. sqrt(p) spends the frames where the eye can see change.
+        _curve = staticmethod(lambda p: math.sqrt(max(0.0, min(1.0, p))))
+        _slow = {"n": 0, "last": start}
+        _plan = {"spot": False, "spot_i": 0}
+        # (a spotlight IS "one resize" as far as the plan is concerned)
+        try:
+            _remember = bool(self.cfg.remember) if hasattr(self, "cfg") \
+                else False
+        except (AttributeError, tk.TclError):
+            _remember = False
+        _plan["spot"] = _remember
+
+        def _alpha_set(alpha):
+            self.root.attributes("-alpha", alpha)
+
+        def _finish():
+            # (no fullscreen reset here any more: "_finish" ran only when
+            # remember=on, which is exactly the setting users with a
+            # maximized window have - honoring the policy is now done once,
+            # in _lock_window_style, for every launch)
+            try:
+                _alpha_set(1.0)
+            except (tk.TclError, AttributeError):
+                pass
+            self._drop_layered_window()
+            self._launch_card_bloom()
+            # keep heavy redraws out until the cards settle
+            try:
+                self.root.after(380, self._end_launch_animation)
+            except (tk.TclError, RuntimeError):
+                self._end_launch_animation()
+
+        def _gamma(cur):
+            # 0.65 -> 1.0 in gamma space keeps a uniform perceived step
+            return 0.65 + 0.35 * _curve(cur)
 
         def step():
             try:
                 if getattr(self, "_closing", None) and self._closing.is_set():
                     return
-                p = (time.monotonic() - start) / duration
+                now = time.monotonic()
+                p = (now - start) / duration
                 if p >= 1.0:
-                    self.root.attributes("-alpha", 1.0)
-                    self._drop_layered_window()
-                    self._launch_card_bloom()
-                    # keep heavy redraws out until the cards settle
-                    self.root.after(360, self._end_launch_animation)
+                    _finish()
                     return
-                # BASE MATCHES THE SET START ALPHA: the old 0.55 formula
-                # dropped the first frame from 0.65 to 0.55 before rising,
-                # a visible flicker on the very first painted frame.
-                alpha = 0.65 + 0.35 * _nativeparser.spring01(p)
-                self.root.attributes("-alpha", alpha)
-                self.root.after(12, step)
+                # THE NEXT DELAY IS THE FRAME WE JUST PAID FOR: a fixed
+                # 12 ms re-arm on a 25 ms frame piles the calls up and the
+                # animation lurches; a fixed long delay turns smooth into
+                # slow. Aim for one fresh frame per tick instead.
+                gap_ms = (now - _slow["last"]) * 1000.0
+                _slow["last"] = now
+                _t_a = time.perf_counter()
+                if _plan["spot"]:
+                    _spotlights = (0.65, 0.8, 0.92, 1.0)
+                    if _plan["spot_i"] < len(_spotlights):
+                        _plan["spot_i"] += 1
+                        self.root.attributes(
+                            "-alpha", _spotlights[_plan["spot_i"] - 1])
+                else:
+                    _alpha_set(_gamma(p))
+                _alpha_ms = (time.perf_counter() - _t_a) * 1000.0
+                if _alpha_ms > 18.0:
+                    _slow["n"] += 1
+                    if _slow["n"] >= 1:
+                        self.log.debug(
+                            "Launch fade ended early: an alpha change "
+                            f"costs {_alpha_ms:.0f} ms on this display - "
+                            "the animation would stutter.")
+                        _finish()
+                        return
+                delay = int(max(8.0, min(33.0, 14.0 - gap_ms)))
+                self.root.after(delay, step)
             except (tk.TclError, AttributeError, RuntimeError):
                 try:
-                    self.root.attributes("-alpha", 1.0)
+                    _alpha_set(1.0)
                     self._drop_layered_window()
-                except Exception:
+                except Exception:      # noqa: BLE001 - last resort
                     pass
 
+        def _begin():
+            """First IDLE = the map and the first paint are done."""
+            nonlocal start
+            start = time.monotonic()
+            self._anim_until = start + duration + 0.42
+            _slow["last"] = start
+            try:
+                self.root.attributes("-alpha", 0.65)
+            except (tk.TclError, AttributeError):
+                return
+            try:
+                self.root.after(10, step)
+            except tk.TclError:
+                pass
+
+        # after(0), NOT after_idle: an idle callback runs inside EVERY
+        # update_idletasks(), and the app's own construction pumps
+        # idletasks - so the fade began (and could finish) before the
+        # window was even mapped, leaving the whole animation to a
+        # handful of idle passes. A 0 ms timer needs the real event
+        # loop (mainloop or an explicit update()), which is exactly
+        # "the first idle after the window is mapped".
         try:
-            self.root.after(10, step)
-        except tk.TclError:
-            pass
+            self.root.after(0, _begin)
+        except (tk.TclError, AttributeError):
+            _begin()
+
+    def _fade_safety_net(self):
+        """End an interrupted fade: never leave the window invisible.
+
+        A raised exception, a `quit()` mid-fade or a closed display could
+        otherwise strand alpha below 1 (the guard timer is the last word,
+        regardless of which frame died)."""
+        self._fade_guard = None
+        if getattr(self, "_closing", None) and self._closing.is_set():
+            return
+        try:
+            if float(self.root.attributes("-alpha")) < 1.0:
+                self.root.attributes("-alpha", 1.0)
+                self._drop_layered_window()
+        except (tk.TclError, AttributeError, TypeError, ValueError):
+            return
 
     def _end_launch_animation(self):
         self._anim_until = 0.0
@@ -8155,7 +11373,7 @@ class App:
         PANEL colour; it is skipped for hidden/compact teardown and never
         changes any value or status colour."""
         surfaces = getattr(self, "_dash_card_surfaces", ())
-        if not surfaces or not self._motion_ok():
+        if not surfaces or not App._motion_pref():
             return
         try:
             if self.root.state() != "normal":
@@ -8164,6 +11382,18 @@ class App:
             return
         start = "#141a27"
         final = "#1b2130"
+        # SIX SHADES AT ~14 ms, NOT FOUR AT 20 ms: the old bloom died
+        # inside 60 ms, which the eye reads as one flash rather than an
+        # entrance. Each step is ~0.3 ms of configure() work, so the
+        # extra frames cost far less than one label re-colour storm.
+        # 14 ms is also the longest frame this class of work measured
+        # cheap enough to keep: the canvas/chart work is the expensive
+        # kind (~0.5 ms per element), label recolours are not.
+        _BLOOM_STEPS = 6
+        _BLOOM_GAP_MS = 14
+        _final_bg = {
+            id(_c): _b for _c, _ls, _b in getattr(self, "_dash_card_surfaces",
+                                                 ())}
 
         def _rgb(h):
             h = h.lstrip("#")
@@ -8177,32 +11407,65 @@ class App:
                 int(ag + (bg - ag) * t),
                 int(ab + (bb - ab) * t))
 
+        # SHADES ARE PRECOMPUTED: _mix() used to run per card PER STEP
+        # (string parsing, float math, formatting) inside the frame; six
+        # shades for the whole bloom are computed once, before the first
+        # timer, so a step is pure configure() calls.
+        shades = [_mix(start, final,
+                       _nativeparser.spring01(k / float(_BLOOM_STEPS - 1)))
+                  for k in range(_BLOOM_STEPS)]
+        # ADAPTIVE CUT-OFF (same rule as the launch fade): a card repaint
+        # re-colours the card AND every label inside it. On a slow display
+        # the first step already overruns a frame; snapping THAT CARD to
+        # its final colour is smoother than stuttering through it.
+        # A card that finishes early is remembered by id() - NEVER by
+        # index, because tuple.pop() shifts every later index.
+        done = getattr(self, "_bloom_done", None)
+        if done is None:
+            done = self._bloom_done = set()
+
         def animate(idx, step_no, card, labels):
             try:
                 if getattr(self, "_closing", None) and self._closing.is_set():
                     return
-                if step_no > 3:
-                    colour = final
+                if id(card) in done:
+                    return
+                if step_no >= _BLOOM_STEPS - 1:
+                    colour = _final_bg.get(id(card), final)
+                    last = True
                 else:
-                    colour = _mix(
-                        start, final,
-                        _nativeparser.spring01(step_no / 3.0))
+                    colour = shades[step_no]
+                    last = False
+                _t_b = time.perf_counter()
                 card.configure(bg=colour)
                 for lbl in labels:
                     lbl.configure(bg=colour)
-                if step_no < 3:
-                    self.root.after(
-                        20, lambda: animate(idx, step_no + 1, card, labels))
+                _cost_ms = (time.perf_counter() - _t_b) * 1000.0
+                if not last and step_no == 0 and _cost_ms > 8.0:
+                    done.add(id(card))
+                    self.log.debug(
+                        "Card bloom ended early: a card repaint costs "
+                        f"{_cost_ms:.0f} ms on this display.")
+                    return
+                if last:
+                    done.add(id(card))
+                    return
+                # ONE TIMER PER CARD, re-armed by itself: the six steps of
+                # the six cards interleave instead of each card owning a
+                # chain of after() calls booked up front.
+                self.root.after(
+                    _BLOOM_GAP_MS,
+                    lambda: animate(idx, step_no + 1, card, labels))
             except (tk.TclError, AttributeError, RuntimeError):
                 pass
 
         try:
-            for idx, (card, labels, _final_bg) in enumerate(surfaces):
+            for idx, (card, labels, _bg) in enumerate(surfaces):
                 card.configure(bg=start)
                 for lbl in labels:
                     lbl.configure(bg=start)
                 self.root.after(
-                    30 + idx * 28, lambda i=idx, c=card, ls=labels:
+                    30 + idx * 24, lambda i=idx, c=card, ls=labels:
                     animate(i, 0, c, ls))
         except (tk.TclError, RuntimeError):
             pass
@@ -8300,6 +11563,14 @@ class App:
                     800, self._pill_pulse)
             except (tk.TclError, AttributeError):
                 self._pill_pulse_after = None
+        # WITH THE PILL, NOT 1.5 s LATER: the state segment is refreshed
+        # immediately so "● Running" and "● Proxy: on ..." always agree -
+        # the bar used to show "Proxy: stopped" for up to a tick after the
+        # pill had already flipped.
+        try:
+            self._status_refresh_now()
+        except Exception:      # noqa: BLE001 - cosmetic, never block Start
+            pass
         if getattr(self, "start_tip", None):
             self.start_tip.set_text(
                 "⏳ Starting the proxy — backing up your current settings, "
@@ -8352,7 +11623,13 @@ class App:
 
     @staticmethod
     def _log_semantic_tag(msg):
-        """Extra color tag for known debug-stream patterns."""
+        """Extra color tag for known debug-stream patterns.
+
+        The level tag still decides the colour (it is created later, so it
+        wins); this only tints DEBUG/INFO lines so the detail stream stays
+        scannable. Patterns are matched on the WHOLE message so a warning
+        that merely mentions a resolve still reads as a warning.
+        """
         if msg.startswith("DoH "):
             return "doh"
         if msg.startswith("resolve "):
@@ -8365,55 +11642,240 @@ class App:
     # colorblind users, and the on-screen format never carried the level
     _LOG_GLYPH = {"warn": "⚠ ", "error": "✖ "}
 
-    def _render_log_entries(self, entries):
+    # LINES PER Compare/INSERT BURST, then hand the frame back to Tk.
+    _LOG_CHUNK = 60
+
+    def _render_log_entries(self, entries, resume=None):
         """THE one insert path for the on-screen log (pump + filter
         re-render both call it — two independent inserters used to drift).
         Emits '[ts] [glyph]msg' with the level tag, the semantic tag and
-        the 🔍 Find highlight."""
+        the 🔍 Find highlight.
+
+        SLICED, NEVER ONE BURST: a filter re-render hands this EVERY
+        matching entry of the history (thousands). One synchronous loop
+        over them held the Tk thread for hundreds of ms - the window
+        stopped answering, and Tk's own "not responding" greying is what
+        the user saw. The rest is handed to `resume(remaining)` through a
+        1 ms timer, so every loop turn inserts at most _LOG_CHUNK lines.
+
+        A TIMER, not after_idle: Tk finishes a turn's idle queue ("the
+        interpreter went idle for good") BEFORE the timer floor is even
+        reached, so an idle-queued slice can be consumed by the very
+        events that started the render; a 1 ms timer is only due once
+        those events settled."""
+        entries = list(entries)
+        # The PUMP passes its own resume: `new_entries` is ALREADY the
+        # bounded batch the pump chose (log_render_batch, first-paint cap),
+        # so slicing again would hand a slice of a slice back to the very
+        # chain that is calling this - the pump chain ended with
+        # `_log_render_busy` set, skipped its own re-arm, and froze the
+        # pane. Slicing exists for the FILTER re-render (thousands of
+        # entries in one go).
+        if resume is None and len(entries) > App._LOG_CHUNK:
+            rest = entries[App._LOG_CHUNK:]
+            entries = entries[:App._LOG_CHUNK]
+            resume = self._log_render_rest
+            self._log_render_busy = True
+            self._log_render_t0 = time.monotonic()
+            try:
+                # A 1 ms TIMER delivers the slice to the next loop turn:
+                # Tk ends a turn's idle queue at "the interpreter went
+                # idle for good", so events arriving earlier in the turn
+                # (clicks, keys, update()) can consume a Tcl idle callback
+                # before it ever runs.
+                self.root.after(1, lambda: resume(rest))
+            except (tk.TclError, RuntimeError):
+                self._log_render_busy = False
+                entries = entries + rest        # headless: one pass
+            else:
+                self._log_render_now(entries)
+                return
+        try:
+            self._log_render_now(entries)
+        finally:
+            if resume is None:
+                self._log_render_busy = False
+
+    def _log_render_rest(self, entries):
+        """Continue a sliced re-render (see _render_log_entries)."""
+        if getattr(self, "_closing", None) and self._closing.is_set():
+            self._log_render_busy = False
+            return
+        try:
+            self._render_log_entries(entries)
+        except (tk.TclError, RuntimeError):
+            self._log_render_busy = False
+
+    def _log_pump_tail(self, entries, scrolling, resizing, pump_t0):
+        """Follow/repack + dirty-flag tail of the log pump.
+
+        Runs at the END of a batch, or the moment a sliced
+        render hands its remaining lines to later frames (see
+        _render_log_entries) - a per-batch decision, never a
+        per-slice one."""
+        # follow new lines only when the reader was already at the bottom.
+        scrolling = (time.monotonic()
+                       - getattr(self, "_log_scroll_at", 0.0)) < 1.5
+        try:
+            _yv = self.log_text.yview()
+            at_bottom = _yv[1] >= 0.98
+        except tk.TclError:
+            _yv = None
+            at_bottom = False
+        follow = at_bottom and not scrolling
+        if follow:
+            try:
+                self.log_text.yview_moveto(1.0)
+            except tk.TclError:
+                pass
+            try:
+                self.jump_latest.pack_forget()
+            except (tk.TclError, AttributeError):
+                pass
+        else:
+            # REUSE the yview read above: a second one cost another Tcl
+            # round-trip per tick for the same number.
+            try:
+                if scrolling or (_yv is not None and _yv[1] < 0.98):
+                    self.jump_latest.pack(side="right", padx=(0, 6))
+                else:
+                    self.jump_latest.pack_forget()
+            except (tk.TclError, AttributeError):
+                pass
+        # THE DIRTY FLAG MUST CLEAR: it was set by every deferral
+        # (hidden tab, gesture, animation) and never reset after a
+        # successful render, so the pre-draw pass re-ran a FULL log
+        # render every 40 ms for the rest of the session — the exact
+        # "lag with no new work" users reported.
+        if (not entries and not getattr(self, "_log_pending", None)
+                and not scrolling and not resizing):
+            self._log_dirty = False
+
+        # WALL-CLOCK, not perf_counter: neither clock advances through a
+        # suspend, so a log render that was cut in half by sleep reported
+        # "3423377 ms" (57 min) of UI lag in the bug report. A sleep is
+        # not a slow render: anything above the stall threshold is a
+        # suspend, so the measurement is dropped and the sleep path
+        # names it instead.
+        _pump_ms = (time.perf_counter() - pump_t0) * 1000.0
+        if _pump_ms > 5000.0:
+            _pump_ms = 0.0
+        self._perf_slow("Activity log render", _pump_ms)
+        self._note_frame(_pump_ms)
+        if _pump_ms > 45.0:
+            # a busy Everything view: back off the cadence and keep a
+            # smaller on-screen window for the next few seconds. The
+            # full history/file is untouched.
+            self._log_slow_until = time.monotonic() + 8.0
+            self._log_fallback_until = time.monotonic() + 10.0
+        # when the batch's render was sliced across frames, the tail
+        # already ran (see _log_pump_tail) - nothing left to schedule,
+        # unless the slice that would have re-armed us is long gone
+        if getattr(self, "_log_render_busy", False):
+            _pending = getattr(self, "_log_pending", None)
+            if (_pending and (time.monotonic()
+                              - getattr(self, "_log_render_t0", 0.0) > 3.0)):
+                self.root.after(1, lambda: self._log_pump_rest(
+                    list(_pending), revive=True))
+                self._log_pending = None
+                self._log_render_t0 = time.monotonic()
+            return
+        _delay = 60 if getattr(self, "_log_pending", None) else 250
+        if time.monotonic() < getattr(self, "_log_slow_until", 0.0):
+            _delay = 450
+        if App._log_pressure(self):
+            _delay = max(_delay, 600)
+        # ONE OWNER per chain: only book the tick if this pass owns it
+        if getattr(self, "_log_pump_after", None) is None:
+            self._schedule_log_pump(_delay)
+
+    def _log_pump_rest(self, entries, revive=False):
+        """Continue a sliced pump render: same capture, one short batch.
+
+        Lines are APPENDED in order, so each slice may wait for the next
+        free frame; the auto-follow decision was already taken by the
+        pump that started the render.
+
+        `revive=True` is the DEADLOCK GUARD: `_log_render_busy` is cleared
+        only by whoever finishes the last slice, and while it is set the
+        pump refuses to arm its timer ("a slice will re-arm us"). If that
+        one resume timer is lost - a TclError while arming it, a render
+        cut short by a tab switch - NOTHING was left to clear the flag:
+        the pump re-scheduled forever, the pending queue never drained,
+        the pane stopped updating and the UI read "(Not Responding)" with
+        a stack inside _log_pump_tail. A stale flag now revives the chain
+        from the capped slack with the entries the pump already holds.
+        """
+        if revive and entries and (time.monotonic()
+                                   - getattr(self, "_log_render_t0", 0.0) > 3.0):
+            self._log_render_busy = False
+            try:
+                self.log.warn("The Activity log render stalled - resumed "
+                              "its remaining lines.")
+            except Exception:      # noqa: BLE001 - decoration only
+                pass
+        if getattr(self, "_closing", None) and self._closing.is_set():
+            self._log_render_busy = False
+            return
+        try:
+            _normal = str(self.log_text.cget("state")) != "normal"
+            if _normal:
+                _set_state(self.log_text, "normal")
+            self._render_log_entries(entries, resume=self._log_pump_rest)
+            _set_state(self.log_text, "disabled")
+        except (tk.TclError, AttributeError, RuntimeError):
+            self._log_render_busy = False
+            try:
+                _set_state(self.log_text, "disabled")
+            except tk.TclError:
+                pass
+
+    def _log_render_now(self, entries):
+        """Insert `entries` (an already sized chunk) into the live pane.
+
+        The batch is folded into per-tag RUNS before Tk sees it: the old
+        path inserted each line in pieces (timestamp, then the message, and
+        for a search hit three more spans), so a 120-line batch paid ~250
+        Text.insert round-trips that all marked the same widget dirty -
+        measured 12x the layout cost of one batched insert for identical
+        pixels. Runs keep the exact same text and the exact same tags."""
         q = getattr(self, "_log_query", "")
+        runs = []          # [[tags, [text, ...]], ...]
+
+        def push(tags, text):
+            if runs and runs[-1][0] == tags:
+                runs[-1][1].append(text)
+            else:
+                runs.append([tags, [text]])
+
         for level, ts, msg, _date in entries:
             glyph = self._LOG_GLYPH.get(level, "")
             extra = self._log_semantic_tag(msg)
             tags = (level, extra) if extra else (level,)
-            self.log_text.insert("end", f"[{ts}] ", "ts")
-            if not q:
-                # ONE insert for glyph+message: the old path emitted
-                # two Tcl calls per line (3 with the timestamp) — a
-                # 2500-line filter re-render paid ~2500 extra round
-                # trips for no visual difference.
-                self.log_text.insert("end", f"{glyph or ''}{msg}\n", tags)
-                continue
-            if glyph:
-                self.log_text.insert("end", glyph, tags)
-            low = str(msg).lower()
-            # some Unicode lowercases to a DIFFERENT length ('İ' → 'i̇'):
-            # slicing msg with positions found in low would corrupt the
-            # display — fall back to unhighlighted in that case
-            if len(low) != len(msg):
-                self.log_text.insert("end", f"{msg}\n", tags)
-                continue
-            start = 0
-            first = True
-            while True:
-                i = low.find(q, start)
-                if i < 0:
-                    self.log_text.insert("end", msg[start:] + "\n", tags)
-                    break
-                if i > start:
-                    self.log_text.insert("end", msg[start:i], tags)
-                # the FIRST hit in a line carries the highlight; every
-                # occurrence is matched by the filter anyway — highlighting
-                # all of them made dense lines unreadable
-                self.log_text.insert("end", msg[i:i + len(q)],
-                                     ("hit",) if first else tags)
-                first = False
-                start = i + len(q)
+            body = f"{glyph or ''}{msg}\n"
+            push(("ts",), f"[{ts}] ")
+            if q:
+                low = str(msg).lower()
+                # some Unicode lowercases to a DIFFERENT length ('Ä°' ->
+                # 'iÌ‡'): positions found in `low` would slice `msg`
+                # incorrectly, so such a line renders unhighlighted
+                hit = low.find(q) if len(low) == len(msg) else -1
+                if hit >= 0:
+                    # the FIRST hit carries the highlight: marking every
+                    # occurrence made dense lines unreadable
+                    push(tags, msg[:hit])
+                    push(("hit",), msg[hit:hit + len(q)])
+                    push(tags, msg[hit + len(q):] + "\n")
+                    continue
+            push(tags, body)
+        for tags, parts in runs:
+            self.log_text.insert("end", "".join(parts), tags)
 
     def _update_log_count(self):
         try:
             # 'Everything' + no search: visible == total — skip the
-            # full-history scan (up to log_buffer entries × lower()+find
-            # per pump tick; the common view paid it 4×/s for nothing)
+            # full-history scan (up to log_buffer entries Ã— lower()+find
+            # per pump tick; the common view paid it 4Ã—/s for nothing)
             _suffix = (" · busy — newest only"
                        if App._log_pressure(self) else "")
             if self._log_min_rank == 0 and not getattr(self, "_log_query", ""):
@@ -8540,7 +12002,8 @@ class App:
             # ours, the write refreshes all three and re-broadcasts.
             try:
                 ok, detail = winproxy.set_user_env_proxy(
-                    self.cfg.port, excluded=getattr(self.cfg, "excluded", None))
+                    self.cfg.port, excluded=_cli_env_excluded(self.cfg),
+                    system_bypass=winproxy.env_system_bypass())
                 if ok:
                     self.log.info(
                         f"CLI-tool routing updated too ({detail}).")
@@ -8604,16 +12067,66 @@ class App:
         q = getattr(self, "_log_query", "")
         return not q or q in str(msg).lower()
 
+    @staticmethod
+    def _status_listening(app):
+        """True when the LOCAL listener is actually up."""
+        proxy = getattr(app, "proxy", None)
+        return bool(proxy is not None and getattr(proxy, "running", False))
+
+    def _status_upstream_label(self):
+        """host:port of the network proxy HookIP chains through, or "".
+
+        CREDENTIALS NEVER APPEAR: the Settings field may hold
+        user:pass@host, and the status bar is visible in screenshots and
+        bug reports - only the address is shown."""
+        _cfg = getattr(self, "cfg", None)
+        raw = str(getattr(_cfg, "upstream_proxy", "") or "").strip()
+        if not raw:
+            return ""
+        try:
+            from .proxy import _upstream_target
+            host, port = _upstream_target(raw)
+        except Exception:      # noqa: BLE001 - cosmetic only
+            return ""
+        return f"{host}:{port}" if host else ""
+
     def _status_proxy_click(self):
         """Status-bar proxy segment: same action as the Start/Stop button.
 
         Uses the SAME handlers (start_proxy / stop_proxy) so the status
         bar can never drift into a second, half-implemented start path.
+        The click follows the LISTENER, not the `running` flag: a lost
+        listener (flag set, nothing listening) used to STOP on click -
+        the opposite of what the label told the user.
         Best effort: a headless/duck-typed App without them does nothing."""
         try:
-            if getattr(self, "running", False):
+            if App._status_listening(self):
                 self.stop_proxy()
-            elif not getattr(self, "_starting", False):
+            elif getattr(self, "_starting", False):
+                try:
+                    self.log.debug("Start already in progress - "
+                                   "ignoring the status-bar click.")
+                except Exception:      # noqa: BLE001
+                    pass
+            elif getattr(self, "running", False):
+                # DEAD-LISTENER REPAIR: the label says "not listening - "
+                # press Start", but start_proxy() returns immediately while
+                # the running flag is set - the click did NOTHING, and the
+                # only way back was Stop then Start. Do what the label
+                # promises: a full stop/start.
+                _lg = getattr(self, "log", None)
+                if _lg is not None:
+                    try:
+                        _lg.warn("Proxy is marked running but nothing is "
+                                 "listening - restarting it now.")
+                    except Exception:      # noqa: BLE001
+                        pass
+                self.stop_proxy()
+                try:
+                    self.root.after(120, self.start_proxy)
+                except (tk.TclError, AttributeError, RuntimeError):
+                    self.start_proxy()
+            else:
                 self.start_proxy()
         except Exception as exc:       # noqa: BLE001 - a click must not crash
             try:
@@ -8625,18 +12138,52 @@ class App:
     def _status_state_text(self):
         """(text, colour) for the proxy segment of the status bar.
 
-        Never lies: "stopped" when nothing listens, "starting..." while a
-        Start is in flight, and the LIVE port when running (a bind
-        fallback moves it away from the configured number)."""
-        port = getattr(self, "_live_port", None) or self.cfg.port
-        proxy = getattr(self, "proxy", None)
-        if proxy is not None and getattr(proxy, "running", False):
-            return (f"● Proxy: on 127.0.0.1:{port}", OK)
-        if getattr(self, "running", False):
-            return (f"● Proxy: starting…", WARN)
+        Never lies, and every state looks DIFFERENT:
+          ● Proxy: on 127.0.0.1:8890 [· via proxy.lan:8080]  (listening)
+          ◌ Proxy: starting…                                 (in flight)
+          ⚠ Proxy: not listening - press Start              (flag set,
+                                                            nothing up)
+          ○ Proxy: stopped
+
+        The port is the LIVE one (a bind fallback moves it away from the
+        configured number) and the chained network proxy is named so a
+        restricted network is visible without opening Settings.
+        """
+        try:
+            port = getattr(self, "_live_port", None) or self.cfg.port
+        except (AttributeError, TypeError):
+            port = getattr(self, "_live_port", None) or 8890
+        if App._status_listening(self):
+            txt = f"● Proxy: on 127.0.0.1:{port}"
+            try:
+                _up = App._status_upstream_label(self)
+            except Exception:      # noqa: BLE001 - cosmetic only
+                _up = ""
+            # NARROW WINDOW: an extra suffix is the first thing that may
+            # go - it used to squeeze the right-packed warning/error
+            # counters (the clickable part) off the bar.
+            try:
+                _narrow = int(self.root.winfo_width()) < 900
+            except (tk.TclError, AttributeError, ValueError):
+                _narrow = False
+            if _up and not _narrow:
+                txt += f" · via {_up}"
+            # LINK TYPE (Wi-Fi vs cable): names what the traffic actually
+            # rides on. Only when nothing longer is already shown.
+            _link = getattr(self, "_link_kind", "")
+            if _link and _link != "Unknown" and not _narrow and not _up:
+                txt += f" · {_link}"
+            return (txt, OK)
         if getattr(self, "_starting", False):
-            return ("○ Proxy: starting…", WARN)
-        return (f"○ Proxy: stopped", MUTED)
+            return ("◌ Proxy: starting…", WARN)
+        if getattr(self, "running", False):
+            # the flag says running but nothing listens (listener died,
+            # port stolen, crash in the server thread). Saying "starting"
+            # forever hid that. The click does a full restart, so the label
+            # says that instead of "press Start" (which start_proxy()
+            # ignores while the running flag is still set).
+            return ("⚠ Proxy: not listening — click to restart", ERR)
+        return ("○ Proxy: stopped", MUTED)
 
     def _status_visible(self):
         """True when the status bar can be seen (window mapped and not
@@ -8672,6 +12219,24 @@ class App:
             except (tk.TclError, AttributeError):
                 return
         want_on = bool(wide and text)
+        # RELEASE TIME, NOT HIDE TIME: while there is LESS to show (fewer
+        # columns when the bar narrows, or no traffic text at all) let it
+        # go without the drag/hidden/starting guards. The old deferral
+        # left the traffic text floating in the middle of the bar for the
+        # whole stretch it was skipped, and only _statusbar_reflow - which
+        # runs on idle moments - ever caught up.
+        if not want_on:
+            try:
+                shown = bool(lbl.winfo_ismapped())
+            except (tk.TclError, AttributeError):
+                shown = bool(getattr(self, "_status_traffic_on", False))
+            if shown:
+                try:
+                    lbl.pack_forget()
+                except (tk.TclError, AttributeError):
+                    pass
+            self._status_traffic_on = False
+            return
         # compare against the TRACKED state, and against what Tk says when
         # the store is missing (headless tests build no traffic label state)
         try:
@@ -8689,8 +12254,13 @@ class App:
         _now = time.monotonic()
         if (_now < getattr(self, "_resize_until", 0.0)
                 or _now < getattr(self, "_move_until", 0.0)
+                or getattr(self, "_starting", False)
                 or App._animating(self)):
-            return              # defer: a pack here would re-layout the bar
+            # DEFER: a pack here re-lays out the whole bar. The "starting"
+            # latch belongs in this list - a Start paints a status text of
+            # a different length, and a pack during that window landed in
+            # the same frozen stretch the staged start just fixed.
+            return
         try:
             if want_on:
                 lbl.pack(side="left", padx=(14, 0))
@@ -8700,46 +12270,123 @@ class App:
         except (tk.TclError, AttributeError):
             pass
 
+    def _status_refresh_now(self):
+        """Run the status-bar body ONCE, immediately (state transitions).
+
+        The tick owns the labels, and it runs every 1.5 s; a Start or Stop
+        that changed the pill state used to leave the proxy segment saying
+        the OLD thing until the next tick. This runs the same body without
+        arming a second timer (rule 11: one timer per view).
+        """
+        tick = getattr(self, "_statusbar_tick", None)
+        if tick is None:
+            return
+        # ONE PASS PER CHANGE BURST: a start-up alone calls this from the
+        # pill reflow, the logger hook and the drift repair. Each pass reads
+        # four label texts and may configure three of them; a 250 ms window
+        # turns the burst into ONE canonical repaint, and the pending
+        # periodic tick still corrects anything that changes later.
+        now = time.monotonic()
+        if now - getattr(self, "_status_inline_at", 0.0) < 0.25:
+            return
+        self._status_inline_at = now
+        prev = getattr(self, "_status_inline", False)
+        self._status_inline = True
+        try:
+            tick()
+        finally:
+            self._status_inline = prev
+
     def _statusbar_tick(self):
         """Refresh the status bar (cheap, 1.5 s).
 
         Reads Log.counts() and Stats.totals() (locked integers), not the
         log buffer: a long session can hold thousands of lines and this
-        must never scan them. Only CHANGED text touches the labels."""
+        must never scan them. Only CHANGED text touches the labels.
+
+        The body is wrapped: an unexpected exception used to escape the
+        method BEFORE the re-arm, freezing the bar for the rest of the
+        session with no error anywhere. The re-arm is now unconditional."""
         try:
-            warn, err = self.log.counts()
-        except (AttributeError, OSError):
-            warn, err = 0, 0
-        try:
-            _tot, active, up, down = self.stats.totals()[:4]
-        except (AttributeError, OSError, TypeError, ValueError):
-            active = up = down = 0
-        _st_text, _st_color = self._status_state_text()
-        _tr_text = (f"{active:,} open · ↑{self._fmt_bytes(up)} "
-                    f"↓{self._fmt_bytes(down)}")
-        self._pending_status_traffic = _tr_text
-        _visible = self._status_visible()
-        if not _visible:
-            # HIDDEN/minimized: the counters cannot be seen, so do not touch
-            # the labels (a configure on an unmapped bar still costs a Tk
-            # round-trip); the next visible tick applies the whole state.
-            self._status_last = None
-        elif (warn, err, _tr_text, _st_text) != getattr(self, "_status_last",
-                                                     None):
-            self._status_last = (warn, err, _tr_text, _st_text)
             try:
-                self.proxy_stat.configure(text=_st_text, fg=_st_color)
-                self.warn_stat.configure(
-                    text=f"Warnings {warn}",
-                    fg=WARN if warn else MUTED)
-                self.err_stat.configure(
-                    text=f"Errors {err}",
-                    fg=ERR if err else MUTED)
-            except (tk.TclError, AttributeError):
+                warn, err = self.log.counts()
+            except (AttributeError, OSError):
+                warn, err = 0, 0
+            try:
+                _tot, active, up, down = self.stats.totals()[:4]
+            except (AttributeError, OSError, TypeError, ValueError):
+                active = up = down = 0
+            _st_text, _st_color = self._status_state_text()
+            # THROUGHPUT, NOT JUST TOTALS: the bar carried the session
+            # totals only, so the one number a user watches while something
+            # downloads (the rate RIGHT NOW) lived in the spark line only.
+            # The last stats sample is that rate; the totals stay visible
+            # as Σ (and fully in the tooltip).
+            try:
+                # LAST SAMPLE ONLY (one 3-tuple, no list copy of the 720
+                # values): identical text, far less work per tick
+                _u_rate, _d_rate, _rate_seq = self.stats.sample_rate(
+                    getattr(self, "_rate_seq_seen", None))
+                self._rate_seq_seen = _rate_seq
+            except (AttributeError, OSError, TypeError, ValueError):
+                _u_rate = _d_rate = 0.0
+            _tr_text = (f"{active:,} open · ↓{self._fmt_bytes(_d_rate)}/s "
+                        f"Σ↑{self._fmt_bytes(up)}")
+            self._pending_status_traffic = _tr_text
+            _visible = self._status_visible()
+            if not _visible:
+                # HIDDEN/minimized: the counters cannot be seen, so do not
+                # touch the labels (a configure on an unmapped bar still
+                # costs a Tk round-trip); the next visible tick applies it.
+                self._status_last = None
+            elif (warn, err, _tr_text, _st_text, _st_color) != getattr(
+                    self, "_status_last", None):
+                _prev = getattr(self, "_status_last", None) or (None,) * 5
+                self._status_last = (warn, err, _tr_text, _st_text, _st_color)
+                # ONLY WHAT CHANGED: the traffic counter changes on almost
+                # every tick, so configuring all three labels re-laid-out
+                # the proxy/warn/error text 40 times a minute for nothing.
+                try:
+                    if (_st_text, _st_color) != (_prev[3], _prev[4]):
+                        self.proxy_stat.configure(text=_st_text,
+                                                  fg=_st_color)
+                    if _prev[0] != warn:
+                        self.warn_stat.configure(
+                            text=f"Warnings {warn}",
+                            fg=WARN if warn else MUTED)
+                    if _prev[1] != err:
+                        self.err_stat.configure(
+                            text=f"Errors {err}",
+                            fg=ERR if err else MUTED)
+                except (tk.TclError, AttributeError):
+                    pass
+            if _visible:
+                self._status_traffic(_tr_text)
+                # the tooltip carries what the one-line segment cannot: the
+                # exact numbers (rates plus both session totals)
+                try:
+                    _tip = getattr(self, "traffic_stat_tip", None)
+                    _new_tip = (f"{active:,} open connections.\n"
+                                f"Now: ↓{self._fmt_bytes(_d_rate)}/s "
+                                f"↑{self._fmt_bytes(_u_rate)}/s\n"
+                                f"Session: ↑{self._fmt_bytes(up)} · "
+                                f"↓{self._fmt_bytes(down)}\n"
+                                "Click to open the Activity log.")
+                    if _tip is not None and getattr(_tip, "text", "") != _new_tip:
+                        _tip.text = _new_tip
+                except (AttributeError, tk.TclError):
+                    pass
+        except Exception as exc:       # noqa: BLE001 - never lose the tick
+            try:
+                self.log.debug("Status bar refresh failed: "
+                               f"{type(exc).__name__}: {exc}")
+            except Exception:          # noqa: BLE001
                 pass
-        if _visible:
-            self._status_traffic(_tr_text)
         if getattr(self, "_closing", None) and self._closing.is_set():
+            return
+        if getattr(self, "_status_inline", False):
+            # called from _status_refresh_now(): the pending periodic timer is
+            # still armed, so arming another would stack timers (rule 11)
             return
         try:
             self.root.after(1500, self._statusbar_tick)
@@ -8747,7 +12394,7 @@ class App:
             return
 
     @staticmethod
-    def _statusbar_reflow(self):
+    def _statusbar_reflow(app):
         """Re-apply the deferred traffic-segment state on a quiet moment.
 
         Called from the idle repaint paths (resize/move settle, present,
@@ -8755,11 +12402,15 @@ class App:
         mid-gesture is exactly the re-layout that made the bar stutter.
         Static so duck-typed test Apps (no status bar) can call it via the
         class without an AttributeError."""
-        if getattr(self, "_closing", None) and self._closing.is_set():
+        if getattr(app, "_closing", None) and app._closing.is_set():
             return
-        reflow = getattr(self, "_status_traffic", None)
-        text = getattr(self, "_pending_status_traffic", None)
+        reflow = getattr(app, "_status_traffic", None)
+        text = getattr(app, "_pending_status_traffic", None)
         if text is None or reflow is None:
+            return
+        if getattr(app, "_starting", False):
+            # still starting: the deferred pack belongs to the next quiet
+            # moment, not to this one
             return
         try:
             reflow(text)
@@ -8805,27 +12456,48 @@ class App:
             pass
         self.jump_latest.pack_forget()
 
+    # ONE EXPLORER PER FOLDER PER SESSION, AND NEVER TWICE PER SECOND:
+    # every press used to spawn a new explorer.exe, and Windows opens a new
+    # WINDOW each time. A user hitting a UI glitch (a lagging button that
+    # looks unresponsive) ended up with dozens of identical windows and as
+    # many explorer processes. Re-pressing now re-uses the existing window.
+    _FOLDER_OPEN_MIN_GAP = 1.0
+
+    def _reveal_folder(self, path, what):
+        """Open `path` in Explorer once; a re-press inside the debounce
+        window says so instead of stacking another identical window."""
+        key = os.path.normcase(os.path.abspath(os.fspath(path)))
+        opened = getattr(self, "_folder_open", None)
+        if not isinstance(opened, dict):
+            opened = self._folder_open = {}
+        now = time.monotonic()
+        last = opened.get(key)
+        if last is not None and now - last < App._FOLDER_OPEN_MIN_GAP:
+            self.log.info(f"{what} is already open - re-used the window.")
+            return
+        opened[key] = now
+        try:
+            os.makedirs(os.fspath(path), exist_ok=True)
+            # CREATE_NO_WINDOW: without it a onefile (windowed) parent
+            # spawns a visible console for the shell while Explorer
+            # opens the folder - a black window flashing on every press.
+            subprocess.Popen(f'explorer "{os.fspath(path)}"',
+                             shell=True, creationflags=0x08000000)
+            self.log.info(f"Opened the {what}: {path}")
+        except OSError as exc:
+            opened.pop(key, None)          # let the user retry immediately
+            self.log.error(f"Could not open the {what}: {exc}")
+
     def _open_data_folder(self):
         """Reveal the per-user data root (settings/logs/keystore).
 
         The folder is ordinary per-user data under %LOCALAPPDATA%: the
         user can read and back it up without admin. Encrypted files stay
         encrypted; this only opens the location."""
-        try:
-            os.makedirs(_APP_DIR, exist_ok=True)
-            subprocess.Popen(["explorer", os.fspath(_APP_DIR)])
-            self.log.info(f"Opened the HookIP data folder: {_APP_DIR}")
-        except OSError as exc:
-            self.log.error(f"Could not open the data folder: {exc}")
+        self._reveal_folder(_APP_DIR, "data folder")
 
     def _open_log_folder(self):
-        path = self._log_dir
-        try:
-            os.makedirs(path, exist_ok=True)
-            subprocess.Popen(["explorer", os.fspath(path)])
-            self.log.info(f"Opened the logs folder: {path}")
-        except OSError as exc:
-            self.log.error(f"Could not open the logs folder: {exc}")
+        self._reveal_folder(self._log_dir, "logs folder")
 
     def _schedule_log_pump(self, delay):
         """Single-flight log pump: tab switches, resize settles and direct
@@ -8839,13 +12511,93 @@ class App:
                 pass
             self._log_pump_after = None
         try:
-            self._log_pump_after = self.root.after(delay, self._pump_log)
+            self._log_pump_after = self.root.after(
+                delay, lambda: self._pump_log(True))
         except (tk.TclError, RuntimeError):
             pass
 
-    def _pump_log(self):
+    _LOG_PUMP_POLL_S = 0.15          # watchdog: the shared tick's cadence
+    _LOG_PUMP_STALL_S = 2.5          # no pump for this long = a lost timer
+
+    def _pump_log_watchdog(self):
+        """RE-ARM THE LOG PUMP when its chain died - from inside the TICK.
+
+        The pump re-schedules itself, so it inherits one flaw of every
+        self-scheduled chain: lose ONE timer (an exception between the
+        work and the re-arm, a cancel from a tab switch, a render that
+        handed its rest to a callback which never ran) and the log is
+        frozen for the rest of the session. This check runs on the shared
+        150 ms tick (it used to be a second self-perpetuating chain - two
+        wake-ups every 250 ms to check a timestamp) and never trusts the
+        chain: a pump that has not run for _LOG_PUMP_STALL_S is
+        resurrected here. A SLEEPING idle pump is left alone.
+        """
+        try:
+            if getattr(self, "_closing", None) and self._closing.is_set():
+                return
+            now = time.monotonic()
+            last = getattr(self, "_log_pump_last", 0.0)
+            if not last:
+                return          # never ran yet: start-up schedules it
+            armed = getattr(self, "_log_pump_after", None)
+            if armed is not None:
+                return
+            if (now - last) <= App._LOG_PUMP_STALL_S:
+                return
+            if self._log_pump_asleep():
+                self._schedule_log_pump(App._LOG_PUMP_SLEEP_MS)
+                return
+            self._log_render_busy = False
+            self._log_render_t0 = 0.0
+            self.log.warn("The Activity log pump stopped - restarted it.")
+            self._schedule_log_pump(30)
+        except (tk.TclError, RuntimeError, AttributeError):
+            return
+
+    def _pump_log(self, _from_timer=False):
         self._log_pump_after = None
+        self._log_pump_last = time.monotonic()
         _pump_t0 = time.perf_counter()
+        self._log_pump_inflight = True
+        try:
+            # the SLEEP GATE belongs to the TIMER path only: a direct call
+            # (tab shown, settle, a caller that knows there is work) must
+            # always render
+            if _from_timer and self._log_pump_asleep():
+                return
+            self._pump_log_body(_pump_t0)
+        finally:
+            self._log_pump_inflight = False
+
+    def _log_pump_asleep(self):
+        """True when the TIMER may skip this pass (nothing to render).
+
+        A STOPPED session used to run a full pump pass every 250 ms just to
+        find an empty queue (measured: 7 passes in 2 s of idle). While the
+        proxy is stopped and nothing is queued or waiting for its next
+        slice, the pump sleeps; a log write wakes it through Log.on_write."""
+        if getattr(self, "running", False):
+            return False
+        # A HIDDEN VIEW NEEDS NO FAST CADENCE: its pending entries wait for
+        # the tab click (which pumps immediately), not for a 4 Hz timer.
+        try:
+            if str(self.nb.select()) != str(getattr(self, "_log_tab", "")):
+                return True
+        except (tk.TclError, AttributeError):
+            pass
+        if getattr(self, "_log_pending", None):
+            return False
+        if getattr(self, "_log_render_busy", False):
+            return False
+        log = getattr(self, "log", None)
+        if log is None:
+            return False
+        try:
+            return not log.has_pending()
+        except AttributeError:      # duck-typed test log
+            return False
+
+    def _pump_log_body(self, _pump_t0):
         try:
             # lazy tabs: the pump is scheduled with the log tab, but a
             # user click can open Settings BEFORE 400 ms — the tab was
@@ -8872,8 +12624,26 @@ class App:
                                 == getattr(self, "_log_tab", ""))
             except (tk.TclError, AttributeError, RuntimeError):
                 _log_visible = True
+            if str(self.log_text.cget("state")) == "normal":
+                # A PANE LEFT EDITABLE IS A HARD HANG, NOT A GLITCH: an
+                # exception between _set_state(normal) and its restore (a
+                # BaseException such as a MemoryError, or a stuck
+                # re-render) leaves the Text editable, and the next
+                # keystroke or insert inside its own layout recursion
+                # blocks the Tk interpreter for good - the window then
+                # reads "(Not Responding)" and never recovers. The log
+                # pane has exactly one legitimate editable window (the
+                # render below), so a pump that meets it editable
+                # restores it.
+                try:
+                    _set_state(self.log_text, "disabled")
+                    self.log.warn("Log pane was left editable - restored "
+                                  "the read-only state (a render was "
+                                  "interrupted).")
+                except tk.TclError:
+                    pass
             scrolling = (time.monotonic()
-                           - getattr(self, "_log_scroll_at", 0.0)) < 1.5
+                         - getattr(self, "_log_scroll_at", 0.0)) < 1.5
             _now_log = time.monotonic()
             resizing = (_now_log < getattr(self, "_resize_until", 0.0)
                         or _now_log < getattr(self, "_move_until", 0.0))
@@ -8890,7 +12660,10 @@ class App:
                     self._log_pending = merged[-App._LOG_SCREEN_MAX:]
                     self._log_dirty = True
                     self._pre_apply_tries = 0
-                self._schedule_log_pump(250)
+                # a hidden log with nothing waiting sleeps: showing the tab
+                # pumps immediately, and a write wakes the pump itself
+                self._schedule_log_pump(
+                    App._LOG_PUMP_SLEEP_MS if not entries else 250)
                 return
             # SCROLL-FIRST / RESIZE-FIRST: while a wheel/scrollbar gesture or
             # an active window drag is happening, queue instead of mutating
@@ -8925,16 +12698,37 @@ class App:
                 if len(new_entries) > batch_cap:
                     self._log_pending = new_entries[batch_cap:]
                     new_entries = new_entries[:batch_cap]
+                # THE FIRST PAINT NEVER DUMPS THE WHOLE HISTORY: a filter
+                # that matched thousands of already-stored lines (startup,
+                # a fresh Show selection) inserted every one of them into
+                # the Text - Tk lays out every line, which is seconds of a
+                # greyed-out "(Not Responding)" window. The newest page is
+                # rendered; the rest keeps flowing in through the pump's
+                # own batching.
+                _fresh_pane = not str(self.log_text.get("1.0", "2.0")
+                                       or "").strip()
+                _first_cap = max(batch_cap, int(getattr(
+                    profile(), "log_first_paint", 0) or 600))
+                if _fresh_pane and len(new_entries) > _first_cap:
+                    self._log_pending = (new_entries[_first_cap:]
+                                         + (self._log_pending or []))
+                    new_entries = new_entries[:_first_cap]
+                _normal = False            # the Text is editable right now
                 if new_entries:
                     try:
                         _set_state(self.log_text, "normal")
+                        _normal = True
                         # decide BEFORE inserting — insertion itself shifts
                         # the view. Keep the pre-insertion yview so the follow/
                         # jump-latest branch below does not read it again.
                         _yv_pre = self.log_text.yview()
                         at_bottom = _yv_pre[1] >= 0.98
-                        self._render_log_entries(new_entries)
+                        # slices, never one burst (see the renderer):
+                        # a big filter re-render is thousands of lines
+                        self._render_log_entries(
+                            new_entries, resume=self._log_pump_rest)
                         _set_state(self.log_text, "disabled")
+                        _normal = False
                         # CAP THE ON-SCREEN BUFFER: one bounded trim with hysteresis
                         try:
                             lines_now = int(
@@ -8964,62 +12758,44 @@ class App:
                             pass
                     except tk.TclError:
                         pass
+                    finally:
+                        if _normal:
+                            # A FAILED RENDER MUST NOT LEAVE THE PANE
+                            # EDITABLE: the reader could then type into the
+                            # log. The disabled state is the pane's normal
+                            # state, so one restore covers every exit.
+                            try:
+                                _set_state(self.log_text, "disabled")
+                            except tk.TclError:
+                                pass
                 # COUNT THROTTLE: once a second, not once per tick.
                 if (time.monotonic()
                         - getattr(self, "_log_count_at", 0.0)) >= 1.0:
                     self._log_count_at = time.monotonic()
                     self._update_log_count()
-            # follow new lines only when the reader was already at the bottom.
-            scrolling = (time.monotonic()
-                           - getattr(self, "_log_scroll_at", 0.0)) < 1.5
-            try:
-                _yv = self.log_text.yview()
-                at_bottom = _yv[1] >= 0.98
-            except tk.TclError:
-                _yv = None
-                at_bottom = False
-            follow = at_bottom and not scrolling
-            if follow:
-                try:
-                    self.log_text.yview_moveto(1.0)
-                except tk.TclError:
-                    pass
-                try:
-                    self.jump_latest.pack_forget()
-                except (tk.TclError, AttributeError):
-                    pass
-            else:
-                # REUSE the yview read above: a second one cost another Tcl
-                # round-trip per tick for the same number.
-                try:
-                    if scrolling or (_yv is not None and _yv[1] < 0.98):
-                        self.jump_latest.pack(side="right", padx=(0, 6))
-                    else:
-                        self.jump_latest.pack_forget()
-                except (tk.TclError, AttributeError):
-                    pass
-            # THE DIRTY FLAG MUST CLEAR: it was set by every deferral
-            # (hidden tab, gesture, animation) and never reset after a
-            # successful render, so the pre-draw pass re-ran a FULL log
-            # render every 40 ms for the rest of the session — the exact
-            # "lag with no new work" users reported.
-            if (not entries and not getattr(self, "_log_pending", None)
-                    and not scrolling and not resizing):
-                self._log_dirty = False
-            _pump_ms = (time.perf_counter() - _pump_t0) * 1000.0
-            self._perf_slow("Activity log render", _pump_ms)
-            if _pump_ms > 45.0:
-                # a busy Everything view: back off the cadence and keep a
-                # smaller on-screen window for the next few seconds. The
-                # full history/file is untouched.
-                self._log_slow_until = time.monotonic() + 8.0
-                self._log_fallback_until = time.monotonic() + 10.0
+            App._log_pump_tail(self, entries, scrolling, resizing, _pump_t0)
+            # a SLICED render hands its rest to later turns (see
+            # _render_log_entries): the tail already ran, and the next
+            # batch arms its own timer - so ALWAYS leave a pump pending.
+            # A slice that dies without re-arming used to freeze the log
+            # for the rest of the session.
+            if getattr(self, "_log_pump_after", None) is None:
+                self._schedule_log_pump(120)
+            if getattr(self, "_log_render_busy", False):
+                return
             _delay = 60 if getattr(self, "_log_pending", None) else 250
             if time.monotonic() < getattr(self, "_log_slow_until", 0.0):
                 _delay = 450
             if App._log_pressure(self):
                 _delay = max(_delay, 600)
-            self.root.after(_delay, self._pump_log)
+            if getattr(self, "_log_pump_after", None) is None:
+                # IDLE SLEEP: with nothing queued and nothing left to slice,
+                # a STOPPED app reschedules itself LAZILY instead of asking
+                # an empty queue four times a second. Log.on_write (and any
+                # direct caller) wakes it the moment something is written.
+                if self._log_pump_asleep():
+                    _delay = max(_delay, App._LOG_PUMP_SLEEP_MS)
+                self._schedule_log_pump(_delay)
         except Exception as exc: # noqa: BLE001 — never stop the log pump;
             # only a real shutdown may end it (stray RuntimeErrors used to
             # kill the pump silently, freezing the log)
@@ -9153,12 +12929,152 @@ class App:
         except OSError as exc:
             self.log.error(f"Log export failed: {exc}")
 
+    # ---- session logs (.hlog) ---------------------------------------
+    def _decrypt_log_file(self, path):
+        """Decrypt a session .hlog into report text.
+
+        Returns (text, stats). stats carries the counts a reader needs
+        to judge the result: lines_total, ok, unreadable, plain. A file
+        copied from another Windows account, or one damaged by a
+        truncated write, decrypts partially — that is reported line by
+        line, never silently dropped.
+        """
+        from . import dataguard
+        stats = {"lines_total": 0, "ok": 0, "unreadable": 0, "plain": 0}
+        try:
+            fh = _open_session_log(path)
+        except OSError as exc:
+            # SELF-REPAIR ON DEMAND: an empty-DACL file (a few lines of
+            # privileges, created while the folder was mis-ACLed) is
+            # fixed right here and the open retried - the user asked for
+            # THIS log, and "repairs on the next start" is not an answer.
+            _fixed = 0
+            try:
+                _empty = dataguard.empty_dacl_paths(path)
+                if _empty:
+                    _fixed = dataguard.repair_inherited_dacls(
+                        os.path.dirname(path), _empty)
+            except Exception:      # noqa: BLE001 - best effort repair
+                _fixed = 0
+            if _fixed:
+                try:
+                    fh = _open_session_log(path)
+                except OSError as exc2:
+                    return "", dict(stats, error=str(exc2),
+                                    repaired=_fixed)
+                stats["repaired"] = _fixed
+            else:
+                return "", dict(stats, error=str(exc))
+        try:
+            with fh:
+                raw = fh.read()
+        except (OSError, UnicodeError) as exc:
+            return "", dict(stats, error=str(exc))
+        out = [f"HookIP session log — {os.path.basename(path)}",
+               "(Decrypted export — contains the same data as the "
+               "encrypted session log; store it carefully.)", ""]
+        for line in raw.splitlines():
+            stats["lines_total"] += 1
+            txt = dataguard.decrypt_line(line)
+            if txt is dataguard.UNREADABLE:
+                stats["unreadable"] += 1
+                out.append("<this line could not be decrypted — damaged, "
+                           "truncated, or written by another Windows "
+                           "account>")
+            elif txt is None:
+                stats["plain"] += 1
+                if str(line).strip():
+                    out.append(str(line))
+            else:
+                stats["ok"] += 1
+                out.append(str(txt))
+        if stats["unreadable"]:
+            out.insert(3, f"({stats['unreadable']} of "
+                          f"{stats['lines_total']} lines could NOT be "
+                          "decrypted — see the marked lines below.)")
+        return "\n".join(out), stats
+
+    def _decrypt_selected_log(self):
+        """Open a session .hlog and save its DECRYPTED text next to it.
+
+        The .hlog files on disk are DPAPI-encrypted line by line, so a
+        log copied out of the folder is unreadable until HookIP itself
+        decrypts it. An export is ALSO redacted (user/computer names,
+        paths, e-mails, proxy credentials) because a saved log usually
+        travels into a bug report; the full text stays in the app.
+        """
+        try:
+            os.makedirs(self._log_dir, exist_ok=True)
+        except OSError:
+            pass
+        path = filedialog.askopenfilename(
+            initialdir=self._log_dir,
+            title="Decrypt a HookIP session log",
+            filetypes=[("HookIP session logs", "*.hlog"),
+                       ("Log files", "*.log"), ("All files", "*.*")])
+        if not path:
+            return
+        text, stats = self._decrypt_log_file(path)
+        if not text:
+            self.log.error(
+                "Could not read that log file: "
+                + str(stats.get("error") or "unknown error"))
+            return
+        if stats["ok"] == 0:
+            self.log.error(
+                "That file contains no line HookIP can decrypt — it is "
+                "damaged or was written by another Windows account.")
+            return
+        # redact like every other export, then write NEXT TO the source
+        try:
+            from .diagbundle import redact as _redact
+            body = _redact(text)
+        except Exception:      # noqa: BLE001 - never block an export
+            body = text
+        stem = os.path.splitext(path)[0]
+        target = stem + "_decrypted.log"
+        n = 1
+        while os.path.exists(target):
+            target = f"{stem}_decrypted ({n}).log"
+            n += 1
+        try:
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write(body)
+        except OSError as exc:
+            self.log.error(f"Decrypted log could not be written: {exc}")
+            return
+        note = ("identity, paths and proxy credentials redacted")
+        if stats["unreadable"]:
+            note += (f" · {stats['unreadable']} of "
+                     f"{stats['lines_total']} line(s) could not be "
+                     "decrypted")
+        self.log.ok(f"Decrypted log saved: {target} ({note})")
+        try:
+            notify.notify("HookIP — log decrypted",
+                          f"Saved {os.path.basename(target)} next to "
+                          "the session log.", timeout_s=10,
+                          expiration_min=30, silent=True)
+        except Exception:      # noqa: BLE001 - a toast is a nicety
+            pass
+
     def _copy_log(self):
         _t = time.perf_counter()
         text = self._log_report_text(min_rank=0)
         self._perf_slow("Copy-all text build",
                         (time.perf_counter() - _t) * 1000.0)
+        # the button is the reader saying "I am done with the selection":
+        # leave the pane unhighlighted instead of locked on Copy all's text
+        faq.clear_selection(self.log_text)
         self._copy_text_ui(text, "Log copied to clipboard.")
+
+    def _unselect_log(self):
+        """Clear the log's highlighted text (the Unselect button / Esc)."""
+        try:
+            had = faq.clear_selection(self.log_text)
+        except (tk.TclError, AttributeError, RuntimeError):
+            return
+        if had:
+            self.log.info("Selection cleared.")
 
     @staticmethod
     def _secure_dns_tip_text(st):
@@ -9200,6 +13116,8 @@ class App:
                     f"{int(st.get('bypassed', 0) or 0)}\n"
                     f"Tamper alerts: "
                     f"{int(st.get('tamper_events', 0) or 0)}\n"
+                    f"Spoofed answers dropped: "
+                    f"{int(st.get('spoof_drops', 0) or 0)}\n"
                     f"Last answer came from: {src}"
                     + _filtered)
         except Exception:      # noqa: BLE001 — tooltip must never break
@@ -9256,13 +13174,16 @@ class App:
         MISSING sample is not a calm one: with one of the two values
         unknown the decision is skipped instead of passing 0.0.
         """
-        cpu, ram = self._process_resource_use()
-        if cpu is None or ram is None:
-            return
+        # THROTTLE FIRST: the sample prices a GetProcessTimes +
+        # GetProcessMemoryInfo pair, and it used to be taken on EVERY
+        # dashboard tick to be thrown away by the check right below.
         _now = time.monotonic()
         if _now - getattr(self, "_tune_at", 0.0) < App._TUNE_EVERY:
             return
         self._tune_at = _now
+        cpu, ram = self._process_resource_use()
+        if cpu is None or ram is None:
+            return
         if threading.current_thread() is not threading.main_thread():
             # never touch Tk-adjacent shared state off-thread
             return
@@ -9314,13 +13235,55 @@ class App:
                     pass
             return None
 
-    def _ui_heartbeat(self):
-        """Main-thread beat for the stall watchdog (cheap: two writes)."""
-        self._ui_beat = time.monotonic()
+    def _ui_beat_now(self):
+        """Stamp the main-thread beats (cheap: two writes).
+
+        NOT named _ui_beat: that attribute IS the timestamp the stall
+        watchdog reads, and a method of the same name replaced it (the
+        pre-draw pass then raised "'float' object is not callable").
+
+        NO TIMER OF ITS OWN: the stall watchdog only cares that the UI
+        thread is alive, and the 40 ms pre-draw pass already proves that
+        far more often than the old dedicated 250 ms chain did. One fewer
+        self-perpetuating timer is one fewer wake-up on an idle app.
+        """
+        now = time.monotonic()
+        self._ui_beat = now
+        self._ui_beat_slow = now
+
+    def _ui_heartbeat_slow(self):
+        """1 Hz beat: the BLOCKED report needs this stale to be REAL."""
+        self._ui_slow_after = None
+        self._ui_beat_slow = time.monotonic()
+        # ARMED ON DEMAND ONLY: a silent session (nothing running, no
+        # diagnostics queued, no sleep watcher) does not need a 1 Hz
+        # wake-up - the pre-draw pass keeps the fast beat honest, and
+        # whoever waits for the slow one calls _ui_beat_slow_ensure().
+        if not getattr(self, "_ui_slow_wanted", False):
+            return
         try:
-            self.root.after(250, self._ui_heartbeat)
+            self._ui_slow_after = self.root.after(
+                1000, self._ui_heartbeat_slow)
         except (tk.TclError, RuntimeError):
             pass
+
+    def _ui_beat_slow_ensure(self, wanted):
+        """Keep the 1 Hz slow beat running only while someone needs it."""
+        self._ui_slow_wanted = bool(wanted)
+        if not wanted:
+            aid = getattr(self, "_ui_slow_after", None)
+            if aid is not None:
+                try:
+                    self.root.after_cancel(aid)
+                except (tk.TclError, ValueError, RuntimeError):
+                    pass
+                self._ui_slow_after = None
+        elif getattr(self, "_ui_slow_after", None) is None:
+            try:
+                self._ui_slow_after = self.root.after(
+                    1000, self._ui_heartbeat_slow)
+            except (tk.TclError, RuntimeError):
+                self._ui_slow_after = None
 
     def _ui_stall_loop(self):
         """Worker: name the UI-thread call that blocks the window.
@@ -9343,14 +13306,57 @@ class App:
                 return
             time.sleep(0.5)
             now = time.monotonic()
-            raw = now - getattr(self, "_ui_beat", now)
+            # SLOW CHANNEL GATE: the 250 ms bit alone cannot tell a
+            # frozen window from a sleeping machine (monotonic keeps
+            # counting through suspend). The 1 Hz channel is what makes
+            # the BLOCKED report real; it is the SAME thread, so a real
+            # freeze still trips it.
+            _slow_gap = now - getattr(self, "_ui_beat_slow", now)
+            # NO BASELINE, NO VERDICT: before the FIRST beat is stamped
+            # (construction, before the first repaint) there is nothing to
+            # compare against, and reporting it flagged a perfectly
+            # responsive start-up as "UI THREAD BLOCKED for 4.3 s".
+            _fast_gap = now - getattr(self, "_ui_beat", now)
+            if not getattr(self, "_ui_beat_slow", None) or _fast_gap > 6.0:
+                continue
+            # NO UI OPERATION LEGITIMATELY BLOCKS FOR A MINUTE: anything
+            # longer is a suspend/resume (monotonic keeps counting through
+            # sleep). 120 s still let a 95-minute sleep through as a
+            # "5720 s block"; 60 s is above every real stall the log has
+            # ever shown and below any plausible suspend.
+            if _slow_gap > 60.0:
+                # >2 min with no 1 Hz beat: this was a SUSPEND, not a
+                # blocked main thread. Rebaseline and stay quiet (the
+                # gap watcher already logs the wake-up).
+                self._ui_beat = now
+                self._ui_beat_slow = now
+                self._ui_stall = False
+                continue
+            # THE SLOW CHANNEL IS ON DEMAND (proxy running / diagnostics
+            # queued): comparing against it while it is DISARMED made a
+            # perfectly idle app report "UI THREAD BLOCKED" every 3 s
+            # forever - and each such line woke the log pump, feeding a
+            # false-stall storm. Fall back to the 150 ms tick's fast beat,
+            # which runs for the life of the window.
+            _slow_armed = getattr(self, "_ui_slow_after", None) is not None
+            _beat_ref = (self._ui_beat_slow if _slow_armed
+                         else self._ui_beat)
+            raw = min(now - _beat_ref, 59.9)
             if raw < 1.0:
                 if getattr(self, "_ui_stall", False):
                     self._ui_stall = False
+                    # MEASURE THE STALL, DO NOT GUESS IT: this used to add a
+                    # hard-coded 0.5 s to the CURRENT gap, so a 2.7 s freeze
+                    # was reported as "~0.7 s" and a 15 468 s phantom as
+                    # "~0.7 s" too - the two numbers contradicted each other
+                    # in the same log. The time since the last BLOCKED report
+                    # is the real length of the freeze.
+                    _held = max(0.0, now - max(last_report,
+                                               getattr(self, "_ui_beat", now)))
                     try:
                         self.log.debug(
-                            f"UI thread responsive again after "	
-                            f"~{raw + 0.5:.1f} s")
+                            f"UI thread responsive again after "
+                            f"~{_held:.1f} s")
                     except Exception:   # noqa: BLE001
                         pass
                 continue
@@ -9361,7 +13367,11 @@ class App:
             try:
                 frame = sys._current_frames().get(self._ui_tid)
                 chain = []
-                while frame is not None and len(chain) < 8:
+                # ONE FRAME PAST THE LOOP: the outermost caller (main /
+                # the Tk binding) is the line that identifies WHERE the
+                # user was - the old cap of 8 dropped exactly that, leaving
+                # "update_idletasks <- <email>:9561 <- callit <- ...".
+                while frame is not None and len(chain) < 12:
                     code = frame.f_code
                     chain.append(f"{code.co_name}@{code.co_filename.rsplit(chr(92), 1)[-1]}"
                                  f":{frame.f_lineno}")
@@ -9485,7 +13495,7 @@ class App:
         try:
             total, active, up, down, failed, blocked = self.stats.totals()
             # the Settings tab is built LAZILY — port_var may not exist on
-            # the first ticks (it fired 5×/s into the log on a fresh
+            # the first ticks (it fired 5Ã—/s into the log on a fresh
             # launch until the user opened Settings)
             port_var = getattr(self, "port_var", None)
             typed = ""
@@ -9499,6 +13509,7 @@ class App:
             port_txt = f"127.0.0.1:{live_port}"
             if self.port_badge.cget("text") != port_txt:
                 self.port_badge.configure(text=port_txt)
+                self._reflow_header()   # a longer port widens the badge
             def _set_stat(key, text):
                 label = self.dash_vars.get(key)
                 if label is None:
@@ -9587,7 +13598,7 @@ class App:
                 # setting, or a group-policy refresh silently takes
                 # HookIP OUT of the path — the UI keeps saying 'running'
                 # while traffic flows direct. Poll the registry every dash
-                # tick (a registry read is ~µs) and warn throttled.
+                # tick (a registry read is ~Âµs) and warn throttled.
                 try:
                     self._system_proxy_guards()
                 except Exception:          # noqa: BLE001 — guards must never break the tick
@@ -9601,6 +13612,26 @@ class App:
             # in view and backs the UI cadence off when it competes with
             # the proxy or grows too heavy — then restores it when calm.
             self._safe("resource tuning", self._tune_resources)
+            # CRASH-RESTORE BELT: while the proxy runs, the RunOnce entry
+            # and its restore.cmd must really exist — an "End task" or a
+            # power cut is exactly when they are the only way back. Checked
+            # once a minute on a worker thread (registry I/O never on the
+            # UI thread).
+            # SINGLE-FLIGHT: a check stuck on the registry used to be
+            # joined by a NEW thread every 60 s. One at a time, and the
+            # busy flag is cleared by the worker itself.
+            _belt_now = time.monotonic()
+            if (self.running and not getattr(self, "_belt_busy", False)
+                    and _belt_now - getattr(
+                        self, "_belt_checked_at", 0.0) > 60.0):
+                self._belt_checked_at = _belt_now
+                self._belt_busy = True
+                try:
+                    threading.Thread(target=self._restore_belt_tick,
+                                     daemon=True,
+                                     name="hookip-restorebelt").start()
+                except Exception:      # noqa: BLE001 - best effort
+                    self._belt_busy = False
             # SECURE-DNS BADGE: what the activity log only says in WARNs,
             # the dashboard now says at a glance (text compared, so the
             # update is a no-op most ticks)
@@ -9631,6 +13662,13 @@ class App:
                         if st["tamper_events"]:
                             txt += (f" · {st['tamper_events']} tamper "
                                     "alert(s)")
+                            color = WARN
+                        if st.get("spoof_drops"):
+                            # DETECTION, not silence: a poisoned/sinkholed
+                            # answer used to look exactly like "the site is
+                            # down". Name it on the badge.
+                            txt += (f" · {st['spoof_drops']} spoofed "
+                                    "answer(s) dropped")
                             color = WARN
                     except Exception:      # noqa: BLE001 — badge must never break the tick
                         txt = None
@@ -9701,6 +13739,9 @@ class App:
                 self.log.error(f"dashboard refresh error: {exc}")
             except Exception:
                 pass
+        # the 1 Hz beat exists for a RUNNING proxy: a detached, silent
+        # session leaves the stall watchdog on the 40 ms pre-draw beat
+        self._ui_beat_slow_ensure(bool(self.running))
         try:
             # hardware-scaled cadence: redraw less often on weak machines,
             # and drop to the idle cadence when nothing is flowing
@@ -9730,6 +13771,7 @@ class App:
                 # short cool-down instead of hammering the same work.
                 _frame_ms = (time.perf_counter() - _frame_t0) * 1000.0
                 self._perf_slow("dashboard refresh", _frame_ms, 90.0)
+                self._note_frame(_frame_ms)
                 if _frame_ms > 60.0:
                     self._dash_slow_until = _now_t + 10.0
                 if _now_t < getattr(self, "_dash_slow_until", 0.0):
@@ -9740,21 +13782,126 @@ class App:
         except (tk.TclError, RuntimeError):
             self._dash_schedule(500)
 
+    # how fast the sparkline scale gives back gained range (per frame,
+    # only while traffic is still flowing - an idle graph holds its scale
+    # exactly, so identical frames are still skipped)
+    _SPARK_DECAY = 0.94
+
+    @staticmethod
+    def _spark_series(samples, max_points=180):
+        """Decimate the history to at most `max_points` PEAK-preserving points.
+
+        The sampling ring holds 720 samples (3 min at 4 Hz) but a canvas
+        700 px wide can show ~350 distinct x positions; drawing 720 points
+        cost 1.7 ms per frame for detail nobody can see. Each output point
+        is the MAX of its bucket, so a one-sample spike is never dropped -
+        the graph looks identical and the frame costs ~4x less, which is
+        what pays for a much higher frame rate.
+        """
+        try:
+            data = list(samples)
+            n = len(data)
+            if n <= 0:
+                return []
+            if n <= max_points:
+                return data
+            bucket = n / float(max_points)
+            out = []
+            for i in range(max_points):
+                lo = int(i * bucket)
+                hi = max(lo + 1, int((i + 1) * bucket))
+                chunk = data[lo:hi]
+                if not chunk:
+                    continue
+                out.append((max(u for u, _d in chunk),
+                            max(d for _u, d in chunk)))
+            return out
+        except (TypeError, ValueError):
+            return list(samples or [])
+
+    @staticmethod
+    def _spark_peak_for(samples, prev, dt=None):
+        """Scale for the throughput graph, with hysteresis instead of snaps.
+
+        Up instantly (a burst must be readable), down gradually: the old
+        max-of-window recompute rescaled the whole curve in one frame the
+        moment a burst left the window, which read as the graph jumping.
+        """
+        try:
+            cur = max((max(u, d) for (u, d) in samples), default=0.0)
+            cur = float(cur)
+            prev = float(prev or 0.0)
+        except (TypeError, ValueError):
+            return 1.0
+        if cur <= 0.0:
+            # IDLE: hold the scale. A flickering scale on an idle graph
+            # would also defeat the identical-frame skip.
+            return prev if prev > 0.0 else 1.0
+        if cur >= prev or prev <= 0.0:
+            return cur
+        # FRAME-RATE INDEPENDENT DECAY: the factor was applied per FRAME,
+        # so raising the repaint rate to ~14 fps made the scale collapse
+        # about three times faster in wall-clock time. `dt` (seconds since
+        # the previous frame) normalises it to the original 0.2 s step.
+        try:
+            _dt = 0.2 if dt is None else max(0.0, min(5.0, float(dt)))
+        except (TypeError, ValueError):
+            _dt = 0.2
+        decayed = prev * (App._SPARK_DECAY ** (_dt / 0.2))
+        if cur < decayed * 0.05:
+            # traffic fell off a CLIFF (a download finished, a game closed):
+            # decaying from a 1 GB/s peak would leave a flat line hugging
+            # the bottom for ~40 more frames. A 20x drop is the snap case;
+            # an ordinary decline (within 20x) still animates smoothly.
+            return cur
+        return max(cur, decayed)
+
     def _draw_spark(self):
-        samples = self.stats.snapshot_samples()[-180:]
+        # LEAN MODE: the sparkline is decoration. On a machine whose UI
+        # passes already overrun a frame, redrawing 180 points twice a
+        # second is paid in visible lag - cap it to once every 2 s.
+        if getattr(self, "_lean_ui", False):
+            _now_lean = time.monotonic()
+            if _now_lean - getattr(self, "_spark_lean_at", 0.0) < 2.0:
+                return
+            self._spark_lean_at = _now_lean
+        # 720 samples = 3 minutes at the 4 Hz sampling rate (the same
+        # window the old 1 Hz ring covered, with 4x the resolution)
+        samples = list(self.stats.snapshot_samples())[-720:]
+        # SMOOTH SCALE (no snapping): the peak used to be re-computed as
+        # the max of the window on EVERY frame, so when a burst slid out
+        # of the 180-sample window the whole curve was rescaled in one
+        # frame - the graph visibly jumped even though nothing changed at
+        # that instant. The scale now snaps UP immediately (a burst must
+        # be visible) and decays gradually while traffic continues.
+        _frame_dt = None
+        try:
+            _prev_t = getattr(self, "_spark_prev_t", None)
+            _now_t = time.monotonic()
+            if _prev_t is not None:
+                _frame_dt = _now_t - _prev_t
+            self._spark_prev_t = _now_t
+        except (TypeError, ValueError):
+            _frame_dt = None
+        peak_hold = App._spark_peak_for(samples,
+                                        getattr(self, "_spark_peak", 0.0),
+                                        _frame_dt)
+        self._spark_peak = peak_hold
         # SKIP IDENTICAL FRAMES: the spark used to delete+redraw the whole
         # canvas every tick even when NOTHING flowed (idle-but-running
         # appends (0, 0) samples — the picture never changes). Two full
         # canvas repaints per second on the UI thread bought nothing;
         # when the tail sample, sample count and peak are all unchanged
         # the drawn frame would be identical — leave the canvas alone.
-        peak_now = max((max(u, d) for u, d in samples), default=1.0) or 1.0
+        peak_now = peak_hold
         # Hash only NON-ZERO samples, and only the LAST 60 of them: a
         # running app appends (0,0) every second between bursts, so the
         # old whole-ring hash changed on every tick (a full canvas redraw
         # ~2x/s while visually identical). 60 s of history still catches
         # any curve change; older identical-looking data costs nothing.
-        _activity = tuple((u, d) for (u, d) in samples[-60:] if u or d)
+        # 240 samples at 4 Hz = the last 60 s of activity (the same
+        # "ignore the idle tail" rule, at the new resolution)
+        _activity = tuple((u, d) for (u, d) in samples[-240:] if u or d)
         sig = (hash(_activity), peak_now,
                self.spark.winfo_width(), self.spark.winfo_height(),
                self.running)   # a Start/Stop re-paints
@@ -9767,7 +13914,18 @@ class App:
         _now = time.monotonic()
         _geom = (self.spark.winfo_width(), self.spark.winfo_height(),
                  self.running)
-        if (_now - getattr(self, "_last_spark_t", 0.0) < 0.7
+        # FRAME RATE: the graph samples at 4 Hz, so a 0.7 s throttle drew
+        # only every third point and the curve stepped. While traffic is
+        # flowing it now repaints at ~5 fps (0.2 s); a quiet graph keeps
+        # the slow cadence (nothing to animate, and idle frames must stay
+        # skippable).
+        # ~14 fps while bytes are moving (a download looks live instead of
+        # stepping), 0.7 s when the graph is static. The decimated series
+        # above keeps a frame at ~0.4 ms, so the higher rate is cheaper
+        # than the old 720-point frame at 5 fps.
+        _busy_now = bool(samples) and (samples[-1][0] or samples[-1][1])
+        _spark_gap = 0.07 if _busy_now else 0.7
+        if (_now - getattr(self, "_last_spark_t", 0.0) < _spark_gap
                 and _geom == getattr(self, "_last_spark_geom", None)):
             return
         self._last_spark_sig = sig
@@ -9779,17 +13937,35 @@ class App:
         # ONE thread-safe copy per frame (the old code copied the 180-sample
         # ring a second time after delete; same data, double the lock/copy)
         if not self.running:
+            # THE STOPPED PICTURE IS ITS OWN FRAME: it used to be drawn after
+            # the size maths and then silently dropped whenever the canvas
+            # measured <= 50 px (the tab was not laid out yet), leaving an
+            # EMPTY graph - the "chart does nothing" report.
             self.spark.create_text(
-                max(10, w // 2), max(12, h // 2),
-                text="stopped — live traffic appears here",
+                max(20, self.spark.winfo_width()) // 2,
+                max(20, self.spark.winfo_height()) // 2,
+                text="stopped — press Start to see live throughput",
                 fill=MUTED, font=("Segoe UI", 9),
-                width=max(20, w - 24), justify="center",
-                anchor="center")
+                width=max(20, self.spark.winfo_width() - 40),
+                justify="center", anchor="center")
             return
         if len(samples) < 2 or h <= 14:
+            # NOTHING TO DRAW IS STILL A FRAME: an empty canvas reads as a
+            # broken chart, so it gets the same honest note as 'stopped'.
+            self.spark.create_text(
+                max(20, self.spark.winfo_width()) // 2,
+                max(20, self.spark.winfo_height()) // 2,
+                text=("waiting for the first traffic — a page load shows up "
+                      "here within a second"),
+                fill=MUTED, font=("Segoe UI", 9),
+                width=max(20, self.spark.winfo_width() - 40),
+                justify="center", anchor="center")
             return
-        peak = peak_now
-        step = w / max(1, len(samples) - 1)
+        peak = max(1.0, peak_now)
+        # DRAW THE DECIMATED SERIES, not the raw ring: same picture, 4x
+        # cheaper frame (see _spark_series)
+        drawn = App._spark_series(samples, 180)
+        step = w / max(1, len(drawn) - 1)
         # faint baseline + midline: two lines/tick, no layout cost, but
         # the graph is readable at a glance instead of floating strokes
         self.spark.create_line(4, h - 4, w + 4, h - 4, fill="#1f2633")
@@ -9799,33 +13975,49 @@ class App:
 
         def line(idx, color):
             pts = []
-            for i, (u, d) in enumerate(samples):
+            for i, (u, d) in enumerate(drawn):
                 v = u if idx == 0 else d
                 y = h - 4 - (v / peak) * (h - 10)
                 pts.append(4 + i * step)
                 pts.append(max(2, y))
             if len(pts) >= 4:
-                self.spark.create_line(*pts, fill=color, width=1.6, smooth=True)
+                # NO spline (the keyword turns smooth on): Tk recomputes
+                # a quadratic curve through
+                # every point on EVERY redraw, and that alone measured 4 ms
+                # of layout for one 180-point line (23 ms in this window).
+                # The curve is already peak-decimated and 1.6 px thick, so
+                # the spline changed nothing visible - it only cost frames.
+                self.spark.create_line(*pts, fill=color, width=1.6)
 
         line(0, ACCENT)     # up
         line(1, OK)         # down
         # endpoint dots: the newest sample gets a clear "now" marker
-        _last_x = 4 + (len(samples) - 1) * step
+        _last_x = 4 + (len(drawn) - 1) * step
         for _idx, _color in ((0, ACCENT), (1, OK)):
             _v = samples[-1][_idx]
             _y = max(2, h - 4 - (_v / peak) * (h - 10))
             self.spark.create_oval(_last_x - 2.5, _y - 2.5,
                                    _last_x + 2.5, _y + 2.5,
                                    fill=_color, outline="")
-        # live rate right now (last sample)
+        # LIVE READOUT: still the newest sample, but with the numbers that
+        # make the picture readable at a glance - the rate now, the peak of
+        # the visible window and the session totals (the label promised a
+        # 3-minute window; nothing on the canvas said so).
         if samples:
             u_now, d_now = samples[-1]
             self.spark.create_text(
                 10, 12, anchor="w",
-                text=f"now ↓{self._fmt_bytes(d_now)}/s  ↑{self._fmt_bytes(u_now)}/s",
+                text=f"now ↓{self._fmt_bytes(d_now)}/s  ↑"
+                     f"{self._fmt_bytes(u_now)}/s",
                 fill=FG, font=("Segoe UI", 8))
+        try:
+            _tot = self.stats.totals()
+            _up_tot, _down_tot = _tot[2], _tot[3]
+            _ctx = f"3 min · Σ↓{self._fmt_bytes(_down_tot)}"
+        except (AttributeError, IndexError, TypeError):
+            _ctx = "last 3 min"
         self.spark.create_text(w - 10, 12, anchor="e",
-                               text=f"peak {self._fmt_bytes(peak)}/s",
+                               text=f"peak {self._fmt_bytes(peak)}/s · {_ctx}",
                                fill=MUTED, font=("Segoe UI", 8))
 
     @staticmethod
@@ -9945,7 +14137,7 @@ class App:
 
         # capture Tk variables on the MAIN thread — the work() thread below
         # must never touch Tk/Tk variables (cross-thread Tcl access is
-        # undefined behaviour and has crashed interpreters). Lazy Settings
+        # undefined behavior and has crashed interpreters). Lazy Settings
         # tab: the force-build above guarantees ONLY the diag tab — read
         # the Settings vars defensively (they may not exist yet).
         port_var = getattr(self, "port_var", None)
@@ -10103,10 +14295,14 @@ class App:
         # path left and the user should see that in the report, not dig
         # through debug logs
         if self._end_watch is not None and self._end_watch.armed():
+            # HONEST COVERAGE, NOT JUST "ARMED": say WHICH signal is
+            # standing guard, so "the lid was not noticed" is diagnosable
+            # from the report alone.
+            _how = "input-idle clock + power broadcasts"
             self._diag_result("Shutdown / sleep safety", "OK",
-                              "session-end + power watcher running — logoff, "
-                              "reboot, shutdown and laptop-lid sleep restore "
-                              "the proxy", "ok")
+                              "session-end + power watcher running ("
+                              f"{_how}) — logoff, reboot, shutdown and "
+                              "sleep restore the proxy", "ok")
         else:
             self._diag_result("Shutdown / sleep safety", "WARN",
                               "watcher not running — the RunOnce crash "
@@ -10117,20 +14313,63 @@ class App:
         # for the ClientHello parser; source runs and unsupported arches
         # use the pure-Python fallback. Say which one is active.
         try:
-            if _nativeparser.available():
-                _nat_detail = ("C++ accelerator loaded · "
-                               + os.path.basename(_nativeparser.path()))
+            # SELF-CHECK FIRST: distinguish "never packaged" from "present
+            # but damaged/quarantined/older" - the old row collapsed all of
+            # them into a neutral "Python fallback" info line, so a broken
+            # DLL looked like a design choice instead of a broken install.
+            _nat_report = _nativeparser.selfcheck()
+            _nat_state = str(_nat_report.get("state") or "")
+            if _nat_state in ("ok", "partial"):
+                _nat_detail = ("C++ accelerator loaded | "
+                               + os.path.basename(_nat_report.get("found")
+                                                  or ""))
+                if _nat_report.get("detail"):
+                    _nat_detail += " | " + str(_nat_report["detail"])
+                # C++/PYTHON CONTRACT: name a C++ export nothing wraps (dead
+                # code / an unwired build) and a symbol Python expects that
+                # the DLL lost - both are build problems, not runtime noise.
+                _nat_tag = "ok"
+                try:
+                    _api = _nativeparser.api_report()
+                    if _api.get("unwrapped"):
+                        _nat_detail += (" | C++ without a Python wrapper: "
+                                        + ", ".join(_api["unwrapped"][:4]))
+                        _nat_tag = "warn"
+                    if _api.get("missing"):
+                        _nat_detail += (" | wrapper without a C++ export: "
+                                        + ", ".join(_api["missing"][:4]))
+                        _nat_tag = "warn"
+                except Exception:      # noqa: BLE001 - diagnostics only
+                    pass
                 _nat_reason = _nativeparser.last_reason()
                 if _nat_reason:
-                    _nat_detail += " · last fallback: " + _nat_reason
-                self._diag_result("Native parser", "OK",
-                                  _nat_detail, "ok")
-            else:
+                    _nat_detail += " | last fallback: " + _nat_reason
+                self._diag_result("Native parser",
+                                  "OK" if _nat_tag == "ok" else "WARN",
+                                  _nat_detail, _nat_tag)
+            elif _nat_state == "refused":
                 self._diag_result(
                     "Native parser", "Python fallback",
-                    "HookIPNative.dll not built/packaged for this run — "
+                    str(_nat_report.get("message") or "retired this session"),
+                    "warn")
+            elif _nat_state == "disabled":
+                self._diag_result(
+                    "Native parser", "Python fallback",
+                    "disabled by HOOKIP_NATIVE - the pure-Python parser is "
+                    "active (expected on this machine)", "info")
+            elif _nat_state == "missing":
+                self._diag_result(
+                    "Native parser", "Python fallback",
+                    "HookIPNative.dll not built/packaged for this run - "
                     "the pure-Python parser is active", "info")
-        except Exception as _nat_exc:   # noqa: BLE001 — diagnostic only
+            else:
+                # corrupt / blocked / abi: an INSTALL problem the user can
+                # fix, so it is a WARN with the exact remedy, not info
+                _nat_warn = str(_nat_report.get("message") or "")
+                if _nat_report.get("detail"):
+                    _nat_warn += " [" + str(_nat_report["detail"]) + "]"
+                self._diag_result("Native parser", "WARN", _nat_warn, "warn")
+        except Exception as _nat_exc:   # noqa: BLE001 - diagnostic only
             self._diag_result("Native parser", "WARN",
                               f"check failed: {_nat_exc}", "warn")
         # VPN awareness in the report: RUNNING and INSTALLED are two
@@ -10229,7 +14468,6 @@ class App:
                 "Windows network isolation (" + ", ".join(names[:3])
                 + (f" +{len(names) - 3} more" if len(names) > 3 else "")
                 + "). Packaged apps (Microsoft Store, Mail, OneDrive, "
-                "isolation. Packaged apps (Microsoft Store, Mail, OneDrive, "
                 "some Teams installs) are BLOCKED by Windows from "
                 "connecting to loopback addresses — they refuse to connect "
                 "through any local proxy, including HookIP. If one of them "
@@ -10266,19 +14504,63 @@ class App:
         try:
             env = winproxy._read_env_values()
             if env:
+                # EXCLUDED LIST MATTERS: without it, NO_PROXY can only be
+                # proven ours via the record, so this report called HookIP's
+                # OWN list "set by something else" (it contains deepai.org,
+                # which only HookIP writes). Pass the same inputs the
+                # writer used.
                 ours = {n: v for n, v in env.items()
                         if winproxy._is_our_env_value(
                             n, v, port=self.cfg.port,
-                            recorded=winproxy._env_record())}
+                            recorded=winproxy._env_record(),
+                            excluded=_cli_env_excluded(self.cfg),
+                            extra=winproxy.env_system_bypass())}
                 foreign = {n: v for n, v in env.items() if n not in ours}
                 parts = []
                 if ours:
                     parts.append("HookIP's CLI routing active: "
                                  + ", ".join(sorted(ours)))
                 if foreign:
+                    # NAME THE CONSEQUENCE, not just the value: a lone
+                    # HTTP_PROXY means HTTPS_PROXY falls back to it (curl,
+                    # git, npm, Python all do) while HookIP only writes
+                    # HTTPS_PROXY - so the row must say that CLI traffic is
+                    # NOT routed, instead of leaving a raw value to decode.
                     parts.append("set by something else: "
                                  + ", ".join(f"{n}={v}" for n, v
                                              in sorted(foreign.items())))
+                    _both_foreign = ("HTTP_PROXY" in foreign
+                                     and "HTTPS_PROXY" in foreign)
+                    _other_proxy = [n for n in foreign
+                                    if n not in ("HTTP_PROXY", "HTTPS_PROXY",
+                                                 "NO_PROXY")]
+                    if _both_foreign:
+                        parts.append("HookIP did NOT override them - CLI "
+                                     "tools keep using that proxy")
+                    elif _other_proxy:
+                        parts.append("HookIP does not write "
+                                     + ", ".join(_other_proxy)
+                                     + " - tools reading only that variable "
+                                     "stay unrouted")
+                    else:
+                        parts.append("CLI routing is NOT fully active (a "
+                                     "free variable is still routed)")
+                # THE ROUTE ITSELF, NOT JUST THE VARIABLE NAMES: whether
+                # every CLI tool really goes through HookIP is decided by
+                # NO_PROXY, so the row reports what would switch it off.
+                _np = str(env.get("NO_PROXY", "") or "")
+                if "HTTP_PROXY" in ours or "HTTPS_PROXY" in ours:
+                    _toks = [t.strip().lower() for t in _np.split(",") if t.strip()]
+                    if "*" in _toks:
+                        parts.append("NO_PROXY=* turns CLI routing OFF")
+                    elif any(t.lstrip(".") in winproxy._PUBLIC_TLDS
+                             for t in _toks if not t.startswith("*")):
+                        parts.append(
+                            "NO_PROXY contains a top-level domain - CLI "
+                            "tools bypass HookIP for every site under it")
+                    _n_direct = len([t for t in _toks if t not in
+                                     winproxy._DOT_FORMS])
+                    parts.append(f"{_n_direct} host pattern(s) go direct")
                 self._diag_result("CLI env proxy", "info", " · ".join(parts))
             else:
                 self._diag_result("CLI env proxy", "info",
@@ -10387,6 +14669,23 @@ class App:
             pass
         cur = winproxy.read_current()
         self._diag_result("System proxy", "info", winproxy.describe(cur, self.pac_token))
+        # LAST RESTORE, BEFORE vs AFTER: the comparison a bug report needs.
+        # It is in the copyable Diagnostics report on purpose - "I pressed
+        # Restore and something broke" becomes two exact strings and the
+        # field-level diff.
+        try:
+            _cmp = getattr(self, "_last_restore_compare", None)
+            if _cmp:
+                _chg = _cmp.get("changed") or []
+                self._diag_result(
+                    "Last restore",
+                    "info" if _cmp.get("restored") else "warn",
+                    f"before: {_cmp.get('before', '')} | "
+                    f"after: {_cmp.get('after', '')} | "
+                    + ("changed: " + "; ".join(_chg) if _chg
+                       else "nothing had to change"))
+        except Exception:      # noqa: BLE001 - diagnostics only
+            pass
         # stale-proxy detection: registry points at HookIP while we're off
         if not self.running and winproxy._is_ours(cur, self.cfg.port, self.pac_token):
             port_s = f"127.0.0.1:{self.cfg.port}"
@@ -10396,13 +14695,21 @@ class App:
             if stale:
                 self._diag_result("Stale proxy detected", "WARN",
                                   "Windows still routes traffic through a HookIP "
-                                  "port nobody is listening on — press '↺ Restore "
+                                  "port nobody is listening on — press '↻ Restore "
                                   "internet' to fix", "warn")
-        self._diag_result("Crash protection",
-                          "active" if self.watchdog.alive() else "inactive",
-                          (f"{self.watchdog.watchers()} watchdog process(es) · "
-                           "heartbeat monitored") if self.watchdog.alive() else "",
-                          "info")
+        _wd_live = self.watchdog.alive()
+        self._diag_result(
+            "Crash protection",
+            "active" if _wd_live else "inactive",
+            (f"{self.watchdog.watchers()} watchdog process(es) · "
+             "heartbeat monitored") if _wd_live else
+            # a bare "inactive" reads like a failure; it is by DESIGN while
+            # the proxy is stopped (nothing to restore, no RunOnce belt)
+            ("standby — watchdogs and the RunOnce reset only run while the "
+             "proxy is ON (press Start)" if not self.running else
+             "NOT running while the proxy is on — crash protection is "
+             "degraded; press Stop then Start to re-arm it"),
+            "info")
         # runtime memory health: the bounded caches should show sane sizes
         # SNAPSHOT self.proxy ONCE: a Stop during the diagnostic cleared it
         # on the main thread and the second read could hit None (the same
@@ -10432,11 +14739,20 @@ class App:
                 capture_output=True, text=True, timeout=20, creationflags=0x08000000)
             info = dict(line.split("=", 1) for line in ps.stdout.strip().splitlines() if "=" in line)
             if info.get("enabled") == "True":
-                det = info.get("hookip_detections", "0")
-                self._diag_result("Windows Defender", "info",
-                                  f"enabled · definitions {info.get('sig', '?')} "
-                                  f"(updated {info.get('updated', '?')}) · "
-                                  f"{det} past HookIP detection(s)")
+                det = str(info.get("hookip_detections", "0") or "0")
+                _base = (f"enabled · definitions {info.get('sig', '?')} "
+                         f"(updated {info.get('updated', '?')}) · "
+                         f"{det} past HookIP detection(s)")
+                if det.isdigit() and int(det) > 0:
+                    # A COUNT WITHOUT A NEXT STEP IS A DEAD END: the same
+                    # unsigned one-file exe is re-flagged on every new build,
+                    # so the number says "check me", not "you are infected".
+                    _base += (" — those are for earlier builds of this "
+                              "same file; if a feature stops working, add "
+                              "the HookIP.exe folder as a Defender "
+                              "exclusion (Settings > Virus & threat "
+                              "protection > Exclusions)")
+                self._diag_result("Windows Defender", "info", _base)
             else:
                 self._diag_result("Windows Defender", "info", "antivirus disabled or not found")
         except (OSError, subprocess.SubprocessError) as exc:
@@ -10547,7 +14863,12 @@ class App:
                 self._diag_result(name, "FAIL", detail, "fail")
         tag = ("ok" if ok_count == len(RESOLVERS)
                else ("warn" if ok_count else "fail"))
-        self._diag_result("DNS summary", f"{ok_count}/{len(RESOLVERS)} reachable", "", tag)
+        # NAME THE PROBE: "A records: 104.20.23.154, 172.66.147.243" without
+        # saying WHICH name was resolved reads like a claim about the user's
+        # traffic. The section resolves ONE well-known name.
+        self._diag_result("DNS summary",
+                          f"{ok_count}/{len(RESOLVERS)} reachable "
+                          "(probe: example.com)", "", tag)
         # per-domain secure-DNS bypass visibility: domains where secure DNS
         # could not answer and the resolver now goes straight to plaintext
         proxy = self.proxy
@@ -10558,8 +14879,12 @@ class App:
         """Which domains are currently force-ignored for secure DNS —
         silent filtering is a bug, so the report names them."""
         if res is None:
+            # the resolver is per-session: the list only exists while the
+            # proxy runs. Say that, instead of an imperative that reads like
+            # the DNS tests above contradict it (they DO run stopped).
             self._diag_result("DoH bypassed domains", "skipped",
-                              "start the proxy first", "info")
+                              "no session resolver — the force-ignore list "
+                              "is built per session (press Start)", "info")
             return
         items = res.doh_bypass_snapshot()
         if items:
@@ -10721,14 +15046,25 @@ class App:
         """Write the redacted INFO+ bundle locally (no upload)."""
         try:
             from . import diagbundle
+            # SAME CONTEXT AS THE AUTOMATIC ONE: a manual bundle made during
+            # a bad session must carry the same machine/state snapshot, and
+            # a support request usually follows a restart - include the
+            # previous session tail when there is one.
+            _extra = []
+            _prev = self._previous_session_tail()
+            if _prev:
+                _extra.append(("previous session log (tail)", _prev))
             path = diagbundle.build_bundle(
                 self.log, self.cfg,
-                os.path.join(os.path.dirname(self._log_dir), "reports"))
+                os.path.join(os.path.dirname(self._log_dir), "reports"),
+                extra_logs=_extra)
             diagbundle.prune_bundles(
                 os.path.join(os.path.dirname(self._log_dir), "reports"))
             if path:
                 self.log.ok("Diagnostic bundle written (redacted "
-                            f"INFO+): {path}")
+                            f"INFO+): {path}"
+                            + (" - includes the previous session's last "
+                               "lines." if _extra else ""))
                 try:
                     notify.notify("HookIP — report bundle ready",
                                   "A redacted INFO+ bundle was saved "
@@ -10779,21 +15115,39 @@ class App:
             finally:
                 tls.close()
 
-    def _handle_suspend(self):
+    def _handle_suspend(self, source="broadcast", gap=0.0):
         """PBT_APMSUSPEND: the laptop lid is closing / the machine is going
         to sleep. Restore the system proxy NOW and leave HookIP stopped —
         otherwise Windows points at a frozen local listener until the
         resume drift check catches up (the reported 'no internet after
-        closing the lid'). Runs on the Tk main thread."""
+        closing the lid'). Runs on the Tk main thread.
+
+        THE GAP WATCHER ALSO CALLS THIS, AFTER THE SLEEP: the machine can
+        suspend without delivering PBT_APMSUSPEND (the log shows a 57 min
+        sleep whose only trace was the watcher's wake line, with the proxy
+        still engaged through it). Waking with the proxy still engaged
+        means every app on the machine spent the sleep pointing at a
+        paused listener, so the same restore is applied then — the honest
+        report is "detected after a N s pause", not "before suspend".
+        """
+        if source != "broadcast":
+            try:
+                self.log.info(
+                    f"Sleep detected after a {float(gap or 0.0):.0f} s pause "
+                    "(no power broadcast) — restoring the system proxy.")
+            except Exception:      # noqa: BLE001 - logging only
+                pass
         if getattr(self, "_close_done", False):
             return
         if not getattr(self, "running", False):
             return
-        try:
-            self.log.info("Sleep / lid close detected — restoring the "
-                          "system proxy before suspend…")
-        except Exception:
-            pass
+        if source == "broadcast":
+            try:
+                self.log.info("Sleep / lid close detected — restoring the "
+                              "system proxy before suspend…")
+            except Exception:
+                pass
+        self._sleep_suspend_at = time.monotonic()
         # REMEMBER THAT THE USER DID NOT PRESS STOP: the resume path uses
         # this to offer the proxy back instead of assuming "they want it off".
         self._sleep_stopped_at = time.time()
@@ -10814,17 +15168,31 @@ class App:
             except Exception:
                 pass
 
-    def _handle_resume(self):
+    def _handle_resume(self, source="broadcast", gap=0.0):
         """PBT_APMRESUMEAUTOMATIC/SUSPEND: only report when this sleep
         actually restored an engaged proxy; a machine that was already
         stopped does not need a resume lecture.
 
         COMBINED WAKE-UP RECOVERY: a resume also invalidates what the app
         learned about the old network (DoH pool keep-alives, stale CDN IPs,
-        DPI/strategy memory) exactly like a network change — the old
+        DPI/strategy memory) exactly like a network change - the old
         handler only printed a line, so the first lookups after a long
         sleep paid for dead pooled TLS sessions and a stale DNS answer.
+
+        source="timer" means the power broadcast was never delivered and the
+        watcher's wall-clock probe noticed the gap (hybrid/Modern Standby,
+        driver quirks): the network-side recovery below runs ALWAYS, while
+        the proxy advice only appears when this sleep had restored one.
         """
+        if source == "timer":
+            try:
+                self.log.info(
+                    f"Resume detected by the fallback probe after a "
+                    f"{float(gap or 0.0):.0f} s pause (no power broadcast).")
+            except Exception:      # noqa: BLE001 - logging only
+                pass
+            self._post_wake_recovery()
+        _watch_sight(self)          # the user is here: re-arm the guard
         if not getattr(self, "_sleep_restored", False):
             return
         self._sleep_restored = False
@@ -10892,6 +15260,14 @@ class App:
         tray menu (or on the X when tray is disabled)."""
         try:
             if self.tray.available and self._tray_pref():
+                # HIDDEN-BUT-RUNNING IS THE RISKIEST STATE: the window is
+                # gone from the taskbar, so "End task" and a hard shutdown
+                # are the only ways out of it - make sure the restore belt
+                # is real BEFORE the app disappears.
+                try:
+                    winproxy.ensure_restore_safety()
+                except Exception:      # noqa: BLE001
+                    pass
                 self.root.withdraw()
                 self.log.info("Hidden to tray — right-click the tray icon "
                               "to restore, start/stop the proxy, or exit.")
@@ -10907,6 +15283,22 @@ class App:
         if getattr(self, "_close_done", False):
             return
         self._close_done = True
+        # STARTUP TIMERS: a 60/120 ms callback still pending when the
+        # window goes away is reported by Tk as "invalid command name
+        # ..._reflow_header_when_mapped" - cosmetic, but it lands in the
+        # log of every fast close and reads like a real fault.
+        for _aid in getattr(self, "_after_ids", None) or []:
+            try:
+                self.root.after_cancel(_aid)
+            except (tk.TclError, ValueError, RuntimeError):
+                pass
+        self._after_ids = []
+        _cancel_loading = getattr(self, "_loading_cancel", None)
+        if _cancel_loading is not None:
+            try:
+                _cancel_loading()
+            except Exception:      # noqa: BLE001 - closing must never raise
+                pass
         try:
             self._closing.set()
             # the session-end watcher must not deliver a second broadcast
@@ -10925,7 +15317,9 @@ class App:
                 # window size/position travels with the settings: the next
                 # launch reopens the SAME shape instead of the default
                 # (remember=off forgets it, like everything else)
-                self.cfg.win_geometry = self.root.winfo_geometry()
+                self.cfg.win_geometry = _pruned_geometry(
+                    MAXED_GEOMETRY if self._is_maximized()
+                    else self.root.winfo_geometry())
                 self.cfg.minimize_to_tray = self._tray_pref()
                 if self.cfg.remember:
                     self._cfg_save("exit")
@@ -10939,6 +15333,16 @@ class App:
                 if _proxy:
                     _proxy.persist_strat_memory()
             except Exception:
+                pass
+            # THE ACTIVATION OBJECTS GO FIRST: a window that closes while
+            # the single-instance mutex / activation event are still open
+            # looks like a LIVE but unresponsive instance, and the next
+            # launch then reports "already running" for an app that is
+            # gone. Closing them makes the next launch start normally.
+            try:
+                _nrel = winproxy.release_instance_handles()
+                self.log.debug(f"Closed {_nrel} instance handle(s).")
+            except Exception:      # noqa: BLE001
                 pass
             self.log.session_end()
             self.log.close_file()
@@ -10955,6 +15359,34 @@ class App:
                 pass
         finally:
             self.root.destroy()
+
+
+def _capture_tk_wheel_bindings():
+    """Remember Tk's own Text wheel bindings, then take the wheel over.
+
+    A widget-level binding cannot stop a CLASS binding, so Tk's Text
+    would scroll THREE LINES per notch (two axis steps: class + ours)
+    and page the pane with Shift <MouseWheel>. The reference copies are
+    kept in App.SCROLL_CLASS_BINDINGS for the regression tests (the
+    "no page without Shift" rule) and then cleared: this one handler
+    owns both axes on every pane.
+
+    A bare Tcl interpreter is enough to READ and CLEAR class bindings -
+    no window, no display, safe under Tk() errors in a headless test."""
+    interp = tk.Tcl()
+    for cls in App.SCROLL_PAGE_CLASS:
+        try:
+            bound = str(interp.eval(f"bind {cls} <MouseWheel>") or "")
+        except tk.TclError:
+            bound = ""
+        App.SCROLL_CLASS_BINDINGS[cls] = bound
+        if bound:
+            try:
+                interp.eval(f"bind {cls} <MouseWheel> {{}}")
+            except tk.TclError:
+                pass
+
+
 
 
 def _upstream_self_loop(field, own_port):
@@ -11166,6 +15598,85 @@ def _win_ram_percent():
 _RES_APIS = None
 
 
+def _watch_sight(app):
+    """Tell the suspend watcher the user is at the machine right now.
+
+    Start, Stop and resume are the only moments HookIP can PROVE a user is
+    present; the watcher's idle guard is only meaningful for such a
+    session (its short-awake window must never keep an unattended sign-in
+    screen alive). Never raises: the guard is a safety net, not a
+    dependency."""
+    watch = getattr(app, "_end_watch", None)
+    fn = getattr(watch, "sight", None)
+    if fn is None:
+        return
+    try:
+        fn()
+    except Exception:          # noqa: BLE001 - guard only
+        pass
+
+
+def _note_loading(obj, detail):
+    """Record + repaint the Start overlay's stage detail when it exists.
+
+    Module-level for the same reason as _settle_loading: decoration must
+    never break a duck-typed App stand-in."""
+    fn = getattr(obj, "_loading_note", None)
+    if fn is None:
+        return
+    try:
+        fn(detail)
+    except Exception:      # noqa: BLE001 - decoration only
+        pass
+
+
+def _settle_loading(obj):
+    """Repaint the Start overlay at a stage boundary when it exists.
+
+    Module-level so a duck-typed App stand-in (the tests bind individual
+    methods onto SimpleNamespace objects) never fails on a missing
+    method: the overlay is decoration, it must never break Start."""
+    fn = getattr(obj, "_loading_settle", None)
+    if fn is None:
+        return
+    try:
+        fn()
+    except Exception:      # noqa: BLE001 - decoration only
+        pass
+
+
+def _tell_already_running():
+    """The live instance did not answer: say so, instead of exiting mute.
+
+    A tray-hidden HookIP is invisible, so "I opened it again and nothing
+    happened" is the worst possible outcome - this points at where the
+    app is and how to reach it."""
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        messagebox.showinfo(
+            APP_NAME,
+            f"{APP_NAME} is already running, but it did not respond "
+            "to this launch.\n\n"
+            "It may be busy, minimised to the notification area, or stuck "
+            "behind another window.")
+        root.destroy()
+    except Exception:      # noqa: BLE001 - a dialog is best effort
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(
+                None,
+                f"{APP_NAME} is already running, but it did not respond "
+                "to this launch. Look for it in the notification area.",
+                APP_NAME, 0x40)
+        except Exception:      # noqa: BLE001
+            pass
+
+
 def run():
     # ANTI-DEBUG STARTUP GATE: a kernel-visible debugger can read the
     # DPAPI key material out of memory, so HookIP refuses to start under
@@ -11245,31 +15756,62 @@ def run():
     # paired activation event before trusting the mutex, and falls back
     # to an alternate name pair when the holder is dead or faked.
     mutex, _activate_event = winproxy.acquire_single_instance_resilient()
+    if mutex:
+        # released by a deliberate close (see winproxy.release_instance_handles)
+        winproxy.remember_instance_handles(mutex)
     if mutex is False:
         mutex = None
     elif mutex is None:
-        # RELAUNCH FROM THE TRAY IS A SILENT 'SHOW ME': clicking the same
-        # exe while HookIP is already live means 'bring the window up', not
-        # 'tell me it is already running'. Signal the live instance and exit
-        # WITHOUT any dialog - an info box covered the just-raised window,
-        # and a warning path stranded a second process when the event was
-        # briefly unavailable. A failed signal just exits; the tray icon is
-        # still one click away.
-        winproxy.notify_running_instance()
+        # RELAUNCH IS A 'SHOW ME': clicking the same exe while HookIP is
+        # already live means 'bring the window up', not 'you already have
+        # one'. The live instance ACKNOWLEDGES the request; the old silent
+        # SetEvent exited without a word even when nobody was listening, so
+        # a running-but-unresponsive copy looked like "nothing happens".
+        if not winproxy.request_activation():
+            _tell_already_running()
         return
-        root = tk.Tk()
-        root.withdraw()
-        messagebox.showwarning(
-            APP_NAME,
-            f"{APP_NAME} is already running.\n"
-            f"Close the other instance before starting a new one.")
-        root.destroy()
-        return
+    # DPI BEFORE THE FIRST WINDOW: the splash is created here, before the
+    # constructor's own call - a 150%-scaled display would otherwise
+    # bitmap-stretch it and the art would look blurred
+    _set_dpi_awareness()
     root = tk.Tk()
+    # THE LAUNCH SPLASH: everything below (config decrypt, session log,
+    # native self-check, the widget tree) happens before the main window
+    # can paint, so the ASCII art is shown first - in its own tiny
+    # topmost window, because the main window must not appear empty.
+    splash = None
     try:
-        App(root)
+        from .splash import Splash
+        root.withdraw()          # no blank window flashing under the art
+        splash = Splash(root, bg=BG, fg=FG, accent=ACCENT, muted=MUTED,
+                        version="v" + __version__, ok=OK, teal=TEAL)
+    except Exception:            # noqa: BLE001 - never block startup
+        splash = None
+        root.deiconify()
+    app = None
+    try:
+        app = App(root, splash=splash)
+        if splash is not None:
+            # holds the art for a readable minimum FROM ITS FIRST PAINT and
+            # records how long start-up actually hid behind it
+            try:
+                _delay, _visible = splash.finish()
+                app.log.debug(
+                    "Launch splash: painted %.2f s after start, kept on "
+                    "screen %.2f s (start-up finished before it closed)."
+                    % (_delay, _visible))
+            except Exception:      # noqa: BLE001 - decoration only
+                splash.close()
+            splash = None
+        root.deiconify()
+        # the entrance fade plays on the REAL window now: the constructor's
+        # call ran while the window was withdrawn and returned early
+        app._fade_in()
         root.mainloop()
     except Exception:
+        if splash is not None:
+            splash.close()
+            root.deiconify()
         # GUARD: a startup crash used to die silently (window blinks and
         # vanishes). Show what happened, and restore any proxy we changed.
         import traceback

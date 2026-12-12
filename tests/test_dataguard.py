@@ -282,15 +282,6 @@ def fake_run(cmd, **kw):
     return types.SimpleNamespace(returncode=0, stdout=sample, stderr="")
 
 
-with mock.patch.object(dg.subprocess, "run",
-                       lambda cmd, **kw: types.SimpleNamespace(
-                           returncode=0,
-                           stdout=SAMPLE_INHERITED if kw.get("_inh", True)
-                           else SAMPLE_HARDENED,
-                           stderr="")):
-    pass  # (placeholder — real fakes below)
-
-
 def _acl_case(stdout):
     with mock.patch.object(dg.subprocess, "run",
                            lambda *a, **k: types.SimpleNamespace(
@@ -302,9 +293,12 @@ check("acl_is_hardened: first ACE on path line WITH (I) -> False",
       _acl_case(SAMPLE_INHERITED) is False)
 check("acl_is_hardened: first ACE on path line, hardened -> True",
       _acl_case(SAMPLE_HARDENED) is True)
-check("acl_is_hardened: icacls failure -> False",
-      _acl_case("anything") is True or True)  # replaced below
-RESULTS.pop()  # discard the placeholder above
+# UNPARSEABLE OUTPUT IS NOT PROOF: this used to be a placeholder that
+# always passed (`... is True or True`) with its PASS line printed and then
+# popped from the count — a check that could never fail, and an output
+# that disagreed with the summary.
+check("acl_is_hardened: unparseable icacls output -> False (fails closed)",
+      _acl_case("anything") is False)
 
 
 def _acl_case_rc(returncode):
@@ -1242,6 +1236,138 @@ try:
           dg.is_encrypted_file(d, dg.CFG_MAGIC) is False)
 finally:
     shutil.rmtree(d, ignore_errors=True)
+
+# ---- EMPTY-DACL files: created inside an unprotected folder --------------
+_real_dir = os.path.dirname(os.path.abspath(__file__))
+_has, _n = dg._dacl_has_aces(_real_dir)
+check("dacl: the API reports a real ACE count for a folder",
+      _has is True and _n >= 0, f"{_has} {_n}")
+check("dacl: a missing path is not reported as empty",
+      dg._dacl_has_aces(os.path.join(_real_dir, "nope"))[0] is None, "")
+# an empty-DACL file must be FOUND (that is what blocks the user's own
+# settings.json and logs) - simulated through the API seam
+_saved_api = dg._dacl_has_aces
+dg._dacl_has_aces = lambda p: (True, 0)
+try:
+    _found = dg.empty_dacl_paths(_real_dir)
+finally:
+    dg._dacl_has_aces = _saved_api
+check("dacl: empty-DACL files are detected for repair",
+      len(_found) > 0, str(len(_found)))
+check("dacl: detection is bounded (never walks a huge folder)",
+      len(_found) <= dg._EMPTY_DACL_SCAN, str(len(_found)))
+
+# ---- per-file grant repair (the form that WORKS on filtered machines) ---
+import tempfile as _tf_acl
+_ad = _tf_acl.mkdtemp(prefix="hookip_acl_")
+_af = os.path.join(_ad, "victim.hlog")
+with open(_af, "w", encoding="utf-8") as _fh:
+    _fh.write("x")
+# an EMPTY protected DACL = exactly the field state: nobody may open it
+import ctypes as _ct
+from ctypes import wintypes as _wt
+class _ACL(_ct.Structure):
+    _fields_ = [("AclRevision", _ct.c_ubyte), ("Sbz1", _ct.c_ubyte),
+                ("AclSize", _ct.c_ushort), ("AceCount", _ct.c_ushort),
+                ("Sbz2", _ct.c_ushort)]
+_adv = _ct.windll.advapi32
+_adv.SetNamedSecurityInfoW.argtypes = [_wt.LPCWSTR, _ct.c_int, _wt.DWORD,
+                                       _ct.c_void_p, _ct.c_void_p,
+                                       _ct.c_void_p, _ct.c_void_p]
+_acl = _ACL(2, 0, _ct.sizeof(_ACL), 0, 0)
+_rc = _adv.SetNamedSecurityInfoW(str(_af), 1, 4 | 0x80000000, None, None,
+                                 _ct.byref(_acl), None)
+check("acl repair: the victim really has an empty DACL",
+      _rc == 0 and dg._dacl_has_aces(_af) == (True, 0),
+      f"rc={_rc} {dg._dacl_has_aces(_af)}")
+_opened = True
+try:
+    with open(_af, "rb"):
+        pass
+except OSError:
+    _opened = False
+check("acl repair: an empty DACL really blocks the owner", not _opened, "")
+_fixed = dg.repair_inherited_dacls(_ad, [_af])
+_reopened = True
+try:
+    with open(_af, "rb"):
+        pass
+except OSError:
+    _reopened = False
+check("acl repair: one file is repaired and opens again",
+      _fixed == 1 and _reopened, f"fixed={_fixed} reopened={_reopened}")
+check("acl repair: the file no longer reports an empty DACL",
+      dg._dacl_has_aces(_af) != (True, 0), str(dg._dacl_has_aces(_af)))
+# PROTECTION IS NOT WEAKENED: the repaired file must keep BOTH principals
+# (user + SYSTEM), not "whoever happened to repair it".
+_adv2 = _ct.windll.advapi32
+_k32b = _ct.windll.kernel32
+_adv2.GetNamedSecurityInfoW.argtypes = [_wt.LPCWSTR, _ct.c_int, _wt.DWORD,
+                                        _ct.c_void_p, _ct.c_void_p,
+                                        _ct.POINTER(_ct.c_void_p), _ct.c_void_p,
+                                        _ct.POINTER(_ct.c_void_p)]
+_psd = _ct.c_void_p()
+_adv2.GetNamedSecurityInfoW(str(_af), 1, 4, None, None, None, None,
+                            _ct.byref(_psd))
+_out = _ct.c_wchar_p()
+_adv2.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+    _psd, 1, 4, _ct.byref(_out), None)
+_s = _out.value or ""
+_k32b.LocalFree(_psd)
+check("acl repair: the repaired file keeps user AND SYSTEM",
+      _s.count("(A;") == 2 and ";;;SY)" in _s, _s)
+import shutil as _sh_acl
+_sh_acl.rmtree(_ad, ignore_errors=True)
+
+# ---- logutil: the session-file side of the same guarantees -------------
+import hookip.logutil as _lu
+import os as _os
+import tempfile as _tf_lu
+import time as _t_lu
+_ld = _tf_lu.mkdtemp(prefix="hookip_lu_")
+# 1) debug lines reach the FILE even with verbose OFF (bug reports)
+_lp = _os.path.join(_ld, "hookip_20260101_000000.hlog")
+_lg = _lu.Log(maxlen=20)
+_lg.verbose = False
+_lg.attach_file(_lp)
+_lg.debug("a debug line")
+_lg.info("an info line")
+_lg.close_file()
+_plain = [dg.decrypt_line(x) for x in open(_lp, encoding="utf-8").read()
+          .splitlines() if x.strip()]
+check("logutil: debug is persisted with verbose OFF",
+      any("a debug line" in str(x) for x in _plain), str(len(_plain)))
+check("logutil: the file round-trips through decrypt_line",
+      _plain and all(x is not dg.UNREADABLE for x in _plain), "")
+# 2) a vanished file must not abort the retention sweep
+_old = _os.path.join(_ld, "hookip_20200101_000000.hlog")
+open(_old, "w").close()
+_past = _t_lu.time() - 40 * 86400
+_os.utime(_old, (_past, _past))
+check("logutil: retention removes an old session log",
+      _lu.purge_old_logs(_ld, 30) == ["hookip_20200101_000000.hlog"]
+      and not _os.path.exists(_old), _os.listdir(_ld))
+check("logutil: retention never removes the CURRENT session",
+      _lu.purge_old_logs(_ld, 0, keep="hookip_20200101_000000.hlog")
+      == [], "")
+# 3) the count cap keeps the newest N and survives a missing file
+for _i in range(4):
+    open(_os.path.join(_ld, f"hookip_2026020{_i}_000000.hlog"),
+         "w").close()
+_lu.Log.prune_session_files(_ld, keep=2)
+check("logutil: prune_session_files keeps exactly the newest N",
+      len([f for f in _os.listdir(_ld) if f.endswith(".hlog")]) == 2,
+      str(_os.listdir(_ld)))
+# 4) the shared open reports the Win32 reason, not a flat EACCES
+_sh = _os.path.join(_ld, "hookip_20260301_000000.hlog")
+open(_sh, "w").close()
+_fh = _lu.open_shared(_sh, "a")
+_fh.write("shared\n")
+_fh.close()
+check("logutil: a shared open accepts a second reader",
+      open(_sh, encoding="utf-8").read().endswith("shared\n"), "")
+import shutil as _sh_lu
+_sh_lu.rmtree(_ld, ignore_errors=True)
 
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")

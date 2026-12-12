@@ -237,55 +237,111 @@ def sweep_failed():
     return bool(_sweep_failed)
 
 _tool_cache = None          # (timestamp, [tool basenames])
+_pid_snapshot = None        # (timestamp, [pid, ...]) from the last sweep
+_scan = None                # the running slice scan (None when idle)
+_SCAN_SLICE = 64            # PIDs per slice: ~2 ms, well inside a frame
+
+
+def _enum_pids():
+    """Every other live PID right now (0.3 ms for ~400 processes)."""
+    n = 4096
+    while True:
+        buf = (wintypes.DWORD * n)()
+        needed = wintypes.DWORD()
+        if not _kernel32.K32EnumProcesses(buf, ctypes.sizeof(buf),
+                                          ctypes.byref(needed)):
+            return None
+        count = needed.value // ctypes.sizeof(wintypes.DWORD)
+        if count < n:                       # the list fit: stable snapshot
+            break
+        n *= 2                              # it grew between calls
+    me = os.getpid()
+    return [int(buf[k]) for k in range(count) if buf[k] and buf[k] != me]
+
+
+def _scan_tools():
+    """The tools found so far by the running (or last) slice scan."""
+    if _scan is None:
+        return []
+    return list(_scan["found"])
+
+
+def _scan_slice():
+    """Walk one slice of the PID snapshot, then re-arm itself.
+
+    NEVER ON THE UI THREAD FOR LONG: naming ~260 processes costs 8-9 ms
+    of OpenProcess/QueryFullProcessImageName, and one such pause right
+    after a wheel notch is enough for Windows to grey the window out as
+    "(Not Responding)"."""
+    global _scan
+    if _scan is None:
+        return
+    pids = _scan["pids"]
+    end = min(_scan["at"] + _SCAN_SLICE, len(pids))
+    for pid in pids[_scan["at"]:end]:
+        name = _tool_for_pid(pid)
+        if name and _match_tool(name) and name not in _scan["found"]:
+            _scan["found"].append(name)
+    _scan["at"] = end
+    if end < len(pids):
+        try:
+            _scan["after"] = _kernel32_after(45, _scan_slice)
+            return
+        except Exception:      # noqa: BLE001 - no tk: finish synchronously
+            pass
+    _finish_scan()
+
+
+def _finish_scan():
+    global _scan, _tool_cache, _sweep_failed
+    if _scan is not None:
+        _tool_cache = (_scan["started"], list(_scan["found"]))
+        _sweep_failed = False
+        _scan["done"] = True
+        _scan = None
+
+
+def _kernel32_after(delay, func):
+    """Schedule `func` on the tk event loop if there is one."""
+    import tkinter as _tk
+    root = getattr(_tk, "_default_root", None)
+    if root is None:
+        raise RuntimeError("no tk root")
+    return root.after(delay, func)
 
 
 def debug_tool_processes(max_age=60.0):
-    """Basenames of known RE tools currently running, cached ~1 min
-    (a full PID sweep costs a few ms — too much for every tick, nothing
-    for once a minute). Never raises.
+    """Basenames of known RE tools currently running. Never raises.
+
+    THE UI THREAD MUST NOT PAY A PROCESS WALK: the snapshot of the PID
+    table is taken here (0.3 ms) once per minute and the per-process
+    name lookups run in 64-PID slices from tk after() callbacks. A
+    diagnostics report, which needs the answer NOW, finishes the scan
+    itself instead of waiting for the slices.
 
     BUGFIX: an EnumProcesses API failure used to CACHE an empty list
-    for the full 60 s — a transient failure reported a green 'no RE
-    tools' verdict that was never established. Now the failure keeps
-    the previous list (if any) and sets _sweep_failed so diagnostics
-    can honestly mark the answer stale."""
-    global _tool_cache, _sweep_failed
+    for the full 60 s - a transient failure reported a green 'no RE
+    tools' verdict that was never established. A failed sweep keeps the
+    previous list (if any) and flags _sweep_failed so diagnostics can
+    honestly mark the answer stale."""
+    global _tool_cache, _sweep_failed, _pid_snapshot, _scan
     now = time.monotonic()
     if _tool_cache is not None and now - _tool_cache[0] < max_age:
         return _tool_cache[1]
-    found = []
-    api_ok = False
-    count = 0
-    try:
-        n = 4096
-        while True:
-            pids = (wintypes.DWORD * n)()
-            needed = wintypes.DWORD()
-            if not _kernel32.K32EnumProcesses(pids, ctypes.sizeof(pids),
-                                              ctypes.byref(needed)):
-                break # API failed — sweep_failed() reports the staleness
-            count = needed.value // ctypes.sizeof(wintypes.DWORD)
-            if count < n: # list fit — stable snapshot
-                api_ok = True
-                break
-            n *= 2 # grew between calls — retry bigger
-        me = os.getpid()
-        for i in range(count):
-            pid = pids[i]
-            if not pid or pid == me:
-                continue
-            name = _tool_for_pid(pid)
-            if name and _match_tool(name) and name not in found:
-                found.append(name)
-    except Exception: # noqa: BLE001 — never break the tick
-        pass
-    if api_ok:
+    if _scan is not None and not _scan["done"]:
+        return _scan_tools()
+    if _pid_snapshot is None or now - _pid_snapshot[0] >= max_age:
+        pids = _enum_pids()
+        if pids is None:
+            _sweep_failed = True
+            return _tool_cache[1] if _tool_cache is not None else []
         _sweep_failed = False
-        _tool_cache = (now, found)
-        return found
-    # the sweep itself broke: keep the LAST GOOD list for the caller
-    # (stale is better than a lying []) and flag it
-    _sweep_failed = True
-    if _tool_cache is not None:
-        return _tool_cache[1]
-    return []
+        _pid_snapshot = (now, pids)
+    _scan = {"started": now, "pids": _pid_snapshot[1], "at": 0,
+             "found": [], "done": False, "after": None}
+    try:
+        _scan["after"] = _kernel32_after(45, _scan_slice)
+    except Exception:          # noqa: BLE001 - headless: finish now
+        while _scan is not None:
+            _scan_slice()
+    return _scan_tools()

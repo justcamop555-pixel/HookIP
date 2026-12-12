@@ -1,5 +1,6 @@
 """Tests for hookip.doh — no real network (stubs for _DoHConn, sockets,
 dnsmsg where needed). Run: python tests/test_doh.py"""
+import inspect
 import os
 import sys
 import threading
@@ -124,6 +125,63 @@ def test_pool_max():
         n_pool = len(r._pool.get("Cloudflare", []))
     check("16 threads: pool never exceeds _pool_max", ok and n_pool <= 3,
           f"pool={n_pool} created={FakeConn.created}")
+
+
+def test_net_down_stamp_from_plaintext():
+    """The outage marker must be stamped by the PLAINTEXT paths too.
+
+    Only the DoH candidate path stamped it, but on a real outage the
+    plaintext attempts fail first - the exported log shows
+    "TCP DNS 8.8.4.4/9.9.9.9/149.112.112.112 failed: 10051" and only
+    THEN every resolver demoted for 5 minutes, plus ~250 per-host WARNs
+    because _network_down() was still False.
+    """
+    r = make_resolver()
+    r._net_down_until = 0.0
+    r._net_down_seen = 0.0
+    r._lock = threading.Lock()
+    r._cb_fail = {}
+    r._cb_open = {}
+    r._stamp_net_down(OSError(10051, "unreachable"))
+    check("dns outage: a plaintext 10051 stamps the network-down marker",
+          r._network_down() is True, "")
+    check("dns outage: the stamp time is remembered for clearing",
+          getattr(r, "_net_down_seen", 0.0) > 0.0, "")
+    r._net_down_until = 0.0
+    r._net_down_seen = 0.0
+    r._stamp_net_down(OSError(11001, "no such host"))
+    check("dns outage: a plain DNS failure is NOT a network outage",
+          r._network_down() is False, "")
+    # a demotion made during the outage must be retracted once DNS answers
+    r._cb_open = {"Cloudflare": time.time() + 300}
+    r._cb_fail = {"Cloudflare": 3}
+    r._net_down_seen = time.time()
+    r._cb_note("Google", True)
+    check("dns outage: outage-made cooldowns are retracted on recovery",
+          r._cb_open == {}, str(r._cb_open))
+
+def test_net_down_stamped_on_first_candidate():
+    """EVERY failed candidate stamps the outage marker, not only the last.
+
+    The exported 1.2.22 log showed "DoH failed ... no reachable endpoint
+    (unreachable host)" AND "DoH Cloudflare: failed 3x in a row - demoted"
+    in the same second: the resolver's FIRST candidate failed with 10051
+    and an alternate failed with a timeout, so only the timeout remained
+    stamped and the breaker demoted a resolver that was fine.
+    """
+    r = make_resolver()
+    r._net_down_until = 0.0
+    r._net_down_seen = 0.0
+    r._stamp_net_down(OSError(10060, "timed out"))       # the LAST candidate
+    check("dns outage: a timeout alone does not mark the network down",
+          r._network_down() is False, "")
+    r._net_down_until = 0.0
+    r._net_down_seen = 0.0
+    # source gate: the candidate loop stamps each failure as it happens
+    _src = inspect.getsource(dohmod.Resolver._doh_attempt)
+    _loop = _src.split("for _cand in", 1)[1].split("if conn is None", 1)[0]
+    check("dns outage: each failed DoH candidate stamps the marker",
+          "_stamp_net_down(cand_exc)" in _loop, _loop[-200:])
 
 
 def test_pool_max_burst_creation():
@@ -673,6 +731,9 @@ class StubDns:
     def response_matches_query(body, query, case_sensitive=False): return True
 
     @staticmethod
+    def is_truncated(body): return False
+
+    @staticmethod
     def extract_ips(answers, q):
         return [v for (_n, t, _ttl, v) in answers
                 if t in (StubDns.TYPE_A, StubDns.TYPE_AAAA)]
@@ -1111,6 +1172,201 @@ def test_circuit_breaker():
     check("still-cooling resolvers are skippable when one is usable",
           r._cb_skip("Google") and not r._cb_skip("Cloudflare"))
 
+
+def test_spoofed_answer_guard():
+    """An answer pointing at an address a PUBLIC name can never use
+    (unspecified / multicast / broadcast / reserved) is poison evidence
+    on ANY channel - DoH included. Those values are dropped, COUNTED and
+    named in the log, so a poisoned network stops looking like an
+    ordinary outage. Loopback/RFC1918 stay allowed (hosts file, split
+    DNS) and are handled by the separate plaintext-only guard."""
+    def resolver(ips, source="doh", note=""):
+        r = make_resolver(pool_max=2)
+        if source == "doh":
+            r._via_doh = lambda host, qtype: (ips, 120, note)
+            r._via_tcp_dns = lambda *a, **k: ([], 0)
+        else:
+            r._via_doh = lambda host, qtype: ([], 120, note or None)
+            r._via_tcp_dns = lambda *a, **k: (ips, 60)
+        r._via_udp_dns = lambda *a, **k: ([], 0)
+        r._via_system = lambda *a, **k: ([], 0)
+        r._cache.clear(); r._neg_cache.clear()
+        return r
+
+    # a multicast address from an AUTHENTICATED resolver: dropped + counted
+    r = resolver(["224.0.0.1"])
+    try:
+        r.resolve("poison.example.org")
+        check("spoof: multicast answer refused", False, "no raise")
+    except ResolveError as exc:
+        check("spoof: multicast answer refused",
+              "spoofed" in str(exc), str(exc)[:90])
+    st = r.secure_dns_status()
+    warns = [m for (lvl, m) in r.log.lines if lvl == "warn"]
+    check("spoof: the drop is counted for the dashboard",
+          st["spoof_drops"] == 1, str(st.get("spoof_drops")))
+    check("spoof: the log names the address and the source",
+          any("224.0.0.1" in w and "spoofed" in w for w in warns),
+          str(warns[:1]))
+
+    # a MIXED answer keeps the usable address and drops the poison
+    r2 = resolver(["224.0.0.1", "203.0.113.7"])
+    ips = r2.resolve("mixed.example.org")
+    check("spoof: a mixed answer keeps the usable address",
+          ips == ["203.0.113.7"], str(ips))
+
+    # 0.0.0.0 from plaintext keeps the SINKHOLE diagnosis (not "spoofed")
+    r3 = resolver(["0.0.0.0"], source="tcp")
+    r3._via_udp_dns = lambda *a, **k: ([], 0)
+    try:
+        r3.resolve("blocked3.example.org")
+        _txt3 = ""
+    except ResolveError as exc:
+        _txt3 = str(exc)
+    check("spoof: 0.0.0.0 is refused as poisoned, not used",
+          "sinkhole" in _txt3 or "rebinding" in _txt3, _txt3[:90])
+
+    # loopback is NOT a spoof signature (hosts-file dev override)
+    r4 = resolver(["127.0.0.1"], source="tcp")
+    r4._via_system = lambda *a, **k: ([], 0)
+    r4.cfg.excluded = ["dev.example.org"]
+    try:
+        ips = r4.resolve("dev.example.org")
+    except ResolveError:
+        ips = []
+    check("spoof: loopback stays allowed for an excluded/dev name",
+          ips == ["127.0.0.1"], str(ips))
+
+
+def test_secure_dns_weakening_guards():
+    """The four ways Secure DNS used to weaken itself.
+
+    1. a plaintext answer was cached for a full 60 s while DoH was on,
+    2. a PUBLIC server refusing a name could earn a per-domain DoH
+       bypass (the injected-answer pattern),
+    3. one UDP timeout was cached as a negative verdict,
+    4. the UDP fallback could not say WHO answered.
+    """
+    rr = Resolver(FakeCfg(), FakeLog(), chunk=2)
+    check("secure DNS: a plaintext answer is cached 30 s, not 60",
+          rr._PLAINTEXT_TTL_CAP == 30, str(rr._PLAINTEXT_TTL_CAP))
+    # 2/4: source labelling
+    rr._last_udp_source = "1.1.1.1"
+    check("secure DNS: a public UDP answer is labelled with its server",
+          rr._udp_source_label() == "udp:1.1.1.1", rr._udp_source_label())
+    check("secure DNS: a PUBLIC server is not a local authority",
+          rr._system_is_local_authority("udp:1.1.1.1") is False, "")
+    check("secure DNS: an unknown (LAN) server IS a local authority",
+          rr._system_is_local_authority("udp:192.168.1.1") is True, "")
+    # 3: evidence-gated negatives
+    cfg = rr.cfg
+    cfg.doh_enabled = True
+    rr._last_nx_servers = []
+    rr._last_udp_source = "1.1.1.1"
+    before = len(rr._neg_cache)
+    rr._stamp_negative("silence.test", dohmod.dnsmsg.TYPE_A, time.time(), 120,
+                       "no addresses for silence.test",
+                       drop_positive=False)
+    check("secure DNS: a bare silence is NOT cached as a negative",
+          len(rr._neg_cache) == before, str(rr._neg_cache.get(
+              ("silence.test", dohmod.dnsmsg.TYPE_A))))
+    rr._last_nx_servers = ["9.9.9.9", "1.1.1.1"]
+    rr._stamp_negative("agreed.test", dohmod.dnsmsg.TYPE_A, time.time(), 120,
+                       "NXDOMAIN", drop_positive=False, name_level=True)
+    check("secure DNS: two agreeing servers DO cache the negative",
+          ("agreed.test", dohmod.dnsmsg.TYPE_A) in rr._neg_cache,
+          str(list(rr._neg_cache)[:3]))
+    cfg.doh_enabled = False
+    rr._stamp_negative("off.test", dohmod.dnsmsg.TYPE_A, time.time(), 60,
+                       "no addresses", drop_positive=False)
+    check("secure DNS: with DoH off a negative is still cached",
+          ("off.test", dohmod.dnsmsg.TYPE_A) in rr._neg_cache, "")
+
+def test_demotion_skipped_during_outage():
+    """An UNREACHABLE NETWORK is not a resolver fault.
+
+    The reporting log has six windows (09:47, 11:23, 11:42, 12:21, 13:05,
+    13:55) where every resolver failed with WinError 10051/10065 - the
+    Wi-Fi/VPN was down - and each window demoted Cloudflare, DNS.SB,
+    AdGuard, ControlD and Google with a WARN apiece, which reads like a
+    broken install rather than an unplugged cable."""
+    rr = Resolver(FakeCfg(), FakeLog(), chunk=2)
+    check("outage: a fresh resolver is not marked down",
+          rr._network_down() is False, "")
+    rr._net_down_until = time.time() + 30
+    for _ in range(5):
+        rr._cb_note("Cloudflare", False)
+    check("outage: failures during an outage demote NOBODY",
+          rr._cb_open == {}, str(rr._cb_open))
+    rr._net_down_until = 0.0
+    for _ in range(3):
+        rr._cb_note("Cloudflare", False)
+    check("outage: a normal failure streak still demotes",
+          "Cloudflare" in rr._cb_open, str(list(rr._cb_open)))
+
+
+test_secure_dns_weakening_guards()
+test_demotion_skipped_during_outage()
+
+
+def test_spoof_bookkeeping_bounded():
+    """The spoof-warn throttle is one entry per offending host. On a
+    poisoned/blocklisting network that map would grow for the life of
+    the process - a slow RAM leak inside the resolver. It must be pruned
+    with the other per-host maps and dropped with the DNS cache."""
+    r = make_resolver(pool_max=2)
+    now = time.time()
+    with r._lock:
+        for i in range(400):
+            r._spoof_warned[f"h{i}.example"] = now - 700
+        r._compact_caches_locked(now)
+        n = len(r._spoof_warned)
+    check("spoof bookkeeping: pruned like the other per-host maps",
+          n <= 256, str(n))
+    with r._lock:
+        for i in range(30):
+            r._spoof_warned[f"fresh{i}.example"] = now
+        before = len(r._spoof_warned)
+    r.clear_cache()
+    check("spoof bookkeeping: cleared with the DNS cache",
+          before >= 30 and r._spoof_warned == {}, str(before))
+
+
+test_spoof_bookkeeping_bounded()
+
+def test_truncated_answer_rejected():
+    """TC means the answer was cut: using it means a PARTIAL address list,
+    and a spoofed TC is a cheap way to shove the resolver onto a weaker
+    channel. Every transport must refuse it."""
+    hdr_tc = bytes([0x12, 0x34, 0x83, 0x80]) + b"\x00" * 8
+    hdr_ok = bytes([0x12, 0x34, 0x81, 0x80]) + b"\x00" * 8
+    check("TC: a truncated DNS header is detected",
+          dohmod._dns_truncated(hdr_tc) is True, "")
+    check("TC: a normal answer is not truncated",
+          dohmod._dns_truncated(hdr_ok) is False, "")
+    check("TC: a short/garbage payload is never called truncated",
+          dohmod._dns_truncated(b"\xab\xcdresp") is False
+          and dohmod._dns_truncated(b"") is False, "")
+    check("TC: the wire helper agrees",
+          dohmod.dnsmsg.is_truncated(hdr_tc) is True
+          and dohmod.dnsmsg.is_truncated(hdr_ok) is False, "")
+
+    # UDP: a TC reply is skipped instead of parsed into a partial list
+    _q = b"\xab\xcd" + b"query"
+    real_encode = StubDns.encode_query
+    try:
+        StubDns.encode_query = staticmethod(lambda h, q, **k: _q)  # type: ignore[method-assign]
+        r = Resolver(FakeCfg(), FakeLog(), chunk=2)
+        FakeUDP.instances.clear()
+        FakeUDP.reply = _q[:2] + bytes([0x83, 0x80]) + b"\x00" * 8
+        with mock.patch.object(dohmod.socket, "socket", FakeUDP), \
+             mock.patch.object(dohmod, "dnsmsg", StubDns):
+            ips, _ttl = r._via_udp_dns("udp-tc.test", 1)
+        check("TC: a truncated UDP reply is not used", ips == [], str(ips))
+        check("TC: the skip is explained in the log",
+              any("truncated" in str(m) for (_l, m) in r.log.lines), "")
+    finally:
+        StubDns.encode_query = staticmethod(real_encode)
 
 def test_private_ip_poisoning_guard():
     """Plaintext answers (TCP/UDP/system) for a PUBLIC hostname that point
@@ -1903,6 +2159,10 @@ def test_tcp_length_prefix_split():
             return True
 
         @staticmethod
+        def is_truncated(body):
+            return False
+
+        @staticmethod
         def extract_ips(answers, q):
             return [v for (_n, t, _ttl, v) in answers if t == 1]
 
@@ -2213,6 +2473,9 @@ class _WireDns:
 
     @staticmethod
     def response_matches_query(body, query, case_sensitive=False): return True
+
+    @staticmethod
+    def is_truncated(body): return False
 
     @staticmethod
     def extract_ips(answers, q):
@@ -3110,6 +3373,8 @@ def test_pool_checkout_lru():
 if __name__ == "__main__":
 
     test_pool_max()
+    test_net_down_stamp_from_plaintext()
+    test_net_down_stamped_on_first_candidate()
     test_pool_max_burst_creation()
     test_stale_inuse_not_closed()
     test_stale_idle_closed()
@@ -3133,6 +3398,8 @@ if __name__ == "__main__":
     test_positive_answer_clears_name_level_negatives_and_edges()
     test_sinkhole_only_answer_raises()
     test_hedge_thread_start_failure_degrades()
+    test_spoofed_answer_guard()
+    test_truncated_answer_rejected()
     test_private_ip_poisoning_guard()
     test_circuit_breaker()
     test_serve_stale_on_doh_outage()
@@ -3325,6 +3592,39 @@ def test_fallback_failover_uses_later_servers():
     check("TCP fallback: a NO-DATA first server does not end the chain",
           out2 == (["8.8.4.4"], 300) and len(dialed2) == 2,
           f"out={out2} dialed={dialed2}")
+
+    # THE WHOLE NETWORK IS DOWN, NOT PORT 53: when every plaintext server
+    # answers with WinError 10051/10065 the chain must say "network down"
+    # instead of leaving "dead domain or DNS problem" as the only clue
+    # (the exported log showed exactly that under 250 per-host WARNs).
+    def _unreachable(addr, timeout=None):
+        raise OSError(10051, "A socket operation was attempted to an "
+                             "unreachable network")
+    r3 = make_resolver()
+    r3._net_down_until = 0.0
+    with mock.patch.object(_socket, "create_connection", _unreachable):
+        out3 = r3._via_tcp_dns("outage.test", 1)
+    check("TCP fallback: an all-unreachable chain is named as a network "
+          "outage, not a dead domain",
+          out3 == ([], 120)
+          and any("every plaintext DNS server was unreachable" in m
+                  and "not a dead domain" in m
+                  for (_lvl, m) in r3.log.lines),
+          str(r3.log.lines[-2:]))
+    check("TCP fallback: the outage path stamps the network-down marker",
+          r3._network_down() is True, str(getattr(r3, "_net_down_seen", 0)))
+    # a server that BLOCKS port 53 (timeout, not 10051) is not an outage:
+    # the message must not claim the network is down
+    def _blocked(addr, timeout=None):
+        raise OSError(10060, "connection attempt failed because the "
+                             "connected party did not properly respond")
+    r4 = make_resolver()
+    r4._net_down_until = 0.0
+    with mock.patch.object(_socket, "create_connection", _blocked):
+        r4._via_tcp_dns("blocked53.test", 1)
+    check("TCP fallback: a blocked port 53 is NOT called a network outage",
+          not any("every plaintext DNS server was unreachable" in m
+                  for (_lvl, m) in r4.log.lines), str(r4.log.lines[-2:]))
 
     # UDP: first correctly-IDed but unparseable reply, second good
     class _SeqUdp:

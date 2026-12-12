@@ -470,7 +470,12 @@ try:
     with _umock.patch.object(_frame, "winfo_containing",
                              lambda x, y: None):
         _ct._hide(fake_leave)
-    check("real Leave (pointer outside) hides the tip", _ct._tip is None)
+    # the window is PARKED (withdrawn) for reuse, not destroyed - "hidden"
+    # now means not shown, which is what the user can observe
+    check("real Leave (pointer outside) hides the tip",
+          not getattr(_ct, "_tip_shown", False))
+    check("a hidden tip window is withdrawn, not left on screen",
+          _ct._tip is None or not _ct._tip.winfo_viewable())
 
     # 3) orphan fix: a Toplevel whose construction fails mid-way must be
     #    destroyed, not leaked as an unreferenced ghost window
@@ -657,16 +662,62 @@ with mock.patch.object(
 check("OFF warp does not hide connected wireguard",
       st is not None and st["kind"] == "wireguard" and
       st["connected"] is True, str(st))
-# ... and when NOTHING else is up, the confirmed-OFF state is reported
+# ... and when NOTHING else is up, the confirmed-OFF state is reported.
+# warp-cli is resolved through _cli_path now (it is NOT on PATH on a
+# normal WARP install), so the fake resolves it like every other CLI.
 with mock.patch.object(
         vpndetect.subprocess, "run",
         reg_run(("warp-svc.exe",),
                 {"warp-cli": "Status update: Disconnected\nSuccess"})), \
-     mock.patch.object(vpndetect, "_cli_path", fake_cli_path({})):
+     mock.patch.object(vpndetect, "_cli_path",
+                       fake_cli_path({"warp-cli": r"C:\fake\warp-cli.exe"})):
     st = vpndetect.detect(force=True)
 check("warp-only off state still reported",
       st is not None and st.get("mode") == "off" and
       st["kind"] == "cloudflare-warp", str(st))
+# WARP'S CLI IS NOT ON PATH: it lives in the install folder. A bare
+# ["warp-cli", ...] raised FileNotFoundError, the confirm said "unknown",
+# and a CONNECTED WARP was never reported ("turned on, not detected").
+_seen_args = {}
+
+
+def _capture_cli(names, fallback_paths=()):
+    _seen_args["names"] = list(names)
+    _seen_args["paths"] = list(fallback_paths)
+    return r"C:\fake\warp-cli.exe"
+
+
+with mock.patch.object(vpndetect, "_cli_path", _capture_cli):
+    _warp_exe = vpndetect._warp_cli()
+check("warp: warp-cli is resolved from its install folder",
+      _warp_exe is not None and "warp-cli" in _seen_args.get("names", [])
+      and any("Cloudflare WARP" in s for s in _seen_args.get("paths", [])),
+      str(_seen_args.get("paths"))[:120])
+check("warp: the adapter name variant without a space is matched",
+      "cloudflarewarp" in vpndetect._ADAPTER_MARKERS["cloudflare-warp"],
+      str(vpndetect._ADAPTER_MARKERS["cloudflare-warp"]))
+# an UNREGISTERED VPN is still noticed when its tunnel adapter is UP
+_vendor_out = (
+    "Windows IP Configuration\r\n\r\n"
+    "Unknown adapter Windscribe VPN:\r\n\r\n"
+    "   Connection-specific DNS Suffix  . :\r\n"
+    "   IPv4 Address. . . . . . . . . . . : 10.68.0.2\r\n"
+    "   Default Gateway . . . . . . . . . : 0.0.0.0\r\n"
+    "\r\n")
+with mock.patch.object(vpndetect.subprocess, "run",
+                       lambda *a, **k: types.SimpleNamespace(
+                           returncode=0, stdout=_vendor_out, stderr="")):
+    _vend = vpndetect._vendor_adapter_up()
+check("vpn: an unregistered vendor adapter that is UP is detected",
+      _vend is not None and "Windscribe" in _vend[0], str(_vend))
+#... and an adapter that is DOWN is not claimed
+_vendor_down = _vendor_out.replace("10.68.0.2", "169.254.10.10")
+with mock.patch.object(vpndetect.subprocess, "run",
+                       lambda *a, **k: types.SimpleNamespace(
+                           returncode=0, stdout=_vendor_down, stderr="")):
+    _vend2 = vpndetect._vendor_adapter_up()
+check("vpn: an APIPA (media disconnected) adapter is not claimed up",
+      _vend2 is None, str(_vend2))
 # an unreadable WARP status does not hide a presence-only answer either
 st = reg_detect(("nordvpn.exe", "warp-svc.exe"), {"warp-cli": None}, {})
 check("unreadable warp does not hide nordvpn presence answer",

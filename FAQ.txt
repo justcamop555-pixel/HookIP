@@ -427,6 +427,15 @@ WHY DOES HookIP WARN ABOUT DEBUGGERS OR x64dbg?
   toast + a Diagnostics -> Anti-tamper row. Warn-only: HookIP keeps
   working - a false positive must not break a working proxy.
 
+HOW DO I UNSELECT TEXT IN THE LOG OR THE FAQ?
+  Press Esc (or Ctrl+Shift+A) - no button needed. The Activity log
+  toolbar also has an "Unselect" button, and "Copy all" clears the
+  selection as well. This is deliberate: a plain mouse click cannot drop
+  a selection, because Tk re-anchors the selection wherever you click (it
+  always keeps at least one character selected). After Select all + Ctrl+C
+  the text therefore stayed green, which looked like the highlight was
+  stuck.
+
 WHERE DO I GET HookIP?
   https://github.com/justcamop555-pixel/HookIP - Releases page. The exe
   and its SHA-256 checksum live there; no other distribution exists.

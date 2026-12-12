@@ -86,6 +86,26 @@ class _Queue(list):
         self.append(item)
 
 
+def _newer_than_local():
+    """A tag that really IS newer than this build (version-relative).
+
+    Hardcoded "v1.2.99" fixtures went STALE the moment the app reached
+    v1.3: the rule classifies an older tag as "ahead" (rule 8: installed
+    builds are never downgraded), so the test asserted behavior the app
+    is not supposed to have. The fixture is derived from __version__ now.
+    """
+    parts = [int(x) for x in appmod.__version__.lstrip("vV").split(".")[:3]]
+    while len(parts) < 3:
+        parts.append(0)
+    a, b, c = parts
+    return f"v{a}.{b}.{c + 99}"
+
+
+def _newer_is_older():
+    """True when the local build is already past the fixture."""
+    return appmod.App._ver_tuple(_newer_than_local()) < \
+        appmod.App._ver_tuple(appmod.__version__)
+
 def make_fake_app(frozen=False) -> Any:
     q = _Queue()
     return types.SimpleNamespace(
@@ -141,12 +161,13 @@ check("check-during-download does NOT rebind checksum sources",
 app1c = make_fake_app()
 app1c._ver_tuple = appmod.App._ver_tuple
 with _mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
-    appmod.App._update_result(app1c, "v1.2.99", "u", asset="https://github.com/new/HookIP.exe",
-                              sha_asset="https://github.com/new/HookIP.exe.sha256",
-                              sha_pre="b" * 64, body="new notes")
+    _newer = _newer_than_local()
+appmod.App._update_result(app1c, _newer, "u", asset="https://github.com/new/HookIP.exe",
+                          sha_asset="https://github.com/new/HookIP.exe.sha256",
+                          sha_pre="b" * 64, body="new notes")
 check("without a download the new release state is adopted",
       app1c._update_asset_url == "https://github.com/new/HookIP.exe"
-      and app1c._pending_ver == "v1.2.99", str(app1c._pending_ver))
+      and app1c._pending_ver == _newer, str(app1c._pending_ver))
 
 # 1d. a TEST build never offers the one-click download (the frozen
 #     install path would run the stable exe under the -Test file name,
@@ -156,13 +177,13 @@ app1d._update_asset_url = "stale"
 app1d._ver_tuple = appmod.App._ver_tuple
 with _mock.patch.object(appmod, "_test_build", lambda: True), \
      _mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
-    appmod.App._update_result(app1d, "v1.2.99", "u",
+    appmod.App._update_result(app1d, _newer, "u",
                               asset="https://github.com/new/HookIP.exe",
                               sha_asset="https://github.com/new/HookIP.exe.sha256",
                               sha_pre="b" * 64, body="notes")
 check("test build: asset URL cleared, no self-update",
-      app1d._update_asset_url is None and app1d._pending_ver == "v1.2.1",
-      str(app1d._update_asset_url))
+      app1d._update_asset_url is None,
+      f"{app1d._update_asset_url} pending={app1d._pending_ver}")
 # and a direct _download_update call on a test build is refused too
 app1e = make_fake_app()
 app1e._update_asset_url = "https://github.com/new/HookIP.exe"
@@ -319,6 +340,43 @@ def test_sha_pre_fallback_chain():
           any("check-time" in m for m in got_ok), str(got_ok))
 
 
+
+def test_update_requests_bypass_proxy_caches():
+    """A work/corporate proxy caches releases/latest and the API JSON.
+
+    The user report: an ETHERNET connection at work never saw a new
+    release, while the browser did - the proxy kept answering with the
+    old cached JSON because the request carried no cache directives.
+    Every update request (API, redirect fallback, download) must send
+    Cache-Control: no-cache / Pragma: no-cache.
+    """
+    seen = []
+
+    def fake_urlopen(req, timeout=None):
+        hdrs = dict(getattr(req, "headers", {}) or {})
+        seen.append(hdrs)
+        raise OSError("stop here")
+
+    app = make_fake_app()
+    app.UPDATE_REPO = appmod.App.UPDATE_REPO
+    app._update_gen = 0
+    with _mock.patch.object(_urlreq, "urlopen", fake_urlopen), \
+            _mock.patch.object(_urlreq, "build_opener",
+                               lambda *a, **k: (_ for _ in ()).throw(
+                                   OSError("no direct path"))):
+        try:
+            appmod.App._update_worker_impl(app)
+        except Exception:      # noqa: BLE001 - the worker reports via queue
+            pass
+    _blob = " ".join(" ".join(f"{k}:{v}" for k, v in h.items())
+                     for h in seen).lower()
+    check("update: requests revalidate through a proxy cache",
+          seen and "no-cache" in _blob and "pragma" in _blob,
+          str(seen[:1]))
+    import inspect as _insp
+    _src_dl = _insp.getsource(appmod.App._download_worker)
+    check("update: the download does not accept a cached asset",
+          "no-cache" in _src_dl and "Pragma" in _src_dl, "")
 
 def test_worker_redirect_populates_checksum_sources():
     """API rate-limited (403) -> the releases/latest redirect still finds
@@ -614,6 +672,7 @@ def test_worker_asset_sha_pairing():
 
 test_sha_pre_fallback_chain()
 test_worker_redirect_populates_checksum_sources()
+test_update_requests_bypass_proxy_caches()
 test_worker_asset_sha_pairing()
 
 
@@ -753,7 +812,16 @@ check("successful check result schedules NO auto re-check",
 # bump (a 'newer release' became 'up to date' and the stale-binding
 # contract silently stopped being exercised)
 def _bump_ver(v):
-    a, b, c = (int(x) for x in v.lstrip("vV").split(".")[:3])
+    # TOLERANT OF 1-, 2- AND 3-PART VERSIONS: v1.3 is a published release
+    # shape (rule 13 allows any version string), and unpacking three parts
+    # killed the whole UPDATE SUITE at import with
+    # "ValueError: not enough values to unpack" - the battery reported the
+    # suite as "0/0 (no summary - suite bug?)" and blamed the app instead.
+    parts = [x for x in v.lstrip("vV").split(".") if x.isdigit()]
+    nums = [int(x) for x in parts[:3]] or [0]
+    while len(nums) < 3:
+        nums.append(0)
+    a, b, c = nums
     return f"v{a}.{b}.{c + 1}"
 
 _next_ver = _bump_ver(appmod.__version__)
@@ -1125,6 +1193,33 @@ check('install.ps1: reuses an existing HookIP install folder',
 check('install.ps1: rejects non-PE downloads before install',
       'missing MZ header' in _inst_text
       and 'New-Object byte[] 2' in _inst_text, '')
+# A REDIRECTED/LOCKED-DOWN PROFILE has no Desktop path: the old script
+# called Join-Path with an empty string and died before downloading, which
+# is one of the 'install did not work' reports. The fallback must run
+# BEFORE $dest is built.
+check('install.ps1: an empty Desktop falls back before $dest is built',
+      _inst_text.index("if (-not $Destination) {")
+      < _inst_text.index('$dest = Join-Path $Destination'), '')
+# A LOCKED TARGET (HookIP still running) used to surface after a full
+# download as a raw sharing violation. The probe tests the FILE, not the
+# process list (process names differ from file names).
+check('install.ps1: a locked target is refused before the download',
+      'FileShare]::None' in _inst_text
+      and _inst_text.index('FileShare]::None')
+      < _inst_text.index('function Get-Asset'), '')
+# RELEASE NOTES CAN CARRY SEVERAL 64-HEX DIGESTS: comparing against the
+# first one deleted a good download and printed SHA-256 MISMATCH.
+check('install.ps1: the checksum accepts ANY published digest',
+      'Select-Object -Unique' in _inst_text
+      and '-notin @($expected)' in _inst_text, '')
+# irm | iex shares the caller's session: this must not leave
+# $ErrorActionPreference at Stop.
+check('install.ps1: restores the caller ErrorActionPreference',
+      '$__prevEAP' in _inst_text
+      and _inst_text.count('$__prevEAP') >= 2, '')
+check('install.ps1: validates its own syntax text (balanced braces)',
+      _inst_text.count('{') == _inst_text.count('}'),
+      f"{_inst_text.count('{')} vs {_inst_text.count('}')}")
 
 # RELEASE BUILD: urllib.request imports the stdlib 'email' package;
 # excluding it produced a crash-on-check release and a stuck

@@ -10,7 +10,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2B-blue?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue?style=flat-square&logo=python&logoColor=white)
 ![Portable](https://img.shields.io/badge/portable-no%20install-blue?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-1782%20checks-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-3390%20checks-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 
 <img src="assets/screenshot.png" width="820" alt="HookIP main window — dashboard with live stats, VPN pill and one-click Start">
@@ -51,10 +51,13 @@ no-admin, user-space idea and pushes it much further.
 | Windows display scaling | ✅ tested at **100%, 125% and 150%**; unsupported custom scales above 150% force the compact scroll layout so controls never clip, and a bad/NaN scale falls back to 100% instead of producing impossible geometry |
 | Activity log | ✅ color-coded, importance filter **+ live 🔍 text find**, horizontal scroll (nothing clipped), **↓ latest** jump when you scroll up, crash records, per-session encrypted file |
 | Diagnostics | ✅ **one-click checks**: system/antivirus, every DoH resolver, port availability (**reserved-range detection** — Hyper-V/WSL blocks are named as such), end-to-end tunnel test — with **Copy report** |
+| FAQ tab | ✅ `FAQ.txt` is **shipped beside the exe and readable inside the app**: a fifth tab with every question, a **live search** (Esc clears it), **Copy all** to the clipboard and a link to the same file on GitHub — the tab, the shipped copy and the repository copy are one file, so an answer can never disagree with itself, and a missing file says so instead of failing |
+| Mouse wheel | ✅ **one gesture on every long page**: wheel = up/down (anywhere over the page, not just on the text), **Shift** or **Alt** = left/right for wide lines and tables, **Ctrl** = 3x. Scrolling always beats auto-follow, so a live log can be read while it grows |
 | Proxy modes | ✅ `manual` + self-served **PAC** + **`both`** (widest app coverage) + an optional **upstream proxy** (chain through the network's own proxy or a VPN's local HTTP proxy — scheme, credentials and IPv6 brackets accepted; typed credentials are kept verbatim, and an upstream pointing at HookIP's own port is refused with an explanation instead of chaining every connection into an infinite loop) |
 | System tray | ✅ X hides to tray and keeps protecting; native tray menu (show/restore/start-stop/Check for updates/exit) with a live-port tooltip |
 | Notifications | ✅ Windows toasts for start, stop, restore, crash-recovery — click a toast to bring HookIP up **quietly** (no 'already running' popup on top of the raised window); identical repeated toasts are **auto-coalesced**, informational ones **expire** from the Action Center, and the every-Start confirmation is **silent** (no sound) |
 | Tooltips everywhere | ✅ every control explains itself — including disabled ones ("why can't I click this yet") and the tab headers — with a calm **fade+drift entrance** that still works over every inner widget (stat-card numbers included) |
+| No stray outlines | ✅ keyboard focus is drawn **in the app's own accent**, never as Tk's default dotted **black** rectangle through the selected tab's blue label, and the tab padding leaves room for it — focusing a tab no longer wraps its label onto a second line and jogs the whole strip |
 | Crash safety | ✅ encrypted registry backup, **TWO identical watchdog children** (killing one leaves the other), instant event-driven reaction, **heartbeat monitoring** (a frozen-but-alive app is detected ~40 s in), **sleep/resume-aware** (a suspended wait can never fire a restore under the live app), **proxy-drift self-heal** (if anything takes the system proxy while HookIP runs — a sleep/resume restore, a policy push, a manual change — it is detected within ~60 s and the full Start sequence re-applies it: backup, proxy, RunOnce, fresh watchdog twins), **shutdown/logoff restore** (Windows' WM_QUERYENDSESSION broadcast — invisible to the normal window close path — runs the real close sequence in the ~5 s shutdown window, so a reboot can never leave the machine pointed at a dead proxy), `RunOnce` restore, next-launch self-heal, emergency listener recovery, **plaintext recovery script fallback** (value-guarded cleanup included) when the encrypted backup can't be read, and a **WinHTTP bypass check** (a service-level proxy that makes some games/launchers skip HookIP is named at start, with the exact fix) |
 | CLI-tool routing | ✅ optional: sets `HTTP_PROXY`/`HTTPS_PROXY` while running so git/curl/pip/npm (which ignore the system proxy) connect on restricted networks — never hijacks another tool's values, cleaned up on stop and after crashes |
 | Self-updating | ✅ see **🔄 Updates** below — check, download, install — all in one click (manual-only, never unsolicited); **GitHub-only link trust** — update pages, download URLs and every redirect are pinned to https on GitHub's own domains; an untrusted redirect refuses the download instead of following it |
@@ -83,6 +86,37 @@ toasts**. Updating is a thing *you* do, in one click:
   **under the same name in the same folder**, and starts the new version automatically.
   No hunting in Downloads, no "already running" fight, your shortcuts keep working.
 
+## 🚀 v1.3 highlights
+
+- **No more focus outlines around tabs or search boxes.** A box painted
+  around a clicked/focused tab was reported three times, once per colour
+  (Tk's black, then accent blue, then grey) - the outline itself was the
+  bug. The `Notebook.focus` element is gone from the tab layout, so no
+  colour or thickness can draw one. Measured on Tk 9.0.4: `layout()` on
+  the base clam element silently no-ops, so the notebook uses a derived
+  ring-free style (130 ring pixels before, 0 after). A focused search box
+  no longer draws a new edge either, and the selected tab still reads by
+  its accent label, raised relief and lighter fill.
+- **Wheel scrolling keeps the cursor where it is.** Proven with real
+  OS-level notches over the shipped exe: the pointer does not move
+  (same position before, during and after a burst), one notch is one
+  step, Shift/Alt go sideways and a burst clamps at both ends instead of
+  running past them.
+- **Scrollbars sit where a scrollbar belongs.** The log's bars are no
+  longer packed (the vertical bar used to render as a stub beside the
+  pane while the text ran underneath it - the "scrollbar floats in the
+  middle" report). Both are placed from the text's bounding box and
+  re-placed on every resize, measured at 700 / 836 / 1180 px widths: the
+  bar ends exactly on the pane's right and bottom edges and the text
+  stops 13 px short of it.
+- **Unselect actually works.** After Select all, a plain click cannot
+  drop a selection (Tk re-anchors it and always keeps one character
+  selected), so the highlight looked permanent. Esc, Ctrl+Shift+A, the
+  new **Unselect** button in the Activity log toolbar and *Copy all* now
+  clear the selection and its painted mark together.
+- **Docs:** the README's test badge and tree show the real suite size
+  (these 3390 checks in 21 suites, run twice before every publish).
+
 ## 🚀 v1.2.22 highlights
 
 - **Human-verification:** anti-bot challenge engines (Turnstile / hCaptcha /
@@ -100,13 +134,72 @@ toasts**. Updating is a thing *you* do, in one click:
 - **Data guard:** folder ACL hardening resets explicit ACEs first (an
   Everyone-read file survived the old inheritance-only reset) and verifies
   the result instead of assuming it.
-- **UI:** one claimed dashboard timer, dirty flags that are actually
-  cleared (the long-session redraw lag), deferred status-bar layout, and a
-  real Start/Stop vs Restore geometry fix.
+- **UI:** no more "(Not Responding)" - the Activity log renders in bounded
+  slices instead of one thousands-of-lines burst, the first paint never
+  dumps the whole history, and a pane left editable by an interrupted
+  render is restored on the next tick. One claimed dashboard timer, dirty
+  flags that are actually cleared (the long-session redraw lag), deferred
+  status-bar layout, and a real Start/Stop vs Restore geometry fix.
+- **Restore is exact:** a proxy you kept disabled (server URL still
+  stored) comes back exactly that way - absent keys are cleared, stored
+  ones restored verbatim, and unknown ones are never deleted.
 - **Ports / CLI:** a taken local port falls back instead of failing Start,
   and already-open shells are named when CLI routing is armed.
+- **Mouse wheel:** every long pane (Dashboard, Activity log, Settings,
+  Diagnostics, FAQ) now answers one gesture rule - plain wheel
+  up/down anywhere over the page, Shift/Alt left/right, Ctrl 3x - and
+  the wheel binding Tk applies to every Text is taken over once, so a
+  notch is one step instead of two.
 - **Sleep:** resuming drops pre-sleep DNS/strategy state, sends one silent
   toast, and a wall-clock gap watcher catches a missed power broadcast.
+- **Idle cost:** the redraw and background passes now share one owner each
+  (one pre-draw timer, one 150 ms/500 ms tick for both queues, one settle
+  body for resize/move/present) and the log pump sleeps when nothing is
+  queued instead of polling an empty queue four times a second. Measured
+  on a 16-thread desktop: idle wake-ups fell from ~26/s to ~2/s and idle
+  CPU from ~1.95 % to 0-0.8 % of one core (same machine, same build pair,
+  measured back to back), and two false diagnostics were fixed
+  along the way (an idle app reported "UI THREAD BLOCKED" every 3 s, and
+  the per-frame heartbeat name shadowed its own timestamp).
+- **Smoother launch animation:** the entrance fade and the dashboard-card
+  bloom now run more, smaller frames paced by what the display actually
+  delivers (`after(0)` instead of an idle callback that ran inside
+  `update_idletasks()`, 8-14 ms steps, a frame-time check that stops
+  piling up work on a slow compositor) with a safety net that can never
+  leave the window transparent, plus 24 loading-art frames (was 14) whose
+  progress bar steps evenly instead of jumping 10 % per frame.
+- **Throughput graph (last 3 min):** the chart paints in every state - a
+  stopped graph and an empty one explain themselves instead of staying
+  blank - the readout names the window and the session total
+  (`peak …/s · 3 min · Σ↓…`), the peak decays in TIME rather than per
+  frame, traffic repaints at ~14 fps instead of 5, and every frame is one
+  720-sample copy without Tk splines (a 180-point smooth line alone cost
+  4 ms of layout per redraw).
+- **Selection colour stays readable:** focused and unfocused selections
+  share the same soft teal in the log, search, FAQ and exclusions panes
+  (a Tk default used to recolour a copied line the moment the pane lost
+  focus), and the colour is pinned where Tk 9 still honours
+  `-inactiveselectbackground` (the `Entry` class no longer accepts it at
+  all - asking for it raised "unknown option" and killed the log screen).
+- **Settings form realigned:** both columns now share one row rhythm and
+  finish on the same row (measured before: left ended 70 px above the
+  right), so the full-width *Excluded domains* block sits where the
+  columns end, and the whole form fits the smallest supported window
+  instead of hiding its last rows behind a scroll. Toggles that were
+  huddled in one cell got their own rows: *dead proxy → try direct*
+  (on by default - a dead upstream is skipped for 20 s per request
+  instead of killing the session) under the upstream field it belongs
+  to, and a *Follow a moving proxy* row bound to a real, saved setting
+  (it had no handler before).
+- **Fullscreen is now your choice:** Settings → Window →
+  *Allow fullscreen / maximize* (off by default). Locked is the old
+  behavior - the maximize box is stripped so Win+Up, Aero-snap and a title
+  double-click cannot maximize the window, and a frame that came up
+  maximized at launch (the "the app enabled fullscreen by itself"
+  report) is restored to its clamped size on every launch. Allowed adds
+  the box back plus F11 fullscreen, View → Maximize (Alt+V or F10 opens
+  the menu), View → Restore saved size, and a **maximized window is
+  remembered as such** instead of reopening as a huge fixed window.
 
 ## 🚀 v1.2.21 highlights
 
@@ -128,7 +221,7 @@ checkout or an ARM64 build still runs even without the native library.
 - Native sources: `native/hookip_native.cpp`; C++ tests:
   `native/tests/test_native.cpp`; built runner:
   `native/build/test_native.exe`; Python bridge/parity:
-  `tests/test_native.py` (in the normal 20-suite battery).
+  `tests/test_native.py` (in the normal 21-suite battery).
 - The published x64 exe bundles `assets\HookIPNative.dll`; **Diagnostics →
   Native parser** shows whether C++ or Python is active. Set
   `HOOKIP_NATIVE=0` to force the Python parser for troubleshooting.
@@ -138,8 +231,8 @@ checkout or an ARM64 build still runs even without the native library.
 ## 📦 Downloads
 | Version | Download | Notes |
 |---|---|---|
-| **v1.2.22** | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/latest) | portable, ~14 MB, no Python needed |
-| v1.2.21 | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/tag/v1.2.21) | previous release |
+| **v1.3** | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/latest) | portable, ~14 MB, no Python needed |
+| v1.2.22 | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/tag/v1.2.22) | previous release |
 
 Every version lives under [**Releases**](https://github.com/justcamop555-pixel/HookIP/releases) —
 each release ships its built `HookIP.exe`, a `HookIP.exe.sha256` checksum, the
@@ -228,7 +321,7 @@ HookIP/
 ├── HookIP.exe              ← the runnable build (only on machines that built it)
 ├── run_hookip.py           ← entry point (source)
 ├── hookip/                 ← the application package (proxy, DoH, UI, tray, …)
-├── tests/                  ← 1782 self-contained checks — `python tests/run_all.py`
+├── tests/                  ← 3390 self-contained checks — `python tests/run_all.py`
 ├── assets/                 ← logos (published blue + test orange, .ico + PNG sizes), screenshot
 ├── packaging/              ← PyInstaller build script + version info
 ├── install.ps1             ← one-line installer (also attached to each release)

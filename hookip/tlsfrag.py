@@ -32,7 +32,16 @@ def _parse_client_hello_py(data, allow_partial=False):
         # their SNI to DPI. An incomplete record is still rejected by the
         # len(data) < total check below (hello_needed stops waiting at
         # 17 KB, so a truncated stream never reaches a full parse).
-        if reclen == 0 or total > 5 + 65535:
+        # MINIMUM STRUCTURAL LENGTH: a record shorter than a handshake
+        # header + 2-byte version + 32-byte random (39 bytes of body) is
+        # not a ClientHello. A TRUNCATED one used to pass this gate, then
+        # the fixed p += 2 / p += 32 arithmetic ran past the arrived bytes,
+        # body[p] raised IndexError and the caller saw "unparseable" -
+        # dropping to the 1-3-byte emergency split instead of the normal
+        # strategies. Rejecting it here keeps the intent explicit.
+        if reclen < 4 + 2 + 32:
+            return None
+        if total > 5 + 65535:
             return None
         if len(data) < total:
             if not allow_partial:
@@ -140,7 +149,14 @@ def parse_client_hello(data, allow_partial=False):
     pure-Python parser, so a missing DLL never disables fragmentation.
     """
     if _native.available():
-        got = _native.parse_client_hello(data, allow_partial)
+        try:
+            got = _native.parse_client_hello(data, allow_partial)
+        except Exception:      # noqa: BLE001 - DLL fault means Python
+            # A RAISING DLL MUST NEVER ESCAPE: the native call sits on
+            # every connection's first flight, and an exception here
+            # turned one bad hello into a failed tunnel instead of a
+            # fragmented one (the docstring promises the opposite).
+            return _parse_client_hello_py(data, allow_partial)
         if got is not None:
             # SAFETY NET: if the native parser reports NO SNI, let the
             # Python parser cross-check. A native edge case must never
@@ -250,6 +266,36 @@ def fragment(data, strategy="smart", chunk_size=2):
 
     Returns a list of byte chunks to sendall() in order.
     """
+    try:
+        n = min(255, max(1, int(chunk_size)))   # 255 = config ceiling: an
+        # unbounded size (hand-edited settings, a buggy caller) would send
+        # the whole head in ONE segment — silently disabling the bypass
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError covers float('inf')/Decimal overflow; the old
+        # handler let it escape into the proxy's handler as an internal
+        # error on a malformed settings value.
+        n = 2
+    # COMBINED NATIVE FAST PATH (default ON): parse + split for the smart
+    # strategy in ONE DLL call, BEFORE any Python parse. The old order
+    # parsed in Python first "just in case" and then called the DLL, so
+    # every connection paid BOTH parsers - the reason the measured native
+    # path (11.7 us) lost to pure Python (7.8 us) and the fast path never
+    # paid for itself. Now native rejected/unavailable -> the single
+    # Python parse below, exactly as before. n=1 keeps Python (a 1-byte
+    # config must stay 1-byte inside the SNI). Any rejection - no SNI,
+    # truncated, malformed, or a plan that would carry the whole hostname
+    # - falls through to the untouched Python paths. HOOKIP_NATIVE=0
+    # disables the DLL entirely.
+    if strategy == "smart" and n >= 2 and _native.available():
+        try:
+            _got = _native.plan_smart(data, allow_partial=True, chunk_size=n)
+        except Exception:      # noqa: BLE001 - native failure means fallback
+            _got = None
+        if _got is not None:
+            _info_n, _parts_n = _got
+            if (_parts_n and len(_parts_n) <= 512
+                    and _parts_keep_sni(_parts_n, _info_n)):
+                return _parts_n
     info = parse_client_hello(data)
     if info is None and data[:1] == b"\x16":
         # TIMEOUT-TRUNCATED hello: the sniff loop gave up mid-record, but
@@ -261,32 +307,6 @@ def fragment(data, strategy="smart", chunk_size=2):
         # behaving badly. Partial parse recovers the SNI from the
         # received bytes; the strategies below then split it normally.
         info = parse_client_hello(data, allow_partial=True)
-    try:
-        n = min(255, max(1, int(chunk_size)))   # 255 = config ceiling: an
-        # unbounded size (hand-edited settings, a buggy caller) would send
-        # the whole head in ONE segment — silently disabling the bypass
-    except (TypeError, ValueError, OverflowError):
-        # OverflowError covers float('inf')/Decimal overflow; the old
-        # handler let it escape into the proxy's handler as an internal
-        # error on a malformed settings value.
-        n = 2
-    # COMBINED NATIVE FAST PATH (default ON): parse + split for the smart
-    # strategy in ONE DLL call. Measured here across 80 B - 12 KB hellos:
-    # ~4.6-5.0 us native vs ~7.2-7.7 us for the Python parse + strategy
-    # loop. n=1 keeps Python (a 1-byte config must stay 1-byte inside the
-    # SNI). Any rejection - no SNI, truncated, malformed, or a plan that
-    # would carry the whole hostname - falls through to the untouched
-    # Python paths. HOOKIP_NATIVE=0 disables the DLL entirely.
-    if strategy == "smart" and n >= 2 and _native.available():
-        try:
-            _got = _native.plan_smart(data, allow_partial=True, chunk_size=n)
-        except Exception:      # noqa: BLE001 - native failure means fallback
-            _got = None
-        if _got is not None:
-            _info_n, _parts_n = _got
-            if (_parts_n and len(_parts_n) <= 512
-                    and _parts_keep_sni(_parts_n, _info_n)):
-                return _parts_n
     # Chunk strategy is deterministic: let the C++ planner build the
     # offsets, then validate/reassemble in Python. Smart/random and every
     # malformed/no-SNI/partial case stay in Python (the emergency split is
@@ -342,6 +362,15 @@ def fragment(data, strategy="smart", chunk_size=2):
         # strategy sends the record whole — chopping an SNI-less hello
         # into hundreds of tiny segments only adds latency
         parts = [head]
+    elif strategy == "coarse":
+        # LEAST-COMPATIBLE DEFAULTS: the whole record in ~1400-byte
+        # write-order segments. This is still NOT one segment (the filter
+        # cannot read the whole SNI in a single read) but the TCP shape
+        # matches an ordinary client far more closely than a 1-2 byte
+        # split - for anti-bot systems that score ClientHello
+        # fragmentation as a proxy/bot signal, this is the compromise
+        # between hiding the SNI and looking ordinary.
+        parts = [head[i:i + 1400] for i in range(0, len(head), 1400)]
     elif strategy == "chunk":
         # POST-QUANTUM HELLO BOUND: Chrome/Edge/Firefox enabled
         # X25519+ML-KEM-768 key shares in 2024 — the ClientHello grew

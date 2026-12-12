@@ -96,6 +96,7 @@ SUITES = [
     "test_diagbundle.py", # local redacted INFO+ report bundles (pure logic)
     "test_winproxy.py",
     "test_app_logic.py",
+    "test_faq.py",         # FAQ.txt reader + the FAQ tab (search, missing file)
     "test_notify.py",      # deterministic toast checker (no real PowerShell)
     "test_ui_stress.py",   # rapid tab switching / failed lazy builds
     "test_update.py",
@@ -148,6 +149,82 @@ def _nums(summary):
         return int(got), int(want)
     except ValueError:
         return 0, 0
+
+
+def _ps_native_stderr_lines(lines):
+    """Which lines are PowerShell's wrapper around a NATIVE stderr write?
+
+    A test that redirects its own output into the pipeline gets Tk's
+    native stderr ("invalid command name ...") merged in, and Windows
+    PowerShell then decorates it with four lines of its own:
+
+        python : Traceback ...            <- the program name again
+        At line:1 char:181 + ...           <- the command text echo
+        + CategoryInfo : NotSpecified ...  <- the classified error
+        + FullyQualifiedErrorId : ...
+
+    They are the SHELL talking about the merge, not a result: counting
+    them as PASS/FAIL lines made a green suite fail the battery.
+    """
+    body = list(lines or ())
+    drop = set()
+    for i, ln in enumerate(body):
+        s = ln.strip()
+        if not s.startswith("+ "):
+            continue
+        if ("CategoryInfo" in s or "FullyQualifiedErrorId" in s):
+            drop.add(i)
+            # the two lines before it: "python : ..." and "At line:..."
+            for k in (1, 2):
+                if i - k >= 0 and body[i - k].strip():
+                    drop.add(i - k)
+    return drop
+
+
+def _summary_integrity(output, summary, counted=None):
+    """(ok, note): does the PRINTED result match the printed summary?
+
+    THE GAP THIS CLOSES: the runner trusted "Summary: a/b" as long as the
+    exit code was 0 and a == b. A suite that prints "FAIL ..." lines and
+    then summarizes "5/5 passed" therefore passed the battery.
+
+    `counted` is the summary's own denominator (the runner passes it in).
+    A suite may ALSO state its count ("Checks: N", fine when output and
+    stderr are redirected into one stream); when it does, that number
+    must match the summary or the mismatch is reported. Otherwise the
+    PASS/FAIL line count is compared, with PowerShell's wrapper lines
+    (which mimic them) removed.
+
+    Returns (True, "") when they agree, when there is nothing to compare
+    (a suite with no checks), or (False, note) on a mismatch.
+    """
+    lines = str(output or "").splitlines()
+    drop = _ps_native_stderr_lines(lines)
+    counted_lines = [ln for i, ln in enumerate(lines) if i not in drop]
+    n_pass = sum(1 for ln in counted_lines if ln.startswith("PASS "))
+    n_fail = sum(1 for ln in counted_lines if ln.startswith("FAIL "))
+    passed, wanted = _nums(summary)
+    stated = None
+    for ln in lines:
+        if ln.startswith("Checks: "):
+            try:
+                stated = int(ln.split(":", 1)[1].strip())
+            except ValueError:
+                stated = None
+            break
+    if counted is None:
+        counted = wanted
+    if stated is not None:
+        if stated != counted:
+            return False, (f"the suite printed {stated} checks but the "
+                           f"summary says {passed}/{wanted} - suite bug")
+        return True, ""
+    if not (n_pass or n_fail):
+        return True, ""
+    if n_pass == passed and n_fail == (counted - passed):
+        return True, ""
+    return False, (f"summary says {passed}/{wanted} but the output printed "
+                   f"{n_pass} PASS / {n_fail} FAIL - suite bug")
 
 
 def _any_hookip_running():
@@ -217,15 +294,28 @@ def main(argv=None):
                 if found is None or passed != wanted:
                     ok = False
                     summary += " [exit 0 but summary inconsistent — suite bug]"
-                elif passed == 0:
-                    # 0/0 is either a legitimate SKIP (test_types without
-                    # node) or a suite whose runner block never called its
-                    # test functions — the latter is the classic silent
-                    # false positive. Skips SAY 'SKIP' in their output.
-                    if "SKIP" not in (proc.stdout or ""):
+                else:
+                    # COUNT THE NUMBER OF CHECKS, not PASS/FAIL LINES
+                    # (workflow rule 6). Merged native stderr can mimic a
+                    # "PASS ..." line ("python : invalid ..."), and
+                    # PowerShell decorates it with four more lines. The
+                    # summary's own denominator is authoritative; a suite
+                    # that also states its count ("Checks: N") must agree
+                    # with it, which keeps a wrong summary catchable.
+                    _int_ok, _int_note = _summary_integrity(
+                        proc.stdout, summary, counted=passed)
+                    if not _int_ok:
                         ok = False
-                        summary += " [0/0 without a SKIP label — " \
-                                   "suite ran nothing]"
+                        summary += " [" + _int_note + "]"
+                    elif passed == 0:
+                        # 0/0 is either a legitimate SKIP (test_types
+                        # without node) or a suite whose runner block never
+                        # called its test functions — the latter is the
+                        # classic silent false positive. Skips SAY 'SKIP'.
+                        if "SKIP" not in (proc.stdout or ""):
+                            ok = False
+                            summary += " [0/0 without a SKIP label — " \
+                                       "suite ran nothing]"
         except subprocess.TimeoutExpired:
             # a hung suite used to crash the WHOLE runner here (the
             # TimeoutExpired was uncaught) — every later suite was never

@@ -17,6 +17,10 @@ param(
     [string]$Destination = [Environment]::GetFolderPath("Desktop"),
     [switch]$NoLaunch
 )
+# irm | iex runs IN THE CALLER'S SESSION: the old unconditional
+# "Stop" made every later command in that window terminating. Save
+# it here and restore it at the end (and on a throw).
+$__prevEAP = $ErrorActionPreference
 $ErrorActionPreference = "Stop"
 # Windows PowerShell 5.1 on older builds negotiates TLS 1.0 by default and
 # api.github.com refuses it - this is THE most common 'one-liner fails' cause
@@ -43,9 +47,39 @@ if (-not $PSBoundParameters.ContainsKey("Destination")) {
 # NO third-party mirrors: the exe, the checksum and the installer itself
 # must all come from GitHub only - a mirror serving a swapped exe would
 # defeat the SHA-256 fail-closed design the app enforces on itself.
+# EMPTY DESKTOP: on a redirected or locked-down profile
+# [Environment]::GetFolderPath('Desktop') returns '' and the Join-Path
+# below threw before the download even started. Fall back to a
+# per-user programs folder, which always exists for the account.
+# This MUST run before $dest is built from $Destination.
+if (-not $Destination) {
+    $Destination = Join-Path $env:LOCALAPPDATA 'Programs'
+    $Destination = Join-Path $Destination 'HookIP'
+    Write-Host "! Desktop folder not available - installing to $Destination" -ForegroundColor Yellow
+}
 $dest = Join-Path $Destination "HookIP.exe"
 if (-not (Test-Path $Destination)) {
     New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+}
+
+# PREFLIGHT: can the target even be replaced? A RUNNING exe (or one an
+# antivirus scan has open) cannot be overwritten, and the old code only
+# found out after a full download - the 'install did not work' report.
+# Probe the FILE, not the process list: process names differ from file
+# names, and a protected process hides its Path entirely.
+if (Test-Path -LiteralPath $dest) {
+    $locked = $false
+    try {
+        $probe = [IO.File]::Open($dest, [IO.FileMode]::Open,
+                  [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $probe.Close()
+    } catch { $locked = $true }
+    if ($locked) {
+        throw ("HookIP.exe in $Destination cannot be replaced - it is
+ running (or another program holds it open).
+ Right-click HookIP's tray icon and choose Exit, then run the installer
+ again. (Your settings and exclusions are kept.)")
+    }
 }
 
 Write-Host "HookIP Installing HookIP -> $dest" -ForegroundColor Cyan
@@ -154,11 +188,18 @@ try {
         } catch { }
     }
     if (-not (Test-Path $hashFile)) {
-        # release notes carry the sha256 too (immune to asset-CDN blocks)
+        # release notes carry the sha256 too (immune to asset-CDN blocks).
+        # EVERY 64-hex token is a candidate, not just the first: release
+        # notes also carry unrelated digests (a changelog line, an older
+        # build), and taking $Matches[0] compared the exe against the
+        # WRONG hash, deleted it and printed "SHA-256 MISMATCH" - the
+        # "install fails on some machines" report.
         try {
             $body = (Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -UserAgent $UA).body
-            $m = [regex]::Match($body, '\b([0-9a-fA-F]{64})\b')
-            if ($m.Success) { $expected = $m.Groups[1].Value.ToLower() }
+            $hashes = [regex]::Matches($body, '\b([0-9a-fA-F]{64})\b')
+            if ($hashes.Count -gt 0) {
+                $expected = ($hashes | ForEach-Object { $_.Groups[1].Value.ToLower() } | Select-Object -Unique)
+            }
         } catch { }
     }
     if (-not $expected -and (Test-Path $hashFile)) {
@@ -168,11 +209,13 @@ try {
 if ($expected) {
     $actual = (Get-FileHash $dest -Algorithm SHA256).Hash.ToLower()
     Remove-Item $hashFile -ErrorAction SilentlyContinue
-    if ($actual -ne $expected) {
+    # $expected is a LIST when it came from the release notes: the exe has
+    # to match ONE of them, not the first one on the page.
+    if ($actual -notin @($expected)) {
         Remove-Item $dest -Force -ErrorAction SilentlyContinue
-        throw "SHA-256 MISMATCH for HookIP.exe! Download deleted. ($actual != $expected)"
+        throw "SHA-256 MISMATCH for HookIP.exe! Download deleted. ($actual not in $($expected -join ', '))"
     }
-    Write-Host "OK SHA-256 verified ($expected)" -ForegroundColor Green
+    Write-Host "OK SHA-256 verified ($actual)" -ForegroundColor Green
 } else {
     Write-Host "! checksum file not available - skipping verification" -ForegroundColor Yellow
 }
@@ -199,4 +242,6 @@ foreach ($flag in @("-show", "-ClearIconCache")) {
 Write-Host "OK HookIP installed ($([math]::Round((Get-Item $dest).Length / 1MB, 1)) MB)" -ForegroundColor Green
 Write-Host "  Double-click it and press Start." -ForegroundColor Gray
 
-if (-not $NoLaunch) { Start-Process $dest }
+if (-not $NoLaunch) { Start-Process $dest > $null }
+# restore the caller's session setting (irm | iex shares it)
+if ($null -ne $__prevEAP) { $ErrorActionPreference = $__prevEAP }

@@ -165,6 +165,44 @@ def _is_private_ip(ip):
     return (not a.is_global) or cgnat
 
 
+def _dns_truncated(resp):
+    """TC bit of a REAL DNS header, False for short/garbage payloads.
+
+    A truncated answer section still parses (whatever records fit), so
+    accepting one means using a PARTIAL address list - and over plaintext
+    UDP a spoofed TC is a cheap way to push the resolver onto a weaker
+    channel. The QR gate keeps this from misreading a non-DNS fragment
+    (test doubles, a cut datagram) as "truncated"."""
+    if not resp or len(resp) < 12 or not (resp[2] & 0x80):
+        return False
+    return bool(resp[2] & 0x02)
+
+
+def _is_impossible_ip(ip):
+    """True for an address a PUBLIC hostname can never legitimately use:
+    unspecified (0.0.0.0 / ::), multicast, broadcast or reserved.
+
+    These are the classic POISON values ("0.0.0.0 = blocked", a multicast
+    address nobody can connect to, the broadcast address) and a DNS
+    answer containing one is evidence of tampering, not a destination.
+
+    Deliberately NOT here: loopback, RFC1918, ULA and CGNAT. A hosts-file
+    override or a corporate split-DNS answer legitimately uses those.
+    """
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if isinstance(a, ipaddress.IPv6Address) and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    if a.is_unspecified or a.is_multicast or a.is_reserved:
+        return True
+    if isinstance(a, ipaddress.IPv4Address) \
+            and a == ipaddress.IPv4Address("255.255.255.255"):
+        return True
+    return False
+
+
 def _public_hostname(host, excluded=()):
     """False for names that plausibly live on a LAN and may legitimately
     resolve to private addresses: single-label, private-ish suffixes,
@@ -239,6 +277,20 @@ class VerifiedNegative(ResolveError):
     """NXDOMAIN confirmed over a trusted channel (DoH / DNS-over-TCP).
     Falling back to plaintext/system DNS would risk serving poisoned data."""
     pass
+
+
+def no_addresses_reason(known=None):
+    """The REASON text after 'no addresses for <host> (...' .
+
+    "dead domain" is a verdict; an unreachable network is not. A bug-report
+    log for a machine that had just slept showed 80 WARNs reading "no
+    addresses (DNS unreachable or dead domain)" for hosts that resolve
+    fine on that machine every day - the text invited exactly the wrong
+    diagnosis. A KNOWN network outage says so."""
+    if known:
+        return ("the network is unreachable right now (network problem, "
+                "not a dead domain)")
+    return "DNS unreachable or dead domain"
 
 
 class _DoHConn:
@@ -492,6 +544,12 @@ class _DoHConn:
             # in another domain answer while keeping the ID (cache
             # poisoning); require the echoed question/flags to match too.
             if dnsmsg.response_matches_query(body, payload):
+                if _dns_truncated(body):
+                    # TC means the answer was CUT: using it means using a
+                    # partial address list (or letting a middlebox push us
+                    # onto UDP). A fresh session/next resolver retries.
+                    raise ResolveError(
+                        "truncated DoH response (TC set) - retrying")
                 return body
             raise ResolveError(
                 "DoH response question/flags do not match the query")
@@ -612,7 +670,23 @@ class Resolver:
         self._plain_fallback_count = 0
         self._tamper_events = 0
         self._blockpage_drops = 0
+        # SPOOFED/UNUSABLE ANSWERS dropped (0.0.0.0, multicast, reserved):
+        # counted and surfaced, because silently dropping them made a
+        # poisoned network look like an ordinary "site is down".
+        self._spoof_drops = 0
+        self._spoof_warned = {}               # host -> last WARN ts
         self._last_source = None
+        # network-down window: set when a resolver fails with
+        # WinError 10051/10065 (Wi-Fi/VPN down). While it is set the
+        # breaker does NOT demote resolvers - an outage is not a
+        # resolver problem (the reporting log demoted five resolvers
+        # during one unplug).
+        self._net_down_until = 0.0
+        # per-query CONSENSUS EVIDENCE (last lookup): which public
+        # servers refused the name and which plaintext server answered.
+        # Used to decide whether a negative answer may be cached at all.
+        self._last_nx_servers = []
+        self._last_udp_source = None
         self._pool_lock = threading.Lock()
         self._pool_max = profile().doh_pool_per_resolver  # hardware-scaled
         self._pending = {}                    # resolver -> conns being created
@@ -1020,6 +1094,14 @@ class Resolver:
             self._nx_flip_warned = {h: t for h, t in
                                     self._nx_flip_warned.items()
                                     if now - t <= 600}
+        # SAME BOOKKEEPING FOR THE SPOOF-WARN THROTTLE: it is one entry per
+        # OFFENDING HOST, so a poisoned/blocklisting network could grow it
+        # without bound for the life of the process (a slow RAM leak in the
+        # resolver, right where memory matters least).
+        if len(self._spoof_warned) > 256:
+            self._spoof_warned = {h: t for h, t in
+                                  self._spoof_warned.items()
+                                  if now - t <= 600}
 
     def _store_positive(self, host, qtype, expiry, ips, fresh=True):
         """Insert a positive answer. A fresh answer CLEARS a conflicting
@@ -1175,6 +1257,7 @@ class Resolver:
                 "bypassed": bypassed,
                 "tamper_events": self._tamper_events,
                 "blockpage_drops": self._blockpage_drops,
+                "spoof_drops": self._spoof_drops,
                 "filter_dns": filter_dns,
                 "filtered_dns": bool(filter_dns),
                 "last_source": self._last_source,
@@ -1202,6 +1285,11 @@ class Resolver:
                 self._doh_bypass.pop(host, None)   # expired — ask DoH again
                 bp = None
         bypass_doh = bp is not None
+        # per-query CONSENSUS EVIDENCE (reset every lookup): which public
+        # servers refused the name / which plaintext server answered - the
+        # caller needs it to decide whether a negative may be cached
+        self._last_nx_servers = []
+        self._last_udp_source = None
         try:
             if self.cfg.doh_enabled and not bypass_doh:
                 ips, ttl, doh_note = self._via_doh(host, qtype)
@@ -1274,7 +1362,7 @@ class Resolver:
         if not ips and verified_neg is None:
             ips, ttl = self._via_udp_dns(host, qtype)
             if ips:
-                source = "udp"
+                source = self._udp_source_label()
             else:
                 self.log.debug(
                     f"{host}: UDP DNS fallback produced no answer ({qtype})")
@@ -1367,7 +1455,7 @@ class Resolver:
                 reason = (verified_neg.split(": ", 1)[1]
                           if verified_neg.startswith(host + ": ") else verified_neg)
             else:
-                reason = "no addresses (DNS unreachable or dead domain)"
+                reason = no_addresses_reason()
             neg_ttl = 60 if unconfirmed_nx else (300 if verified_neg else 120)
             # A TOTAL DNS OUTAGE IS NOT A DEAD-DOMAIN VERDICT: no resolver
             # ever ANSWERED (no DoH note, no verified negative) — the
@@ -1383,6 +1471,17 @@ class Resolver:
             # keep their long ttls.
             if verified_neg is None and doh_note is None:
                 neg_ttl = 5
+            # A TOTAL OUTAGE IS A VERDICT ABOUT THE NETWORK, NOT THE DOMAIN:
+            # say so in the WARN the user reads (80 near-identical
+            # "dead domain" lines for hosts that resolve fine every other
+            # day is a bug report in itself).
+            try:
+                _down = bool(verified_neg is None and doh_note is None
+                             and self._network_down())
+            except Exception:      # noqa: BLE001 - wording only
+                _down = False
+            if _down:
+                reason = no_addresses_reason(known=True)
             # TAMPER-EVIDENT NEGATIVES: an NXDOMAIN for a host that had a
             # WORKING TLS-authenticated answer within the last hour is
             # suspicious — domains rarely go from resolving to nonexistent
@@ -1432,13 +1531,28 @@ class Resolver:
                     f"{host}: serving the last secure DNS answer for 30 s "
                     "instead of a suspicious NXDOMAIN.")
             if not ips:
-                self._store_negative(
-                host, qtype, now + neg_ttl, reason,
-                drop_positive=bool(
-                    verified_neg
-                    and not str(verified_neg).lower().startswith("error")
-                    and "unconfirmed" not in verified_neg),
-                name_level="NXDOMAIN" in str(verified_neg))
+                # EVIDENCE-GATED: a UDP/TCP timeout is not a verdict. A
+                # DoH VOTE (even an unconfirmed single-resolver NXDOMAIN)
+                # is authenticated evidence from a resolver we trust - but
+                # it is cached SHORT (60 s), never for the long ttl.
+                _vote = bool(verified_neg) and not str(
+                    verified_neg).lower().startswith("error")
+                if _vote:
+                    # CONFIRMED (two sources agreed): the full 300 s
+                    # verdict. UNCONFIRMED (one authenticated vote): 60 s.
+                    _conf = "unconfirmed" not in str(verified_neg)
+                    self._store_negative(
+                        host, qtype, now + (neg_ttl if _conf else min(neg_ttl, 60)),
+                        reason, drop_positive=_conf,
+                        name_level="NXDOMAIN" in str(verified_neg))
+                else:
+                    # TOTAL OUTAGE (no verdict from any transport): cache a
+                    # BRIEF refusal so a retry storm during a network flap
+                    # does not re-probe every second, but short enough that
+                    # the host works again seconds after the network is.
+                    self._stamp_negative(
+                        host, qtype, now, min(neg_ttl, 5), reason,
+                        drop_positive=False, allow_silence=True)
 
             # CROSS-TYPE last chance: a name can be AAAA-only
             # (brunhild.challenges.cloudflare.com: the A query is a verified
@@ -1598,6 +1712,14 @@ class Resolver:
         # applies to the plaintext fallbacks only. LAN-plausible names
         # (single-label, .local/.lan style, excluded domains) keep their
         # private answers.
+        # WHY "system" IS EXEMPT (deliberate, not an oversight): the OS
+        # resolver is the machine's OWN configured policy - corporate VPN
+        # split-DNS and hosts-file overrides legitimately return RFC1918
+        # for names that look public, and dropping those breaks intranet
+        # sites on exactly the networks HookIP is most useful on. The
+        # poison VALUES (0.0.0.0 / multicast / reserved) are still refused
+        # for system answers by the impossible-answer guard, and system
+        # answers are never cached longer than 60 s.
         # SPLIT-HORIZON FIX: the guard applies ONLY when DoH produced NO
         # verdict at all (doh_note None AND no DoH-driven verified
         # negative) — i.e. DoH was genuinely unreachable. When DoH itself
@@ -1651,13 +1773,50 @@ class Resolver:
             if not ips:
                 with self._lock:
                     self._blockpage_drops += 1
-                self._store_negative(
-                    host, qtype, now + 120,
+                self._stamp_negative(
+                    host, qtype, now, 120,
                     "the network's DNS filter answered with its block page")
                 raise ResolveError(
                     f"no addresses for {host} (the network's DNS filter — "
                     "Cisco Umbrella/OpenDNS — answered with its block page; "
                     "it is filtering this domain's DNS)")
+        # IMPOSSIBLE ANSWER GUARD (every source, including DoH): an
+        # unspecified / multicast / broadcast / reserved address is poison
+        # evidence whichever channel delivered it - the multicast trick
+        # that makes every connect fail with no diagnostic, a bogus
+        # broadcast record, or a reserved range nobody can reach. Placed
+        # AFTER the sinkhole/block-page filters so those keep their own,
+        # more precise diagnosis. Separate from the private-range guard
+        # above (that one is plaintext-only and deliberately allows
+        # loopback/RFC1918 for hosts-file and corporate split-DNS names).
+        impossible = [ip for ip in ips if _is_impossible_ip(ip)]
+        if impossible:
+            ips = [ip for ip in ips if not _is_impossible_ip(ip)]
+            with self._lock:
+                self._spoof_drops += 1
+                last_w = self._spoof_warned.get(host)
+                self._spoof_warned[host] = now
+            _ips_txt = ", ".join(impossible)
+            _src_txt = source or "?"
+            if last_w is None or now - last_w > 600:
+                self.log.warn(
+                    f"DNS answer for {host} from {_src_txt} points at "
+                    f"{_ips_txt} (unspecified/multicast/reserved) - "
+                    "dropped as a spoofed answer.")
+            self.log.debug(
+                f"resolve {host}: dropped impossible answer(s) "
+                f"{_ips_txt} from {_src_txt}")
+            if not ips:
+                self._stamp_negative(
+                    host, qtype, now, 60,
+                    "DNS answered with an unusable (spoofed) address")
+                raise ResolveError(
+                    f"no addresses for {host} (the DNS answer was "
+                    "unspecified/multicast/reserved - dropped as spoofed)")
+
+
+
+
         # the Secure-DNS degradation notice: warn once per 5 minutes when
         # DoH was enabled but a plaintext path produced the address (after
         # the sinkhole filter so a rejected answer never consumes the
@@ -1687,9 +1846,14 @@ class Resolver:
             # not get a permanent per-domain DoH bypass from a forgeable
             # plaintext answer. (A LAN-looking name still needs its local
             # resolver; private suffixes keep the fast bypass.)
-            self._force_ignore_doh(
-                host, f"secure DNS had no usable record ({doh_note}), "
-                "plaintext DNS answered")
+            # LOCAL AUTHORITY ONLY: the bypass must not be earned by a
+            # PUBLIC anycast server refusing a public name - on a filtered
+            # network that is exactly the injection, and it used to turn
+            # secure DNS OFF for the domain for the whole bypass window.
+            if not self._system_is_local_authority(source):
+                self._force_ignore_doh(
+                    host, f"secure DNS had no usable record ({doh_note}), "
+                    "plaintext DNS answered")
 
         # None -> sensible default. `ttl or 120` used to conflate a legit
         # 0-TTL answer with 'no TTL' and cache it for 120 s — same fix as
@@ -1702,14 +1866,108 @@ class Resolver:
         # poisoned address alive long after DoH recovered; a 60 s ceiling
         # lets the authenticated resolver correct it while still avoiding
         # a lookup storm during a real outage.
+        # SECURITY-DOWNGRADE FLOOR: while secure DNS is ENABLED, an
+        # answer that did not come from DoH can only be trusted for a
+        # short while. The 60 s ceiling below still let a forged answer
+        # survive a VPN reconnect; 30 s keeps the "cheap during an outage"
+        # benefit and halves the poison window. ("stale" is an
+        # authenticated DoH answer and is not affected.)
         if (self.cfg.doh_enabled and not stale_served
                 and source in ("tcp", "udp", "system")):
-            if ttl > 60:
-                ttl = 60
+            if ttl > self._PLAINTEXT_TTL_CAP:
+                ttl = self._PLAINTEXT_TTL_CAP
         self._store_positive(host, qtype, now + ttl, ips,
                               fresh=not stale_served)
         self.log.debug(f"resolve {host} -> {', '.join(ips[:4])} (ttl {ttl}s)")
         return list(ips)
+
+    def _udp_source_label(self):
+        """'udp' normally, 'udp:<ip>' when the answer came from the
+        NETWORK's own resolver (a DHCP/DNS-server address). The caller
+        uses that to tell a forgeable-by-anyone answer from the answer of
+        the authority the user already trusts for private names."""
+        ip = getattr(self, "_last_udp_source", None)
+        return f"udp:{ip}" if ip else "udp"
+
+    def _stamp_negative(self, host, qtype, now, ttl, reason,
+                        drop_positive=True, name_level=False,
+                        allow_silence=False):
+        """Cache a NEGATIVE answer only on EVIDENCE, never on silence.
+
+        The old chain cached `no addresses` for 60-120 s from a UDP
+        TIMEOUT: one dropped packet took a working site out for up to two
+        minutes and the proxy then told the user the name does not exist.
+        A negative is stamped only when
+          - DoH was OFF (nothing to verify against), or
+          - DoH produced a VERIFIED negative, or
+          - two plaintext servers agreed (the NX consensus), or
+          - the machine's own DNS server refused a LAN-looking name
+            (split horizon: that IS the local authority).
+        Otherwise nothing is cached and the next connection asks again.
+        """
+        cacheable = True
+        if self.cfg.doh_enabled and not allow_silence:
+            # a DoH-CONFIRMED negative is evidence on its own (the caller
+            # only passes drop_positive=False for a vote it distrusts)
+            cacheable = bool(drop_positive) or bool(
+                getattr(self, "_last_nx_servers", None)
+                or self._system_is_local_authority(
+                    "system" if getattr(self, "_last_udp_source", None)
+                    is None else f"udp:{self._last_udp_source}"))
+        if not cacheable:
+            self.log.debug(
+                f"{host}: negative answer not cached (no second opinion; "
+                "the next lookup re-asks instead of trusting a silence)")
+            return
+        self._store_negative(host, qtype, now + ttl, reason,
+                             drop_positive=drop_positive,
+                             name_level=name_level)
+
+    def _system_is_local_authority(self, source):
+        """True when the winning plaintext answer came from this
+        machine/network's OWN resolver rather than a public one.
+
+        A split-horizon corporate name (intranet.corp) has no public
+        record: DoH answers NODATA, and the LAN resolver is the only
+        authority. That is a legitimate per-domain bypass. The SAME
+        pattern over a PUBLIC anycast server (1.1.1.1, 8.8.8.8) is what
+        an on-path filter produces: it intercepts port 53, refuses the
+        name through the public server's IP, and the "plaintext answered"
+        rule then disabled secure DNS for that domain - a silent bypass.
+        """
+        src = str(source or "")
+        if src != "system" and not src.startswith("udp:"):
+            return False
+        ip = src.split(":", 1)[1] if ":" in src else ""
+        if ip and ip not in UDP_DNS_LAST_RESORT \
+                and ip not in TCP_DNS_FALLBACKS:
+            return True         # the network's own server answered
+        return self._dns_server_is_local()
+
+    def _dns_server_is_local(self):
+        """Is the system DNS server a LAN/loopback address (split DNS)?"""
+        try:
+            import ctypes
+            from ctypes import wintypes as wt
+            iphlp = ctypes.windll.iphlpapi
+            size = wt.ULONG(65536)
+            buf = ctypes.create_string_buffer(size.value)
+            if iphlp.GetNetworkParams(buf, ctypes.byref(size)) != 0:
+                return False
+            import ipaddress
+            for raw in str(buf.value.decode("mbcs", "replace")).split("\n"):
+                txt = raw.strip()
+                if not txt:
+                    continue
+                try:
+                    addr = ipaddress.ip_address(txt)
+                except ValueError:
+                    continue
+                if addr.is_loopback or addr.is_private:
+                    return True
+        except Exception:      # noqa: BLE001 - diagnostics only
+            return False
+        return False
 
     def _force_ignore_doh(self, host, reason):
         """Force-ignore secure DNS for ONE domain: for _BYPASS_TTL every
@@ -1767,8 +2025,40 @@ class Resolver:
     # the caller either uses a faster resolver's answer or fails while
     # the app can still retry.
     _SYSTEM_DNS_TIMEOUT = 6.0
+    # a plaintext (forgeable) answer may be cached this long while
+    # secure DNS is enabled
+    _PLAINTEXT_TTL_CAP = 30
     _CB_FAILS = 3 # consecutive failures before the cooldown
     _CB_COOLDOWN = 300.0   # seconds
+
+    def _stamp_net_down(self, exc):
+        """Mark a WHOLE-NETWORK outage (WinError 10051/10065).
+
+        ONLY the DoH candidate path used to stamp this, but on a real
+        outage the PLAINTEXT DNS attempts fail FIRST (the log shows
+        "TCP DNS 8.8.4.4/9.9.9.9/149.112.112.112 failed: 10051" and
+        only then a DoH demotion) - so every resolver still got demoted
+        for 5 minutes during the very outage the marker exists to
+        absorb. Stamping here too closes that ordering hole.
+        """
+        try:
+            if any(w in str(exc) for w in ("10051", "10065")):
+                self._net_down_until = time.time() + 30.0
+                self._net_down_seen = time.time()
+        except Exception:      # noqa: BLE001 - detection only
+            pass
+
+    def _network_down(self):
+        """True when the LAST lookups failed for NETWORK reasons.
+
+        WinError 10051/10065 ("unreachable network/host") is the Wi-Fi or
+        VPN being down, not this resolver misbehaving. The user's log shows
+        six such moments in four hours, each one demoting Cloudflare,
+        DNS.SB, AdGuard, ControlD, Google AND generating a WARN for every
+        host looked up meanwhile - noise that reads like a broken install.
+        """
+        return time.time() < getattr(self, "_net_down_until", 0.0)
+
 
     def _cb_note(self, name, ok):
         msg = None
@@ -1782,6 +2072,15 @@ class Resolver:
                     lvl = "ok"
                 self._cb_fail[name] = 0
                 self._cb_open.pop(name, None)
+                # OUTAGE ARTEFACTS ARE NOT EVIDENCE: cooldowns stamped
+                # while the whole network was unreachable say nothing
+                # about those resolvers, and keeping them made DNS stay
+                # degraded for 5 minutes right after the network came
+                # back - the moment the user is waiting for pages.
+                _nd = getattr(self, "_net_down_seen", 0.0)
+                if _nd and time.time() - _nd <= 300.0 and self._cb_open:
+                    self._cb_open.clear()
+                    self._net_down_seen = 0.0
             else:
                 fails = prev + 1
                 self._cb_fail[name] = fails
@@ -1793,13 +2092,18 @@ class Resolver:
                 # retried on EVERY lookup again (each miss a hedge slot
                 # + 0.4 s latency). Re-arm whenever the existing cooldown
                 # is absent or already expired.
-                if fails >= self._CB_FAILS:
+                if fails >= self._CB_FAILS and not self._network_down():
                     until = self._cb_open.get(name)
                     if until is None or time.time() >= until:
                         self._cb_open[name] = time.time() + self._CB_COOLDOWN
+                        # ROUND, NOT FLOOR: `// 60` printed "5.0 min" for
+                        # 300 s (a float floor) and would print "0.0 min"
+                        # for any sub-minute cooldown.
+                        _mins = round(self._CB_COOLDOWN / 60.0, 1)
+                        _mins = int(_mins) if _mins == int(_mins) else _mins
                         msg = (f"DoH {name}: failed {fails}× in a row — "
                                "demoted to LAST CHOICE in the resolver "
-                               f"order for {self._CB_COOLDOWN // 60} min "
+                               f"order for {_mins} min "
                                "(auto-retries; other resolvers keep serving)")
                         lvl = "warn"
         # LOG OUTSIDE the lock: the log sink writes to disk (fsync'd) —
@@ -2109,7 +2413,20 @@ class Resolver:
                 except (OSError, ResolveError) as cand_exc:
                     _cand_err = cand_exc
                     conn = None
+                    # STAMP EVERY CANDIDATE, NOT ONLY THE LAST: the
+                    # alternates are tried over the same dead network, and
+                    # with only the final one stamped a resolver whose
+                    # FIRST candidate said 10051 and whose third said
+                    # "connect timeout" was demoted anyway - the log's
+                    # "unreachable host" plus a "failed 3x, demoted" for
+                    # the same resolver in the same second.
+                    self._stamp_net_down(cand_exc)
             if conn is None:
+                # NETWORK-DOWN MARKER: an unreachable network/host is the
+                # CONNECTION, not this resolver. Stamp it so the
+                # breaker stops demoting resolvers (and so the
+                # per-host WARNs can say "network down").
+                self._stamp_net_down(_cand_err)
                 raise ResolveError(
                     f"{name}: no reachable endpoint ({_cand_err})")
             try:
@@ -2335,10 +2652,16 @@ class Resolver:
         53 only partly open' case)."""
         query = dnsmsg.encode_query(host, qtype)
         nx_seen: list = []
+        # Consensus evidence for the caller: which public servers said
+        # "no such name". Two agreeing servers are the same evidence the
+        # NX vote uses; the caller needs it to decide whether to STAMP
+        # a negative cache entry (and keep attackers from doing it).
+        refused: list = []
         # Fast fallback: public TCP DNS answers in milliseconds. The old
         # 20 s total could make a DNS outage stall the app for half a
         # minute after DoH already failed; 10 s still covers slow links.
         deadline = time.time() + 10.0  # total, not per server
+        _all_unreachable = True      # network outage, not a blocked port
         for ip in TCP_DNS_FALLBACKS:
             if time.time() >= deadline:
                 break
@@ -2372,10 +2695,15 @@ class Resolver:
                             f"TCP DNS {ip}: reply question/flags mismatch - "
                             "ignored")
                         continue
+                    if _dns_truncated(resp):
+                        self.log.debug(
+                            f"TCP DNS {ip}: truncated reply (TC) - ignored")
+                        continue
                     rcode, answers = dnsmsg.parse_response(resp,
                                                            qname=host)
                     if rcode == 3:
                         nx_seen.append(ip)
+                        self._last_nx_servers = list(nx_seen)
                         if len(nx_seen) >= 2:
                             if doh_nx_vote:
                                 raise VerifiedNegative(
@@ -2405,7 +2733,19 @@ class Resolver:
                         return ips, (_mt if _mt is not None else 120)
             except (OSError, ValueError) as exc:
                 self.log.debug(f"TCP DNS {ip} failed: {exc}")
+                self._stamp_net_down(exc)
+                if "10051" not in str(exc) and "10065" not in str(exc):
+                    _all_unreachable = False
                 continue
+        if _all_unreachable and not refused:
+            # EVERY plaintext server was UNREACHABLE (not blocking port 53):
+            # that is the network being down. The per-host "DNS fallback
+            # chain exhausted" line and the caller's no-address WARN both
+            # say "network or DNS problem, or a very new domain" - name
+            # the real one so a user does not chase a phantom dead domain.
+            self.log.debug(
+                f"{host}: every plaintext DNS server was unreachable "
+                "(network down), not a dead domain")
         return [], 120
 
     def _via_udp_dns(self, host, qtype):
@@ -2428,6 +2768,7 @@ class Resolver:
             except OSError as exc:
                 s.close()
                 self.log.debug(f"UDP DNS {ip} failed: {exc}")
+                self._stamp_net_down(exc)
                 continue
             s.close()
             if resp[:2] != qid:
@@ -2440,6 +2781,13 @@ class Resolver:
                     f"UDP DNS {ip}: reply question/flags/case mismatch - "
                     "ignored")
                 continue
+            if _dns_truncated(resp):
+                # UDP answers are 512-byte limited; a truncated section is
+                # a PARTIAL address list - and a spoofed TC is a cheap way
+                # to push the resolver onto a weaker channel.
+                self.log.debug(
+                    f"UDP DNS {ip}: truncated reply (TC) - ignored")
+                continue
             try:
                 rcode, answers = dnsmsg.parse_response(resp, qname=host)
                 # NXDOMAIN over plaintext UDP is NOT trusted (injectable)
@@ -2447,6 +2795,7 @@ class Resolver:
                     continue
                 ips = dnsmsg.extract_ips(answers, qtype)
                 if ips:
+                    self._last_udp_source = ip
                     self.log.debug(f"UDP DNS {ip}: {host} -> {ips[0]}")
                     _mt = _min_ttl(answers)
                     return ips, (_mt if _mt is not None else 120)
@@ -2559,6 +2908,7 @@ class Resolver:
             self._doh_bypass.clear()
             self._stale_since.clear()
             self._nx_flip_warned.clear()
+            self._spoof_warned.clear()
             self._alt_addrs.clear()
         with self._pool_lock:
             for pool in self._pool.values():

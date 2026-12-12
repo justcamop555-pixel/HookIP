@@ -78,3 +78,8 @@ HOOKIP_API int hookip_plan(uint32_t strategy,     // 0 = smart (GCM + one
                             int allow_partial, uint32_t chunk_size,
                             HookipHelloInfo* out, uint32_t* offsets,
                             uint32_t* lengths, uint32_t capacity);
+
+// In-binary verification: 0 = the helper really works. Called by
+// native.selfcheck() at startup so a damaged/foreign DLL is named
+// instead of trusted.
+HOOKIP_API int hookip_selftest(void);
