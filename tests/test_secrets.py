@@ -312,10 +312,10 @@ else:
 # run would train everyone to ignore the gate. A historical version of any
 # OTHER file gets no exemption at all, and neither does a real value inside
 # a historical version of this one (it is not in the fixture table).
-log = git("log", "--all", "-p", "--pretty=format:", b"\x00")
+log = git("log", "--all", "-p", "--pretty=format:\x1e")
 if log is not None:
     hist_found = []
-    for _chunk in log.split(b"\x00"):
+    for _chunk in log.split(b"\x1e"):
         text = _chunk.decode("utf-8", "replace")
         own = FIXTURE_FILE in text.split("\n", 1)[0]
         hist_found += findings_in(text, "<git history>", fixtures=own)
