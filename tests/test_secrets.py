@@ -117,15 +117,18 @@ PUBLISHED_PUBLISHABLE = re.compile(r"sb_publishable_BygVCMV5lAjaplFNzmEong_E8cfO
 # line slipped through, so the marker alone is NOT sufficient.
 SYNTHETIC = "SYNTHETIC-FIXTURE"
 FIXTURE_FILE = "tests/test_secrets.py"
-# The table is SPLIT on purpose: stored whole, this line would itself look
-# like the very key the gate hunts for (measured: it did, and the gate
-# reported its own reference table). Each entry is joined at runtime.
+# The table holds the FRAGMENTS the SAMPLE lines are built from: several
+# fake values are assembled with "+" so that no line of this file carries
+# a whole fake key in a shape the gate would flag on sight (stored whole,
+# the table itself was reported as a credential). A line qualifies only
+# when it carries the marker AND one of these exact literals.
 _FIXTURE_VALUES = ("sb" + "_secret_abcdefghijklmnop1234",
                    "IOSFODNN7" + "EXAMPLE",
-                   "1234567890" + "-abcdefghij",
-                   "admin" + ":hunter2hunter2" + "@db.x.co/p",
+                   "xoxb-" + "1234567890-abcdefghij",
+                   "admin" + ":hunter2hunter2",
                    "Zx9Qm2Lp8Rt4Vw" + "6Yb1Nc3Hd5Jf7Kg0Ss",
-                   "BEGIN RSA PRIVATE " + "KEY")
+                   "BEGIN RSA PRIVATE " + "KEY",
+                   '"sbp_"', '"ghp_"', "sk" + "-proj-", '"AIza"')
 
 
 def _is_fixture_line(line):
@@ -219,8 +222,9 @@ check("...and the same sample is NOT exempt in another file",
       bool(findings_in('KEY = "sb_secret_abcdefghijklmnop1234"  # SYNTHETIC-FIXTURE',
                        "hookip/app.py")),
       "the exemption is per-file")
-check("every fixture value belongs to a SAMPLE line the gate would flag",
-      all(any(v in line for _r, line in SAMPLE) for v in _FIXTURE_VALUES),
+check("every fixture fragment appears on a SAMPLE line",
+      all(any(v in line or v.strip("'\"") in line for _r, line in SAMPLE)
+          for v in _FIXTURE_VALUES),
       "an entry that matches no sample is dead weight")
 check("...and each exemption needs the marker, the file and a table value",
       # WITHOUT the marker it is reported even in this file...
@@ -314,11 +318,20 @@ else:
 # a historical version of this one (it is not in the fixture table).
 log = git("log", "--all", "-p", "--pretty=format:\x1e")
 if log is not None:
+    # A COMMIT PATCH IS ONE BLOB. `git log -p` did not split it at file
+    # boundaries here (measured: 159 chunks, and the one carrying this
+    # commit held every file plus the fixtures), so ownership is decided
+    # per HUNK: the line following a "diff --git" header, and the file that
+    # header names. Only a line inside this detector's own file may be a
+    # fixture; every other file in the same commit is judged normally.
     hist_found = []
-    for _chunk in log.split(b"\x1e"):
-        text = _chunk.decode("utf-8", "replace")
-        own = FIXTURE_FILE in text.split("\n", 1)[0]
-        hist_found += findings_in(text, "<git history>", fixtures=own)
+    _file = ""
+    for line in log.decode("utf-8", "replace").splitlines():
+        if line.startswith("diff --git"):
+            _file = line.split(" b/", 1)[-1].strip()
+            continue
+        hist_found += findings_in(line, f"<history:{_file}>",
+                                  fixtures=(_file == FIXTURE_FILE))
     # collapse to one report per rule: history repeats a file many times
     rules_hit = sorted({r for r, _l, _n in hist_found})
     check("NO credential appears anywhere in git history",
