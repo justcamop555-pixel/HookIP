@@ -1,0 +1,262 @@
+"""ONE implementation of the C++/Python boundary, shared by every caller.
+
+The accelerator (``HookIPNative.dll``) is optional: the app must run, and
+must run CORRECTLY, on the pure-Python path. That contract used to be
+copy-pasted into tlsfrag, proxy and native.py in slightly different
+shapes, which is how a caller drifts: one helper validated a plan, the
+next trusted it; one caught ``Exception``, the next caught two types.
+
+Everything here is deliberately tiny and total:
+  * ``plan()``       - the DLL's chosen strategy frozen once per record;
+  * ``with_native``  - call the DLL, translate ANY failure into ``None``;
+  * ``slices_of`` / ``joined`` - the pure-Python replay a plan must match;
+  * ``max_piece_in_hostname`` - the shared no-whole-hostname rule.
+
+WHAT IS NOT HERE ANY MORE: the docstring used to advertise ``Segment``
+and ``segments()`` - a segment type and a replay that were removed with
+their callers, leaving the module's own summary describing code nobody
+could import. ``plan()`` itself has no production caller either (tlsfrag
+plans through one combined call, native.plan_any_strategy, which returns
+the parse AND the plan at once); it stays because its cache contract is
+tested and it is the only frozen-plan path should a caller need one
+again. Everything the connection path really uses is exercised by
+test_native.py and test_native_fallback.py.
+
+No state, no locks, no I/O: a caller can use these on a hot path.
+"""
+from __future__ import annotations
+
+import threading
+from typing import Any, Callable, Iterable, Optional, Sequence
+
+# A plan is validated against the record it was built from; holding more
+# than a handful of records would only grow the cache on long sessions.
+_PLAN_CACHE_MAX = 256
+# A very small chunk size over a big post-quantum ClientHello can produce
+# a plan of many thousands of pieces. The callers used to treat a plan
+# over 512 parts as "not usable" and plan in Python instead, so freezing
+# such a plan would SILENTLY change what goes on the wire. Keep the
+# bound in one place: a plan above it is not cached NOR used.
+MAX_PLAN_PARTS = 512
+
+_plan_lock = threading.Lock()
+_plan_cache: dict = {}
+_plan_hits = 0
+_plan_falls = 0
+
+
+def with_native(fn: Optional[Callable[..., Any]], *args: Any) -> Any:
+    """Call a native helper; ANY failure (missing export, a raising
+    ctypes call, a broken DLL) returns ``None`` so the caller's Python
+    path runs. Never raises - the native call sits on every connection's
+    first flight."""
+    if fn is None:
+        return None
+    try:
+        return fn(*args)
+    except Exception:      # noqa: BLE001 - the fallback IS the contract
+        return None
+
+
+def slices_of(data: bytes, offsets: Sequence[int],
+              lengths: Sequence[int]) -> list:
+    """The pure-Python replay of a plan: byte slices, validated.
+
+    Raises ValueError on a plan that is not disjoint, ordered and inside
+    ``data`` - a native plan with any of those defects must never reach a
+    socket (it would drop, duplicate or reorder the ClientHello)."""
+    out = []
+    pos = 0
+    for off, ln in zip(offsets, lengths):
+        off, ln = int(off), int(ln)
+        if ln <= 0 or off != pos or off + ln > len(data):
+            raise ValueError("plan is not lossless")
+        out.append(data[off:off + ln])
+        pos = off + ln
+    if pos != len(data):
+        raise ValueError("plan is not lossless")
+    return out
+
+
+def joined(parts: Iterable[bytes]) -> bytes:
+    return b"".join(parts)
+
+
+def _load_level() -> int:
+    """The CPU/RAM verdict currently mirrored into the helper (0/1/2).
+
+    Read through the bridge's PYTHON mirror (a module-level int) rather
+    than a ctypes call: the hot path asks this on every connection and
+    the crossing alone costs more than the plan it guards. A missing or
+    broken bridge reads as 0 - "not loaded" - which only means the plan
+    cache keeps the plain strategy's plans, the safe direction.
+    """
+    try:
+        from . import native as _native
+        return int(_native.load_level())
+    except Exception:      # noqa: BLE001 - optional accelerator
+        return 0
+
+
+def _plan_key(data: bytes, strategy: str, chunk: int, load: int) -> tuple:
+    """The identity of a plan: the record, the strategy, the piece size
+    AND the load verdict.
+
+    THE LOAD LEVEL BELONGS IN THE KEY. A cached plan is replayed for the
+    same bytes, so leaving the verdict out mixed two different plans: a
+    cost-first plan built while the machine was hot (level 2) was served
+    as the ordinary scatter plan after it cooled down, and the reverse -
+    a scatter plan frozen while idle was replayed at level 2, exactly
+    when the cost-first path exists to avoid it. The cache is then wrong
+    in both directions for as long as the record stays cached.
+    """
+    return (len(data), hash(data), strategy, int(chunk), int(load))
+
+
+def plan(data: bytes, strategy: str, chunk_size: int,
+         native_plan: Optional[Callable[..., Any]]) -> Optional[list]:
+    """The DLL's segments for this record, frozen once per record.
+
+    Why cache: a browser retries the same ClientHello several times per
+    handshake (DPI kills, reconnect ladders), and every rebuild pays the
+    same ctypes boundary crossing plus offset validation. The KEY carries
+    the record's hash, so a plan can only ever be replayed against the
+    very bytes it was planned for.
+
+    Returns ``None`` (caller uses Python) when the helper is unavailable,
+    the strategy has no native implementation, or the plan is not
+    lossless."""
+    if native_plan is None or not data:
+        return None
+    key = _plan_key(data, strategy, chunk_size, _load_level())
+    with _plan_lock:
+        hit = _plan_cache.get(key)
+    if hit is not None:
+        _bump(hit=True)
+        return list(hit)
+    raw = with_native(native_plan, data, strategy, chunk_size)
+    parts = None
+    # the native bridge already proves a plan is contiguous and lossless
+    # (native.py); this re-checks the real invariant here - the pieces ARE
+    # the record, in order, nothing missing - so a future bridge change
+    # cannot hand a socket a broken plan.
+    if isinstance(raw, (list, tuple)) and raw and all(
+            isinstance(p, (bytes, bytearray)) for p in raw):
+        pieces = [bytes(p) for p in raw]
+        if joined(pieces) == data:
+            parts = pieces
+    if parts is not None and len(parts) > MAX_PLAN_PARTS:
+        # A usable native plan that is too fragmented to be worth it: say
+        # so, or the caller cannot tell this from "the helper is missing".
+        _note_native_fallback("too fragmented")
+        parts = None
+    _bump(hit=False)
+    if not parts:
+        if raw is None:
+            _note_native_fallback("declined")
+        return None
+    with _plan_lock:
+        if len(_plan_cache) >= _PLAN_CACHE_MAX:
+            _plan_cache.clear()
+        _plan_cache[key] = tuple(parts)
+    return parts
+
+
+def _bump(hit: bool) -> None:
+    global _plan_hits, _plan_falls
+    _plan_hits += int(hit)
+    _plan_falls += int(not hit)
+
+
+def _note_native_fallback(kind: str) -> None:
+    """Forward one fallback reason to the native bridge's counters.
+
+    Imported lazily: this module is on the hot path and must not drag the
+    ctypes bridge in just to count (native.py is already imported by every
+    caller that uses a native plan, so in practice this is a dict update).
+    """
+    try:
+        from . import native as _native
+        _native._note_fallback(kind)
+    except Exception:      # noqa: BLE001 - counting must never break a plan
+        pass
+
+
+def split_inside(a: int, b: int, pick: Callable[[int, int], int]) -> list:
+    """Split a part [a, b) into two pieces at ``pick(a, b)``.
+
+    The one operation the no-whole-hostname guarantee is built on: both
+    callers (Python's ``_ensure_sni_split`` and the C++ planner) must cut
+    inside the hostname, and the cut must be RANDOM - the same relative
+    byte on every connection is itself a fingerprint."""
+    cut = pick(a, b)
+    if not (a < cut < b):
+        cut = (a + b) // 2
+    return [(a, cut), (cut, b)]
+
+
+def python_plan(data: bytes, sni: tuple, chunk_size: int,
+                rng: Callable[[int, int], int]) -> list:
+    """The ``smart`` strategy in pure Python: pre-SNI whole, the hostname
+    in 1..n byte pieces, then the rest of the record whole.
+
+    Returns [(offset, length)] - the native planner and this one must
+    agree on the SHAPE (never a whole hostname in one piece), which
+    ``max_piece_in_hostname`` checks for both."""
+    start, end = int(sni[0]), int(sni[1])
+    n = max(1, min(255, int(chunk_size)))
+    span = []
+    if start > 0:
+        span.append((0, start))
+    i = start
+    while i < end:
+        size = rng(1, n)
+        if size < 1:
+            size = 1
+        if i + size > end:
+            size = end - i
+        # NEVER the whole hostname, even when n >= its length
+        if i == start and size == end - start and size >= 2:
+            size = 1 + (rng(1, end - start - 1) - 1) % (end - start - 1)
+        span.append((i, i + size))
+        i += size
+    if end < len(data):
+        span.append((end, len(data)))
+    return span
+
+
+def max_piece_in_hostname(parts: Sequence[bytes], start: int,
+                          end: int) -> int:
+    """The longest single piece that lies INSIDE the hostname range.
+
+    The contract the user's bypass rests on: this must always be smaller
+    than the hostname. Returns the hostname length for a plan that puts
+    it in one piece."""
+    worst = 0
+    pos = 0
+    for p in parts:
+        a, b = pos, pos + len(p)
+        pos = b
+        lo, hi = max(a, start), min(b, end)
+        worst = max(worst, hi - lo)
+    return worst
+
+
+def replay_is_exact(data: bytes, parts: Sequence[bytes]) -> bool:
+    """True when the pieces are exactly the record, in order, no gaps."""
+    return joined(parts) == data
+
+
+def plan_stats() -> dict:
+    """Counters for diagnostics/tests: how often a plan was reused."""
+    with _plan_lock:
+        return {"hits": _plan_hits, "misses": _plan_falls,
+                "cached": len(_plan_cache)}
+
+
+def reset_plan_cache() -> None:
+    """Test hook: forget frozen plans and their counters."""
+    global _plan_hits, _plan_falls
+    with _plan_lock:
+        _plan_cache.clear()
+        _plan_hits = _plan_falls = 0

@@ -549,10 +549,14 @@ def test_do_restore_paces_retries():
         t0 = time.time()
         ok = wd._do_restore(path, '{"ProxyEnable": 0}')   # rewritable memory
         elapsed = time.time() - t0
-    check("rewritable backup: 3 attempts made", len(calls) == 3, str(calls))
-    # old bug: rewrite success skipped the pause -> 3 attempts in <100 ms
+    # THE BUDGET MUST OUTLAST A LATE BACKUP, not count to three. The old
+    # 3-attempt / 1.5 s budget missed any backup that became readable
+    # after 1.5 s — the exact window an End task creates while the app is
+    # still writing it. Asserting "exactly 3 attempts" locked that in.
+    check("rewritable backup: retries continue for at least 8 s",
+          len(calls) >= 4, f"{len(calls)} attempts")
     check("every failed attempt is paced (transient locks are outlasted)",
-          elapsed >= 1.0, f"elapsed={elapsed:.2f}s")
+          elapsed >= 8.0, f"elapsed={elapsed:.2f}s")
 
 
 # ---- 11. twin stand-down cleans up the mutex/handles it acquired -------

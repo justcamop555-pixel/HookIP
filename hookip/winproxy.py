@@ -19,6 +19,7 @@ import time
 import winreg
 
 from . import directlist
+from . import dnsmsg
 
 
 # One properly-configured kernel32 for ALL handle work in the app.
@@ -345,9 +346,12 @@ def system_bypass_suffixes(override):
                 or any(c in s for c in "\"'\\;")):
             continue
         if any(ord(c) > 127 for c in s):
-            try:
-                s = s.encode("idna").decode("ascii")
-            except (UnicodeError, OSError):
+            # label-wise (dnsmsg): the wire form of what WinINET matches.
+            # The whole-name codec REFUSES a valid 63-byte label and
+            # raises, and the old handler then DROPPED the entry - a
+            # bypass the user configured silently stopped existing.
+            s = dnsmsg.idna_name(s)
+            if not s:
                 continue
         if s not in out:
             out.append(s)
@@ -461,14 +465,8 @@ def _env_no_proxy_entries(excluded, extra=()):
             # compare the punycode wire form — a UTF-8 NO_PROXY entry
             # would never match the punycode hostname the tool sees
             # (the excluded IDN site stayed fragmented through HookIP
-            # for CLI tools only)
-            try:
-                s = ".".join(
-                    l if (not l or l.startswith("*"))
-                    else l.encode("idna").decode("ascii")
-                    for l in s.split("."))
-            except (UnicodeError, OSError):
-                continue       # unencodable -> the other sides can't either
+            # for CLI tools only). Same label-wise helper as the tunnel.
+            s = dnsmsg.idna_name(s)
         if s in out or s in ("localhost", "127.0.0.1"):
             continue           # dedupe; base entries are already covered
         out.append(s)
@@ -1369,7 +1367,16 @@ def winhttp_proxy_string():
     launchers, background services) bypass HookIP entirely and go
     straight into the network's filter. Best-effort: never raises.
     Only POSITIVE matches warn (a localized 'direct access' output stays
-    silent rather than warn falsely)."""
+    silent rather than warn falsely).
+
+    WINHTTP -1 MEANS DIRECT: Windows writes the service proxy into
+    HKLM\\...\\Services\\CurrentControlSet\\Services\\WinHttp?\\...
+    \\Parameters\\ProxyServer, and `netsh winhttp reset proxy` stores the
+    ASCII value "-1" there, which its own reader treats as 'no proxy'.
+    A check for a non-empty value would therefore warn that the WinHTTP
+    proxy "is set to -1" at the top of every clean school image — a false
+    alarm that sends the user to an admin command that changes nothing.
+    """
     try:
         r = subprocess.run(
             ["netsh", "winhttp", "show", "proxy"],
@@ -1380,6 +1387,8 @@ def winhttp_proxy_string():
         for line in r.stdout.splitlines():
             if "Proxy Server" in line and ":" in line:
                 val = line.split(":", 1)[1].strip()
+                if val in ("-1", "0"):
+                    return None         # WinHTTP's own 'direct'
                 return val or "configured"
         return None
     except Exception:  # noqa: BLE001 — diagnostics are best-effort
@@ -1420,6 +1429,91 @@ def winhttp_target_dead(value):
         return False
 
 
+_PORT_CACHE_LOCK = __import__("threading").Lock()
+#: port -> (live, when). A LIVE verdict is trusted for a while (that is
+#: what stops the probe from filling the peer's accept queue); a DEAD one
+#: is forgotten fast, because a proxy that starts listening must be
+#: noticed before any caller concludes it must "fix" the user's settings.
+_PORT_CACHE: dict = {}
+_PORT_CACHE_TTL = 1.5          # seconds, for a LIVE verdict
+_PORT_CACHE_TTL_DEAD = 0.25    # seconds, for a DEAD verdict
+
+
+def forget_port_probe(port=None):
+    """Drop the cached liveness verdict for `port` (or all of them).
+
+    Called when HookIP's own listener starts or stops: the cached verdict
+    describes the port BEFORE that change, and a "dead" entry left there
+    would make the very next check report a brand-new listener as gone.
+    """
+    with _PORT_CACHE_LOCK:
+        if port is None:
+            _PORT_CACHE.clear()
+        else:
+            try:
+                _PORT_CACHE.pop(int(port), None)
+            except (TypeError, ValueError):
+                _PORT_CACHE.clear()
+
+
+def _loopback_port_bound(port):
+    """True/False when Windows can tell us whether 127.0.0.1:<port> is in
+    LISTEN, None when the TCP table cannot be read.
+
+    Reads the IPv4 TCP table with GetExtendedTcpTable — no connection is
+    opened, so this can never queue anything in a proxy's accept backlog
+    (see proxy_port_listening for why that mattered). Loopback only: this
+    answers "is the port I am about to judge bound", never "is the host up"."""
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        AF_INET = 2
+        TCP_TABLE_OWNER_PID_LISTENER = 3
+        MIB_TCP_STATE_LISTEN = 2
+        NO_ERROR = 0
+
+        class _ROW(ctypes.Structure):
+            _fields_ = [("dwState", wt.DWORD), ("dwLocalAddr", wt.DWORD),
+                        ("dwLocalPort", wt.DWORD), ("dwRemoteAddr", wt.DWORD),
+                        ("dwRemotePort", wt.DWORD), ("dwOwningPid", wt.DWORD)]
+
+        size = wt.DWORD(0)
+        iphlp = ctypes.WinDLL("iphlpapi.dll")
+        fn = iphlp.GetExtendedTcpTable
+        rc = fn(None, ctypes.byref(size), False, AF_INET,
+                TCP_TABLE_OWNER_PID_LISTENER, 0)
+        if rc not in (NO_ERROR, 122):      # 122 = ERROR_INSUFFICIENT_BUFFER
+            return None
+        buf = ctypes.create_string_buffer(max(int(size.value), 8))
+        rc = fn(buf, ctypes.byref(size), False, AF_INET,
+                TCP_TABLE_OWNER_PID_LISTENER, 0)
+        if rc != NO_ERROR:
+            return None
+        count = ctypes.cast(buf, ctypes.POINTER(wt.DWORD)).contents.value
+        if count > int(size.value) // ctypes.sizeof(_ROW):
+            return None                    # implausible: do not trust it
+        rows = ctypes.cast(ctypes.byref(buf, ctypes.sizeof(wt.DWORD)),
+                           ctypes.POINTER(_ROW))
+        want = int(port)
+        for i in range(count):
+            row = rows[i]
+            if row.dwState != MIB_TCP_STATE_LISTEN:
+                continue
+            # the port is stored in NETWORK byte order in the low 16 bits
+            bound_port = ((row.dwLocalPort & 0xFF) << 8) | (
+                (row.dwLocalPort >> 8) & 0xFF)
+            if bound_port != want:
+                continue
+            addr = row.dwLocalAddr
+            # loopback (127.0.0.0/8) or ANY (0.0.0.0): both are reachable
+            # at 127.0.0.1:<port>, which is the only thing callers ask
+            if addr == 0 or (addr & 0xFF) == 127:
+                return True
+        return False
+    except Exception:      # noqa: BLE001 - fall back to the connect probe
+        return None
+
+
 def proxy_port_listening(port):
     """Is anything accepting TCP connections on 127.0.0.1:<port>?
 
@@ -1428,13 +1522,139 @@ def proxy_port_listening(port):
     'our listener died but another proxy took the port' (leave the
     system proxy alone — it may be the other tool's config). A probe
     FAILURE returns False (restore): a broken internet is recoverable
-    by a restore; a silently left dead proxy is not."""
+    by a restore; a silently left dead proxy is not.
+
+    A CONNECT PROBE LEAVES A CONNECTION BEHIND, and that made a LIVE
+    proxy read as DEAD. Each call completed a handshake into the peer's
+    accept queue and then dropped it; nothing on the far side accepts
+    just to be probed, so those half-open entries pile up. Once the
+    queue is full the kernel refuses new SYNs and connect_ex starts
+    failing — measured on a never-accepting listener with a 1-slot
+    backlog: True, then False, False, False... and on a real backlog of
+    8 the ninth probe failed. Every caller then acted on a false verdict:
+    the dead-entry rescue would clear a WORKING Clash/Fiddler proxy,
+    accept-death would report a healthy listener as gone, and the
+    identity probe would say 'none' for a live impostor check.
+
+    A connect still tells us "something is bound and listening" — but
+    only the FIRST one can, so remember the verdict briefly and let the
+    cache absorb the repeat reads the guard ticks make (they ask several
+    times a second). A dead port still reports dead as soon as the short
+    cache expires.
+
+    ASK THE OS FIRST. A connect fails for reasons that have nothing to do
+    with a dead listener: a full accept queue (the backlog case above), a
+    listening socket that is momentarily not accepting, a peer mid-start.
+    The question callers actually ask is "is anything BOUND and
+    LISTENING", and Windows answers that directly from the TCP table —
+    no connection is opened, nothing is queued, and a busy proxy cannot
+    be mistaken for a dead one. The connect probe is kept only as a
+    fallback for when the table cannot be read."""
+    try:
+        port_i = int(port)
+    except (TypeError, ValueError):
+        return False
+    now = time.time()
+    with _PORT_CACHE_LOCK:
+        hit = _PORT_CACHE.get(port_i)
+        if hit is not None:
+            ttl = _PORT_CACHE_TTL if hit[0] else _PORT_CACHE_TTL_DEAD
+            if now - hit[1] < ttl:
+                return hit[0]
+    bound = _loopback_port_bound(port_i)
+    if bound is not None:
+        with _PORT_CACHE_LOCK:
+            if len(_PORT_CACHE) > 32:
+                _PORT_CACHE.clear()
+            _PORT_CACHE[port_i] = (bound, now)
+        return bound
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    # a SHORT timeout: this runs on the UI thread's guard ticks, and an
+    # unroutable/filtered loopback connect must not stall a frame
     s.settimeout(0.3)
     try:
-        return s.connect_ex(("127.0.0.1", int(port))) == 0
+        live = s.connect_ex(("127.0.0.1", port_i)) == 0
     except OSError:
-        return False
+        live = False
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+    with _PORT_CACHE_LOCK:
+        if len(_PORT_CACHE) > 32:
+            _PORT_CACHE.clear()
+        _PORT_CACHE[port_i] = (live, now)
+    return live
+
+
+def proxy_identity(port, token, timeout=0.4):
+    """'ours' | 'none' | 'foreign' - who is really listening on our port?
+
+    ``proxy_port_listening`` only says SOMETHING accepts on the port. A
+    tamper that kills HookIP's listener and starts its own on the same
+    port leaves the registry looking perfect, so every value-level check
+    still reports 'running and protected' while all traffic goes through
+    the impostor. Asking the listener for this session's token proves
+    identity: only HookIP answers ``/<token>.alive``.
+
+    Returns 'none' when nothing listens, 'ours' on the exact reply, else
+    'foreign'. Never raises - a probe must not break a guard tick.
+    """
+    tok = str(token or "")
+    if not tok:
+        return "none"
+    try:
+        port_i = int(port)
+    except (TypeError, ValueError):
+        return "none"
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    # TWO BUDGETS. The CONNECT and the FIRST BYTE get the short one; only a
+    # listener that has STARTED answering earns the longer reply budget.
+    # Measured (standard user): a silent squatter - accepts, never answers -
+    # held the caller for the whole timeout, 403-414 ms with timeout=0.4,
+    # because `settimeout(timeout)` ran again before the first `recv`.
+    # HookIP's own listener answers in 0.3-0.7 ms, so a reply that has not
+    # started after ~150 ms is not ours. Now: ours 0.3-0.8 ms, silent
+    # 139-157 ms, headers-then-silence bounded at ~217 ms.
+    _short = min(0.15, max(0.05, float(timeout) / 3.0))
+    s.settimeout(_short)
+    try:
+        if s.connect_ex(("127.0.0.1", port_i)) != 0:
+            return "none"
+        s.setblocking(True)          # a blocking socket, never a poll loop
+        s.settimeout(_short)          # (and re-arm it after connect_ex)
+        s.sendall(b"GET /" + tok.encode("ascii", "ignore")
+                  + b".alive HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  b"Connection: close\r\n\r\n")
+        # 1) the FIRST byte has the short budget (see above)
+        try:
+            part = s.recv(256)
+        except OSError:
+            return "foreign"          # silence: not our listener
+        if not part:
+            return "foreign"          # closed without answering
+        data = part
+        # 2) the REST of a genuine reply keeps the caller's timeout. A
+        # server that sends its headers and THEN goes quiet is as foreign
+        # as a silent one: it never sends the token. Measured 404 ms
+        # before this cap (the loop ran to the caller's timeout).
+        s.settimeout(min(float(timeout), 0.2))
+        _reply_deadline = time.time() + min(float(timeout), 0.2)
+        while b"hookip" not in data and time.time() < _reply_deadline:
+            try:
+                part = s.recv(256)
+            except OSError:
+                break                 # went quiet: no token, not ours
+            if not part:
+                break
+            data += part
+            if len(data) > 4096:
+                break
+        return "ours" if b"hookip\n" in data.split(b"\r\n\r\n", 1)[-1] \
+            else "foreign"
+    except OSError:
+        return "foreign"
     finally:
         try:
             s.close()
@@ -1977,6 +2197,18 @@ class SessionEndWatcher:
         idle = self._input_idle_s()
         if idle is None:
             return                         # unknown: never guess
+        # A SESSION BORN DELIVERED IS NOT A SLEEP. When HookIP starts on a
+        # machine nobody has touched for a while (a desktop left alone for
+        # a minute - normal), the FIRST reading already exceeds the idle
+        # threshold. That is a state, not a transition: the user did not
+        # just walk away from a proxy they started, so this must not pull it
+        # down the instant Start finishes (the log showed "HookIP is ready -
+        # proxy running" immediately followed by "Sleep / lid close
+        # detected ... Proxy stopped"). A session that started with the user
+        # at the keyboard keeps the original behavior, where even the first
+        # long reading is a real sleep.
+        if not self._suspend_fired and getattr(self, "_born_idle", False):
+            return
         now = time.time()
         with self._idle_lock:
             out = self._idle_verdict(idle, now)
@@ -2016,6 +2248,30 @@ class SessionEndWatcher:
                 self._ready.clear()
                 self._hwnd = 0
                 self._start_calls = 0
+            # TAKE THE BASELINE NOW. _idle_allowed() compares "how idle the
+            # user was when this watcher started" against a ten-minute
+            # ceiling, but NOTHING ever set that baseline (sight() had no
+            # caller), so it read None - which the comparison treats as
+            # "a live user". Record it, and note whether the session was
+            # BORN already idle: such a session must not judge its first
+            # reading as a sleep (see _probe_idle). Idle is judged on the
+            # same ceiling as _idle_allowed, so a machine left alone for
+            # longer than that stays unwatched, exactly as before.
+            # _input_idle_s is a STATICMETHOD: calling it through `self`
+            # would pass an extra argument (that TypeError is swallowed by
+            # this try/except and start() would return False silently).
+            _seed = type(self)._input_idle_s()
+            self._start_sighted = _seed
+            try:
+                self._born_idle = bool(
+                    _seed is not None
+                    and self._IDLE_GAP_S <= _seed <= self._IDLE_START_MAX)
+                with self._idle_lock:
+                    self._idle_last = _seed if _seed is not None else 0.0
+                    self._idle_at = time.time()
+                    self._idle_last_gap = 0.0
+            except Exception:              # noqa: BLE001 - guard only
+                self._born_idle = False
             self._armed = []
             self._thread = threading.Thread(target=self._proc,
                                            args=(self._armed,),
@@ -2481,13 +2737,10 @@ def _norm_override_pattern(p):
     elif p.count(":") == 1 and p.split(":", 1)[1].isdigit():
         p = p.split(":", 1)[0]
     if any(ord(c) > 127 for c in p):
-        try:
-            p = ".".join(
-                l if (not l or l.startswith("*"))
-                else l.encode("idna").decode("ascii")
-                for l in p.split("."))
-        except (UnicodeError, OSError):
-            pass
+        # the shared rule (dnsmsg.idna_name): per label, never raises, and
+        # '*' labels pass through - it used to keep a MIXED UTF-8/punycode
+        # name when the codec raised (silent 'pass').
+        p = dnsmsg.idna_name(p)
     return p
 
 
@@ -3000,6 +3253,22 @@ def notify_running_instance(event_name=None):
     return ok
 
 
+def pac_url_is_ours(ac, port, token):
+    """True only for HookIP's EXACT PAC URL (scheme, host, port and path).
+
+    THE TOKEN IS NOT A SECRET AND NOT A PROOF: it sits in plain sight in
+    HKCU, so any same-user program can read it and point AutoConfigURL at
+    `http://evil.example/<token>.pac`. A `token in url` test calls that
+    "ours", which is precisely the silent PAC bypass the anti-tamper check
+    must catch (the fast guard and _is_ours disagreeing about the same
+    value was a real conflict). Compare the whole URL instead: HookIP
+    writes this string verbatim and Windows never reformats it.
+    """
+    if not (ac and port and token):
+        return False
+    return str(ac).strip() == f"http://127.0.0.1:{port}/{token}.pac"
+
+
 def _is_ours(vals, port=None, pac_token=""):
     """Is this proxy configuration one HookIP set itself?
 
@@ -3017,9 +3286,7 @@ def _is_ours(vals, port=None, pac_token=""):
         # can read the token from the registry and point AutoConfigURL at
         # its own host/path/token.pac. Matching only token+suffix would
         # call that 'ours' and let it silently bypass HookIP.
-        expected_pac = (f"http://127.0.0.1:{port}/{pac_token}.pac"
-                        if pac_token else "")
-        ac_ours = bool(expected_pac) and ac.strip() == expected_pac
+        ac_ours = pac_url_is_ours(ac, port, pac_token)
         if ps or ac:
             # ALL configured mechanisms must be ours. A PAC outranks the
             # manual proxy in WinINET, so 'ProxyServer is ours' + a foreign
@@ -3200,16 +3467,25 @@ def ensure_restore_safety():
     BOTH (cheap: one stat + two registry calls) on the running session's
     periodic tick, so the belt is repaired instead of assumed.
 
-    Never raises; returns True when both are in place."""
-    ok = False
+    Never raises; returns True only when the script is READABLE and the
+    RunOnce value names it. A script that cannot be rebuilt is a FAILURE:
+    the old code re-armed RunOnce anyway and returned True, so a deleted
+    backup + deleted script (AV quarantine, a cleaner) looked healed while
+    a crash would have left the dead proxy in place for good."""
+    # READABILITY, not existence: an icacls /reset /T style inheritance
+    # reset leaves the folder inaccessible - the script exists and the
+    # app cannot open it, so a crash restore would silently do nothing.
+    ok = os.path.isfile(RESTORE_CMD) and file_readable_now(RESTORE_CMD)
+    if not ok:
+        try:
+            ok = bool(rebuild_restore_cmd() and file_readable_now(RESTORE_CMD))
+        except Exception:       # noqa: BLE001 - a repair must never raise
+            ok = False
+    if not ok:
+        # arming RunOnce at a script that does not exist is worse than
+        # nothing: it hides the failure until the next crash
+        return False
     try:
-        # READABILITY, not existence: an icacls /reset /T style inheritance
-        # reset leaves the folder inaccessible - the script exists and the
-        # app cannot open it, so a crash restore would silently do nothing.
-        if not os.path.isfile(RESTORE_CMD) or not file_readable_now(RESTORE_CMD):
-            ok = rebuild_restore_cmd() and file_readable_now(RESTORE_CMD)
-        else:
-            ok = True
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUNONCE_PATH, 0,
                             winreg.KEY_QUERY_VALUE) as k:
             val, _t = winreg.QueryValueEx(k, RUNONCE_NAME)
@@ -3218,9 +3494,11 @@ def ensure_restore_safety():
     except OSError:
         ok = False
     if not ok:
-        set_runonce()
-        ok = True
-    return ok
+        try:
+            set_runonce()
+        except Exception:       # noqa: BLE001 - reported through the result
+            return False
+    return True
 
 
 def rebuild_restore_cmd():
@@ -3419,9 +3697,13 @@ class Watchdog:
             if is_alive:
                 fresh.append(p)
             else:
-                fresh.append(self._spawn(
-                    base_args + [f"{self.beat_name}_{i}"], flags, env))
-                respawned += 1
+                new_p = self._spawn(
+                    base_args + [f"{self.beat_name}_{i}"], flags, env)
+                fresh.append(new_p)
+                if new_p is not None:
+                    # a FAILED spawn is not a respawn: counting it made the
+                    # app log 'crash protection kept' with both twins dead
+                    respawned += 1
         if self._procs is snapshot:
             self._procs = fresh
             self._proc = next((p for p in fresh if p is not None), None)

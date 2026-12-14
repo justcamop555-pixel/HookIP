@@ -150,6 +150,10 @@ with tempfile.TemporaryDirectory() as d:
     lg.attach_file(os.path.join(d, "s.hlog"))
     counting = _CountFlush(lg._file)
     lg._file = counting
+    # This block asserts the PER-LINE flush policy; the burst batching
+    # (see _CRYPT_BATCH) folds consecutive writes into one blob, which is
+    # a different contract and is covered by its own section below.
+    lg._CRYPT_BURST_WINDOW = 0.0
     with mock.patch.object(dg, "encrypt_line", _fake_encrypt):
         lg.debug("d1")           # first debug flushes (last_flush reset)
         lg._last_flush = time.monotonic()   # simulate "flushed just now"
@@ -231,6 +235,101 @@ check('counts: warnings and errors are counted',
       lg.counts() == (2, 1), str(lg.counts()))
 check('counts: info/ok do not count', lg.counts()[0] == 2,
       str(lg.counts()))
+
+print()
+# 10. BATCHED SESSION-LOG SINK (see logutil._CRYPT_BATCH).
+# DPAPI CryptProtectData costs ~0.32 ms per call (an OS round trip), so a
+# connection burst used to pay that PER LINE on the writer's thread
+# (measured 235 ms for 600 entries). Consecutive writes now fold into one
+# blob. These checks pin BOTH halves: the speed AND everything the
+# per-line sink guaranteed (nothing lost, order kept, per-line encrypted
+# at rest, warn/error never delayed, a stalled tail still lands).
+if sys.platform == "win32":
+    import hookip.dataguard as real_dg
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "burst.hlog")
+        lg = lu.Log(maxlen=6000)
+        lg.attach_file(path)
+        N = 400
+        t0 = time.perf_counter()
+        for i in range(N):
+            lg.info(f"burst line {i} host{i}.example.com 1234 bytes")
+        _dt = (time.perf_counter() - t0) * 1000
+        # 0.32 ms/line was the old floor; batching measures ~0.03 ms/line.
+        # A generous bound still fails loudly if batching is removed.
+        check("burst sink: a 400-line burst costs well under the "
+              "per-line DPAPI floor",
+              _dt < 0.15 * N, f"{_dt:.1f} ms for {N} lines")
+        _queued = len(lg._plainq)
+        check("burst sink: lines really were batched, not written one by one",
+              _queued > 0, f"queued {_queued}")
+        lg.close_file()
+        lg.flush_pending()
+        _body = []
+        _bad = 0
+        with open(path, encoding="utf-8") as fh:
+            for _raw in fh:
+                _raw = _raw.rstrip("\n")
+                if not _raw:
+                    continue
+                _txt = real_dg.decrypt_line(_raw)
+                if not isinstance(_txt, str):
+                    _bad += 1
+                    continue
+                _body.extend(_txt.split("\n"))
+        check("burst sink: every blob decrypts", _bad == 0, f"{_bad} bad")
+        _nums = [int(ln.split("burst line ")[1].split()[0])
+                 for ln in _body if "burst line" in ln]
+        check("burst sink: no line lost", len(_nums) == N, str(len(_nums)))
+        check("burst sink: order preserved", _nums == sorted(_nums))
+        check("burst sink: contiguous", _nums == list(range(N)))
+
+    # warn/error must never wait behind a batch: they are the lines a
+    # crash post-mortem needs.
+    with tempfile.TemporaryDirectory() as d:
+        lg = lu.Log()
+        lg.attach_file(os.path.join(d, "w.hlog"))
+        counting = _CountFlush(lg._file)
+        lg._file = counting
+        lg._mark_crypt_write()
+        with mock.patch.object(dg, "encrypt_line", _fake_encrypt):
+            lg.info("batched info")          # inside the burst window
+            _before = counting.flushes
+            lg.warn("must not wait")
+            check("burst sink: warn writes and flushes immediately, never "
+                  "queued", counting.flushes > _before,
+                  f"{_before} -> {counting.flushes}")
+            lg.error("must not wait either")
+            check("burst sink: error never queued either",
+                  len(lg._plainq) == 0 or all(
+                      "must not wait" not in p for p in lg._plainq),
+                  str(lg._plainq))
+        lg.close_file()
+
+    # a stalled tail (a burst that ended below the batch size) must still
+    # reach the file, which is what the app's shared tick calls.
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "tail.hlog")
+        lg = lu.Log()
+        lg.attach_file(path)
+        for i in range(5):
+            lg.info(f"tail {i}")
+        lg._mark_crypt_write()
+        lg.info("tail last")
+        check("burst sink: a short queue reports pending lines",
+              lg.has_pending_lines() is True)
+        lg.flush_pending()
+        check("burst sink: flushing clears the queue",
+              lg.has_pending_lines() is False)
+        lg.close_file()
+        with open(path, encoding="utf-8") as fh:
+            _all = "".join(str(real_dg.decrypt_line(ln.rstrip("\n")) or "")
+                           for ln in fh if ln.strip())
+        check("burst sink: the tail reached the file after a flush",
+              "tail last" in _all, _all[-80:])
+else:
+    print("SKIP burst sink checks (non-Windows)")
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

@@ -291,6 +291,81 @@ def main():
                 empty.append((idx, "after-retry"))
         check("after retry: every tab still has its content",
               not empty, str(empty[:5]))
+
+        # ---- EVERY TAB: prefetch, redraw and load --------------------
+        # "improve pre redraw, redraw, and load in every tab". Measured
+        # per tab rather than assumed:
+        #  * PRE-REDRAW: a tab's pre-apply pass must be cheap and must not
+        #    raise. It runs on the 40 ms chain, so anything slow there is
+        #    felt as a stall on every tab, not just the visible one.
+        #  * REDRAW: an idle frame on an already-built tab must be free
+        #    (the dirty flags are clear, nothing repaints). A non-trivial
+        #    idle frame is the "repaints with no new work" bug.
+        #  * LOAD: opening a tab that is already built must not rebuild it
+        #    (that was the slow first-open path, paid again on every
+        #    visit).
+        _tab_names = {str(app.nb.tab(t, "text")).strip(): t
+                      for t in app.nb.tabs()}
+        _holders = {"Dashboard": None, "Activity log": "logf",
+                    "Settings": "setf", "Diagnostics": "diagf",
+                    "FAQ": "faqf"}
+        print()
+        for _name, _tid in _tab_names.items():
+            _key = _holders.get(_name)
+            app.nb.select(_tid)
+            app._on_tab_changed()
+            root.update()
+            # settle any deferred work this tab scheduled
+            _settle_end = time.time() + 0.6
+            while time.time() < _settle_end:
+                root.update()
+                time.sleep(0.01)
+            try:
+                _t0 = time.perf_counter()
+                app._pre_apply()
+                _pre_ms = (time.perf_counter() - _t0) * 1000
+                check(f"pre-redraw [{_name}]: the pre-apply pass is cheap",
+                      _pre_ms < 60.0, f"{_pre_ms:.1f} ms")
+            except Exception as exc:      # noqa: BLE001 - report it
+                check(f"pre-redraw [{_name}]: the pre-apply pass does not "
+                      "raise", False, f"{type(exc).__name__}: {exc}")
+            # an idle frame must not repaint
+            root.update()
+            _frames = []
+            for _ in range(5):
+                _f0 = time.perf_counter()
+                root.update()
+                _frames.append((time.perf_counter() - _f0) * 1000)
+            _idle_ms = min(_frames)
+            check(f"redraw [{_name}]: an idle frame does not repaint",
+                  _idle_ms < 30.0, f"{_idle_ms:.1f} ms (worst "
+                  f"{max(_frames):.1f})")
+            # OPENING a tab that is already built must not rebuild it, and
+            # the round trip must stay responsive. The widget count is the
+            # rebuild detector: a fresh build replaces every child.
+            _holder = getattr(app, f"_{_key}_holder", None) if _key else None
+            _before = len(_holder.winfo_children()) if _holder else 0
+            _l0 = time.perf_counter()
+            app.nb.select(_tab_names["Dashboard"])
+            app._on_tab_changed()
+            root.update()
+            app.nb.select(_tid)
+            app._on_tab_changed()
+            root.update()
+            _load_ms = (time.perf_counter() - _l0) * 1000
+            if _holder is not None:
+                check(f"load [{_name}]: reopening a built tab does not "
+                      "rebuild it",
+                      len(_holder.winfo_children()) == _before and _before > 0,
+                      f"{_before} -> {len(_holder.winfo_children())}")
+            else:
+                # the Dashboard lives directly on the root (no holder
+                # frame), so its rebuild detector is the widget set itself
+                check(f"load [{_name}]: reopening keeps the dashboard tree",
+                      hasattr(app, "_dash_ready") and app._dash_ready is True,
+                      "dashboard not ready after a round trip")
+            check(f"load [{_name}]: a round trip is responsive",
+                  _load_ms < 900.0, f"{_load_ms:.0f} ms")
     finally:
         try:
             if root is not None:
@@ -316,6 +391,14 @@ def test_tooltip_placement():
         txt = tk.Text(root, width=40, height=18)
         txt.pack(fill="both", expand=True)
         root.update()
+        # THE REAL CURSOR IS SOMEWHERE ELSE (another app, or the desktop):
+        # the tip now refuses to appear for a control the pointer is not
+        # over, which is the fix for the "tooltip in the middle of the
+        # screen" report. This gate is about PLACEMENT, so the pane is
+        # given a pointer that really hovers it.
+        txt.winfo_pointerxy = lambda: (txt.winfo_rootx() + 210,
+                                        txt.winfo_rooty() + 150)  # type: ignore[method-assign]
+        txt.winfo_containing = lambda x, y: txt  # type: ignore[method-assign]
         tt = tipsmod.Tooltip(txt, "tip text", delay=1)
 
         def _wait_for_tip(want=True, limit=2.0):
@@ -352,6 +435,29 @@ def test_tooltip_placement():
               and abs(_tx - (px + tipsmod._TIP_DX)) <= 3
               and abs(_ty - (py + tipsmod._TIP_DY)) <= 4,
               f"tip at {_tx},{_ty} want {_want}")
+        # EXACT CURSOR PLACEMENT: while the widget does not move, the tip
+        # must sit the SAME pixel offset from the position the event
+        # carried — no Tk round-trip, so no drift when the tip renders
+        # (a global +14/+18 later is not always the answer: the pointer
+        # point is what <Enter> and <Motion> reported).
+        _ox, _oy = (tip.winfo_rootx(), tip.winfo_rooty()) if tip is not None \
+            else (0, 0)
+        for _dx, _dy in ((37, 41), (11, 9)):
+            tt._hide()
+            _wait_for_tip(False)
+            tt._schedule(types.SimpleNamespace(x_root=px + _dx,
+                                               y_root=py + _dy))
+            _wait_for_tip(True)
+            check(f"tooltip: lands exactly at the event point (+{_dx},"
+                  f"+{_dy})",
+                  tt._tip is not None
+                  and abs(tt._tip.winfo_rootx() - (px + _dx
+                                                   + tipsmod._TIP_DX)) <= 3
+                  and abs(tt._tip.winfo_rooty() - (py + _dy
+                                                   + tipsmod._TIP_DY)) <= 4,
+                  f"{tt._tip and (tt._tip.winfo_rootx(), tt._tip.winfo_rooty())}"
+                  f" want {px + _dx + tipsmod._TIP_DX},"
+                  f"{py + _dy + tipsmod._TIP_DY} (shown from {_ox},{_oy})")
         check("tooltip: the widget-corner placement is gone",
               tip is not None and _ty < oy + txt.winfo_height(),
               f"tip y {_ty}, widget bottom {oy + txt.winfo_height()}")
@@ -381,6 +487,26 @@ def test_tooltip_placement():
         tt._hide()
         _wait_for_tip(False)
 
+        # A REPLACEMENT-MARKER Leave ("??", x_root = -1) is not a pointer
+        # exit: it fires when a window is unmapped or restacked under the
+        # mouse and must hide the tip AT ONCE, even inside the hover-coast
+        # window. A real exit is allowed the minimum visible time first.
+        tt._schedule(types.SimpleNamespace(x_root=px, y_root=py))
+        _wait_for_tip(True)
+        tt._hide(types.SimpleNamespace(type="Leave", x_root="-1", y_root="0"))
+        check("tooltip: a replacement-marker Leave hides it at once",
+              not tt._tip_shown, str(tt._tip_shown))
+        tt._schedule(types.SimpleNamespace(x_root=px, y_root=py))
+        _wait_for_tip(True)
+        txt.winfo_containing = lambda x, y: None   # type: ignore[method-assign]
+        tt._hide(types.SimpleNamespace(type="Leave", x_root=px, y_root=py))
+        check("tooltip: a REAL early exit waits out the minimum visible "
+              "time (a drifting pointer must not kill it)",
+              bool(tt._tip_shown), str(tt._tip_shown))
+        tt._hide()
+        txt.winfo_containing = lambda x, y: txt   # type: ignore[method-assign]
+        _wait_for_tip(False)
+
         # ARM FROM MOTION: a pointer that arrives with the widget/tab never
         # fires <Enter>; hovering must still tip
         tt._schedule(types.SimpleNamespace(x_root=px, y_root=py))
@@ -398,6 +524,7 @@ def test_tooltip_placement():
         # of sliding off-screen (it used to flip above the WIDGET, which
         # on a tall pane is far from where the user is)
         py2 = root.winfo_screenheight() - 30
+        txt.winfo_pointerxy = lambda: (px, py2)  # type: ignore[method-assign]
         tt._schedule(types.SimpleNamespace(x_root=px, y_root=py2))
         _wait_for_tip(True)
         tip2 = tt._tip

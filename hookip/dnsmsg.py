@@ -20,8 +20,12 @@ def encode_query(name, qtype=TYPE_A, randomize_case=False):
     if not name:
         raise ValueError("invalid DNS name")
     if any(ord(c) > 127 for c in name):
+        # ONE rule (idna_name): the whole-name codec refuses names that are
+        # actually valid, e.g. a 63-byte label, and resolvers were then
+        # reported as "malformed request" for a real hostname. The label
+        # length / FQDN checks below still run on the encoded form.
         try:
-            name = name.encode("idna")
+            name = idna_name(name).encode("ascii")
         except UnicodeError as exc:
             raise ValueError("invalid DNS name") from exc
     else:
@@ -156,15 +160,36 @@ def parse_response(data, qname=None):
         raise ValueError("malformed DNS message")
 
 
+def idna_label(label):
+    """The ASCII (punycode) form of ONE DNS label; the label itself when
+    it cannot be encoded.
+
+    IDNA is per LABEL by definition (RFC 3490), and encoding a whole name
+    also fails on a valid label just over 63 bytes - so every caller uses
+    this one helper instead of copying (and drifting apart in) its own
+    try/except. An empty or wildcard label ('*.example.com') is passed
+    through untouched: it is a pattern, not a name."""
+    s = str(label or "")
+    if not s or s.startswith("*") or not any(ord(c) > 127 for c in s):
+        return s
+    try:
+        return s.encode("idna").decode("ascii")
+    except (UnicodeError, OSError, ValueError):
+        return s
+
+
+def idna_name(name):
+    """The ASCII (punycode) form of a whole name, label by label."""
+    return ".".join(idna_label(p) for p in str(name or "").split("."))
+
+
 def _norm_name(name):
     """Comparable form of a DNS name: no trailing dot, lowercased,
-    IDN names converted to their punycode form."""
+    IDN names converted to their punycode form (same helper as the
+    resolver's cache key, so one name has one form everywhere)."""
     n = (name or "").rstrip(".")
     if any(ord(c) > 127 for c in n):
-        try:
-            n = n.encode("idna").decode("ascii")
-        except (UnicodeError, OSError):
-            pass
+        n = idna_name(n)
     return n.lower()
 
 

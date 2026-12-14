@@ -470,6 +470,12 @@ try:
     with _umock.patch.object(_frame, "winfo_containing",
                              lambda x, y: None):
         _ct._hide(fake_leave)
+    # HOVER COAST: an exit inside the minimum visible time is not obeyed
+    # at once (a 1-pixel drift must not make a tip flicker); the deferred
+    # exit check runs after it and, with the pointer really gone, hides it
+    for _ in range(40):
+        _time.sleep(0.02)
+        _root2.update()
     # the window is PARKED (withdrawn) for reuse, not destroyed - "hidden"
     # now means not shown, which is what the user can observe
     check("real Leave (pointer outside) hides the tip",

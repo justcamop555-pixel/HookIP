@@ -2,6 +2,7 @@
 Run: python tests/test_proxy.py"""
 import inspect
 import os
+import re
 import socket
 import sys
 import threading
@@ -132,10 +133,28 @@ def test_port_fallback():
                   str(getattr(ps.cfg, "_port_fallback_from", None)))
             check("port fallback: the live port is still the real one",
                   ps.cfg.port == chosen, str(ps.cfg.port))
+            # A FALLBACK MUST NOT OUTLIVE ITS SESSION. cfg.port carries the
+            # LIVE port (the registry/PAC follow it), so after Stop the next
+            # Start used to pass the FALLBACK back in as "the configured
+            # port" - the user's own number was then never retried, even
+            # once the port was free again. Measured: session 2 asked for
+            # 18890 while 8890 sat unused.
+            blocker.close()          # the squatter leaves
+            sock2 = ps._bind_listener()
+            try:
+                again = int(sock2.getsockname()[1])
+                check("port fallback: the next Start retries the user's "
+                      "own port again", again == _base,
+                      f"asked {again}, configured {_base}")
+            finally:
+                sock2.close()
         finally:
             sock.close()
     finally:
-        blocker.close()
+        try:
+            blocker.close()
+        except OSError:
+            pass
 
 
 def test_parse_head_body():
@@ -1982,7 +2001,10 @@ def test_bind_error_messages():
         check("double bind refused", False, "second start succeeded?!")
     except OSError as exc:
         check("double bind refused",
-              "already in use" in str(exc) and "another program" in str(exc),
+              # the refusal is worded ONCE (hookip/portfree.py), shared by
+              # the Settings probe, "Find free" and this bind
+              "in use by another program" in str(exc)
+              and "Settings" in str(exc),
               str(exc)[:90])
 
     def fake_bind(addr):
@@ -2722,7 +2744,7 @@ def test_dead_edge_skip_not_redial_identical_set():
     ps_alt._connect_parallel = alt_cp
     ps_alt.resolver.alt_positive = lambda host: ["128.116.102.9"]
     ps_alt._dead_edge["apis.roblox.com"] = (
-        time.time(), ("128.116.30.3",))
+        time.time() - 2, ("128.116.30.3",))
     try:
         ps_alt._connect_with_alternates("apis.roblox.com",
                                         ["128.116.30.3"], 443)
@@ -3375,9 +3397,18 @@ def test_retry_ladder_is_bounded():
           "rung_raw = True" in src and "rung_fragmented = False" in src, "")
     check("ladder: an exhausted ladder skips the adaptive round",
           "if rung_raw and dpi_kills == 0 and not silent_round:" in src, "")
+    # EVERY round compares the elapsed time against the ONE named budget.
+    # This check used to REQUIRE the literal "(time.time() - t_start) < 6.0"
+    # in the second round, so it enshrined a copy of the budget: retuning
+    # _TUNNEL_BUDGET left that round running on the old 6 s bound and the
+    # suite still passed. A magic number must now FAIL.
+    _checks = re.findall(
+        r"\(time\.time\(\) - t_start\) (?:<|>=) (self\._TUNNEL_BUDGET|\d+\.?\d*)",
+        src)
     check("ladder: every round re-checks the time budget",
-          src.count("_TUNNEL_BUDGET") >= 2 and "(time.time() - t_start) < 6.0" in src,
-          str(src.count("_TUNNEL_BUDGET")))
+          len(_checks) >= 2 and all(c == "self._TUNNEL_BUDGET"
+                                    for c in _checks),
+          f"rounds={_checks}")
     # behavior: raw last resort runs, then NO further attempt
     ps = make_server()
     calls = []
@@ -4782,8 +4813,138 @@ def test_hello_timeout_defaults_unchanged():
 
 
 
+def test_site_detection():
+    """The NAME a connection is about, not the address it dials.
+
+    A browser resolves the name itself and sends CONNECT <ip>:443. The
+    old code recorded that IP, so "Top domains" listed 93.184.216.34, an
+    exclusion list was matched against an address nobody typed and
+    per-byte accounting was credited to a CDN anycast edge. The SNI in
+    the first flight is the site - and it is a LABEL ONLY: every dial,
+    lookup and upstream CONNECT must still use the CONNECT host.
+    """
+    def hello(name):
+        n = name.encode()
+        entry = b"\x00" + len(n).to_bytes(2, "big") + n
+        snil = len(entry).to_bytes(2, "big") + entry
+        sni = b"\x00\x00" + len(snil).to_bytes(2, "big") + snil
+        exts = sni + b"\x00\x2b\x00\x05\x04\x03\x04\x03\x03"
+        body = (b"\x03\x03" + bytes(range(32)) + b"\x00"
+                + b"\x00\x02\xc0\x2c" + b"\x01\x00"
+                + len(exts).to_bytes(2, "big") + exts)
+        hs = b"\x01" + len(body).to_bytes(3, "big") + body
+        return b"\x16\x03\x01" + len(hs).to_bytes(2, "big") + hs
+
+    # an ADDRESS the client resolved itself: the SNI names the site
+    check("pre-domain: an IP CONNECT is named by its SNI",
+          proxymod._site_of("93.184.216.34", hello("www.example.com"))
+          == "www.example.com", "")
+    # a hostname the client SENT is the user's own choice: it wins, so an
+    # exclusion written for it keeps matching
+    check("pre-domain: a hostname CONNECT is never overwritten",
+          proxymod._site_of("www.example.com",
+                             hello("other.example")) == "www.example.com",
+          "")
+    # no SNI (ECH / IP-literal / server-first): keep the host, never ""
+    check("pre-domain: a hello without an SNI keeps the host",
+          proxymod._site_of("93.184.216.34", hello("")) == "93.184.216.34",
+          "")
+    check("pre-domain: a non-TLS first flight keeps the host",
+          proxymod._site_of("93.184.216.34",
+                             b"GET / HTTP/1.1\r\n\r\n")
+          == "93.184.216.34", "")
+    check("pre-domain: an empty host is named by the SNI too",
+          proxymod._site_of("", hello("example.com")) == "example.com",
+          "")
+    # the label must never become a dial target: IPv6 forms stay put
+    check("pre-domain: an IPv6 CONNECT is named by its SNI",
+          proxymod._site_of("2606:2800:220:1::1", hello("shop.test"))
+          == "shop.test", "")
+    check("pre-domain: an IP literal is recognized",
+          (proxymod._is_ip_literal("93.184.216.34")
+           and proxymod._is_ip_literal("2001:db8::1")
+           and not proxymod._is_ip_literal("example.com")
+           and not proxymod._is_ip_literal("not.an.ip.1")), "")
+
+    # EVERY DIAL USES THE HOST, NOT THE LABEL: the site is derived inside
+    # _tunnel_once, so the two cannot be swapped by accident
+    seen = []
+
+    class _S:
+        def close(self):
+            pass
+
+    ps = make_server()
+
+    def _spy(host, qtype=1):
+        seen.append(host)
+        return ["203.0.113.9"]
+    ps.resolver.resolve = _spy        # type: ignore[method-assign]
+
+    def _boom(host, port, timeout=5.0):
+        raise OSError("stop before dialing")
+    ps._via_upstream = _boom          # type: ignore[method-assign]
+    try:
+        ps._tunnel_once(_S(), "93.184.216.34", 443, "raw",
+                        hello("www.example.com"), True)
+    except Exception:      # noqa: BLE001 - the dial is expected to stop
+        pass
+    check("pre-domain: the CONNECT host is what gets resolved",
+          bool(seen) and set(seen) == {"93.184.216.34"}, str(seen))
+
+    # THE PHANTOM IP ROW: the connection is counted at ACCEPT, before
+    # the ClientHello reveals the site. Once the SNI names it, that
+    # booking must MOVE - otherwise the dashboard shows an IP row with
+    # "1 conn, 0 B" above the site that actually carried the traffic.
+    st = proxymod.Stats()
+    st.conn_open("208.80.154.224")
+    st.rename("208.80.154.224", "www.wikipedia.org")
+    st.add("www.wikipedia.org", up=1600, down=6400)
+    st.conn_close()
+    rows = st.top_domains()
+    check("pre-domain: the connection booking moves to the site",
+          rows == [("www.wikipedia.org", 1, 1600, 6400)], str(rows))
+    check("pre-domain: no phantom IP row is left behind",
+          not any(r[0] == "208.80.154.224" for r in rows), str(rows))
+    # a repeated rename, a self-rename or an empty source is a no-op
+    # (the raw-first path can reach the rename twice)
+    st.rename("208.80.154.224", "www.wikipedia.org")
+    st.rename("www.wikipedia.org", "www.wikipedia.org")
+    st.rename("", "x.test")
+    rows = st.top_domains()
+    check("pre-domain: a repeated rename never double-counts",
+          rows == [("www.wikipedia.org", 1, 1600, 6400)], str(rows))
+
+    # IDN: a UTF-8 label is a real name, an invisible byte is not
+    info = proxymod.tlsfrag.parse_client_hello(hello("b\u00fccher.de"))
+    check("IDN: a UTF-8 SNI label is decoded, not blanked",
+          (info or {}).get("host") == "b\u00fccher.de", str(info))
+    check("IDN: the display form normalizes to punycode",
+          proxymod._norm_domain((info or {}).get("host") or "")
+          == "xn--bcher-kva.de", "")
+    for label, raw in (("newline", b"exa\r\nmple.com"),
+                       ("NUL", b"exa\x00mple.com"),
+                       ("C1 control", b"exa\xc2\x85mple.com")):
+        # feed the RAW bytes: hello() would re-encode as UTF-8
+        n = raw
+        entry = b"\x00" + len(n).to_bytes(2, "big") + n
+        snil = len(entry).to_bytes(2, "big") + entry
+        sni = b"\x00\x00" + len(snil).to_bytes(2, "big") + snil
+        exts = sni + b"\x00\x2b\x00\x05\x04\x03\x04\x03\x03"
+        body = (b"\x03\x03" + bytes(range(32)) + b"\x00"
+                + b"\x00\x02\xc0\x2c" + b"\x01\x00"
+                + len(exts).to_bytes(2, "big") + exts)
+        hs = b"\x01" + len(body).to_bytes(3, "big") + body
+        rec = b"\x16\x03\x01" + len(hs).to_bytes(2, "big") + hs
+        got = proxymod.tlsfrag.parse_client_hello(rec)
+        check(f"IDN: a {label} in the name is blanked, not logged",
+              (got or {}).get("host") == "", str(got))
+
+
+
 if __name__ == "__main__":
 
+    test_site_detection()
     test_port_fallback()
     test_parse_head_body()
     test_plain_http_body_once()
@@ -6717,6 +6878,190 @@ def test_ipv6_fallback_for_a_only_answers():
 test_ipv6_fallback_for_a_only_answers()
 
 
+def test_tls_alert_verdicts_are_classified():
+    """Drive the REAL probe path with a peer that answers a TLS alert.
+
+    A filter/origin that refuses the handshake with an alert (instead of
+    resetting) used to be recorded as a DPI kill even when the alert was a
+    CERTIFICATE verdict (46/48) - every later connection then started
+    stealthier for a reason unrelated to the split. The alert must now be
+    classified, the hostname remembered per (host, port), and a TLS 46
+    verdict must carry cert=True (no cross-connection DPI memory).
+    """
+    hello = (b"\x16\x03\x01\x00\x20\x01\x00\x00\x1c\x03\x03" + b"\x11" * 32
+             + b"\x00\x00\x02\x13\x01\x01\x00\x00\x00\x00")
+
+    def alert_record(desc):
+        # TLS 1.2 alert: fatal(2), description, 2-byte length
+        return b"\x15\x03\x03\x00\x02\x02" + bytes([desc])
+
+    ps = make_server()
+    made = {}
+
+    def fake_connect(host, ips, port, excl=False):
+        s, peer = socketpair()
+        made["peer"] = peer
+        peer.sendall(alert_record(46))
+        return s
+
+    ps._connect_with_alternates = fake_connect
+    client, cpeer = socketpair()
+    try:
+        ps._tunnel_once(client, "certrefused.example", 443, "smart",
+                        hello, count_first=False)
+        raised = None
+    except Exception as exc:      # noqa: BLE001 - the alert IS the result
+        raised = exc
+    finally:
+        client.close()
+        cpeer.close()
+        try:
+            made["peer"].close()
+        except OSError:
+            pass
+    check("alert: a TLS 46 verdict is a DpiReset with cert=True",
+          isinstance(raised, proxymod.DpiReset)
+          and getattr(raised, "cert", False) is True, repr(raised))
+    check("alert: the refused hostname is remembered per (host, port)",
+          ps._sni_rejected_recent("certrefused.example", 443)
+          and not ps._sni_rejected_recent("other.example", 443), "")
+
+    # 112 unrecognized_name: an explicit SNI rejection is DPI evidence
+    ps2 = make_server()
+
+    def fake_connect2(host, ips, port, excl=False):
+        s, peer = socketpair()
+        made["peer2"] = peer
+        peer.sendall(alert_record(112))
+        return s
+
+    ps2._connect_with_alternates = fake_connect2
+    client2, cpeer2 = socketpair()
+    try:
+        ps2._tunnel_once(client2, "snirefused.example", 443, "smart",
+                         hello, count_first=False)
+        raised2 = None
+    except Exception as exc:      # noqa: BLE001 - the alert IS the result
+        raised2 = exc
+    finally:
+        client2.close()
+        cpeer2.close()
+        try:
+            made["peer2"].close()
+        except OSError:
+            pass
+    check("alert: a TLS 112 rejection is NOT a certificate verdict",
+          isinstance(raised2, proxymod.DpiReset)
+          and getattr(raised2, "cert", False) is False
+          and "SNI filtering" in str(raised2), repr(raised2))
+    check("alert: 112 is remembered as a filtered HOSTNAME",
+          ps2._sni_rejected_recent("snirefused.example", 443)
+          and not ps2._sni_rejected_recent("unrelated.example", 443),
+          "not remembered")
+
+
+test_tls_alert_verdicts_are_classified()
+
+
+def test_sni_filter_is_per_hostname():
+    """A school filter that refuses ONE hostname must not poison the rest.
+
+    Reported symptom: 'some schools resolve the hostname and then refuse
+    the tunnel, which makes OTHER sites and apps refuse to connect'. Three
+    defects made that possible:
+      (1) alert 46/48 were classified as 'sni' instead of 'certificate',
+          so a certificate refusal taught the DPI memory;
+      (2) the rejection was only remembered per host, never per
+          (host, port), so nothing short-circuited a re-blocked name;
+      (3) a network-proxy CONNECT refusal (403/policy) was treated as a
+          dead edge: the cached DNS answer was thrown away and re-resolved.
+    """
+    check("sni: alert 46 is a CERTIFICATE verdict, not a DPI kill",
+          proxymod._alert_kind(46) == "cert"
+          and 46 not in proxymod._SNI_REJECT_ALERTS, "46 in both sets")
+    check("sni: alert 48 is a CERTIFICATE verdict too",
+          proxymod._alert_kind(48) == "cert",
+          str(proxymod._alert_kind(48)))
+    check("sni: 112 stays an explicit SNI rejection",
+          proxymod._alert_kind(112) == "sni", str(proxymod._alert_kind(112)))
+
+    ps = make_server()
+    ps._note_sni_reject("blocked.example.com", 443)
+    check("sni: the refused HOSTNAME is remembered",
+          ps._sni_rejected_recent("blocked.example.com", 443), "not stored")
+    check("sni: another hostname on :443 is NOT poisoned",
+          not ps._sni_rejected_recent("api.other.example", 443), "leaked")
+    check("sni: the same hostname on another port is NOT poisoned",
+          not ps._sni_rejected_recent("blocked.example.com", 8443), "leaked")
+    ps._clear_sni_reject("blocked.example.com", 443)
+    check("sni: a successful connection forgets the refusal",
+          not ps._sni_rejected_recent("blocked.example.com", 443),
+          "stale refusal kept")
+    ps._note_sni_reject("blocked.example.com", 443)
+
+    # THE LADDER: a re-blocked hostname gets ONE plain attempt + ONE
+    # fragmented fallback; an unrelated host keeps its full ladder.
+    calls = {}
+
+    def fake(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        calls.setdefault(host, []).append(strategy)
+        raise DpiReset(f"{host}:{port} filter refused the handshake")
+
+    ps._tunnel_once = fake
+    real_sleep = proxymod._SLEEP
+    proxymod._SLEEP = lambda s: None
+    try:
+        for host in ("blocked.example.com", "api.other.example"):
+            calls[host] = []
+            client, peer = socketpair()
+            result = {}
+            th = run_tunnel_async(ps, client, peer, host, 443, result)
+            th.join(10)
+            client.close(); peer.close()
+    finally:
+        proxymod._SLEEP = real_sleep
+    blocked = calls.get("blocked.example.com", [])
+    other = calls.get("api.other.example", [])
+    check("sni: a re-blocked hostname opens with ONE plain attempt",
+          blocked[:1] == ["raw"] and len(blocked) <= 2, str(blocked))
+    check("sni: an unrelated hostname keeps the full fragmented ladder",
+          len(other) >= 2, str(other))
+
+    # POLICY REFUSAL: the network proxy said no to this NAME. Fragmentation
+    # and a fresh DNS answer cannot change that - and dropping the cached
+    # IPs made a working name look poisoned.
+    ps2 = make_server()
+    popped = []
+    ps2.resolver.pop_positive = (
+        lambda host, qtype=1: popped.append(host) or True)
+    attempts = []
+
+    def refused(csock, host, port, strategy, first, excl=False,
+                force_no_frag=False, count_first=True, frag_size=None):
+        attempts.append(strategy)
+        raise ConnectDead(f"{host}:{port} network proxy refused CONNECT",
+                          refused=True)
+
+    ps2._tunnel_once = refused
+    client, peer = socketpair()
+    result = {}
+    th = run_tunnel_async(ps2, client, peer, "school-blocked.example", 443,
+                          result)
+    th.join(10)
+    client.close(); peer.close()
+    check("sni: a CONNECT refusal does NOT drop the cached DNS answer",
+          popped == [], str(popped))
+    check("sni: a CONNECT refusal stops the ladder after one attempt",
+          len(attempts) == 1, str(attempts))
+    check("refusal: ConnectDead carries the policy-refusal flag",
+          ConnectDead("x", refused=True).refused is True
+          and ConnectDead("x").refused is False, "flag missing")
+
+
+test_sni_filter_is_per_hostname()
+
+
 def test_dead_edge_fast_fail_has_outs():
     """The dead-edge fast-fail must not (a) hold the state lock across
     network I/O or (b) hide the IPv6 set."""
@@ -6724,7 +7069,7 @@ def test_dead_edge_fast_fail_has_outs():
     t4 = _doh.dnsmsg.TYPE_A
     t6 = _doh.dnsmsg.TYPE_AAAA
     ps = make_server()
-    ps._dead_edge["dead.test"] = (time.time(), ("203.0.113.9",))
+    ps._dead_edge["dead.test"] = (time.time() - 2, ("203.0.113.9",))
     ps.resolver.alt_positive = lambda host: ["198.51.100.7"]
     seen = {}
 
@@ -6747,7 +7092,7 @@ def test_dead_edge_fast_fail_has_outs():
 
     # a recorded dead A set must still try the host's IPv6 addresses
     ps2 = make_server()
-    ps2._dead_edge["v6escape.test"] = (time.time(), ("203.0.113.9",))
+    ps2._dead_edge["v6escape.test"] = (time.time() - 2, ("203.0.113.9",))
     ps2.resolver.alt_positive = lambda host: []
 
     def v6_resolve(host, qtype=t4):
@@ -6773,7 +7118,7 @@ def test_dead_edge_fast_fail_has_outs():
 
     # nothing left to dial: the fast-fail message survives
     ps3 = make_server()
-    ps3._dead_edge["alone.test"] = (time.time(), ("203.0.113.9",))
+    ps3._dead_edge["alone.test"] = (time.time() - 2, ("203.0.113.9",))
     ps3.resolver.alt_positive = lambda host: []
     ps3.resolver.resolve = lambda host, qtype=t4: ["203.0.113.9"]
     try:

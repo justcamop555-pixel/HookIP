@@ -314,26 +314,44 @@ int main(int argc, char** argv) {
           random_ok);
 
     // THE UNDER-LOAD PLANNER (hookip_plan_load) was only exercised from
-    // Python. At level 2 the record must ride as ONE segment plus the
-    // trailing application bytes - never a scatter - and the split must
-    // still be lossless.
+    // Python, and it used to emit the WHOLE hello as one segment - a plan
+    // that hands DPI the complete hostname in a single write, i.e. the
+    // bypass silently switched OFF exactly while the machine was busy.
+    // "Cost-first" means FEWER pieces, never a piece that carries the name.
+    // This test used to ASSERT that broken behaviour.
     hookip_set_load(2);
     {
         std::vector<unsigned char> big = hello("example.com", false);
         big.push_back(0xAA);
         big.push_back(0xBB);
         HookipHelloInfo li{};
-        uint32_t offs[8]{};
-        uint32_t lens[8]{};
+        uint32_t offs[64]{};
+        uint32_t lens[64]{};
         int pr = hookip_plan_load(big.data(), (uint32_t)big.size(), 2,
-                                  offs, lens, 8);
-        bool ok = (pr == 3) &&
+                                  offs, lens, 64);
+        bool ok = pr >= 2 &&
             hookip_parse_client_hello(big.data(), (uint32_t)big.size(), 0,
                                       &li) == 1;
-        if (ok)
-            ok = offs[0] == 0 && lens[0] == li.total &&
-                 offs[1] == li.total && lens[1] == big.size() - li.total;
-        check("under-load planner: one segment + the trailing bytes", ok);
+        // lossless: contiguous, ordered, exactly the record
+        uint32_t pos = 0;
+        for (int i = 0; ok && i < pr - 1; ++i) {
+            if (lens[i] == 0 || offs[i] != pos) { ok = false; break; }
+            pos += lens[i];
+        }
+        if (ok) ok = pos == big.size();
+        // THE BYPASS RULE: no piece may carry the whole hostname
+        bool split_ok = ok;
+        pos = 0;
+        for (int i = 0; ok && i < pr - 1; ++i) {
+            const uint32_t nxt = pos + lens[i];
+            if (pos <= li.sni_start && li.sni_end <= nxt) split_ok = false;
+            pos = nxt;
+        }
+        check("under-load planner: lossless plan", ok);
+        check("under-load planner: still splits the hostname "
+              "(never one piece for the whole SNI)", split_ok);
+        check("under-load planner: coarse segments, not a scatter",
+              pr - 1 <= 4);
         check("under-load planner: level is reported back",
               hookip_load_level() == 2);
     }

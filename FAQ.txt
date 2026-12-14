@@ -14,6 +14,29 @@ WHAT IS HookIP?
   It works as a local system proxy on 127.0.0.1 - no drivers, no admin
   rights, standard Python/Windows libraries only.
 
+DO I NEED PYTHON INSTALLED?
+  No. HookIP.exe is a single self-contained file (one-file build): its
+  Python runtime is packed INSIDE the exe and unpacked to a temporary
+  folder every launch. Nothing needs to be installed - no Python, no
+  pip, no Visual C++ runtime, no installer.
+
+  If Windows ever shows "Failed to load Python DLL ... python315.dll"
+  (the path runs through %TEMP%\_MEIxxxx), that is NOT a missing Python.
+  It means the antivirus/firewall removed or locked the runtime file
+  from the freshly unpacked folder, or the machine has no writable
+  %TEMP%. Fix it in this order:
+    1. If you updated, HookIP already rolled back to the previous exe
+       and told you so - keep using it.
+    2. Add the HookIP.exe folder as an antivirus exclusion
+       (Settings > Virus & threat protection > Exclusions) and start
+       HookIP again.
+    3. Free space on C: (the unpacked copy needs a few hundred MB of
+       free temporary space) or clear %TEMP% and retry.
+    4. Delete leftover %TEMP%\_MEI* folders (a killed instance cannot
+       clean up after itself).
+  Diagnostics > "App runtime" reports whether the running copy is the
+  self-contained exe or a source run.
+
 DO I NEED ADMINISTRATOR RIGHTS?
   No. HookIP runs entirely in your user account. It changes only YOUR
   proxy settings (HKCU\...\Internet Settings) and stores its data in
@@ -25,6 +48,29 @@ IS HookIP A VPN?
   and only while HookIP is running. Your traffic still goes to the normal
   internet directly (or through the network's own proxy, on restricted
   networks).
+
+WHAT CAN HookIP NOT FIX?
+  Two things, and HookIP says so instead of pretending:
+    - THE DESTINATION IP ITSELF IS BLOCKED. When a network refuses the
+      address your DNS answer points at (or blackholes it), splitting the
+      TLS handshake changes nothing - the connection never starts. HookIP
+      does what is possible: it stops re-dialling the same dead address
+      (one fast refusal instead of a fresh timeout on every retry), keeps
+      the DNS answer, tries the OTHER addresses the resolvers returned
+      (regional/alternate edges), tries IPv6 when IPv4 dies, and the log
+      names the case honestly ("the destination was unreachable moments
+      ago ... this is a route/IP block, not a name problem"). A whole-site
+      IP block cannot be bypassed from inside your own user account - that
+      needs a different network path (a VPN/tunnel or another network).
+      HookIP never pretends otherwise.
+    - APPS THAT IGNORE WINDOWS' PROXY. Everything HookIP can do depends on
+      the app asking Windows for its proxy settings. Apps with their own
+      networking stack or an in-app proxy field (some games, launchers and
+      updaters) never read either Windows proxy, so they cannot be helped
+      from here - point them at 127.0.0.1:<HookIP's port> in their own
+      settings. HookIP warns at Start when the SERVICE-level (WinHTTP)
+      proxy is configured, because those apps use that value instead and
+      would skip HookIP entirely.
 
 DOES IT WORK TOGETHER WITH A VPN?
   HookIP watches for ten VPNs and tells you honestly what it does and
@@ -151,14 +197,126 @@ WHAT DOES "Secure DNS (DoH)" DO, AND WHAT IF A SITE DOESN'T RESOLVE?
       IP, refuses it, and says so plainly: "the network's DNS filter
       answered with its block page" - instead of handing the app a
       fake address that then fails TLS confusingly.
+    - a filter whose block page is not one of those known ranges is
+      LEARNED instead: when the network rewrote every answer (secure
+      DNS unreachable, plain DNS answering with one address that is the
+      filter's, not the site's), that address is remembered and a name
+      that resolves to it is refused with the reason - never cached as
+      a working site. One sighting is not enough: an address is called
+      the filter's only after two independent answers.
   If every resolver is blocked at the IP layer, no DNS bypass can work
   on that network - the log will say which is the case.
+
+  WHAT IF MY SCHOOL/COMPANY RUNS NEXTDNS, CISCO UMBRELLA, CLOUDFLARE
+  GATEWAY, LIGHTSPEED, GOGUARDIAN OR SECURLY?
+  HookIP names the filter it finds on the device and never pretends to
+  have "defeated" one. What each can and cannot do to HookIP:
+    - NextDNS (resolver 45.90.28.x / 45.90.30.x) and ControlD
+      (76.76.2.x / 76.76.10.x): if the device is set to their resolver,
+      their block pages and filter lists answer for names HookIP asks
+      through it, and a name they refuse is refused. HookIP recognizes
+      the address, says so, and never treats it as a trusted LAN
+      authority - a per-domain secure-DNS bypass is not earned from it.
+    - Cisco Umbrella / OpenDNS: recognized by its block-page address
+      range; the page is refused instead of handed to the app.
+    - Cloudflare Gateway: usually an on-path filter, so answers arrive
+      rewritten with a block page (its own web host) or with 0.0.0.0.
+      HookIP detects both and says "the network's DNS filter", never
+      "the site is down".
+    - GoGuardian, LightSpeed Filter, Linewize, Securly: they answer from
+      ordinary hosting space (Google/Cloudflare/AWS), so no address
+      range identifies them - and no standard-user setting can change
+      what the network decides to return. HookIP's honest part is to
+      show the block page as a block page, keep secure DNS (DoH)
+      encrypted, and offer "Exclude this site (goes direct)".
+    - A Name Resolution Policy Table (NRPT) rule, or Windows' own DoH
+      policy, is a GROUP POLICY: it decides DNS for whatever uses the OS
+      resolver (apps, the Store, Edge). Nothing a standard account does
+      can override it, so HookIP reports it in Diagnostics and at Start
+      instead of claiming protection it cannot give.
+  Measured on a real filtered network (2026-12-12): NextDNS, ControlD,
+  Cloudflare, libredns and the Windows resolver ALL returned the SAME
+  filter address for a blocked name, so "which resolver answered" is
+  not evidence of anything there - HookIP therefore learns that address
+  and refuses it instead of trusting "the LAN resolver answered".
+
+  WHAT CAN NO STANDARD USER ACCOUNT CHANGE? (the honest bypass list)
+  Measured on an ordinary Windows 11 account (no admin), 2026-12-12:
+    - the per-interface DNS servers (HKLM): write REFUSED (error 5).
+      HookIP never writes them; it resolves over secure DNS instead.
+    - the hosts file (C:\Windows\System32\drivers\etc\hosts): not
+      writable, and not even readable by HookIP. A name pinned there -
+      or by an MDM/antivirus block listing - is answered by Windows
+      BEFORE any DNS server, so that one name cannot go through HookIP.
+      HookIP now NAMES it ("answered by WINDOWS with X, but DNS says Y")
+      and never lets that answer earn the trusted-LAN-resolver rule.
+    - a Name Resolution Policy Table (NRPT) rule or a Windows DoH
+      policy: a group policy, applies to everything that uses the OS
+      resolver, and cannot be overridden. Diagnostics lists it.
+    - the machine-wide WinHTTP proxy (services, some updaters):
+      "netsh winhttp set proxy" is refused (access denied). HookIP only
+      reports such a proxy: those apps do not follow WinINET.
+    - Windows Firewall rules (and WFP filters): not readable/writable.
+      When a program is blocked, Windows refuses the socket (error
+      10013) and HookIP names that port in one line.
+    - the destination IP itself: if the network drops packets to an
+      address, no proxy, PAC or DNS setting on the machine changes it.
+    - a filter running on the router/DNS server: it decides what it
+      answers. HookIP can only go encrypted (DoH) where that is allowed
+      and say what it sees; it cannot make a filter answer differently.
+  Everything ELSE a normal account can do is in HookIP's hands: the
+  per-user WinINET proxy (manual/PAC), the WPAD "automatically detect"
+  flag, the auto-start entry, the per-user CLI-tool variables, the
+  per-host strategy memory and the PAC/override bypass list.
+
+  "SOME DNS METHODS STOP OR IGNORE ME" (per-method trust)
+  A filter does not only block sites, it can also disable or answer
+  FOR the resolver that would tell the truth. Reachability cannot see
+  that, so Diagnostics -> "Trusted DNS methods" judges every method by
+  its ANSWERS: one fresh DoH answer (authenticated, so a middlebox
+  cannot rewrite it) is the reference, and then:
+    - each DoH endpoint (Cloudflare, Google, AdGuard, ControlD, DNS.SB),
+    - the public plaintext servers (port 53),
+    - Windows' own resolver (getaddrinfo),
+  are compared with it. Each is marked trusted / unchecked / untrusted,
+  with the reason in words: "answers with its filter's block page",
+  "0.0.0.0 sinkhole", "says a working name does not exist", "HTTP 403
+  (blocked)", "this machine cannot verify its certificate", or "gives no
+  answer at all" (a firewall - nothing goes to it either way).
+  A method is only called UNTRUSTED on proof: two disagreeing answers,
+  or a block-page/sinkhole address, which is never a real destination.
+  THE VERDICT IS ENFORCED, not just printed: once the plaintext wire is
+  proven rewritten, a plaintext answer is refused with the method named
+  instead of being served or remembered as a DoH bypass, and the DNS
+  ports are listed for whoever can open them. Until a method is proven,
+  nothing changes - a stale cache is never mistaken for a rewritten
+  wire, and the check itself is rate limited.
+
+  "WINDOWS REFUSED EVERY PLAINTEXT DNS FALLBACK (PORT 53)"
+  Some setups (a third-party firewall, an antivirus web shield, a
+  container/WSL port reservation) block UDP/TCP port 53 for HookIP.
+  Then only DNS-over-HTTPS over 443 works - which is what HookIP
+  prefers anyway - and the log says so ONCE instead of one error per
+  resolver per lookup. Nothing is broken; if you want plain DNS back,
+  allow HookIP through Windows Security -> Firewall -> "Allow an app
+  through the firewall".
 
   WHEN THE WHOLE NETWORK IS DOWN (Wi-Fi or VPN dropped), that is not a
   resolver problem: HookIP writes ONE line ("the network itself looks
   down") instead of a warning per site, keeps trying, and does not
   permanently demote the resolvers that failed during the outage - they
   are back in rotation the moment DNS answers again.
+
+  A FIREWALL SET TO "BLOCK EVERYTHING" (MiniWall and similar app-control
+  products) is a THIRD case, and the log names it: every line carries
+  WinError 10013 ("An attempt was made to access a socket in a way
+  forbidden by its access permissions"), and HookIP writes one warning
+  saying Windows itself is refusing the connection, so it is a local
+  policy and not a dead site. Allow HookIP.exe in that product's app
+  rules, or set it to "ask" instead of "block". Until then HookIP cannot
+  resolve or reach anything, and every site fails with the same error -
+  no fragmentation setting can change that, because the connection never
+  leaves the machine.
 
 WHAT IS THE THROUGHPUT GRAPH ON THE DASHBOARD?
   It is the real traffic through HookIP for the last 3 minutes, split
@@ -220,7 +378,7 @@ WHY DOES DIAGNOSTICS MENTION AN "UPSTREAM PROXY"?
       rebinds the listener instead of silently going dead.
 
 HOW DO UPDATES WORK?
-  MANUAL-ONLY - HookIP never checks on its own. Press "Check for
+  MANUAL-ONLY: HookIP never checks on its own. Press "Check for
   updates" (Settings) or the tray-menu item when you want to. It then
   talks to GitHub Releases (the same place you downloaded it), shows an
   honest stamped verdict ("update available vX.Y.Z", "up to date",
@@ -233,6 +391,21 @@ HOW DO UPDATES WORK?
   itself in its own folder (if that folder is not writable, the download
   lands in Downloads instead).
 
+WHY DID A TOOLTIP NOT APPEAR, OR STAY ON SCREEN?
+  Tooltips follow the real mouse: a tip appears only while the pointer is
+  actually over its control, stays for a moment once shown (a 1-pixel
+  drift must not make it flicker), and goes as soon as the pointer
+  really leaves. Clicking or switching tab hides it immediately. So:
+    - Move the pointer onto the control and hold it still for ~0.3 s.
+    - A tip never follows you to another window; it is HookIP's own box.
+    - If a tip is missing for a control you use, open Diagnostics ->
+      "Copy report" and mention it: every interactive control is
+      supposed to carry one, and a missing tip is a bug to report.
+    - A tip is always kept inside the usable desktop (above the taskbar).
+      Until v1.3 it was measured against the whole virtual desktop, so a
+      control low on the screen could get its tip drawn under the taskbar
+      or half off the screen.
+
 THE APP ICON LOOKS WRONG / OLD (NOT THE BLUE ONE) AFTER UPDATING
   Your HookIP.exe really does carry the blue icon - what you are seeing
   is Windows' own icon cache. Explorer remembers icons per file path,
@@ -244,10 +417,10 @@ THE APP ICON LOOKS WRONG / OLD (NOT THE BLUE ONE) AFTER UPDATING
   in a command prompt (or simply restart explorer.exe / sign out and
   back in) makes the blue icon appear. Nothing is wrong with the exe.
 
-WHY IS MY ICON ORANGE AND THE TITLE SAYS "· TEST"?
+WHY IS MY ICON ORANGE AND THE TITLE SAYS "Â· TEST"?
   You are running a LOCAL TEST build (packaging\build_exe.bat test ->
   HookIP-Test_<arch>.exe). Orange icon, orange header logo and the
-  "· TEST" title marker exist so a test build can never be mistaken for
+  "Â· TEST" title marker exist so a test build can never be mistaken for
   - or uploaded over - the published release, which uses the blue icon
   and the plain HookIP_<arch>.exe name. Everything else is identical.
   Keep test builds on your own machine.
@@ -256,6 +429,25 @@ WHAT IS THE "SYSTEM PROXY NO LONGER POINTS AT HookIP" MESSAGE?
   Something else (another proxy tool, or crash protection) changed your
   Windows proxy settings while HookIP was running, so traffic is flowing
   around HookIP. Stop and start HookIP again to re-apply.
+
+I ENDED HookIP WITH TASK MANAGER ("END TASK") - WHY DID MY INTERNET STAY
+BROKEN SOMETIMES?
+  Ending the task is an abrupt kill: Windows is still pointed at HookIP,
+  but nothing answers on HookIP's port, so every app looks "offline".
+  HookIP protects against this in four independent ways (all improved):
+    1. Two hidden watchdog processes notice the app is gone and put your
+       normal settings back within a few seconds. They now keep retrying
+       for about 10 seconds, because the app may still have been writing
+       its backup when you ended it - the later file is now used too.
+    2. If no backup can be read at all, they do not give up: they set a
+       DIRECT connection instead of leaving a dead proxy. A LIVE local
+       proxy on the machine (Clash, Fiddler, V2Ray) is never touched.
+    3. The NEXT launch of HookIP repairs a leftover dead entry by itself,
+       even when no backup and no recovery script survived.
+    4. Diagnostics / the log say what happened, and a tray hide (the X
+       button with "minimize to tray" on) now tells you the proxy is still
+       running, so "ended it" is never silent.
+  If you see it stuck anyway, "Restore internet" fixes it in one click.
 
 SOMETHING DOESN'T WORK - WHAT SHOULD I CHECK FIRST?
   1. Diagnostics -> "Run full check" (copy the report if you ask for help).
@@ -300,11 +492,10 @@ WHY DOES MICROSOFT TEAMS SAY IT CANNOT CONNECT (OR HANG ON "SIGNING IN...")?
       means it is blocking even the standard handshake (exclude the host
       to go direct if the school permits that).
     - The Store (MSIX) version of Teams is a sandboxed (AppContainer)
-      app: Windows blocks its connections to 127.0.0.1 unless a loopback
-      exemption is granted (admin-only, 'CheckNetIsolation LoopbackExempt
-      -a -n <package family name>'), so it can only use a DIRECT
-      connection. HookIP is zero-admin and never asks for that; the
-      desktop/browser Teams is unaffected.
+      app, so Windows only lets it reach a local proxy after a loopback
+      exemption - an admin action. See "CAN A MICROSOFT STORE (UWP) APP GO
+      THROUGH HookIP?" below for the exact command, what it does and what
+      it cannot do; the desktop/browser Teams is unaffected.
 
 WHAT IS "ROUTE COMMAND-LINE TOOLS TOO" (Settings → CLI tools)?
   Some tools never read the Windows system proxy: git, curl, pip, npm
@@ -377,12 +568,26 @@ WHY IS THE LOG FULL OF LINES I DIDN'T EXPECT?
 
 HOW DO I SCROLL A LONG PAGE (DASHBOARD, LOG, FAQ)?
   The mouse wheel scrolls every page up and down - anywhere over it, not
-  only on the text. Shift+wheel (or Alt+wheel) scrolls LEFT and RIGHT for
+  only on the text: labels, buttons, tick boxes, dropdowns and text boxes
+  all move the page, so the Settings form scrolls even when the pointer is
+  on one of its controls. A dropdown keeps its saved value and a text box
+  keeps what you typed - the wheel never changes a control. Shift+wheel
+  (or Alt+wheel) scrolls LEFT and RIGHT for
   long log lines and wide diagnostics rows, and Ctrl+wheel is three times
   faster. A notch over a scrollbar's arrow follows the arrow; over the rest
   of the bar it follows the wheel. While you scroll, the Activity log stops
   auto-following new lines, so you can read without being dragged back;
   pressing the '↓ latest' button resumes the follow at any time.
+
+WHAT HAPPENS TO AN ERROR REPORT IF I AM OFFLINE?
+  It stays on this PC and nothing is lost. Press "Send now" while the
+  network is gone and HookIP tells you straight away with a notification
+  that this PC has no working connection right now - the same notification
+  a refused or filtered connection gets - so a send that failed is never
+  silent. The report is retried automatically, and pressing "Send now"
+  again really does try again at once instead of waiting out the backoff.
+  Reports are identified by a random per-install id, never a fingerprint,
+  and are deleted from the server 24 hours after they arrive.
 
 IS MY BROWSING HISTORY STORED ANYWHERE?
   Only in the encrypted session log, only while the log feature is on,
@@ -426,6 +631,31 @@ WHY DOES HookIP WARN ABOUT DEBUGGERS OR x64dbg?
   tool running on the machine, raises a throttled log warning + tray
   toast + a Diagnostics -> Anti-tamper row. Warn-only: HookIP keeps
   working - a false positive must not break a working proxy.
+
+HOW FAST DOES HookIP NOTICE ITS PROXY SETTINGS BEING CHANGED?
+  Immediately, not "within a second". Windows is asked to NOTIFY HookIP
+  the moment its proxy registry key changes (RegNotifyChangeKeyValue) -
+  the OS wakes a waiting thread, so a change is classified in about
+  20 ms and costs no CPU while nothing happens. That matters for a
+  change that is written and reverted quickly: an earlier version only
+  CHECKED the settings on a timer, and a flip reverted inside roughly a
+  second was never seen at all. Measured: a write reverted 1 ms later is
+  now caught. HookIP's own writes are recognised as its own, so it never
+  fights itself, and repeated flips are coalesced instead of causing a
+  repair storm.
+
+HOW DOES HookIP KNOW THE LISTENER IS STILL ITS OWN?
+  By asking it a question only this session can answer. The registry can
+  say "127.0.0.1:8890" while a DIFFERENT program has taken that port, so
+  a tool could kill HookIP's listener, start its own on the same port and
+  leave every setting looking correct - HookIP would still say "Running".
+  Every 20 seconds HookIP asks its own port for a token generated at
+  start; only HookIP answers it. Anything else on that port is reported
+  as an ERROR ("the program listening on 127.0.0.1:port is NOT HookIP").
+  HookIP cannot remove that program (that needs administrator rights) -
+  press Stop, choose another port in Settings, then Start: the new
+  session binds a free port and the impostor has nothing left to
+  intercept.
 
 HOW DO I UNSELECT TEXT IN THE LOG OR THE FAQ?
   Press Esc (or Ctrl+Shift+A) - no button needed. The Activity log
@@ -473,3 +703,52 @@ WHY DOES ROBLOX (OR ANOTHER SITE) REPEAT 'PLEASE TRY AGAIN'?
   with an UNFRAGMENTED handshake first, so the challenge sees a normal
   connection. If your network kills unfragmented handshakes, the usual
   fragmented strategies still follow so the site stays reachable.
+
+CAN A MICROSOFT STORE (UWP) APP GO THROUGH HookIP?
+  Only if that app has been exempted from Windows loopback isolation, and
+  that exemption is an ADMIN action. The two halves matter separately:
+
+  - WHY IT IS BLOCKED: packaged apps (Microsoft Store, Mail, OneDrive,
+    the Store build of Teams, ...) run in an AppContainer sandbox. Windows
+    forbids that sandbox from connecting to a loopback address at all -
+    not just to HookIP's port. So the app cannot reach 127.0.0.1 with any
+    proxy, and pointing it at a relay on another machine does not help
+    either: the blocked thing is the 127.0.0.1 address in its proxy
+    settings, before a single packet is sent. This is a Windows rule;
+    HookIP has no setting that lifts it.
+
+  - WITH AN EXEMPTION IT WORKS: once the package is exempted it behaves
+    like any other app - its WinINET connections are sent by the Windows
+    system proxy, which HookIP configures, so they go through HookIP.
+    The exemption belongs to the PACKAGE, so granting it once keeps
+    working across HookIP starts/stops and Windows restarts, and also
+    enables that app to use any other local proxy.
+
+  HOW TO DO IT (one time per app, needs an administrator):
+    1. Close the app.
+    2. Run PowerShell as administrator and find the package family name:
+       Get-AppxPackage | Where-Object { $_.Name -like '*Store*' } |
+         Select-Object Name, PackageFamilyName
+    3. Exempt it (note the '=' - 'CheckNetIsolation LoopbackExempt -a -n
+       <name>' is rejected with 'Invalid Parameters'):
+         CheckNetIsolation LoopbackExempt -a -n=<package family name>
+       Example that ships with Windows itself:
+         CheckNetIsolation LoopbackExempt -a -n=Microsoft.WindowsStore_8wekyb3d8bbwe
+    4. Start HookIP, then the app. Undo it with '-d' in place of '-a'.
+
+  HookIP NEVER ASKS FOR ELEVATION and cannot grant this itself. What it
+  does instead is stop guessing: Diagnostics -> System has two rows -
+  "UWP/Store apps" lists the packages that ARE exempted (so they can use
+  HookIP), and "UWP/Store apps (not exempted)" counts the installed ones
+  that will BYPASS HookIP and names them, with the exact command above.
+  On a stock Windows 11 install that second row is typically all
+  system/runtime packages (GUID-named, no consumer app), which HookIP says
+  plainly instead of alarming you about Store apps that do not exist.
+
+  HONEST LIMITS: HookIP can see which packages are exempted, but NOT which
+  of them read the Windows system proxy and which have their own private
+  network stack (some Store builds do). If an exempted app still bypasses
+  HookIP, that is the app's own stack, not the sandbox rule. And a
+  packaged app you never exempt is guaranteed to bypass HookIP - that is
+  Windows, not a HookIP failure.
+

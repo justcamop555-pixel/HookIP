@@ -1,9 +1,17 @@
 """TLS ClientHello parsing and fragmentation strategies."""
 import os
 import random
+import re
 import struct
 
+from . import hotpath
 from . import native as _native
+
+
+# C0 controls, space-or-below, DEL and C1 controls: what would break a
+# log line or a host field. Every non-ASCII letter is a legitimate name.
+_INVISIBLE = re.compile("[\x00-\x20\x7f-\x9f]")
+
 
 
 def _parse_client_hello_py(data, allow_partial=False):
@@ -115,15 +123,26 @@ def _parse_client_hello_py(data, allow_partial=False):
                         sni_start = 5 + q + 3
                         sni_end = sni_start + nlen
                         if nlen:
-                            host = body[q + 3:q + 3 + nlen].decode(
-                                "ascii", "replace").lower()
+                            # UTF-8 FIRST, ASCII ONLY AS A FALLBACK:
+                            # an IDN label arrives as raw UTF-8. The old
+                            # decode("ascii", "replace") produced U+FFFD,
+                            # which the printable-only guard below then
+                            # blanked - so a perfectly displayable name
+                            # (b"b\xc3\xbccher.de") was reported as no
+                            # host at all.
+                            _raw = body[q + 3:q + 3 + nlen]
+                            try:
+                                host = _raw.decode("utf-8").lower()
+                            except UnicodeDecodeError:
+                                host = _raw.decode("ascii",
+                                                   "replace").lower()
                             # STRING HYGIENE: never put control chars/
                             # newlines into a log line or a host field. The
                             # offsets are still valid for fragmentation;
-                            # only the display name is blanked.
-                            if (len(host) > 253 or any(
-                                    ord(c) < 33 or ord(c) > 126
-                                    for c in host)):
+                            # only the display name is blanked. One regex
+                            # search, not one ord() per character: this
+                            # path IS the fallback, so it must stay cheap.
+                            if (len(host) > 253 or _INVISIBLE.search(host)):
                                 host = ""
                         else:
                             host = ""
@@ -141,6 +160,12 @@ def _parse_client_hello_py(data, allow_partial=False):
         return None
 
 
+# Does the HELPER parse client hellos? Measured: no - see the note
+# above parse_client_hello. A caller may flip this after re-measuring.
+_NATIVE_PARSES = False
+
+
+
 def parse_client_hello(data, allow_partial=False):
     """Parse the first TLS ClientHello, preferring the C++ parser.
 
@@ -148,7 +173,10 @@ def parse_client_hello(data, allow_partial=False):
     shape. Any native rejection/unavailability falls through to the
     pure-Python parser, so a missing DLL never disables fragmentation.
     """
-    if _native.available():
+    # PARSE IN PYTHON BY DEFAULT (see _NATIVE_PARSES): measured faster
+    # than the DLL at every hello size, because the ~1.1 us ctypes
+    # crossing dwarfs a ClientHello-sized parse.
+    if _NATIVE_PARSES and _native.available():
         try:
             got = _native.parse_client_hello(data, allow_partial)
         except Exception:      # noqa: BLE001 - DLL fault means Python
@@ -246,12 +274,8 @@ def _parts_keep_sni(parts, info):
         return True
     if e - s < 2:
         return True
-    pos = 0
-    for p in parts:
-        if pos <= s and e <= pos + len(p):
-            return False
-        pos += len(p)
-    return True
+    # ONE definition of the rule, shared with the planner's own guarantee
+    return hotpath.max_piece_in_hostname(parts, s, e) < e - s
 
 
 # Max sendall calls for ONE first flight: beyond this the effective
@@ -259,6 +283,119 @@ def _parts_keep_sni(parts, info):
 # hundreds of tiny TCP pushes (post-quantum ClientHellos are ~3x
 # larger than pre-2024 ones).
 _FRAG_SEND_CAP = 128
+
+
+# REMOVED: _native_smart_plan(). It called hotpath.plan(), which froze a
+# native smart plan per distinct record behind a hash key. fragment() below
+# took over the whole job first (native_plan_strategy returns the plan AND
+# the parse from ONE call, for every strategy), so the function had no
+# caller left - and hotpath.plan's "frozen plans" counters could never move
+# because nothing on the connection path ever called them. Removing the
+# wrapper keeps a second, slower entry point from creeping back in; the
+# caching machinery in hotpath stays for its own tested contract.
+
+
+def _cost_first(data, strategy, planned):
+    """Trade the scatter for a coarse split while the machine is loaded.
+
+    The app measures its OWN CPU/RAM share and mirrors the verdict into the
+    DLL as a level (0 cold, 1 warm, 2 hot). Only level 2 makes the helper
+    answer with a cost-first plan, so this costs one cheap native check and
+    returns `planned` unchanged the rest of the time. `coarse`/`chunk`
+    already ARE the cheap shapes, and a plan is only replaced by one that is
+    strictly cheaper AND still lossless - a busy machine must get a
+    weaker-looking-but-correct split, never a broken or unfragmented one.
+    """
+    if strategy in ("coarse", "chunk"):
+        return planned
+    try:
+        # ASK THE LEVEL FIRST: plan_under_load() answers None (and counts a
+        # "no plan" fallback) below level 2, which would report a Python
+        # fallback on every single connection - a false alarm in
+        # Diagnostics. One atomic read costs ~0.16 us.
+        if _native.load_level() < 2:
+            return planned
+        cheap = _native.plan_under_load(data)
+    except Exception:      # noqa: BLE001 - the native path is optional
+        return planned
+    if not cheap or len(cheap) >= len(planned):
+        return planned
+    if len(cheap) > hotpath.MAX_PLAN_PARTS or b"".join(cheap) != data:
+        return planned
+    return cheap
+
+
+# THE STRATEGY TABLE: the ONE place that says which strategies the helper# implements. Before this, the answer was spread over a call site ('smart'
+# only, with 'chunk' behind HOOKIP_NATIVE_FRAG), so 'random' and 'coarse'
+# silently ran their Python planner on every connection. C++ ids:
+# 0 smart, 1 chunk, 2 random, 3 coarse (hookip_plan_strategy).
+_NATIVE_STRATEGIES = {"smart": 0, "chunk": 1, "random": 2, "coarse": 3}
+
+# WHICH SIDE PLANS EACH STRATEGY: measured, not assumed. A strategy is
+# listed only when the helper beat the Python planner by a clear margin
+# on this workload; everything else stays in Python, where it is faster
+# and costs no ctypes crossing. Re-measure before adding an entry.
+#
+# 'smart' IS THE DEFAULT STRATEGY, so this entry decides the common case.
+# It used to sit in Python: the C++ planner mirrored smart by cutting the
+# hostname into 1..n pieces through the same add_uniform loop, and the old
+# measurement found a tie, so the table kept the path with no crossing.
+# Re-measured 2026-12-14 (median of 5 interleaved rounds, small hello and
+# a 6 KB padded one): the helper now wins by ~1.6 us small / ~0.9 us
+# padded - a ~19 % cut on the default path - while 'chunk' (+1.7 us) and
+# 'coarse' (+1.3 us) still lose and stay in Python.
+#
+# A strategy listed here is STILL fully guarded: plan_any_strategy
+# validates the plan and native_plan_strategy falls back to Python on
+# None, and the plan is re-checked for losslessness below.
+_NATIVE_WINS = frozenset({"smart", "random"})
+
+
+def native_plan_strategy(data, strategy, chunk_size):
+    """(info, parts) from the ONE combined native planner, or None.
+
+    A usable plan is returned directly. When the helper parsed the record
+    but produced no plan (over-fragmented, or a strategy it declines) the
+    native parse is still returned with parts=None, so the caller can plan
+    in Python without paying a second parse. None means "plan in Python
+    from scratch"."""
+    sid = _NATIVE_STRATEGIES.get(strategy)
+    if sid is None or not data or strategy not in _NATIVE_WINS:
+        return None
+    # NO available() GATE HERE. This used to return early when the helper
+    # was unavailable, which skipped plan_any_strategy entirely - and that
+    # function is the ONE place that records WHY the Python path ran. A
+    # retired or missing helper therefore produced NO fallback record at
+    # all on the live connection path, so the Diagnostics row said "Python
+    # path used: (nothing)" exactly when every connection was in Python.
+    # plan_any_strategy still answers None fast in that state (one flag
+    # read plus one counter) and reports the reason itself.
+    try:
+        return _native.plan_any_strategy(data, sid, chunk_size)
+    except Exception:      # noqa: BLE001 - the native path is optional
+        return None
+
+
+def _py_smart_plan(data, info, n):
+    """Pure-Python ``smart`` plan: [(offset, length)] (see hotpath)."""
+    start, end = info["sni_start"], info["sni_end"]
+    span = []
+    if start:
+        span.append((0, start))
+    i = start
+    while i < end:
+        size = random.randint(1, n) if n > 1 else 1
+        size = min(size, end - i)
+        # NEVER the whole hostname: with n >= its length the first piece
+        # used to be the entire name (a fixed fingerprint AND no split)
+        if i == start and size == end - start and size >= 2:
+            size = random.randint(1, end - start - 1)
+        span.append((i, i + size))
+        i += size
+    if end < len(data):
+        span.append((end, len(data)))
+    return span
+
 
 def fragment(data, strategy="smart", chunk_size=2):
     """Split *data* (the sniffed ClientHello + any extra bytes) into TCP
@@ -275,28 +412,52 @@ def fragment(data, strategy="smart", chunk_size=2):
         # handler let it escape into the proxy's handler as an internal
         # error on a malformed settings value.
         n = 2
-    # COMBINED NATIVE FAST PATH (default ON): parse + split for the smart
-    # strategy in ONE DLL call, BEFORE any Python parse. The old order
+    # COMBINED NATIVE FAST PATH (default ON): parse AND plan for EVERY
+    # strategy in ONE DLL call, before any Python parse. The old order
     # parsed in Python first "just in case" and then called the DLL, so
-    # every connection paid BOTH parsers - the reason the measured native
-    # path (11.7 us) lost to pure Python (7.8 us) and the fast path never
-    # paid for itself. Now native rejected/unavailable -> the single
-    # Python parse below, exactly as before. n=1 keeps Python (a 1-byte
-    # config must stay 1-byte inside the SNI). Any rejection - no SNI,
-    # truncated, malformed, or a plan that would carry the whole hostname
-    # - falls through to the untouched Python paths. HOOKIP_NATIVE=0
-    # disables the DLL entirely.
-    if strategy == "smart" and n >= 2 and _native.available():
-        try:
-            _got = _native.plan_smart(data, allow_partial=True, chunk_size=n)
-        except Exception:      # noqa: BLE001 - native failure means fallback
-            _got = None
-        if _got is not None:
-            _info_n, _parts_n = _got
-            if (_parts_n and len(_parts_n) <= 512
-                    and _parts_keep_sni(_parts_n, _info_n)):
-                return _parts_n
-    info = parse_client_hello(data)
+    # every connection paid BOTH parsers - and only 'smart' ever used it,
+    # so 'random' and 'coarse' were planned in Python on every connection
+    # even with a healthy helper.
+    #
+    # Returns (info, parts). `info` is the native parse: when it is valid
+    # but no plan came back (an over-fragmented plan, or a strategy the
+    # helper declines) the parse is REUSED, so the Python planner runs
+    # without paying a second parse.
+    got = native_plan_strategy(data, strategy, n)
+    # (info, parts) from this bridge; tolerate anything else (a stubbed or
+    # older bridge) as "not planned" instead of raising on the hot path.
+    info = parts_n = None
+    if isinstance(got, tuple) and len(got) == 2:
+        info, parts_n = got
+    # the parts bound lives in hotpath (MAX_PLAN_PARTS), one rule for the
+    # cache and for what is allowed onto the wire
+    if parts_n and len(parts_n) <= hotpath.MAX_PLAN_PARTS:
+        # PROVE THE PLAN BEFORE IT REACHES A SOCKET. The bridge already
+        # checks the offsets are contiguous, but this branch used to trust
+        # that and return - while the docstring of _parts_keep_sni promised
+        # "a bad C++ plan falls back to Python". A future bridge change, or
+        # a helper that returns plausible offsets into the wrong buffer,
+        # would then put a malformed ClientHello on the wire with no
+        # Python second opinion. One join compares the pieces to the record
+        # the plan was made for; it is the same test hotpath.plan() applies
+        # and it costs ~0.4 us against the ~5 us call it guards.
+        if b"".join(parts_n) != data:
+            _native._note_fallback("not lossless")
+        else:
+            parts_n = _cost_first(data, strategy, parts_n)
+            return parts_n
+        # the native parse is still good: reuse it and plan in Python
+        # below rather than paying a second parse for the same record.
+        parts_n = None
+    # COST-FIRST UNDER LOAD: when the app's own CPU/RAM verdict says the
+    # machine is busy, the record rides in a few coarse segments instead of
+    # the strategy's scatter. The verdict has been mirrored into the DLL
+    # since it was written, but NOTHING on the connection path ever asked
+    # for that plan - the load level was set and then never read, so the
+    # whole mechanism did nothing. It still splits the hostname (see
+    # hookip_plan_load), so this is a cheaper plan, not a weaker one.
+    if info is None:
+        info = parse_client_hello(data)
     if info is None and data[:1] == b"\x16":
         # TIMEOUT-TRUNCATED hello: the sniff loop gave up mid-record, but
         # everything up to the cut is still real ClientHello — usually
@@ -307,20 +468,11 @@ def fragment(data, strategy="smart", chunk_size=2):
         # behaving badly. Partial parse recovers the SNI from the
         # received bytes; the strategies below then split it normally.
         info = parse_client_hello(data, allow_partial=True)
-    # Chunk strategy is deterministic: let the C++ planner build the
-    # offsets, then validate/reassemble in Python. Smart/random and every
-    # malformed/no-SNI/partial case stay in Python (the emergency split is
-    # too subtle to duplicate). A native rejection silently falls back.
-    # OPT-IN: the C++ planner is correct and covered by C++/parity tests,
-    # but for typical 1–3 KB hellos the ctypes call + Python slicing costs
-    # more than the Python loop. Default stays Python; set
-    # HOOKIP_NATIVE_FRAG=1 to exercise the mixed path in production.
-    _native_frag = str(os.environ.get("HOOKIP_NATIVE_FRAG", "")).lower()
-    if (strategy == "chunk" and info is not None and _native.available()
-            and _native_frag in ("1", "on", "true", "yes")):
-        native_parts = _native.fragment_chunk(data, n)
-        if native_parts is not None and _parts_keep_sni(native_parts, info):
-            return native_parts
+    # (The old env-gated HOOKIP_NATIVE_FRAG branch for 'chunk' was removed:
+    # the combined planner above already serves chunk, so the branch could
+    # only run after that planner had ALREADY failed, and toggling the
+    # variable produced byte-identical plans - 43 parts either way. Dead
+    # code on the hot path is worse than none: it reads like a feature.)
     if info is None:
         if data[:1] == b"\x16":
             # EMERGENCY: a TLS record we cannot parse even partially (the
@@ -428,16 +580,10 @@ def fragment(data, strategy="smart", chunk_size=2):
     else:  # "smart": keep everything before the SNI hostname intact,
         # then send the hostname itself in tiny segments. Sizes vary per
         # connection (1..n bytes) so consecutive connections do not share
-        # one identical segment fingerprint.
-        s, e = info["sni_start"], info["sni_end"]
-        parts = [head[:s]] if s else []
-        i = s
-        while i < e:
-            size = random.randint(1, n) if n > 1 else 1
-            parts.append(head[i:min(i + size, e)])
-            i += size
-        if e < len(head):
-            parts.append(head[e:])
+        # one identical segment fingerprint. ONE implementation
+        # (_py_smart_plan) so the no-whole-hostname rule cannot drift
+        # from the native planner's copy of it.
+        parts = [head[a:b] for a, b in _py_smart_plan(head, info, n)]
     if has_sni:
         # the hard guarantee, for EVERY strategy (see the helper): with a
         # large configured chunk size the loops above could emit the

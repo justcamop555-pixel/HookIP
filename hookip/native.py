@@ -8,7 +8,9 @@ runs and unsupported machines keep working.
 from __future__ import annotations
 
 import ctypes
+import re
 import os
+import struct
 import sys
 import threading
 
@@ -93,13 +95,13 @@ def _load():
                     _load_error = "ABI mismatch"
                     continue
                 fn = dll.hookip_parse_client_hello
-                fn.argtypes = [ctypes.POINTER(ctypes.c_ubyte),
+                fn.argtypes = [ctypes.c_char_p,
                                ctypes.c_uint32, ctypes.c_int,
                                ctypes.POINTER(_Info)]
                 fn.restype = ctypes.c_int
                 frag = getattr(dll, "hookip_fragment_chunk", None)
                 if frag is not None:
-                    frag.argtypes = [ctypes.POINTER(ctypes.c_ubyte),
+                    frag.argtypes = [ctypes.c_char_p,
                                      ctypes.c_uint32, ctypes.c_uint32,
                                      ctypes.POINTER(ctypes.c_uint32),
                                      ctypes.POINTER(ctypes.c_uint32),
@@ -108,7 +110,7 @@ def _load():
                 plan = getattr(dll, "hookip_plan", None)
                 if plan is not None:
                     plan.argtypes = [ctypes.c_uint32,
-                                     ctypes.POINTER(ctypes.c_ubyte),
+                                     ctypes.c_char_p,
                                      ctypes.c_uint32, ctypes.c_int,
                                      ctypes.c_uint32,
                                      ctypes.POINTER(_Info),
@@ -126,7 +128,7 @@ def _load():
                 split_copy = getattr(dll, "hookip_split_copy", None)
                 if split_copy is not None:
                     split_copy.argtypes = [
-                        ctypes.POINTER(ctypes.c_ubyte), ctypes.c_uint32,
+                        ctypes.c_char_p, ctypes.c_uint32,
                         ctypes.POINTER(ctypes.c_uint32),
                         ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32,
                         ctypes.POINTER(ctypes.c_ubyte), ctypes.c_uint32,
@@ -135,12 +137,22 @@ def _load():
                     split_copy.restype = ctypes.c_uint32
                 plan_load = getattr(dll, "hookip_plan_load", None)
                 if plan_load is not None:
-                    plan_load.argtypes = [ctypes.POINTER(ctypes.c_ubyte),
+                    plan_load.argtypes = [ctypes.c_char_p,
                                            ctypes.c_uint32, ctypes.c_uint32,
                                            ctypes.POINTER(ctypes.c_uint32),
                                            ctypes.POINTER(ctypes.c_uint32),
                                            ctypes.c_uint32]
                     plan_load.restype = ctypes.c_int
+                plan_strategy = getattr(dll, "hookip_plan_strategy", None)
+                if plan_strategy is not None:
+                    plan_strategy.argtypes = [
+                        ctypes.c_uint32,
+                        ctypes.c_char_p, ctypes.c_uint32,
+                        ctypes.c_int, ctypes.c_uint32,
+                        ctypes.POINTER(_Info),
+                        ctypes.POINTER(ctypes.c_uint32),
+                        ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32]
+                    plan_strategy.restype = ctypes.c_int
                 spring = getattr(dll, "hookip_spring01", None)
                 if spring is not None:
                     spring.argtypes = [ctypes.c_double]
@@ -155,6 +167,60 @@ def _load():
             except Exception as exc:  # noqa: BLE001 - optional native path
                 _load_error = f"{type(exc).__name__}: {exc}"
     return None
+
+
+# HOW OFTEN EACH FALLBACK HAPPENS, by reason. Without this the only signal
+# was a Python path silently doing the work, so "the helper is fine" and
+# "every connection fell back" looked identical from the outside.
+_FALLBACKS: dict = {}
+_FALLBACK_LOCK = threading.Lock()
+
+
+def _note_fallback(kind):
+    """Count one fallback under a coarse kind (see fallback_report)."""
+    with _FALLBACK_LOCK:
+        _FALLBACKS[kind] = _FALLBACKS.get(kind, 0) + 1
+
+
+def _kind(reason):
+    """Map a last_reason sentence onto one coarse fallback kind.
+
+    Order matters: 'native helper retired: <why>' must read as a retirement,
+    and 'native rejected the record' as a normal rejection, not a fault."""
+    r = str(reason or "").lower()
+    if not r:
+        return ""
+    if r.startswith("native helper retired"):
+        return "retired"
+    if "disabled by" in r:
+        return "disabled"
+    if "unavailable" in r:
+        return "unavailable"
+    if "empty input" in r:
+        return "empty input"
+    if "empty sni" in r:
+        return "empty sni"
+    if "no sni" in r:
+        return "no sni"
+    if "rejected" in r:
+        return "rejected"
+    if "invalid" in r or "not lossless" in r or "whole-sni" in r:
+        return "invalid native answer"
+    if "raised" in r:
+        return "call raised"
+    return "other"
+
+
+def fallback_report():
+    """{kind: count} - why the Python path ran, and how often."""
+    with _FALLBACK_LOCK:
+        return dict(sorted(_FALLBACKS.items(), key=lambda kv: -kv[1]))
+
+
+def reset_fallback_counters():
+    """Test hook: forget the fallback counters."""
+    with _FALLBACK_LOCK:
+        _FALLBACKS.clear()
 
 
 def available():
@@ -188,14 +254,16 @@ def last_reason():
 # warning used to say "HookIP keeps working on the Python parser" while
 # the loader kept handing the broken DLL to every connection.
 _REFUSED = ""          # reason the helper must not be used ("" = fine)
+_LOAD_LEVEL = 0           # last CPU/RAM verdict mirrored into the DLL
 
 
 def refuse(reason):
     """Stop using the native helper for the rest of this session."""
-    global _REFUSED
+    global _REFUSED, _LOAD_LEVEL
     if _REFUSED:
         return              # keep the FIRST cause, never a cascade
     _REFUSED = str(reason or "refused")
+    _LOAD_LEVEL = 0         # the mirror must not outlive the helper
 
 
 def refused_reason():
@@ -204,9 +272,11 @@ def refused_reason():
 
 def reset_refusal():
     """Test hook: forget a refusal (the app never calls this)."""
-    global _REFUSED, _FAULTS
+    global _REFUSED, _FAULTS, _LOAD_LEVEL
     _REFUSED = ""
     _FAULTS = 0
+    # the mirror must not outlive the helper it described
+    _LOAD_LEVEL = 0
 
 
 # RUNTIME FALLBACK BREAKER: a DLL that loads and passes its self-test can
@@ -229,6 +299,38 @@ def faults():
     return _FAULTS
 
 
+# C0 controls, the space-or-below range, DEL and C1 controls: the bytes
+# that would break a log line or a host field. Everything else - every
+# non-ASCII letter - is a legitimate name.
+_INVISIBLE = re.compile("[\x00-\x20\x7f-\x9f]")
+
+
+
+def _decode_sni_host(raw):
+    """The ClientHello host_name as a displayable, comparable string.
+
+    UTF-8 FIRST, ASCII ONLY AS A FALLBACK: an IDN label arrives as raw
+    UTF-8 (b"b\xc3\xbccher.de"). Decoding it as ASCII with "replace"
+    produced U+FFFD, and the printable-only guard then blanked the
+    WHOLE host - a perfectly displayable name was reported as none.
+
+    The guard exists to keep control characters and newlines out of a
+    log line and a host field, so it rejects INVISIBLE bytes (C0
+    controls, DEL, C1 controls), not non-ASCII letters. The offsets
+    stay valid either way: fragmentation never depends on this.
+    """
+    if not raw:
+        return ""
+    try:
+        host = raw.decode("utf-8").lower()
+    except UnicodeDecodeError:
+        host = raw.decode("ascii", "replace").lower()
+    if len(host) > 253 or _INVISIBLE.search(host):
+        return ""
+    return host
+
+
+
 def _ok():
     global _FAULTS
     with _FAULT_LOCK:
@@ -249,7 +351,7 @@ def _fault(reason):
 _DLL_REQUIRED = ("hookip_native_abi", "hookip_parse_client_hello")
 _DLL_OPTIONAL = ("hookip_fragment_chunk", "hookip_plan", "hookip_split_copy",
                  "hookip_plan_load", "hookip_set_load", "hookip_load_level",
-                 "hookip_spring01")
+                 "hookip_spring01", "hookip_plan_strategy")
 _DLL_MIN_BYTES = 8 * 1024
 
 # THE C++/PYTHON CONTRACT, in one table: every exported helper the DLL
@@ -261,6 +363,7 @@ _API_MAP = {
     "hookip_native_abi": "selfcheck",
     "hookip_parse_client_hello": "parse_client_hello",
     "hookip_plan": "plan_smart",
+    "hookip_plan_strategy": "plan_any_strategy",
     "hookip_fragment_chunk": "fragment_chunk",
     "hookip_split_copy": "split_copy",
     "hookip_set_load": "set_load",
@@ -270,27 +373,75 @@ _API_MAP = {
     "hookip_selftest": "selfcheck",
 }
 
+# WHICH WRAPPERS THE RUNNING APP ACTUALLY REACHES. A wrapper existing is
+# not the same as it being used: split_copy() was correct, tested, and
+# called by nothing on the connection path, so the app had a zero-copy
+# splitter that never copied anything while api_report() called it wired.
+# These are the wrappers with a live caller (tlsfrag.fragment/_cost_first,
+# the app's resource tick, the launch animation); everything else in the
+# table above exists for the native self-test and the C++ test binary.
+# test_native_fallback.py proves the live set matches the call graph, so a
+# wrapper that loses its caller is reported instead of silently rotting.
+_LIVE_WRAPPERS = frozenset({"selfcheck", "plan_any_strategy",
+                            "plan_under_load", "load_level", "set_load",
+                            "spring01"})
+
 
 def api_report():
     """Parity report between the C++ exports and this bridge.
 
-    Returns {"present", "missing", "unwrapped", "dll"}:
+    Returns {"present", "missing", "unwrapped", "unreached", "dll"}:
       present    mapped symbols the DLL really exports
       missing    wrappers Python expects that the DLL does NOT export
                  (a version mismatch - the caller falls back, but it is a
                  real build problem worth naming)
       unwrapped  symbols the DLL exports that NO wrapper maps to: a C++
                  function nothing calls (dead code, or a forgotten binding)
+      unreached  wrappers that HAVE no caller in the running app (the C++
+                 side may be tested and correct and still never run)
+      heuristic  True when the export list came from the DLL BYTES instead
+                 of ctypes, i.e. when `missing` and `unwrapped` cannot be
+                 trusted (see below)
 
-    The export list is read from the DLL bytes (the export table stores
-    the names as ASCII). Heuristic by design: it detects a C++ addition
-    that was never wired to Python, which is the failure this exists for.
-    """
+    THE EXPORT LIST IS ASKED OF ctypes FIRST. The byte scan is only the
+    fallback for a DLL that loaded yet cannot be asked: the export table
+    stores the names as ASCII, but so does ordinary code, and a string
+    literal mentioning "hookip_..." therefore looked like an export. That
+    is exactly what happened - a healthy DLL reported all 11 symbols
+    "present" including one export and one literal that no wrapper maps,
+    while `unwrapped` stayed empty because `present` and `unwrapped` were
+    both derived from the same untrustworthy set. `_LIVE_WRAPPERS` proves
+    it from the other side: an export listed as present that no wrapper
+    can actually reach is the contradiction this report exists to catch,
+    so it is now flagged instead of being reported as a healthy parity."""
     global _last_reason
     dll = _load()
     found = set()
     path = _path
-    if dll is not None and path and os.path.isfile(path):
+    heuristic = False
+    if dll is not None:
+        found, reliable = _exported_symbols(dll)
+        # `heuristic` means "this list is a BYTE SCAN", not "the DLL had no
+        # exports". Setting it from the call's SUCCESS flag made a healthy
+        # DLL report as a guess on its first use, and only then (the later
+        # calls bypassed the reassignment) - which is why the same DLL read
+        # as trustworthy on the second call.
+        heuristic = not reliable
+    elif path:
+        # THE LOADER REJECTED EVERY CANDIDATE, so the bridge has no helper
+        # to talk about. Scanning the file anyway would list the names it
+        # happens to CONTAIN as if they were exports - the report then calls
+        # a stale/foreign DLL "fine" and contradicts itself (every wrapper
+        # present, yet the proxy runs in Python). There is no honest way to
+        # name this DLL's exports without loading it, so say exactly that.
+        _last_reason = _last_reason or "native helper could not be loaded"
+        return {"present": [], "missing": sorted(_API_MAP),
+                "unwrapped": [], "unreached": [], "heuristic": False,
+                "dll": ""}
+    if not found and dll is not None and path and os.path.isfile(path):
+        # the DLL loaded but refused to name its exports: fall back to the
+        # byte scan, and SAY that the verdict is only a heuristic.
+        heuristic = True
         try:
             with open(path, "rb") as fh:
                 blob = fh.read()
@@ -302,8 +453,43 @@ def api_report():
     present = sorted(s for s in _API_MAP if s in found)
     missing = sorted(s for s in _API_MAP if s not in found)
     unwrapped = sorted(s for s in found if s not in _API_MAP)
+    unreached = sorted({w for w in _API_MAP.values()
+                        if w not in _LIVE_WRAPPERS})
     return {"present": present, "missing": missing,
-            "unwrapped": unwrapped, "dll": path if dll is not None else ""}
+            "unwrapped": unwrapped, "unreached": unreached,
+            "heuristic": heuristic,
+            "dll": path if dll is not None else ""}
+
+
+def _exported_symbols(dll):
+    """(names, reliable?) for the loaded DLL, read from its EXPORT TABLE.
+
+    `dll` is the ctypes CDLL the bridge already loaded; `dll._handle` is
+    the HMODULE, and GetProcAddress answers for exactly the symbols the
+    DLL exports - so a name is "present" only when Windows itself can
+    resolve it. Nothing is scanned in the file, so an ASCII string inside
+    the code can no longer be mistaken for an export. Anything that goes
+    wrong returns (set(), False) and the caller falls back to the byte
+    scan, which it then MARKS as a heuristic."""
+    names = set()
+    try:
+        import ctypes
+        from ctypes import wintypes as _wt
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetProcAddress.argtypes = [_wt.HMODULE, ctypes.c_char_p]
+        k32.GetProcAddress.restype = ctypes.c_void_p
+        handle = getattr(dll, "_handle", None)
+        if not handle:
+            return names, False
+        for name in _API_MAP:
+            try:
+                if k32.GetProcAddress(handle, name.encode("ascii")):
+                    names.add(name)
+            except (OSError, UnicodeEncodeError, ctypes.ArgumentError):
+                return names, False
+    except (ImportError, OSError, AttributeError):
+        return set(), False
+    return names, bool(names)
 
 
 def _describe_load_failure():
@@ -476,10 +662,12 @@ def parse_client_hello(data, allow_partial=False):
     global _last_reason
     if _REFUSED:
         _last_reason = "native helper retired: " + _REFUSED
+        _note_fallback("retired")
         return None
     dll = _load()
     if dll is None:
         _last_reason = "native DLL unavailable"
+        _note_fallback("unavailable")
         return None
     if not data:
         _last_reason = "empty input"
@@ -494,39 +682,38 @@ def parse_client_hello(data, allow_partial=False):
     # of the call, so the C++ parser can read it in place. The old
     # from_buffer_copy allocated and copied the whole multi-KB hello on
     # EVERY connection before the native call even started.
-    buf = ctypes.cast(ctypes.c_char_p(raw),
-                      ctypes.POINTER(ctypes.c_ubyte))
+    buf = raw          # c_char_p accepts the bytes buffer directly: the
+                       # former cast(cast(x)) cost ~1 us per call
     info = _Info()
     try:
         rc = dll.hookip_parse_client_hello(
             buf, len(raw), 1 if allow_partial else 0, ctypes.byref(info))
     except Exception as exc:  # noqa: BLE001 - native failure means fallback
         _fault(f"native parser raised ({type(exc).__name__})")
+        _note_fallback("call raised")
         return None
     if rc != 1:
         _last_reason = "native rejected the record"
+        _note_fallback("rejected")
         return None
     total = int(info.total)
     if total < 0 or total > len(raw):
         _fault("native returned an invalid total")
+        _note_fallback("invalid native answer")
         return None
     if info.has_sni:
         s, e = int(info.sni_start), int(info.sni_end)
         if not (0 <= s <= e <= len(raw)) or (s == e and s == 0):
             _fault("native returned invalid SNI offsets")
+            _note_fallback("invalid native answer")
             return None
         if s == e:
             # ZERO-LENGTH host_name sentinel (same shape as the Python
             # parser): explicit empty SNI, never a fabricated neighbour.
             host = ""
         else:
-            host = raw[s:e].decode("ascii", "replace").lower()
-            # STRING HYGIENE, same as the Python parser: keep the valid
-            # offsets for fragmentation but blank a control-character/
-            # newline hostname instead of rejecting the whole parse.
-            if len(host) > 253 or any(
-                    ord(c) < 33 or ord(c) > 126 for c in host):
-                host = ""
+                        # one decode rule for every native surface
+            host = _decode_sni_host(raw[s:e])
     else:
         s = e = None
         host = None
@@ -547,14 +734,17 @@ def plan_smart(data, allow_partial=True, chunk_size=2):
     global _last_reason
     if _REFUSED:
         _last_reason = "native helper retired: " + _REFUSED
+        _note_fallback("retired")
         return None
     dll = _load()
     if dll is None:
         _last_reason = "native DLL unavailable"
+        _note_fallback("unavailable")
         return None
     fn = getattr(dll, "hookip_plan", None)
     if fn is None or not data:
         _last_reason = "native planner unavailable"
+        _note_fallback("unavailable")
         return None
     try:
         raw = bytes(data)
@@ -566,21 +756,24 @@ def plan_smart(data, allow_partial=True, chunk_size=2):
     offs = (ctypes.c_uint32 * cap)()
     lens = (ctypes.c_uint32 * cap)()
     info = _Info()
-    buf = ctypes.cast(ctypes.c_char_p(raw),
-                      ctypes.POINTER(ctypes.c_ubyte))
+    buf = raw          # c_char_p accepts the bytes buffer directly: the
+                       # former cast(cast(x)) cost ~1 us per call
     try:
         n = max(1, min(255, int(chunk_size)))
         rc = int(fn(0, buf, len(raw), 1 if allow_partial else 0, n,
                     ctypes.byref(info), offs, lens, cap))
     except Exception as exc:  # noqa: BLE001 - native failure means fallback
         _fault(f"native planner raised ({type(exc).__name__})")
+        _note_fallback("call raised")
         return None
     if rc < 1:
         _last_reason = "native rejected the record"
+        _note_fallback("rejected")
         return None
     total = int(info.total)
     if total < 0 or total > len(raw):
         _fault("native planner returned an invalid total")
+        _note_fallback("invalid native answer")
         return None
     host = None
     s = e = None
@@ -592,14 +785,20 @@ def plan_smart(data, allow_partial=True, chunk_size=2):
             # falls back to the emergency split); say so instead of
             # reporting "invalid SNI offsets", which reads like a bad DLL.
             _last_reason = "empty SNI (no hostname to split)"
+            _note_fallback("empty sni")
             return None
         if not (0 < s < e <= len(raw)):
             _fault("native planner returned invalid SNI offsets")
+            _note_fallback("invalid native answer")
             return None
-        host = raw[s:e].decode("ascii", "replace").lower()
-        if not host or len(host) > 253 or any(
-                ord(c) < 33 or ord(c) > 126 for c in host):
+        # ONE decode rule (see _decode_sni_host): a UTF-8 IDN label is a
+        # valid hostname, an invisible byte is not. Refusing the whole
+        # native answer for a displayable name would silently fall back
+        # to the Python planner on every IDN site.
+        host = _decode_sni_host(raw[s:e])
+        if not host:
             _last_reason = "native returned an invalid hostname"
+            _note_fallback("invalid native answer")
             return None
     parts = None
     count = rc - 1
@@ -610,12 +809,19 @@ def plan_smart(data, allow_partial=True, chunk_size=2):
             off, ln = int(offs[i]), int(lens[i])
             if off != pos or ln <= 0 or off + ln > len(raw):
                 _fault("native plan is not lossless")
+                _note_fallback("invalid native answer")
                 return None
             parts.append(raw[off:off + ln])
             pos = off + ln
         if pos != len(raw):
             _fault("native plan is not lossless")
+            _note_fallback("invalid native answer")
             return None
+    if parts is None:
+        # parsed, but the helper produced no plan at all: the Python
+        # planner owns this record (normally a hello it cannot split).
+        _last_reason = "native produced no plan"
+        _note_fallback("no plan")
     _last_reason = ""
     _ok()
     return ({"total": total, "sni_start": s, "sni_end": e, "host": host},
@@ -634,10 +840,12 @@ def split_copy(data, offsets, lengths, out):
     # so the FIRST call in a process (before any parse/plan) saw None and
     # reported "native unavailable" while the DLL was perfectly loadable.
     if _REFUSED:
+        _note_fallback("retired")
         return None
     dll = _load()
     fn = getattr(dll, "hookip_split_copy", None) if dll is not None else None
     if fn is None:
+        _note_fallback("unavailable")
         return None
     try:
         raw = bytes(data)
@@ -652,7 +860,7 @@ def split_copy(data, offsets, lengths, out):
     len_arr = (ctypes.c_uint32 * count)(*lens)
     pos_arr = (ctypes.c_uint32 * count)()
     out_arr = (ctypes.c_uint32 * count)()
-    src = ctypes.cast(ctypes.c_char_p(raw), ctypes.POINTER(ctypes.c_ubyte))
+    src = raw      # c_char_p takes the bytes buffer directly
     # a MUTABLE buffer view: c_char_p(bytes(out)) silently made a COPY,
     # so the call "succeeded" while the caller's buffer stayed empty.
     # A bytearray/memoryview supports the writable buffer protocol.
@@ -665,8 +873,10 @@ def split_copy(data, offsets, lengths, out):
                        len(out), pos_arr, out_arr))
     except Exception as exc:  # noqa: BLE001 - fall back to Python slicing
         _fault(f"native split raised ({type(exc).__name__})")
+        _note_fallback("call raised")
         return None
     if total == 0:
+        _note_fallback("invalid native answer")   # plan refused: slice in Python
         return None
     _ok()
     return [(pos_arr[i], out_arr[i]) for i in range(count)], total
@@ -692,24 +902,31 @@ def set_load(level):
     if fn is None:
         return 0
     try:
-        return int(fn(int(level)))
+        lvl = int(fn(int(level)))
     except Exception:      # noqa: BLE001 - optional accelerator
         _fault("native set_load raised")
         return 0
+    # THE LAST VERDICT, KEPT IN PYTHON TOO. The hot path must decide
+    # "is the machine loaded?" ~10k times a minute, and a ctypes crossing
+    # to re-read an atomic measured 0.40 us - more than the whole
+    # coarse-strategy plan it was guarding. set_load runs only when the
+    # verdict CHANGES (four times a session at most), so mirroring it here
+    # makes the hot-path question a plain dict-free module read.
+    global _LOAD_LEVEL
+    _LOAD_LEVEL = lvl
+    return lvl
 
 
 def load_level():
+    """The CPU/RAM verdict currently mirrored into the DLL (0/1/2).
+
+    Answered from the Python mirror set_load() keeps: a ctypes crossing
+    to re-read the same atomic measured 0.40 us, and the hot path asks
+    this on every connection.
+    """
     if _REFUSED:
         return 0
-    dll = _load()
-    fn = getattr(dll, "hookip_load_level", None) if dll is not None else None
-    if fn is None:
-        return 0
-    try:
-        return int(fn())
-    except Exception:      # noqa: BLE001
-        _fault("native load_level raised")
-        return 0
+    return int(_LOAD_LEVEL)
 
 
 def plan_under_load(data):
@@ -720,12 +937,15 @@ def plan_under_load(data):
     plan that is not contiguous and lossless.
     """
     if _REFUSED:
+        _note_fallback("retired")
         return None
     dll = _load()
     if dll is None or not data:
+        _note_fallback("unavailable")
         return None
     fn = getattr(dll, "hookip_plan_load", None)
     if fn is None:
+        _note_fallback("unavailable")
         return None
     try:
         raw = bytes(data)
@@ -734,30 +954,169 @@ def plan_under_load(data):
     cap = 8
     offs = (ctypes.c_uint32 * cap)()
     lens = (ctypes.c_uint32 * cap)()
-    buf = ctypes.cast(ctypes.c_char_p(raw),
-                      ctypes.POINTER(ctypes.c_ubyte))
+    buf = raw          # c_char_p accepts the bytes buffer directly: the
+                       # former cast(cast(x)) cost ~1 us per call
     try:
         rc = int(fn(buf, len(raw), 2, offs, lens, cap))
     except Exception as exc:  # noqa: BLE001 - fall back to the caller
         _fault(f"native load planner raised ({type(exc).__name__})")
+        _note_fallback("call raised")
         return None
     count = rc - 1
     if count <= 0:
-        return None                      # declined (cold) - not a fault
+        _note_fallback("no plan")        # declined (cold) - not a fault
+        return None
     parts = []
     pos = 0
     for i in range(count):
         off, ln = int(offs[i]), int(lens[i])
         if off != pos or ln <= 0 or off + ln > len(raw):
             _fault("native load plan is not lossless")
+            _note_fallback("invalid native answer")
             return None
         parts.append(raw[off:off + ln])
         pos = off + ln
     if pos != len(raw):
         _fault("native load plan is not lossless")
+        _note_fallback("invalid native answer")
         return None
     _ok()
     return parts
+
+
+_ANY_SAFE = 65543           # 5 + 3 + up to 65535: the structural ceiling
+_ANY_LOCK = threading.Lock()       # the scratch buffers are per-process
+_ANY_BUF = {"offs": None, "lens": None, "info": None, "cap": 0}
+
+
+def _strategy_buffers(cap):
+    """Reusable ctypes scratch buffers for plan_any_strategy.
+
+    Allocating two 4096-entry arrays per connection cost ~0.9 us of the
+    call and produced two throwaway Python lists. Plans are consumed
+    immediately by the caller, so one buffer pair (grown on demand) is
+    enough; a lock keeps concurrent workers off each other.
+    """
+    if _ANY_BUF["cap"] < cap:
+        _ANY_BUF["offs"] = (ctypes.c_uint32 * cap)()
+        _ANY_BUF["lens"] = (ctypes.c_uint32 * cap)()
+        _ANY_BUF["cap"] = cap
+    if _ANY_BUF["info"] is None:
+        _ANY_BUF["info"] = _Info()
+    return _ANY_BUF["offs"], _ANY_BUF["lens"], _ANY_BUF["info"]
+
+
+def plan_any_strategy(data, strategy, chunk_size=2, allow_partial=True):
+    """Parse AND plan ANY strategy in one call; (info, parts) or None.
+
+    One planner for smart/chunk/random/coarse. Before this, only smart and
+    chunk had a native implementation: 'random' and 'coarse' planned in
+    Python on every connection even with a healthy DLL (measured: ~70
+    randint calls for 'random'), and 'chunk' was additionally gated behind
+    HOOKIP_NATIVE_FRAG. The Python side re-validates every plan, so this
+    can never put a wrong byte on the wire.
+
+    Returns ``(info, parts)`` where ``parts`` is None when the record needs
+    no split, or None when the helper cannot serve this record (the caller
+    then plans in Python).
+    """
+    global _last_reason
+    if _REFUSED:
+        _last_reason = "native helper retired: " + _REFUSED
+        _note_fallback("retired")
+        return None
+    dll = _load()
+    if dll is None:
+        _last_reason = "native DLL unavailable"
+        _note_fallback("unavailable")
+        return None
+    fn = getattr(dll, "hookip_plan_strategy", None)
+    if fn is None:
+        _last_reason = "native planner unavailable"
+        _note_fallback("unavailable")
+        return None
+    if not data:
+        return None
+    try:
+        raw = bytes(data)
+        sid = int(strategy)
+        n = max(1, min(255, int(chunk_size)))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not raw or len(raw) > _UINT32_MAX:
+        return None
+    cap = min(_ANY_SAFE, len(raw) + 4)
+    nraw = len(raw)
+    with _ANY_LOCK:
+        offs, lens, info = _strategy_buffers(cap)
+        buf = raw      # c_char_p takes the bytes buffer directly
+        try:
+            rc = int(fn(sid, buf, nraw, 1 if allow_partial else 0, n,
+                        ctypes.byref(info), offs, lens, cap))
+        except Exception as exc:  # noqa: BLE001 - native failure = fallback
+            _fault(f"native strategy planner raised ({type(exc).__name__})")
+            _note_fallback("call raised")
+            return None
+        if rc < 1:
+            _last_reason = "native rejected the record"
+            _note_fallback("rejected")
+            return None
+        total = int(info.total)
+        is_sni = int(info.has_sni)
+        s, e = int(info.sni_start), int(info.sni_end)
+        count = rc - 1
+        # ONE pass, consumed INSIDE the lock: the offsets are only valid
+        # until the next caller overwrites the shared buffers.
+        #
+        # BULK-DECODE the two arrays instead of indexing them per element.
+        # memoryview() does not support ctypes arrays on this build ("<L"
+        # is rejected), and arr[i] hands back a ctypes proxy that int()
+        # then unboxes - measured 2.4 us per 47-piece plan, 9.3 us inside
+        # the loop once slicing is included. struct.unpack over the array's
+        # bytes is the same values in 0.6 us.
+        off_list = struct.unpack(f"<{count}I", bytes(offs)[:count * 4])
+        len_list = struct.unpack(f"<{count}I", bytes(lens)[:count * 4])
+        parts = []
+        pos = 0
+        for ln, off in zip(len_list, off_list):
+            if ln <= 0 or off != pos or pos + ln > nraw:
+                _fault("native strategy plan is not lossless")
+                return None
+            parts.append(raw[pos:pos + ln])
+            pos += ln
+    if total < 0 or total > nraw:
+        _fault("native strategy planner returned an invalid total")
+        return None
+    hs = v = None
+    if is_sni:
+        if 0 < s < e <= nraw:
+            v = _decode_sni_host(raw[s:e])
+        elif s == 0 and e == 0:
+            v = ""                       # zero-length host_name sentinel
+        else:
+            # implausible offsets: report "no hostname" rather than steer a
+            # split with them (the plan is still validated above)
+            s = e = None
+            is_sni = 0
+    if pos != nraw:
+        _fault("native strategy plan is not lossless")
+        return None
+    if is_sni and s is not None and e is not None and e - s >= 2:
+        # the no-whole-hostname rule, checked on the piece BOUNDARIES this
+        # loop already knows (the old version walked every part again and
+        # called len() on it - 50 len() calls per plan, measured as the
+        # single biggest Python cost in this function)
+        pos = 0
+        for ln in len_list:
+            nxt = pos + ln
+            if pos <= s and e <= nxt:
+                _fault("native strategy plan carries the whole hostname")
+                return None
+            pos = nxt
+    _last_reason = ""
+    _ok()
+    return ({"total": total, "sni_start": s, "sni_end": e, "host": v},
+            parts or None)
 
 
 def _spring_py(t):
@@ -804,10 +1163,12 @@ def fragment_chunk(data, chunk_size=2):
     global _last_reason
     if _REFUSED:
         _last_reason = "native helper retired: " + _REFUSED
+        _note_fallback("retired")
         return None
     dll = _load()
     if dll is None:
         _last_reason = "native DLL unavailable"
+        _note_fallback("unavailable")
         return None
     if not data:
         _last_reason = "empty input"
@@ -815,6 +1176,7 @@ def fragment_chunk(data, chunk_size=2):
     frag = getattr(dll, "hookip_fragment_chunk", None)
     if frag is None:
         _last_reason = "native planner unavailable"
+        _note_fallback("unavailable")
         return None
     try:
         raw = bytes(data)
@@ -826,22 +1188,26 @@ def fragment_chunk(data, chunk_size=2):
     info = parse_client_hello(raw)
     if info is None or info.get("sni_start") is None:
         _last_reason = "native planner: no SNI"
+        _note_fallback("no sni")
         return None
     # The C++ planner may split the one chunk that held the whole
     # hostname into two, and append trailing bytes as one final chunk.
     # A capacity of exactly len(raw) made the n=1 plan fail in C++ with
     # a "no room" result even though the CLI/test allocates len+4.
     cap = len(raw) + 4
-    buf = ctypes.cast(ctypes.c_char_p(raw),
-                      ctypes.POINTER(ctypes.c_ubyte))
+    buf = raw          # c_char_p accepts the bytes buffer directly: the
+                       # former cast(cast(x)) cost ~1 us per call
     offs = (ctypes.c_uint32 * cap)()
     lens = (ctypes.c_uint32 * cap)()
     try:
         count = int(frag(buf, len(raw), n, offs, lens, cap))
     except Exception as exc:  # noqa: BLE001 - native failure means fallback
         _fault(f"native fragmenter raised ({type(exc).__name__})")
+        _note_fallback("call raised")
         return None
     if count <= 0 or count > cap:
+        _last_reason = "native fragmenter declined"
+        _note_fallback("no plan")
         return None
 
     parts = []
@@ -850,11 +1216,13 @@ def fragment_chunk(data, chunk_size=2):
         off, size = int(offs[i]), int(lens[i])
         if size <= 0 or off != pos or off + size > len(raw):
             _fault("native fragment plan is not lossless")
+            _note_fallback("invalid native answer")
             return None
         parts.append(raw[off:off + size])
         pos += size
     if pos != len(raw):
         _fault("native fragment plan is not lossless")
+        _note_fallback("invalid native answer")
         return None
     s, e = info["sni_start"], info["sni_end"]
     if e - s >= 2:
@@ -862,6 +1230,7 @@ def fragment_chunk(data, chunk_size=2):
         for p in parts:
             if pos <= s and e <= pos + len(p):
                 _fault("native planner returned a whole-SNI chunk")
+                _note_fallback("invalid native answer")
                 return None
             pos += len(p)
     _last_reason = ""

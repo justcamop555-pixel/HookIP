@@ -883,11 +883,22 @@ def harden_dir(path):
         # encrypted logs/keystore readable — a real cross-account bypass.
         # /reset replaces explicit ACEs with the parent ACL; the following
         # inheritance:r + two grants then leave exactly user + SYSTEM.
+        #
+        # THE HARDENING IS APPLIED TO THE FOLDER ONLY — NO '/T'. Measured
+        # on this machine: `/reset /T` (recursive) frees every child (0
+        # unreadable), and the recursive `/inheritance:r /T /grant:r` that
+        # used to follow it leaves every child with an EMPTY DACL (215
+        # unreadable, errno 13 on settings.json, the keystore and every
+        # .hlog). The same two grants WITHOUT /T give the folder exactly
+        # user + SYSTEM (OI)(CI)(F) and leave all 215 files openable,
+        # because children keep inheriting from that folder. That is the
+        # same reason _repair_grant uses the per-file form exclusively:
+        # the recursive code path is neutralised by a filter driver here.
         subprocess.run(["icacls", path, "/reset", "/T"],
                        capture_output=True, text=True,
                        errors="replace", timeout=20,
                        creationflags=0x08000000 if os.name == "nt" else 0)
-        cmd = ["icacls", path, "/inheritance:r", "/T",
+        cmd = ["icacls", path, "/inheritance:r",
                "/grant:r", f"*{sid}:(OI)(CI)F",
                "/grant:r", "*S-1-5-18:(OI)(CI)F"]
         r = subprocess.run(cmd, capture_output=True, text=True,
@@ -911,19 +922,42 @@ def _repair_grant(path, principals=None):
         return False
     try:
         import getpass
-        # NEVER reduce the protection to "the current user only": the data
-        # folder is hardened to USER + SYSTEM, and a repaired file must keep
-        # the same two principals (a user-only file would lock SYSTEM out of
-        # its own backup/restore paths and quietly weaken the guard).
+
         want = principals or [
             (os.environ.get("USERNAME") or getpass.getuser()), "SYSTEM"]
-        ok_all = True
-        for who in [p for p in want if p]:
-            r = subprocess.run(["icacls", path, "/grant", f"{who}:(F)"],
-                               capture_output=True, text=True, timeout=20,
-                               creationflags=0x08000000)
-            ok_all = ok_all and r.returncode == 0
-        return ok_all
+
+        def _aces():
+            return _dacl_has_aces(path)[1]
+
+        def _grant(holders):
+            ok = True
+            for who in holders:
+                r = subprocess.run(["icacls", path, "/grant", f"{who}:(F)"],
+                                   capture_output=True, text=True, timeout=20,
+                                   creationflags=0x08000000)
+                ok = ok and r.returncode == 0
+            return ok
+
+        # IDEMPOTENT. `icacls /grant` APPENDS an ACE when the principal
+        # already has one, so repairing an already-repaired file (or
+        # re-hardening after repair) left user + SYSTEM listed TWICE - a
+        # 4-ACE DACL where 2 is the contract. Grant only what is missing,
+        # and if a pass added nothing but duplicates, collapse to the
+        # parent's ACL and grant once.
+        if _aces() == len(want):
+            return True
+        before = _aces()
+        ok_all = _grant(want)
+        after = _aces()
+        if after > len(want):
+            # duplicates do not open the file (it was already fine), so
+            # normalise to the folder's inherited ACL and grant once more
+            subprocess.run(["icacls", path, "/reset"], capture_output=True,
+                           text=True, timeout=20,
+                           creationflags=0x08000000)
+            ok_all = _grant(want) and ok_all
+            after = _aces()
+        return ok_all and (after >= before or after == len(want))
     except Exception:      # noqa: BLE001 - never break a repair loop
         return False
 
@@ -975,7 +1009,12 @@ def empty_dacl_paths(app_dir):
     return out
 
 
-_EMPTY_DACL_SCAN = 24
+# How many files one scan may inspect. The point is a BOUND (a mis-set
+# app_dir must not walk thousands of files), not an exact count: the
+# number of files in the app's own folders grows as the project grows,
+# so a budget that equals the current file count fails the moment one is
+# added (it did, at 25 test files). Keep headroom.
+_EMPTY_DACL_SCAN = 64
 
 
 def repair_inherited_dacls(app_dir, paths=None):
@@ -1043,10 +1082,28 @@ def repair_inherited_dacls(app_dir, paths=None):
 def _dacl_has_aces(path):
     """(has_dacl, ace_count) via GetNamedSecurityInfoW - the AUTHORITATIVE
     answer when the text tools disagree (icacls mapping, localization, a
-    third-party tool's output). (None, 0) when the API itself fails."""
+    third-party tool's output). (None, 0) when the API itself fails.
+
+    THE ACE COUNT IS READ FROM THE REAL STRUCT, NOT FROM A BYTE OFFSET.
+    An ACL is ``{AclRevision, Sbz1, AclSize, AceCount, Sbz2}``. Earlier
+    code read ``raw[4:6]`` (the low half of ``AclSize``) and then
+    ``raw[8:12]`` (past the header) and called the result "ACEs"; both are
+    noise, and on this machine they reported 503-1314816 ACEs for files
+    whose true count is 0 - so ``empty_dacl_paths`` never saw the 215
+    unreadable files (settings.json, keystore, every .hlog) that the
+    startup warning kept reporting.
+    """
     try:
         import ctypes
         from ctypes import wintypes as wt
+
+        class _ACL(ctypes.Structure):
+            _fields_ = [("AclRevision", ctypes.c_ubyte),
+                        ("Sbz1", ctypes.c_ubyte),
+                        ("AclSize", ctypes.c_ushort),
+                        ("AceCount", ctypes.c_ushort),
+                        ("Sbz2", ctypes.c_ushort)]
+
         adv = ctypes.windll.advapi32
         k32 = ctypes.windll.kernel32
         adv.GetNamedSecurityInfoW.argtypes = [
@@ -1067,8 +1124,8 @@ def _dacl_has_aces(path):
             if not pdacl.value:
                 # a NULL DACL grants EVERYONE full control
                 return True, 0
-            raw = ctypes.string_at(pdacl.value, 8)
-            return True, int.from_bytes(raw[4:6], "little")
+            acl = ctypes.cast(pdacl, ctypes.POINTER(_ACL))[0]
+            return True, int(acl.AceCount)
         finally:
             try:
                 k32.LocalFree(psd)

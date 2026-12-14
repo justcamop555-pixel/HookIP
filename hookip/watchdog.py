@@ -44,6 +44,20 @@ HEARTBEAT_TIMEOUT_MS = 25000       # ~12 missed 2 s beats = app not responding
 HEARTBEAT_GRACE_MS = 15000         # second chance (sleep/resume spikes)
 
 
+def _read_backup_text(path):
+    """The backup file's text, or None when it is absent/unreadable.
+
+    Used to ADOPT a backup that appeared after this child was spawned (see
+    main()): the twins start inside Start, possibly before the app finished
+    writing the file, and a child that never re-read it kept no safe copy
+    for the whole session."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read() or None
+    except OSError:
+        return None
+
+
 def _rewrite_backup(vals_text, path):
     """Put the in-memory backup text back on disk (self-check + fallback)."""
     try:
@@ -86,13 +100,26 @@ def _do_restore(backup_path, mem_backup, mem_vals=None):
     """Restore the saved proxy settings, best effort.
 
     Order: (1) the backup file as-is, (2) rewritten from the in-memory
-    copy, retried briefly — a transient AV lock on the file or the
-    registry should not defeat a crash restore, (3) the IN-MEMORY parsed
-    settings written straight to the registry — the file path needs the
-    DPAPI key to be readable at crash time, while mem_vals was already
+    copy, retried with BACKOFF — a transient AV lock on the file or the
+    registry should not defeat a crash restore, and (3) the IN-MEMORY
+    parsed settings written straight to the registry — the file path needs
+    the DPAPI key to be readable at crash time, while mem_vals was already
     decrypted at startup when everything still worked.
-    Returns True when the registry was written."""
-    for _ in range(3):
+    Returns True when the registry was written.
+
+    THE RETRY BUDGET USED TO BE 1.5 SECONDS (three attempts, a flat 0.5 s
+    apart) and that is exactly the window an END TASK lands in: the child
+    is spawned at Start while the app is still writing its backup, so a
+    user who ends the task right then left the child with no in-memory
+    copy AND a file that became readable a moment later — every attempt
+    fell inside the 1.5 s and the child then exited for good. Measured:
+    a backup appearing 0 s, 1 s, 2 s or 3 s after the crash was missed in
+    all four cases. The backoff now spans ~10 s (0.2, 0.4, 0.8, 1.6, 2.4,
+    3.2 s of sleep, plus the file reads), which covers the window without
+    stalling a normal restore, and the caller keeps its own longer retry
+    for the no-file-at-all case."""
+    delays = (0.2, 0.4, 0.8, 1.6, 2.4, 3.2)
+    for _i, _pause in enumerate(delays):
         try:
             if restore_from_file(backup_path):
                 return True
@@ -101,11 +128,11 @@ def _do_restore(backup_path, mem_backup, mem_vals=None):
         if mem_backup:
             _rewrite_backup(mem_backup, backup_path)
         # pause after EVERY failed attempt: the old code only slept when
-        # the rewrite was skipped, so a rewritable backup meant three
-        # back-to-back restore_from_file calls in a few milliseconds —
-        # a transient registry/DPAPI lock burned the whole retry budget
-        # instantly instead of outlasting it
-        time.sleep(0.5)
+        # the rewrite was skipped, so a rewritable backup meant back-to-back
+        # restore_from_file calls in a few milliseconds — a transient
+        # registry/DPAPI lock burned the whole retry budget instantly
+        # instead of outlasting it
+        time.sleep(_pause)
     if isinstance(mem_vals, dict):
         try:
             _write_proxy(mem_vals)
@@ -276,6 +303,25 @@ def _restore_and_notify(backup_path, mem_backup, parent_pid=0, reason=None,
         restored = _do_restore(backup_path, mem_backup, mem_vals)
     except OSError:
         restored = False
+    _by_rescue = False
+    if not restored:
+        # DIRECT-CONNECTION RESCUE: nothing could be applied — no backup,
+        # an unreadable one, or a file that never appeared. If Windows is
+        # STILL pointed at a listener-less loopback proxy, leaving it there
+        # means "no internet" until the user finds the Restore button,
+        # which is the exact complaint this exists to end. A loopback proxy
+        # nobody answers is never a working configuration, so clearing it
+        # is strictly better; a live third-party proxy (Clash/Fiddler) is
+        # left alone because that port DOES answer.
+        try:
+            from .winproxy import read_current, is_dead_hookip_entry, \
+                remove_proxy
+            if is_dead_hookip_entry(read_current()):
+                remove_proxy()
+                restored = True
+                _by_rescue = True
+        except Exception:      # noqa: BLE001 - rescue is best effort
+            pass
     if not restored and mem_backup:
         # last resort: next logon gets the settings back via RunOnce
         try:
@@ -309,7 +355,17 @@ def _restore_and_notify(backup_path, mem_backup, parent_pid=0, reason=None,
             except Exception:
                 pass
     try:
-        if restored:
+        if restored and _by_rescue:
+            # the original settings could not be applied: tell the truth
+            # instead of claiming "your normal settings are back" — a
+            # corporate/upstream proxy user must know to re-enter it.
+            notify.notify(
+                "HookIP — internet restored (direct)",
+                "HookIP stopped and your saved proxy settings could not be "
+                "applied, so Windows was set to a DIRECT connection. If you "
+                "use a corporate proxy, set it again in Windows.",
+                timeout_s=20, expiration_min=30)
+        elif restored:
             if reason == "unresponsive":
                 notify.notify(
                     "HookIP — internet restored",
@@ -374,7 +430,13 @@ def main(backup_path, parent_pid, event_name, beat_event_name=None):
     h_parent = None
     for _ in range(3):
         # an OpenProcess failure while HookIP is alive (transient) must
-        # not tear down a working proxy: retry before assuming death
+        # not tear down a working proxy: retry before assuming death.
+        # NOTE what a failure looks like here: the declared restype is
+        # wt.HANDLE, which turns a NULL handle into Python None, so the
+        # `is not None` test is the right one. Do NOT add a GetProcessId
+        # check - measured on this build it returns 0 even for a valid
+        # SYNCHRONIZE handle on this very process, which would reject
+        # every real parent.
         h_parent = _k32.OpenProcess(SYNCHRONIZE, False, parent_pid)
         if h_parent is not None:
             break
@@ -433,6 +495,21 @@ def main(backup_path, parent_pid, event_name, beat_event_name=None):
                 # something (AV cleaner / sync tool) removed it
                 if mem_backup and not os.path.isfile(backup_path):
                     _rewrite_backup(mem_backup, backup_path)
+                elif mem_backup is None:
+                    # EVERY BEAT, WHILE WE STILL HAVE NO COPY. The app
+                    # writes its backup during Start, and the twins are
+                    # spawned in that same sequence — so a child born just
+                    # before the file existed had NO in-memory copy for the
+                    # rest of the session, and the one restore that cannot
+                    # fail (mem_vals, decrypted while everything worked)
+                    # was unavailable exactly then. Adopting the file the
+                    # first time a beat proves it readable closes that
+                    # window at no cost: one stat per beat in the rare case
+                    # the process started without it.
+                    _adopted = _read_backup_text(backup_path)
+                    if _adopted:
+                        mem_backup = _adopted
+                        mem_vals = _parse_backup(mem_backup)
                 continue
             if w == WAIT_TIMEOUT:
                 if time.monotonic() - wait_started > timeout_ms / 1000.0 + 5.0:

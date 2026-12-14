@@ -1,4 +1,4 @@
-﻿"""Tests for hookip.dnsmsg â€” wire format, no network.
+"""Tests for hookip.dnsmsg — wire format, no network.
 Run: python tests/test_dnsmsg.py"""
 import os
 import struct
@@ -103,7 +103,7 @@ def test_qname_filter():
           and "9.9.9.9" in [v for (_n, t, _ttl, v) in answers if t == dm.TYPE_A],
           str(answers))
 
-    # A record BEFORE the CNAME in the answer section â€” the old single-pass
+    # A record BEFORE the CNAME in the answer section — the old single-pass
     # filter dropped it (alias still unknown) and the domain looked dead
     resp4 = build_resp("chain.test", [
         ("alias.test", dm.TYPE_A, 60, b"\x0c\x0c\x0c\x0c"),   # before CNAME!
@@ -141,7 +141,7 @@ def test_qname_filter():
 
 # ---- 3. compression pointers + record shapes -------------------------
 def test_compression_pointers():
-    """Real resolvers pointer-compress owner names â€” the answer records
+    """Real resolvers pointer-compress owner names — the answer records
     must decode through 0xC0 pointers (with the resume position right)."""
     q = enc_name("ptr.test")
     # header(12) + question(name+qtype+qclass); answer owner = pointer to
@@ -236,11 +236,11 @@ for label, bad in [
         check(f"invalid: {label} raises ValueError", False, repr(exc))
 
 # round trip: hand-built response where the CNAME appears AFTER its A record
-# (order-independent chain, then extract_ips) â€” plus qname filter drops
+# (order-independent chain, then extract_ips) — plus qname filter drops
 # unrelated A records
 resp = (b"\xab\xcd\x81\x80\x00\x01\x00\x03\x00\x00\x00\x00"
         b"\x07example\x03com\x00\x00\x01\x00\x01"
-        # answer 1: unrelated A (web.test) â€” must be DROPPED
+        # answer 1: unrelated A (web.test) — must be DROPPED
         b"\x03web\x04test\x00\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x09\x09\x09\x09"
         # answer 2: A for example.com (appears BEFORE the CNAME)
         b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04"
@@ -258,6 +258,52 @@ check("round trip: unrelated A record dropped by the qname filter",
 check("round trip: extract_ips returns only A values",
       dm.extract_ips(answers, dm.TYPE_A) == ["1.2.3.4"],
       str(dm.extract_ips(answers, dm.TYPE_A)))
+
+# ---- one IDNA rule for every caller (idna_label / idna_name) ----------
+# A name is encoded per LABEL (RFC 3490), and one helper owns that rule.
+# Before it, three modules rolled their own try/except around the
+# whole-name codec: one DROPPED a configured bypass entry when the codec
+# refused a name, and another left a MIXED UTF-8/punycode name behind a
+# bare `except: pass`, so it never matched the resolver's cache key.
+long_ascii = "a" * 63 + ".com"          # exactly at the wire limit
+check("idna: a valid 63-byte ASCII label is queried, not refused",
+      dm.idna_name(long_ascii) == long_ascii
+      and len(dm.encode_query(long_ascii)) > 12, "")
+from hookip import proxy as _proxy   # noqa: E402
+mixed_in = "bücher.example.com"
+check("idna: the proxy normalizer applies the rule to EVERY label",
+      _proxy._norm_domain(mixed_in)
+      == _proxy._norm_domain("xn--bcher-kva.example.com")
+      == "xn--bcher-kva.example.com", _proxy._norm_domain(mixed_in))
+check("idna: the proxy never keeps a half-encoded name",
+      "bücher" not in _proxy._norm_domain(mixed_in), "")
+check("idna: a long ASCII label followed by an IDN is a valid query",
+      len(dm.encode_query("a" * 63 + ".bücher.de")) > 12
+      and dm.idna_name("a" * 63 + ".bücher.de")
+      == "a" * 63 + ".xn--bcher-kva.de", "")
+check("idna: a real IDN becomes punycode on the wire",
+      dm.idna_name("bücher.example.com") == "xn--bcher-kva.example.com"
+      and len(dm.encode_query("bücher.example.com")) > 12, "")
+check("idna: label-wise output equals the whole-name output when the"
+      " codec accepts the name",
+      dm.idna_name("münchen.de") == "münchen.de".encode("idna").decode(),
+      dm.idna_name("münchen.de"))
+check("idna: wildcard and empty labels pass through untouched",
+      dm.idna_name("*.münchen.de") == "*.xn--mnchen-3ya.de"
+      and dm.idna_name("") == "" and dm.idna_label("*") == "*", "")
+check("idna: an unmappable label comes back unchanged (never raises)",
+      dm.idna_label("\ud800") == "\ud800", "")
+check("idna: comparison keys are built from the same rule",
+      dm._norm_name("Bücher.DE.") == dm._norm_name("xn--bcher-kva.de"),
+      f"{dm._norm_name('Bücher.DE.')!r}")
+for bad, why in (("a..b", "empty label"), ("x" * 64 + ".com", "64-byte label"),
+                 ("", "empty name"), ("ü" * 300, "FQDN too long")):
+    try:
+        dm.encode_query(bad)
+        refused = False
+    except ValueError:
+        refused = True
+    check(f"idna: a malformed query is still refused ({why})", refused, "")
 
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")

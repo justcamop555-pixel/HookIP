@@ -14,10 +14,20 @@ def main():
     if "--native-check" in sys.argv:
         # Also exercised by the packaged build: proves the x64 release
         # actually extracted and loaded HookIPNative.dll, not just bundled it.
+        # A bare exit code cannot be told apart from "did nothing" (a
+        # build that silently ignores the switch also exits 0), so the
+        # verdict is printed: the release check reads this line.
         try:
             from hookip import native
-            return 0 if native.available() else 1
-        except Exception:
+            ok = native.available()
+            print("native-check: " + ("ok" if ok else "unavailable")
+                  + f" ({native.selfcheck().get('state', '?')}"
+                  + (f"; {native.refused_reason()}" if not ok else "") + ")",
+                  flush=True)
+            return 0 if ok else 1
+        except Exception as exc:      # noqa: BLE001 - the exit code reports it
+            print(f"native-check: error ({type(exc).__name__}: {exc})",
+                  flush=True)
             return 2
     if "--hookip-watchdog" in sys.argv:
         i = sys.argv.index("--hookip-watchdog")

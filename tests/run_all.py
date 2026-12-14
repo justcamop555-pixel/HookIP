@@ -86,24 +86,70 @@ SUITES = [
                            # findings VS Code's Pylance shows, surfaced
                            # in the battery instead of via screenshots
     "test_perf.py",        # fast logic first, real-process suites last
+    "test_hotpath.py",     # the shared C++/Python plan contract (pure)
     "test_dnsmsg.py",
     "test_tlsfrag.py",
     "test_fuzz.py",        # deterministic fuzz over untrusted parsers (pure)
     "test_native.py",      # C++ parser bridge + C++ test exe parity
+    "test_native_fallback.py",  # the helper/Python COMBINATION: every
+                                # decline path stays lossless and reported
     "test_dataguard.py",
+    "test_dacls.py",       # the ACE reader vs the real ACL struct, and
+                           # that a repair really makes files openable
     "test_config.py",
     "test_logutil.py",
     "test_diagbundle.py", # local redacted INFO+ report bundles (pure logic)
+    "test_diagscrub.py",  # the privacy boundary: what may leave the machine
+    "test_diagupload.py", # the opt-in uploader: consent, queue bounds, no unscrubbed wire
+    "test_diagctl.py",    # the app-side consent bridge + persistence of the choice
+    "test_excl_warn_once.py", # a config warning fires once, not at every launch
+    "test_diag_autosend.py",  # auto-send modes + the blocked-sender toast
+    "test_diag_preview.py",   # the consent preview equals the real payload
+    "test_diag_card_layout.py", # ...and the card shows it without clipping
+    "test_diag_card_toggle.py", # the example hides/shows and is never blank
+    "test_diag_feedback.py",  # a blocked upload SAYS so, and retries
+    "test_diag_notify_fail.py", # a failed upload announces itself, once
+    "test_diag_store.py",       # a 2xx is not proof; failures are logged
+    "test_diag_row_layout.py",  # the status row must fit the window
+    "test_no_live_upload.py",  # the battery must never POST to prod
+    "test_secrets.py",       # rule 14: no credential in the repo
+    "test_diag_offline_toast.py",  # a failed send SAYS so - on the
+    #                             press the user asked for
+    "test_diag_stuck.py",     # no silent On, no repeat flood, no lost consent
+    "test_tzinfo.py",          # readable AM/PM report time, no place names
+    "test_encoding.py",        # no mojibake reaches the log or the wire
     "test_winproxy.py",
     "test_app_logic.py",
     "test_faq.py",         # FAQ.txt reader + the FAQ tab (search, missing file)
     "test_notify.py",      # deterministic toast checker (no real PowerShell)
+    "test_tooltip_geometry.py",  # a tip stays inside the DESKTOP,
+    #                            not Tk's virtual one
+    "test_wheel_pages.py",  # the wheel over a form moves the page
+    #                        (inputs included), never the control
+    "test_gesture_lag.py",  # drag/resize lag: no hidden repaints, no
+    #                         self-armed pressure, uploads visible
     "test_ui_stress.py",   # rapid tab switching / failed lazy builds
     "test_update.py",
     "test_vpn.py",
     "test_doh.py",
     "test_proxy.py",       # real sockets (~25 s)
+    "test_portfree.py",    # the ONE port probe: agreements, reserved
+                           # ranges, deterministic "Find free", the
+                           # identity probe's latency bound (real sockets)
     "test_watchdog.py",    # real child processes (~14 s)
+    "test_end_task_restore.py",  # 'End task' always gives the internet
+                                 # back (startup + watchdog + tray paths)
+    "test_log_live.py",     # the Activity log really fills while RUNNING
+    "test_reachability.py",  # read-but-never-written bugs: the overlay's
+                             # stage line, the pinned-name queue, api_report
+    "test_report_path.py",  # the reporting server can actually accept us
+                            # (the 42501 that killed every bug report)
+    "test_engagement.py",   # the registry entry is defended from the moment
+                            # it points at HookIP (not only once running)
+    "test_uwp.py",         # Store/UWP loopback isolation probe (real
+                           # CheckNetIsolation query, read-only)
+    "test_antitamper.py",  # OS key watch + listener identity (real
+                           # registry events / real listener, last)
 ]
 
 
@@ -275,9 +321,20 @@ def main(argv=None):
         path = os.path.join(HERE, suite)
         t0 = time.time()
         try:
+            # THE BATTERY MUST NOT TOUCH THE NETWORK. tests/_netblock ships
+            # a sitecustomize that refuses every non-loopback connection in
+            # the child process. Measured need: test_diagupload.py restored
+            # urlopen to a STUB, so later suites posted real rows to the
+            # PRODUCTION diagnostics table (3 inserts from test_diag_stuck
+            # alone). A per-file restore was already broken once; this is
+            # the backstop that does not depend on any suite behaving.
+            _env = dict(os.environ)
+            _netblock = os.path.join(HERE, "_netblock")
+            _env["PYTHONPATH"] = (_netblock + os.pathsep + _env["PYTHONPATH"]
+                                  if _env.get("PYTHONPATH") else _netblock)
             proc = subprocess.run(
                 [sys.executable, path], capture_output=True, text=True,
-                cwd=ROOT, timeout=600)
+                cwd=ROOT, timeout=600, env=_env)
             dt = time.time() - t0
             tail = (proc.stdout or "").strip().splitlines()
             found = next((ln for ln in reversed(tail) if "Summary:" in ln),

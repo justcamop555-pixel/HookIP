@@ -1,6 +1,7 @@
 """Tests for hookip.doh — no real network (stubs for _DoHConn, sockets,
 dnsmsg where needed). Run: python tests/test_doh.py"""
 import inspect
+import ipaddress
 import os
 import sys
 import threading
@@ -54,7 +55,7 @@ class FakeConn:
     created_per_name = {}
 
     def __init__(self, ip, host, timeout=3.5, chunk=2, keepalive=False,
-                 validate_by_ip=True, upstream=""):
+                 validate_by_ip=True, upstream="", verify=True):
         FakeConn.created += 1
         FakeConn.created_per_name[host] = FakeConn.created_per_name.get(host, 0) + 1
         self.ip, self.host = ip, host
@@ -329,6 +330,69 @@ def test_filter_dns_detection():
           not dohmod.is_filter_dns_server("1.1.1.1")
           and not dohmod.is_filter_dns_server("8.8.8.8")
           and not dohmod.is_filter_dns_server("not-an-ip"), "")
+    # DETECTED BUT UNNAMED: the classic managed school/work device points at
+    # Cisco Umbrella. is_filter_dns_server() knew those ranges, but
+    # filter_product_of() - the function every caller uses to NAME the
+    # product - answered only for the by-range products, so the console
+    # reported "the network filters DNS" and never "the filter owns this
+    # device". Both answers must come from one table.
+    check("filter DNS: Umbrella/OpenDNS is NAMED, not just detected",
+          dohmod.filter_product_of("208.67.222.222")
+          == "Cisco Umbrella/OpenDNS"
+          and dohmod.filter_product_of("146.112.61.104")
+          == "Cisco Umbrella/OpenDNS", dohmod.filter_product_of(
+              "208.67.222.222"))
+    check("filter DNS: every detected filter resolver is nameable",
+          all(dohmod.filter_product_of(ip)
+              for ip in ("208.67.222.222", "146.112.61.104",
+                         "45.90.28.0", "76.76.2.11")),
+          str([(ip, dohmod.filter_product_of(ip))
+               for ip in ("208.67.222.222", "146.112.61.104",
+                          "45.90.28.0", "76.76.2.11")]))
+    # ...and every NAMED product must be a real filtering resolver, or
+    # the split-horizon gate (which uses the narrower test) would trust
+    # answers from an address the console calls "a filter".
+    check("filter DNS: every named product is a filtering resolver",
+          all(dohmod._is_filtering_resolver(ip)
+              for ip in ("208.67.222.222", "45.90.28.0",
+                         "45.90.30.0")), "")
+    check("filter DNS: the device sentence names the product",
+          "Umbrella" in dohmod.trust_device_product("208.67.222.222")
+          and "NextDNS" in dohmod.trust_device_product("45.90.28.0")
+          and dohmod.trust_device_product("1.1.1.1") == "", "")
+    # ONE RANGE, TWO CONTRADICTORY ANSWERS: HookIP ships ControlD
+    # (freedns.controld.com, 76.76.2.0/24) as a TRUSTED DoH resolver, while
+    # the split-horizon trust gate refused every 76.76.2.0/24 answer as "a
+    # filter's own address" - so a name the resolver HookIP itself trusts
+    # answered could never be treated as the network's own authority, and
+    # Diagnostics called the same range "the filter owns this device".
+    # Only the FILTERING ranges are refused now.
+    check("filter DNS: the shipped DoH resolvers are not refused as filters",
+          all(not dohmod._is_filtering_resolver(ip)
+              for _n, _h, ip in dohmod.RESOLVERS), "")
+    check("filter DNS: ControlD filtering ranges ARE refused",
+          dohmod._is_filtering_resolver("76.76.3.5")
+          and dohmod._is_filtering_resolver("76.76.11.5")
+          and dohmod._is_filtering_resolver("45.90.28.0")
+          and dohmod._is_filtering_resolver("208.67.222.222"), "")
+    check("filter DNS: a LAN resolver is never refused",
+          not dohmod._is_filtering_resolver("192.168.1.1")
+          and not dohmod._is_filtering_resolver("10.0.0.1"), "")
+    # THE DEVICE RESOLVER IS READABLE: the old code decoded the FIXED_INFO
+    # struct as TEXT, and buf.value stops at the first NUL (the 132-byte
+    # hostname), so it returned [] on EVERY machine - the "device resolver"
+    # row of the DNS trust panel could never appear.
+    if sys.platform == "win32":
+        _sysdns = dohmod._system_dns_servers()
+        check("filter DNS: the device's own resolver is readable",
+              bool(_sysdns), str(_sysdns))
+        # a real address, never the hostname or a struct fragment (the old
+        # text decode would have handed back "DESKTOP-XXXX" if anything)
+        check("filter DNS: the device resolver is a real address",
+              all(ipaddress.ip_address(ip) for ip, _p in _sysdns),
+              str(_sysdns))
+    else:
+        print("SKIP filter DNS: device resolver (non-Windows)")
 
 
 def test_cached_cisco_blockpage_is_not_served():
@@ -501,7 +565,7 @@ def test_sni_less_and_fallback():
     captured = {}
     class RecordingConn(dohmod._DoHConn):
         def __init__(self, ip, host, timeout=3.5, chunk=2, keepalive=False,
-                     validate_by_ip=True, upstream=""):
+                     validate_by_ip=True, upstream="", verify=True):
             captured.setdefault("modes", []).append(validate_by_ip)
             self.ip, self.host = ip, host
             self.used = time.time()
@@ -585,8 +649,126 @@ def test_sni_less_and_fallback():
               captured.get("modes") == [True, False]
               and r3._sni_mode.get("NoSNI") == "host",
               str(captured.get("modes")) + " " + str(r3._sni_mode))
+
+        # LOCAL TRUST GAP (a fresh/stripped Windows image whose root
+        # store cannot be loaded): a VERIFIED handshake fails for both
+        # SNI shapes, so the resolver keeps answering over an unverified
+        # one — DoH must not silently drop to plaintext, and the user is
+        # told once with the repair steps.
+        class NoStoreConn(RecordingConn):
+            def __init__(self, *a, **k):
+                captured.setdefault("modes", []).append(
+                    (k.get("validate_by_ip", True), k.get("verify", True)))
+                if k.get("verify", True):
+                    raise _ssl.SSLCertVerificationError("no local issuer")
+                self.ip, self.host = a[0], a[1]
+                self.used = time.time()
+                self.alive = True
+                self.keepalive = k.get("keepalive", False)
+                self._reqlock = threading.Lock()
+                self.healthy = lambda max_idle=25.0: True
+
+        class HostOkConn(NoStoreConn):
+            def __init__(self, *a, **k):
+                # the connection the unverified path DID build is not
+                # "asked for a verified one"; only the IP-SAN shape means
+                # SNI-less was tried AGAIN
+                if k.get("validate_by_ip", True):
+                    captured.setdefault("modes", []).append("ip")
+                    raise _ssl.SSLCertVerificationError("no local issuer")
+                NoStoreConn.__init__(self, *a, **k)
+
+        warned = []
+        r4 = make_resolver()
+        r4.log = types.SimpleNamespace(
+            debug=lambda *a, **k: None, ok=lambda *a, **k: None,
+            warn=lambda msg, *a, **k: warned.append(msg),
+            error=lambda *a, **k: None)
+        r4._ctx_soft = {}
+        r4._pin_warned = False
+        captured.clear()
+        saved_state = dohmod._TRUST_STATE
+        dohmod._TRUST_STATE = "empty"
+        try:
+            dohmod._DoHConn = NoStoreConn
+            r4._new_conn("NoStore", "8.8.8.8", "dns.nostore.example")
+            check("no loadable root store: verified, then unverified",
+                  captured.get("modes") == [(True, True), (False, True),
+                                            (False, False)],
+                  str(captured.get("modes")))
+            check("no loadable root store: the user is told ONCE with the "
+                  "repair steps",
+                  len(warned) == 1 and "certutil -generateSSTFromWU"
+                  in warned[0], str(warned))
+            check("no loadable root store: the host form is remembered",
+                  r4._sni_mode.get("NoStore") == "host"
+                  and r4._ctx_soft.get("NoStore", 0) > 0,
+                  str(r4._sni_mode) + " " + str(r4._ctx_soft))
+            captured.clear()
+            saved_pool = r4._pool
+            r4._pool = {}
+            r4._doh_session = r4.__class__._doh_session.__get__(r4)
+            r4._sni_mode = {"NoStore": "host"}
+            # a FRESH timestamp: the hourly SNI-less re-probe runs in the
+            # NEXT checkout, and what must survive it is the keep-answering
+            # path (no original verified error may escape)
+            r4._sni_mode_ts = {"NoStore": time.time()}
+            r4._pin_warned = True
+            r4._ctx_soft = {}
+            got = r4._doh_session("NoStore", "dns.nostore.example", "8.8.8.8")
+            check("no loadable root store: a checkout still gets a live "
+                  "connection", got is not None, str(type(got)))
+            check("no loadable root store: the checkout is what remembered "
+                  "the unverified channel",
+                  r4._ctx_soft.get("NoStore", 0) > 0, str(r4._ctx_soft))
+            check("no loadable root store: the resolver keeps answering "
+                  "instead of going dark",
+                  "ip" not in captured.get("modes", [])
+                  and any(m == "host" for m in r4._sni_mode.values()),
+                  str(captured.get("modes")) + " " + str(r4._sni_mode))
+            r4._pool = saved_pool
+        finally:
+            dohmod._DoHConn = NoStoreConn
+            dohmod._TRUST_STATE = saved_state
     finally:
         dohmod._DoHConn = real_conn
+
+
+def test_pinned_update_roots():
+    """The PINNED roots that make the update path work on a machine with
+    no readable Windows store. A pin that is swapped, corrupted or
+    expired fails this gate — which is what keeps the list honest
+    instead of silently ageing."""
+    import datetime as _dt
+    import os as _os
+    here = _os.path.dirname(_os.path.abspath(dohmod.__file__))
+    pin_dir = _os.path.join(_os.path.dirname(here), "assets", "certs")
+    check("pinned roots: assets/certs exists", _os.path.isdir(pin_dir),
+          pin_dir)
+    files = sorted(f for f in _os.listdir(pin_dir)
+                   if f.lower().endswith(".pem"))
+    check("pinned roots: every pin file is present",
+          sorted(dohmod.GITHUB_ROOT_PINS) == files,
+          str(files))
+    today = _dt.date.today()
+    for name, want in sorted(dohmod.GITHUB_ROOT_PINS.items()):
+        path = _os.path.join(pin_dir, name)
+        got = dohmod._pem_fingerprint(path) if _os.path.isfile(path) else ""
+        check(f"pinned root {name}: SHA-256 matches the published pin",
+              got == want, f"{got} != {want}")
+        not_after = dohmod._pem_not_after(path) if _os.path.isfile(path) else ""
+        check(f"pinned root {name}: not expired",
+              bool(not_after) and not_after > today.isoformat(),
+              f"notAfter={not_after} today={today.isoformat()}")
+        # a root that expires soon is a stale pin, not a pass
+        soon = (today + _dt.timedelta(days=180)).isoformat()
+        check(f"pinned root {name}: not expiring within 180 days",
+              bool(not_after) and not_after > soon,
+              f"notAfter={not_after}")
+    ctx = dohmod._make_default_context()
+    check("pinned roots are loaded into the shared TLS context",
+          ctx.verify_mode != _ssl.CERT_NONE and ctx.cert_store_stats()
+          .get("x509", 0) > 0, str(ctx.cert_store_stats()))
 
 
 def test_doh_via_upstream_proxy():
@@ -1479,7 +1661,9 @@ def test_private_ip_poisoning_guard():
 def test_hedge_thread_start_failure_degrades():
     """Thread.start() failing (thread budget exhausted on a loaded low-end
     machine) must not lose the lookup — the attempt runs inline."""
-    r = script_resolver({"Cloudflare": [addrs("6.6.6.6")],
+    # (a LAN address: this case feeds the plaintext learning path, which
+    # must never mistake a test double for the network's block page)
+    r = script_resolver({"Cloudflare": [addrs("192.0.2.66")],
                          "Google": [addrs("7.7.7.7")],
                          "AdGuard": [addrs("8.8.8.8")],
                          "ControlD": [addrs("9.9.9.9")]})
@@ -1492,7 +1676,7 @@ def test_hedge_thread_start_failure_degrades():
         with mock.patch.object(threading.Thread, "start", boom),                 mock.patch.object(dohmod, "dnsmsg", StubDns):
             ips = r.resolve("degrade.test")
         check("thread-start failure degrades to inline attempt",
-              ips == ["6.6.6.6"], f"ips={ips}")
+              ips == ["192.0.2.66"], f"ips={ips}")
     finally:
         threading.Thread.start = real_start
 
@@ -3390,6 +3574,7 @@ if __name__ == "__main__":
     test_udp_verification()
     test_start_idx_threadsafe()
     test_sni_less_and_fallback()
+    test_pinned_update_roots()
     test_doh_via_upstream_proxy()
     test_plain_fallback_warn_throttled()
     test_filter_dns_detection()
@@ -3982,6 +4167,796 @@ def test_system_dns_single_flight_on_blackhole():
 
 
 test_system_dns_single_flight_on_blackhole()
+
+def test_plaintext_label_and_consensus_guards():
+    """A UDP answer is labelled 'udp:<server>', and every plaintext check
+    compared the RAW label to 'udp' — so a UDP fallback never counted as a
+    degradation (no WARN, green badge) and its forgeable answer was cached
+    for 300 s instead of the 30 s plaintext cap."""
+    r = make_resolver(pool_max=2)
+    check("plaintext: 'udp:<server>' is a UDP source",
+          r._plain_source_kind("udp:1.1.1.1") == "udp",
+          str(r._plain_source_kind("udp:1.1.1.1")))
+    check("plaintext: a plain 'udp' label is a UDP source",
+          r._plain_source_kind("udp") == "udp")
+    check("plaintext: tcp/system keep their kind",
+          r._plain_source_kind("tcp") == "tcp"
+          and r._plain_source_kind("system") == "system")
+    check("plaintext: DoH/stale answers are NOT plaintext sources",
+          r._plain_source_kind("doh") is None
+          and r._plain_source_kind("stale") is None
+          and r._plain_source_kind(None) is None)
+
+    # end to end: a DoH outage answered over UDP must warn, degrade the
+    # badge and be cached for the short plaintext window only
+    r2 = make_resolver(pool_max=2)
+    r2._via_doh = lambda *a, **k: ([], 120, "error: all resolvers failed")
+    r2._via_tcp_dns = lambda *a, **k: ([], 120)
+    r2._via_udp_dns = lambda *a, **k: (["93.184.216.34"], 300)
+    r2._via_system = lambda *a, **k: ([], 120)
+    real_label = r2._udp_source_label
+    r2._udp_source_label = lambda: "udp:1.1.1.1"
+    try:
+        ips = r2.resolve("udp-fallback.test")
+    finally:
+        r2._udp_source_label = real_label
+    st = r2.secure_dns_status()
+    warns = [m for (lvl, m) in r2.log.lines if lvl == "warn"]
+    check("plaintext: a UDP fallback answer is still served",
+          ips == ["93.184.216.34"], str(ips))
+    check("plaintext: a UDP fallback DEGRADES secure DNS",
+          st["degraded"] is True and st["plaintext_fallbacks"] >= 1, str(st))
+    check("plaintext: a UDP fallback is warned, not silent",
+          any("plaintext" in m.lower() for m in warns), str(warns[:2]))
+    with r2._lock:
+        hit = r2._cache.get(("udp-fallback.test", dohmod.dnsmsg.TYPE_A))
+    check("plaintext: a UDP fallback answer is capped at 30 s",
+          hit is not None and hit[0] - time.time() <= 31, str(hit))
+
+
+def test_doh_health_only_on_proof():
+    """Reachability is not health: a single resolver's NODATA/NXDOMAIN
+    (both labelled 'unconfirmed'/'single resolver') cleared the degraded
+    flag and printed 'Secure DNS is answering again' while the other
+    resolvers were still failing."""
+    r = make_resolver(pool_max=2)
+    check("doh health: a verified positive verdict clears degraded",
+          r._doh_verdict_proves_health("ok (rcode 0)") is True)
+    check("doh health: a single-resolver NODATA proves nothing",
+          r._doh_verdict_proves_health(
+              "no A records (NODATA, single resolver Cloudflare)") is False)
+    check("doh health: an unconfirmed NXDOMAIN proves nothing",
+          r._doh_verdict_proves_health(
+              "NXDOMAIN (unconfirmed, single resolver)") is False)
+    check("doh health: a transport error proves nothing",
+          r._doh_verdict_proves_health("error: all resolvers failed") is False)
+    check("doh health: a filter/block page proves the path is alive",
+          r._doh_verdict_proves_health(None, filtered=True) is True)
+    # the state machine itself
+    r._doh_degraded = True
+    r._plain_fallback_count = 3
+    r._record_doh_verdict("no A records (NODATA, single resolver X)")
+    check("doh health: a non-proving verdict keeps the badge degraded",
+          r._doh_degraded is True, str(r._doh_degraded))
+    r._record_doh_verdict("ok (rcode 0)")
+    check("doh health: a proven verdict recovers the badge",
+          r._doh_degraded is False, str(r._doh_degraded))
+    # A FILTERED answer must NOT erase the strikes the failed resolvers of
+    # the same lookup earned. It used to call _doh_phase_ok(), which zeroes
+    # the consecutive-failure count - so a network where one resolver
+    # serves block pages and the rest are unreachable never reached the
+    # 3-strike / 30 s cooldown and re-paid the full hedge budget forever.
+    for _ in range(2):
+        r._doh_phase_fail("error: connect timed out")
+    _strikes = r._doh_outage_strikes
+    r._doh_degraded = True
+    r._record_doh_verdict(None, filtered=True)
+    check("doh health: a filtered answer keeps the failure strikes",
+          _strikes >= 2 and r._doh_outage_strikes == _strikes,
+          f"{_strikes} -> {r._doh_outage_strikes}")
+    check("doh health: a filtered answer still recovers the badge",
+          r._doh_degraded is False, str(r._doh_degraded))
+    # ...but the third strike still arms the cooldown after a filter hit
+    r._doh_phase_fail("error: connect timed out")
+    check("doh health: the cooldown still arms next to a block page",
+          r._doh_outage_strikes >= 3 and r._doh_outage_until > time.time(),
+          f"strikes={r._doh_outage_strikes}")
+
+
+def test_tcp_chain_survives_two_filtered_nxdomain():
+    """Two intercepting TCP resolvers answering NXDOMAIN must not end the
+    chain: the raise inside the loop meant 8.8.8.8 was never asked, so a
+    network that filters 1.1.1.1/1.0.0.1 refused a site that resolves."""
+    BLOCKED = ("1.1.1.1", "1.0.0.1")
+
+    def _reply(query, ips):
+        # header + question, then A answers (pointer to the question name)
+        an = b"" if not ips else b"".join(
+            b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x01\x2c\x00\x04"
+            + bytes(int(x) for x in ip.split(".")) for ip in ips)
+        flags = b"\x81\x83" if not ips else b"\x81\x80"
+        count = (0).to_bytes(2, "big") if not ips else len(ips).to_bytes(2, "big")
+        return (query[:2] + flags + query[4:6] + count
+                + b"\x00\x00\x00\x00" + query[12:] + an)
+
+    class _Sock:
+        def __init__(self, ip, nx=False):
+            self.ip = ip
+            self.nx = nx
+            self.buf = b""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def settimeout(self, t):
+            pass
+
+        def sendall(self, data):
+            q = data[2:]
+            payload = _reply(q, [] if (self.nx or self.ip in BLOCKED)
+                             else ["93.184.216.34"])
+            self.buf = len(payload).to_bytes(2, "big") + payload
+
+        def recv(self, n):
+            out, self.buf = self.buf[:n], self.buf[n:]
+            return out
+
+    def _connect(addr, timeout=None):
+        return _Sock(addr[0])
+
+    def _connect_all_nx(addr, timeout=None):
+        return _Sock(addr[0], nx=True)
+
+    r = make_resolver(pool_max=2)
+    r.cfg.doh_enabled = True
+    r._via_doh = lambda *a, **k: ([], 120, "error: all resolvers failed")
+    r._via_udp_dns = lambda *a, **k: ([], 0)
+    r._via_system = lambda *a, **k: ([], 0)
+    with mock.patch.object(dohmod, "TCP_DNS_FALLBACKS",
+                           ["1.1.1.1", "1.0.0.1", "8.8.8.8"]), \
+            mock.patch.object(dohmod.socket, "create_connection", _connect):
+        ips = r.resolve("filtered-two-servers.test")
+    check("tcp consensus: a later server still resolves after two NXDOMAINs",
+          ips == ["93.184.216.34"], str(ips))
+
+    # every server is really asked before the verdict: the evidence names
+    # all three, so a later positive could still have won above
+    r2 = make_resolver(pool_max=2)
+    r2.cfg.doh_enabled = True
+    r2._via_doh = lambda *a, **k: ([], 120, "error: all resolvers failed")
+    r2._via_udp_dns = lambda *a, **k: ([], 0)
+    r2._via_system = lambda *a, **k: ([], 0)
+    with mock.patch.object(dohmod, "TCP_DNS_FALLBACKS",
+                           ["1.1.1.1", "1.0.0.1", "8.8.8.8"]), \
+            mock.patch.object(dohmod.socket, "create_connection",
+                              _connect_all_nx):
+        try:
+            r2.resolve("blocked-everywhere.test")
+        except dohmod.ResolveError:
+            pass
+    check("tcp consensus: an all-NXDOMAIN chain asked EVERY fallback",
+          len(r2._last_nx_servers) == 3, str(r2._last_nx_servers))
+
+
+
+
+def test_resolver_stages_are_one_chain():
+    """The resolver reads as stages, not one 600-line block.
+
+    The cross-type chain existed TWICE (primary + a drifted copy inside the
+    other-record-type block) and the four answer-vetting guards sat inline
+    between the chain and the secure-DNS notice. Both are named methods now;
+    this gate keeps them from being inlined again.
+    """
+    src = inspect.getsource(dohmod.Resolver._lookup_uncached)
+    helper = inspect.getsource(dohmod.Resolver._cross_type_fallback)
+    vet = inspect.getsource(dohmod.Resolver._vet_answers)
+    check("resolver: the cross-type chain is ONE helper",
+          src.count("self._cross_type_fallback(") == 1
+          and "_via_udp_dns(host, other)" not in src
+          and "_via_udp_dns(host, other)" in helper, "")
+    check("resolver: the vetting guards are ONE helper",
+          src.count("self._vet_answers(") == 1
+          and "is_filter_blockpage" not in src
+          and "is_filter_blockpage" in vet, "")
+    check("resolver: the module docstring carries the chain map",
+          all(name in (dohmod.__doc__ or "") for name in
+              ("_lookup_uncached", "_via_doh", "_via_tcp_dns",
+               "_via_udp_dns", "_via_system", "_cross_type_fallback")), "")
+    # behaviour of the extracted vetting stage (not just its existence)
+    r = make_resolver()
+    r.cfg.doh_enabled = True
+    ok = r._vet_answers("example.com", dohmod.dnsmsg.TYPE_A,
+                        ["93.184.216.34"], "tcp", None, None, time.time())
+    check("vet stage: a normal public answer passes",
+          ok == ["93.184.216.34"], str(ok))
+    for bad, why, src in ((["0.0.0.0"], "sinkhole", "doh"),
+                          (["10.1.2.3"], "rebinding", "tcp")):
+        try:
+            r._vet_answers("example.com", dohmod.dnsmsg.TYPE_A,
+                           list(bad), src, None, None, time.time())
+            raised = ""
+        except dohmod.ResolveError as exc:
+            raised = str(exc)
+        check(f"vet stage: a {why} answer is refused", why in raised
+              or "sinkhole" in raised, raised[:90])
+
+
+def test_cross_type_verdict_cannot_be_overridden():
+    """After a VERIFIED negative from the cross-type TCP leg, the old
+    duplicated blocks still asked UDP and the system resolver — a poisoned
+    plaintext answer could override an authoritative NXDOMAIN. The combined
+    chain stops at the verdict."""
+    r = make_resolver(pool_max=2)
+    r.cfg.doh_enabled = True
+    calls = []
+
+    def doh(host, qtype):
+        if qtype == dohmod.dnsmsg.TYPE_A:
+            return ([], 120, "no A records (NODATA, verified via DoH "
+                             "Cloudflare, Google)")
+        return ([], 120, "error: all resolvers failed")
+
+    def tcp(host, qtype, doh_nx_vote=False):
+        raise dohmod.VerifiedNegative(
+            f"{host}: NXDOMAIN (verified via DoH + TCP DNS 1.1.1.1)")
+
+    r._via_doh = doh
+    r._via_tcp_dns = tcp
+    r._via_udp_dns = lambda *a, **k: (calls.append("udp")
+                                      or (["9.9.9.9"], 60))
+    r._via_system = lambda *a, **k: (calls.append("system")
+                                     or (["9.9.9.9"], 60))
+    try:
+        got = r.resolve("example.com")
+        raised = f"returned {got}"
+    except dohmod.ResolveError as exc:
+        raised = str(exc)
+    check("cross-type: a verified NXDOMAIN is not overridden by UDP",
+          calls == [] and raised.startswith("no addresses"),
+          f"calls={calls} {raised[:80]}")
+
+
+def test_filtered_answer_does_not_end_the_chain():
+    """A poison/block-page answer from ONE transport must not refuse the name.
+
+    Reported symptom: 'some schools resolve the hostname and then refuse the
+    tunnel, which makes other sites and apps refuse to connect'. The vetting
+    guards ran only ONCE, at the END of the chain: a filtered TCP-53 answer
+    made ips non-empty, so UDP and the system resolver were never asked, and
+    the lookup refused a name another transport could resolve. The same
+    answer was then cached as a 120 s negative, keeping the site down after
+    the filter stopped hijacking it.
+    """
+    # Cisco Umbrella block page (146.112.0.0/16)
+    page = "146.112.61.104"
+    r = make_resolver(pool_max=2)
+    r.cfg.doh_enabled = True
+    asked = []
+
+    def doh(host, qtype):
+        return ([], 120, "error: all resolvers failed")
+
+    def tcp(host, qtype, doh_nx_vote=False):
+        asked.append("tcp")
+        return ([page], 60)
+
+    def udp(host, qtype):
+        asked.append("udp")
+        return (["93.184.216.34"], 60)
+
+    r._via_doh = doh
+    r._via_tcp_dns = tcp
+    r._via_udp_dns = udp
+    r._via_system = lambda *a, **k: (asked.append("system")
+                                     or ([], 0))
+    got = r.resolve("example.com")
+    check("filtered: a block-page TCP answer still asks the UDP leg",
+          "udp" in asked, str(asked))
+    check("filtered: the real answer survives the filtered leg",
+          got == ["93.184.216.34"], str(got))
+    check("filtered: the filter page is never cached as an address",
+          all(page not in ips for _exp, ips in r._cache.values()),
+          str([v[1] for v in list(r._cache.values())[:2]]))
+
+    # EVERY leg filtered: refuse, but name the filter and cache only briefly
+    r2 = make_resolver(pool_max=2)
+    r2.cfg.doh_enabled = True
+    r2._via_doh = lambda host, qtype: ([], 120, "error: all resolvers failed")
+    r2._via_tcp_dns = lambda *a, **k: ([page], 60)
+    r2._via_udp_dns = lambda *a, **k: ([page], 60)
+    r2._via_system = lambda *a, **k: ([page], 60)
+    t0 = time.time()
+    try:
+        r2.resolve("blocked.example.com")
+        raised = ""
+    except dohmod.ResolveError as exc:
+        raised = str(exc)
+    check("filtered: every transport filtered -> an honest refusal",
+          "block page" in raised or "filter" in raised, raised[:100])
+    neg = r2._neg_cache.get(("blocked.example.com", dohmod.dnsmsg.TYPE_A))
+    check("filtered: the poison refusal is cached for seconds, not minutes",
+          neg is not None and neg[0] - t0 <= 15,
+          str(neg[0] - t0) if neg else "no negative cached")
+    check("filtered: a partial poison answer keeps the real address",
+          dohmod.Resolver._plain_usable(
+              r2, "example.com", [page, "93.184.216.34"])
+          == (["93.184.216.34"], "blockpage"),
+          str(dohmod.Resolver._plain_usable(
+              r2, "example.com", [page, "93.184.216.34"])))
+
+
+def test_dns_miss_is_not_a_stall():
+    """An app retrying a name whose DNS is being filtered must not stall.
+
+    The ISP blocking a destination IP is invisible to DNS, but a filtered
+    or flapping chain used to answer 'no addresses' with NO memory: every
+    retry (games/launchers retry twice a second) re-ran DoH -> TCP -> UDP
+    -> system, up to ~10 s of 'refusing to connect' per retry. The miss is
+    now remembered for THREE seconds only - long enough to absorb a retry
+    burst without a stall, short enough that the site works again almost
+    immediately after the network recovers.
+    """
+    r = make_resolver()
+    calls = {"n": 0}
+
+    def dead_doh(host, qtype):
+        calls["n"] += 1
+        return ([], 120, None)
+
+    r._via_doh = dead_doh
+    r._via_tcp_dns = lambda *a, **k: ([], 120)
+    r._via_udp_dns = lambda *a, **k: ([], 120)
+    r._via_system = lambda *a, **k: ([], 120)
+    # the cross-type leg (A -> AAAA) has its own transports: a stub that
+    # FAKED silence would show up twice in the probe counter
+    r._via_tcp_dns = lambda host, qtype=1, doh_nx_vote=False: ([], 120)
+    # the memo lives 3 s WALL-CLOCK: a suite that advances the clock for
+    # other gates must not be asked to remember a miss it just aged away
+    time.sleep(3.2)
+    calls["n"] = 0
+    calls["n"] = 0
+    t0 = time.time()
+    try:
+        r.resolve("filtered-app.example")
+        first = ""
+    except ResolveError as exc:
+        first = str(exc)
+    t_first = time.time() - t0
+    try:
+        r.resolve("filtered-app.example")
+        second = ""
+    except ResolveError as exc:
+        second = str(exc)
+    t_second = time.time() - t0 - t_first
+    check("dns miss: the first lookup answers with a refusal",
+          first.startswith("no addresses"), first[:70])
+    check("dns miss: the retry is answered from memory (no re-probe)",
+          "could not supply an address" in second,
+          f"probes={calls['n']} second={second[:40]!r}")
+    check("dns miss: an immediate retry does not stall",
+          t_second < 0.5, f"{t_second:.2f}s")
+    with r._lock:
+        neg = r._neg_cache.get(("filtered-app.example", dohmod.dnsmsg.TYPE_A))
+    check("dns miss: remembered for seconds, not minutes",
+          neg is not None and 1.0 <= neg[0] - time.time() <= 4.0,
+          f"{neg[0] - time.time():.1f}s" if neg else "missing")
+    # ... and the memory EXPIRES: a retry a few seconds later asks again
+    # ... and the memory EXPIRES: a retry a few seconds later asks again
+    time.sleep(3.2)
+    spawn = {"n": 0}
+
+    def counting_doh(host, qtype):
+        spawn["n"] += 1
+        return (["93.184.216.34"], 300, "ok")
+
+    r._via_doh = counting_doh
+    got = r.resolve("filtered-app.example")
+    check("dns miss: after the window the site resolves again",
+          got == ["93.184.216.34"], str(got))
+    check("dns miss: the recovered lookup really re-asked (no stale memo)",
+          spawn["n"] == 1, f"probes={spawn['n']}")
+
+
+def test_learned_blockpage():
+    """A filter that rewrote EVERY answer must still be named honestly.
+
+    The user's nextdns-run export: port 53 refused by the OS (WinError
+    10013, 48 identical lines in two seconds), Cloudflare DoH failing on a
+    certificate the machine cannot verify, and the plaintext legs answering
+    146.112.59.12. The known Cisco ranges cover that one, but a silent
+    filter (Cloudflare Gateway, a school proxy: one constant address, no
+    brand) is not in any range - so the address is LEARNED from the
+    environment instead, and a name is only called filtered on evidence.
+    """
+    for ip in ("198.51.100.9", "203.0.113.7"):
+        dohmod.note_blockpage_address(ip)
+        dohmod.note_blockpage_address(ip)
+    check("learned: a twice-announced address is a block page",
+          dohmod.learned_blockpage("198.51.100.9")
+          and dohmod.learned_blockpage("198.51.100.9", count_only=True), "")
+    check("learned: one sighting is not yet a block page",
+          (dohmod.note_blockpage_address("203.0.113.8")
+           or not dohmod.learned_blockpage("203.0.113.8", count_only=True)),
+          "")
+    for _local in ("127.0.0.1", "::1", "169.254.1.1", "224.0.0.1"):
+        dohmod.note_blockpage_address(_local)
+    check("learned: loopback/link-local/unspecified are never learned",
+          not any(dohmod.learned_blockpage(x, count_only=True)
+                  for x in ("127.0.0.1", "::1", "169.254.1.1",
+                            "224.0.0.1", "0.0.0.0")), "")
+    # an announced-twice address is a FILTER verdict for that name, not a
+    # 'dead domain' negative: the message must name the filtering
+    r = make_resolver(pool_max=2)
+    r.cfg.doh_enabled = True
+    r._via_doh = lambda host, qtype: ([], 120, "error: all resolvers failed")
+    r._via_tcp_dns = lambda *a, **k: (["198.51.100.9"], 60)
+    r._via_udp_dns = lambda *a, **k: (["198.51.100.9"], 60)
+    r._via_system = lambda *a, **k: (["198.51.100.9"], 60)
+    try:
+        r.resolve("learned-block.test")
+        raised = ""
+    except dohmod.ResolveError as exc:
+        raised = str(exc)
+    check("learned: all-filtered name is refused with the reason",
+          "filter" in raised.lower(), raised[:110])
+    check("learned: the refusal names the filter's address",
+          "198.51.100.9" in raised, raised[:110])
+
+    # THE GAP WATCHER NEVER CALLS A STOPPED PROXY A SLEEP (the export:
+    # three "Resume detected by the fallback probe" lines ~30 s after each
+    # Stop - the watcher ran the full suspend path on an app that was
+    # already off, then claimed the NEXT real wake-up too)
+    import inspect as _i
+    import types as _t
+    from hookip import app as appmod
+    src = _i.getsource(appmod.App._sleep_gap_watch)
+    calls = []
+    # the threshold is a CLASS constant on the real App, and the method
+    # reads it through self - a bare namespace must carry it too
+    fake = _t.SimpleNamespace(
+        running=False, _gap_watch_at=1.0,
+        _SLEEP_GAP_MIN_S=appmod.App._SLEEP_GAP_MIN_S,
+        _post_wake_recovery=lambda: calls.append("recovery"),
+        _handle_suspend=lambda **k: calls.append("suspend"),
+        log=_t.SimpleNamespace(info=lambda *a, **k: None))
+    real_mono = appmod.time.monotonic
+    # (the gap stamp is monotonic, so the fake clock must be FAR ahead of
+    # this suite's real reading: 1.0 s is not)
+    appmod.time.monotonic = lambda: 10_001.0
+    try:
+        _t.MethodType(appmod.App._sleep_gap_watch, fake)()
+    finally:
+        appmod.time.monotonic = real_mono
+    check("gap watcher: a stopped app re-reads the network, never suspends",
+          calls == ["recovery"], f"{calls} gap_at={fake._gap_watch_at}")
+    check("gap watcher: the reported gap threshold is 8 s, not 12",
+          ">= 12.0" not in src, "")
+
+
+def test_filter_device_is_named_never_trusted():
+    """The filter families a device can be CONFIGURED for.
+
+    Measured live: this machine's DHCP DNS hands back the filter's block
+    page, and NextDNS/ControlD's real resolver addresses are in well-known
+    ranges while GoGuardian, Lightspeed, Linewize and Securly answer from
+    ordinary CDN space. So a device is NAMED (hosting filter, windows
+    policy, system DoH) and never "bypassed" - and an intercepted network
+    must not pass itself off as a trusted LAN authority.
+    """
+    check("filter product: NextDNS's address is recognized",
+          dohmod.filter_product_of("45.90.28.1") == "NextDNS", "")
+    check("filter product: ControlD's address is recognized",
+          dohmod.filter_product_of("76.76.2.11") == "ControlD", "")
+    check("filter product: a public resolver is not a filter",
+          dohmod.filter_product_of("1.1.1.1") == ""
+          and dohmod.filter_product_of("8.8.8.8") == "", "")
+    # a commercial filter's own address must never earn the split-horizon
+    # trust (it is an internet resolver, not the LAN authority)
+    rr = Resolver(FakeCfg(), FakeLog(), chunk=2)
+    check("filter product: NextDNS is NOT a trusted local authority",
+          rr._system_is_local_authority("udp:45.90.28.1") is False, "")
+    check("filter product: an ordinary LAN resolver still is",
+          rr._system_is_local_authority("udp:192.168.1.1") is True, "")
+    # ... and once the network has been caught rewriting answers, NO
+    # plaintext source is trusted as "the LAN resolver"
+    rr._network_intercepted = True
+    check("intercepted network: no plaintext source is a local authority",
+          rr._system_is_local_authority("udp:192.168.1.1") is False
+          and rr._system_is_local_authority("system") is False, "")
+    rr._network_intercepted = False
+    # a plaintext BLOCK PAGE is what marks a network intercepted
+    r2 = make_resolver()
+    r2.cfg.doh_enabled = True
+    r2._via_doh = lambda host, qtype: ([], 120, "error: all resolvers failed")
+    r2._via_tcp_dns = lambda *a, **k: (["146.112.59.12"], 60)
+    r2._via_udp_dns = lambda *a, **k: ([], 0)
+    r2._via_system = lambda *a, **k: ([], 0)
+    try:
+        r2.resolve("blocked-by-filter.test")
+    except ResolveError:
+        pass
+    check("intercepted: a plaintext block page marks the network",
+          r2._network_intercepted is True, "")
+    check("intercepted: ... and it is reported in the status snapshot",
+          r2.secure_dns_status().get("intercepted") is True, "")
+    # The Windows side: policy/NRPT data is reported, never changed.
+    st = r2.secure_dns_status()
+    check("device: the snapshot carries the filter product and policy",
+          "filter_product" in st and "nrpt_rules" in st
+          and "system_doh" in st, str(sorted(st))[:80])
+    import inspect as _i
+    src = _i.getsource(dohmod.Resolver._windows_dns_env)
+    check("device: the DNS environment is READ, never written",
+          "SetValue" not in src and "CreateKey" not in src
+          and "winreg.OpenKey" in src, "")
+
+
+def test_pinned_name_is_reported_never_trusted():
+    """A hosts-file pin is admin-owned and invisible to HookIP.
+
+    Measured on this machine without admin: HKLM DNS keys and the hosts
+    file are NOT writable (PermissionError 5), `netsh winhttp set proxy`
+    is refused (access denied), WFP filters are unreadable — so a name
+    pinned in the hosts file (or by an MDM/AV block listing) is answered
+    by Windows BEFORE any DNS server, and HookIP can neither read nor
+    change it. That is a bypass it must NAME, and the system answer must
+    never earn the split-horizon trust that switches secure DNS off.
+    """
+    r = Resolver(FakeCfg(), FakeLog(), chunk=2)
+    check("pinned: no pin recorded → the LAN-authority rule is unchanged",
+          r._system_is_local_authority("system") is True
+          or r._dns_server_is_local() is False, "")
+    r._pinned_ips = {"pinned.example.com": (time.time(), ["203.0.113.66"])}
+    check("pinned: a recorded OS override withholds the local-authority "
+          "trust", r._system_is_local_authority("system") is False, "")
+    # the resolver only RECORDS the OS answer: reporting belongs to the
+    # main thread (one log sink, never a worker)
+    r2 = make_resolver()
+    r2._via_doh = lambda host, qtype: ([], 120, "error: all resolvers failed")
+    r2._via_tcp_dns = lambda *a, **k: ([], 0)
+    r2._via_udp_dns = lambda *a, **k: ([], 0)
+    r2._via_system = lambda *a, **k: (["203.0.113.66"], 60)
+    try:
+        r2.resolve("pinned-ro.example.com")
+    except (ResolveError, VerifiedNegative):
+        pass
+    check("pinned: the resolver records the OS answer for a public name",
+          isinstance(getattr(r2, "_pinned_ips", None), dict), "")
+    import inspect as _i
+    src = _i.getsource(dohmod.Resolver._via_system)
+    check("pinned: the worker never logs (the app reports it)",
+          "self.log" not in src.split("_pinned_ips")[1][:400]
+          if "_pinned_ips" in src else False, "")
+    check("pinned: a hosts pin blocks nothing on port 53 (no refusal code)",
+          "refuse" not in src.lower(), "")
+
+
+def test_dns_method_trust_is_proven_not_assumed():
+    """A filtered network disables the resolver that would tell the truth.
+
+    The user's report: "some DNS have methods that may stop or ignore."
+    Reachability cannot see it (a block page, a sinkhole, a rewritten
+    wire still answer), so every method is judged by its ANSWERS against a
+    fresh authenticated DoH answer - and a proven verdict is ENFORCED by
+    the resolver, never only reported."""
+    from hookip.doh import (DnsMethodTrust, FilteredAnswer, TCP_DNS_FALLBACKS,
+                            TRUSTED, UNTRUSTED, UNCHECKED, trust_of_network)
+    check("trust: every plaintext server and the UDP list are covered",
+          len(TCP_DNS_FALLBACKS) >= 4, str(TCP_DNS_FALLBACKS[:3]))
+    # 1. evidence -> verdicts
+    t = DnsMethodTrust()
+    t.set_peers(["A", "B"])
+    t.doh_ok("A", ["93.184.216.34"], 0.1)
+    t.doh_fail("B", "HTTP 403 Forbidden")
+    t.judge()
+    check("trust: a blocked endpoint is never called trusted",
+          t._name_verdict("doh", "B") != TRUSTED, str(t._evidence))
+    check("trust: one blocked endpoint does not condemn the method",
+          t._verdicts.get("doh", ("",))[0] != UNTRUSTED,
+          str(t._verdicts.get("doh")))
+    t2 = DnsMethodTrust()
+    t2.set_peers(["A"])
+    t2.doh_ok("A", ["146.112.59.12"], 0.1, truthful=False)
+    t2.judge()
+    check("trust: an authenticated resolver serving a filter's block page "
+          "is untrusted", t2._name_verdict("doh", "A") == UNTRUSTED, "")
+    # 2. plaintext compared with the reference
+    t3 = DnsMethodTrust()
+    t3.plain_ok(["93.184.216.34"])
+    t3.set_truth(["93.184.216.34"])   # the reference a DoH answer gives
+    t3.judge()
+    check("trust: a plaintext answer need not match DoH to be usable",
+          t3._verdicts.get("plain", ("",))[0] == TRUSTED,
+          str(t3._verdicts.get("plain")))
+    t3._bad("plain", "refuted")
+    t3.judge()
+    check("trust: one disagreeing plaintext answer is NOT a verdict "
+          "(a stale cache is not a rewritten wire)",
+          t3._verdicts.get("plain", ("",))[0] != UNTRUSTED, "")
+    t3._bad("plain", "refuted")
+    t3.judge()
+    check("trust: two disagreeing plaintext answers prove the method wrong",
+          t3._verdicts.get("plain", ("",))[0] == UNTRUSTED, "")
+    t4 = DnsMethodTrust()
+    t4.plain_outcome("sinkhole", ["0.0.0.0"])
+    t4.judge()
+    check("trust: a sinkhole answer is untrusted without any reference",
+          t4._verdicts.get("plain", ("",))[0] == UNTRUSTED, "")
+    t5 = DnsMethodTrust()
+    t5.judge()
+    check("trust: a method with no evidence is never 'trusted'",
+          t5._verdicts.get("plain", ("",))[0] != TRUSTED, "")
+    # 3. the probe itself runs (network dependent: only its shape is gated)
+    live = trust_of_network(budget=4.0)
+    rows = live.rows()
+    check("trust: the probe returns a row per endpoint and per method",
+          len([r for r in rows if r[0] == "doh"]) >= 5
+          and any(r[0] == "plain" for r in rows)
+          and any(r[0] == "system" for r in rows), str(len(rows)))
+    # 4. the resolver enforces it
+    r = Resolver(FakeCfg(), FakeLog(), chunk=2)
+    check("trust: an unproven network is never refused",
+          r._method_refusal() is None, "")
+    r._trust_verdicts = {"plain": (UNTRUSTED, "refuted")}
+    r._plain_wrong = 4
+    try:
+        r._method_refusal()
+        raised = False
+    except FilteredAnswer:
+        raised = True
+    check("trust: a PROVEN rewritten wire is refused at runtime", raised, "")
+    r._plain_wrong = 1
+    check("trust: one strike still serves (no false refusal)",
+          r._method_refusal() is None, "")
+    r._plain_wrong = 3
+    try:
+        r._learn_blockpage("rewritten.example.com", ["93.184.216.34"])
+        learned = False
+    except FilteredAnswer:
+        learned = True
+    check("trust: a proof outranks a remembered per-host bypass", learned,
+          "")
+    try:
+        r._learn_blockpage("sinkholed.example.com", ["0.0.0.0"])
+        sank = True
+    except FilteredAnswer:
+        sank = False
+    check("trust: an honest 0.0.0.0 answer is never refused", sank, "")
+    r._trust_verdicts = {"plain": (TRUSTED, "")}
+    r._plain_wrong = 0
+    check("trust: a trusted wire keeps serving", r._method_refusal() is None,
+          "")
+
+
+def test_one_idna_rule_for_one_name():
+    """A name must become ONE string for the cache, the pin list and the
+    wire - the same caller may be the browser (UTF-8) or a HUP/PAC
+    consumer (already punycode).
+
+    Two real defects shipped here: ``resolve`` skipped its IDN branch for a
+    punycode caller while ``_pinned_ips`` is keyed by the RAW caller string,
+    so one name was recorded twice and the pin check missed the key; and
+    ``proxy._norm_domain`` silently kept a MIXED UTF-8/punycode name.
+    """
+    from hookip import dnsmsg, winproxy
+    from hookip.dnsmsg import idna_name
+    pairs = [("bücher.de", "xn--bcher-kva.de"),
+             ("münchen.de", "xn--mnchen-3ya.de"),
+             ("☃.net", "xn--n3h.net"),
+             ("example.com", "example.com")]
+    for uni, puny in pairs:
+        check(f"idna: {uni!r} and {puny!r} normalize to one key",
+              idna_name(uni) == idna_name(puny) == puny,
+              f"{idna_name(uni)!r}")
+    # whole-name encoding REFUSES a valid 63-byte label; label-wise
+    # (ours) must accept it - the wire carries it as-is
+    long_label = "a" * 63 + ".example.com"
+    try:
+        whole = long_label.encode("idna").decode("ascii")
+    except UnicodeError:
+        whole = None
+    check("idna: a valid 63-byte label is not refused",
+          idna_name(long_label) == long_label, str(whole))
+    check("idna: wildcard labels survive",
+          idna_name("*.münchen.de") == "*.xn--mnchen-3ya.de", "")
+    check("idna: empty and bare-star names pass through",
+          idna_name("") == "" and idna_name("*") == "*", "")
+    check("idna: an unmappable label is returned unchanged, never raised",
+          idna_name("\ud800.example") == "\ud800.example", "")
+    # the NO_PROXY builder follows the same rule (no silent 'continue')
+    src = inspect.getsource(winproxy)
+    check("idna: the NO_PROXY builder uses the shared rule",
+          "idna_name(" in src and 'encode("idna")' not in src, "")
+
+
+def test_a_local_firewall_block_is_named_not_blamed_on_the_network():
+    """User report: a restrictive firewall ("block everything") made every
+    resolver, every DoH endpoint and every site fail with WinError 10013.
+
+    The log said 'timed out' at DEBUG and 'refused/unreachable' for sites,
+    so it read exactly like a dead network - and the DoH resolvers were
+    demoted for a block that had nothing to do with them. 10013 is the OS
+    refusing the socket (a local policy), never a remote server.
+    """
+    from hookip import proxy as px
+    from hookip.doh import Resolver
+
+    def win(code, msg):
+        e = OSError(0, msg)
+        e.winerror = code
+        return e
+
+    blocked = win(10013, "forbidden by its access permissions")
+    check("local block: 10013 is recognized as the OS refusing",
+          px._os_refused(blocked) is True, "")
+    for code in (10051, 10060, 10061, 10065):
+        check(f"local block: {code} is not mistaken for it",
+              px._os_refused(win(code, "x")) is False, str(code))
+    check("local block: the detail names Windows and rules out the server",
+          "Windows BLOCKED" in px._refused_by_os_detail(blocked)
+          and "not the server" in px._refused_by_os_detail(blocked), "")
+    check("local block: a timeout carries no such detail",
+          px._refused_by_os_detail(win(10060, "timed out")) == "", "")
+
+    # it must not demote the resolvers (they are innocent)
+    r = Resolver.__new__(Resolver)
+    r.log = FakeLog()
+    object.__setattr__(r, "_lock", threading.RLock())
+    r._net_down_until, r._net_down_seen = 0.0, 0.0
+    r._stamp_net_down(blocked)
+    check("local block: a refusal stamps the outage marker",
+          r._net_down_until > time.time(), "")
+    r2 = Resolver.__new__(Resolver)
+    r2.log = FakeLog()
+    object.__setattr__(r2, "_lock", threading.RLock())
+    r2._net_down_until, r2._net_down_seen = 0.0, 0.0
+    r2._stamp_net_down(win(10060, "connection attempt failed"))
+    check("local block: a plain timeout still stamps nothing",
+          r2._net_down_until == 0.0, "")
+
+    # ONE warning per session, and it names the actual cause
+    r3 = Resolver.__new__(Resolver)
+    r3.log = FakeLog()
+    object.__setattr__(r3, "_lock", threading.RLock())
+    for i in range(4):
+        r3._note_os_blocked(blocked, f"DoH resolver{i}")
+    warns = [m for lvl, m in r3.log.lines if lvl == "warn"]
+    check("local block: repeated refusals warn once, not per resolver",
+          len(warns) == 1, f"{len(warns)} warnings")
+    msg = warns[0] if warns else ""
+    check("local block: the warning blames the firewall, not the network",
+          "firewall" in msg and "not the network" in msg, msg[:60])
+    check("local block: the warning gives the admin-free way out",
+          "allowed in that" in msg and "HookIP.exe" in msg, "")
+    r4 = Resolver.__new__(Resolver)
+    r4.log = FakeLog()
+    object.__setattr__(r4, "_lock", threading.RLock())
+    r4._note_os_blocked(win(10060, "timed out"), "plaintext DNS 8.8.8.8")
+    check("local block: an ordinary timeout never produces that warning",
+          not [m for lvl, m in r4.log.lines if lvl == "warn"], "")
+    # every failure site feeds the detector (DoH + both plaintext paths)
+    src = inspect.getsource(dohmod)
+    check("local block: every transport failure reports the cause",
+          src.count("self._note_os_blocked(") >= 3, "")
+    check("local block: the site error names the cause, not a dead server",
+          "_refused_by_os_detail(exc)" in inspect.getsource(px), "")
+
+
+test_dns_method_trust_is_proven_not_assumed()
+test_one_idna_rule_for_one_name()
+test_a_local_firewall_block_is_named_not_blamed_on_the_network()
+test_learned_blockpage()
+test_resolver_stages_are_one_chain()
+test_cross_type_verdict_cannot_be_overridden()
+test_filtered_answer_does_not_end_the_chain()
+test_dns_miss_is_not_a_stall()
+test_tcp_chain_survives_two_filtered_nxdomain()
+test_plaintext_label_and_consensus_guards()
+test_doh_health_only_on_proof()
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

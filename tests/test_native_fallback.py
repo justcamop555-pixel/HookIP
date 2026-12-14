@@ -1,0 +1,379 @@
+"""The C++ helper / Python fallback COMBINATION, end to end.
+
+The accelerator is optional, so the product's real contract is not "the
+DLL works" but "every record still gets a correct plan, whether the helper
+answers, declines, lies, or is not there at all". Each check here fails
+against a concrete defect that shipped:
+
+  * a native plan reached the socket after only a part COUNT was checked
+    (a truncated plan put a malformed ClientHello on the wire);
+  * a plan frozen under one CPU/RAM verdict was replayed under another;
+  * 'smart' - the DEFAULT strategy - planned in Python on every
+    connection while the helper sat healthy and faster;
+  * wrappers existed, were tested, and had no caller at all, so
+    api_report() called them wired.
+
+Run: python tests/test_native_fallback.py
+"""
+import os
+import struct
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from hookip import hotpath, native, tlsfrag               # noqa: E402
+
+RESULTS = []
+
+
+def check(name, cond, detail=""):
+    RESULTS.append((name, bool(cond)))
+    print(("PASS " if cond else "FAIL ") + name + (" " + str(detail)
+                                                   if detail else ""))
+
+
+def make_hello(host="www.example.com", pad=0):
+    """A realistic TLS 1.3 ClientHello: record header, handshake header,
+    version, random, session id, ciphers, compression, then extensions
+    that really carry the host_name."""
+    sn = host.encode()
+    ext_sni = (b"\x00\x00" + struct.pack(">H", len(sn) + 5)
+               + struct.pack(">H", len(sn) + 3) + b"\x00"
+               + struct.pack(">H", len(sn)) + sn)
+    exts = ext_sni + b"\x00\x2b\x00\x03\x02\x03\x04"
+    if pad:
+        # a private extension carrying `pad` bytes of padding: what a
+        # padded (post-quantum) hello looks like, and what makes the
+        # chunk strategy's 128-send cap matter
+        exts += b"\x00\x15" + struct.pack(">H", pad) + b"\x00" * pad
+    body = (b"\x01\x00\x00\x00\x03\x03" + b"\x11" * 32
+            + b"\x20" + b"\x22" * 32 + b"\x00\x04\x13\x01\x13\x02"
+            + b"\x01\x00" + struct.pack(">H", len(exts)) + exts)
+    body = b"\x01" + len(body).to_bytes(3, "big") + body[4:]
+    return b"\x16\x03\x01" + struct.pack(">H", len(body)) + body
+
+
+REC = make_hello()
+REC_BIG = make_hello(pad=6000)
+STRATEGIES = ("smart", "chunk", "random", "coarse")
+
+
+def main():
+    available = native.available()
+    print(f"# native helper: {'loaded (' + str(len(native.api_report()['present'])) + ' exports)' if available else 'NOT available - fallback-only run'}")
+
+    # ---- 1. the fallback IS correct: no helper, same guarantees -------
+    # With the helper refused, every strategy must still produce a
+    # lossless plan that never carries the whole hostname.
+    native.reset_fallback_counters()
+    native.refuse("test: forced Python-only run")
+    try:
+        check("fallback: a refused helper reports unavailable",
+              native.available() is False and native.load_level() == 0,
+              native.refused_reason())
+        info = tlsfrag.parse_client_hello(REC)
+        for strat in STRATEGIES:
+            parts = tlsfrag.fragment(REC, strat, 2)
+            joined = b"".join(parts)
+            worst = hotpath.max_piece_in_hostname(
+                parts, info["sni_start"], info["sni_end"])
+            check(f"fallback: '{strat}' without the helper is lossless",
+                  joined == REC, f"{len(parts)} pieces")
+            check(f"fallback: '{strat}' without the helper hides the host",
+                  worst < info["sni_end"] - info["sni_start"],
+                  f"longest in-hostname piece {worst} of "
+                  f"{info['sni_end'] - info['sni_start']}")
+    finally:
+        native.reset_refusal()
+    check("fallback: the forced refusal is counted as 'retired'",
+          native.fallback_report().get("retired", 0) > 0
+          or native.last_reason().startswith("native helper retired"),
+          f"{native.fallback_report()} last_reason={native.last_reason()!r}")
+
+    # ---- 2. a LYING helper never reaches the wire --------------------
+    # A helper that drops the last piece of an otherwise valid plan used
+    # to be caught only by the part COUNT check, so a truncated plan was
+    # returned to fragment() and sent.
+    if available:
+        real = native.plan_any_strategy
+        for strat in ("smart", "random"):
+            native.reset_fallback_counters()
+
+            def truncating(*a, **k):
+                got = real(*a, **k)
+                if got and got[1] and len(got[1]) > 1:
+                    return (got[0], got[1][:-1])
+                return got
+
+            native.plan_any_strategy = truncating
+            tlsfrag._native.plan_any_strategy = truncating
+            try:
+                parts = tlsfrag.fragment(REC, strat, 2)
+            finally:
+                native.plan_any_strategy = real
+                tlsfrag._native.plan_any_strategy = real
+            check(f"combine: a truncated '{strat}' plan is never sent",
+                  b"".join(parts) == REC, f"{len(parts)} pieces")
+            check(f"combine: the '{strat}' lossless gate really fires",
+                  native.fallback_report().get("not lossless") == 1,
+                  str(native.fallback_report()))
+        # ...and a HEALTHY helper reports no fallback for the same call,
+        # or the gate would be firing on good plans (a silent slowdown).
+        native.reset_fallback_counters()
+        parts = tlsfrag.fragment(REC, "smart", 2)
+        check("combine: a healthy plan collects no lossless fallback",
+              native.fallback_report().get("not lossless", 0) == 0
+              and b"".join(parts) == REC, str(native.fallback_report()))
+
+    # ---- 3. the plan cache keys on the LOAD VERDICT ------------------
+    # A plan built while the machine was hot is cost-first; replaying it
+    # after the machine cooled served a coarser plan than asked for, and
+    # the reverse replayed a scatter plan at level 2 - the exact plan the
+    # cost-first path exists to avoid.
+    check("cache: the plan key carries the load level",
+          hotpath._plan_key(REC, "smart", 2, 0)
+          != hotpath._plan_key(REC, "smart", 2, 2), "")
+    hotpath.reset_plan_cache()
+    calls = []
+
+    def planner(rec, strategy, chunk):
+        calls.append((strategy, chunk, hotpath._load_level()))
+        return [rec[i:i + 4] for i in range(0, len(rec), 4)] or None
+
+    real_load = hotpath._load_level
+    try:
+        hotpath._load_level = lambda: 0
+        hotpath.plan(REC, "smart", 4, planner)
+        hotpath._load_level = lambda: 2
+        hotpath.plan(REC, "smart", 4, planner)
+        hotpath._load_level = lambda: 0
+        hotpath.plan(REC, "smart", 4, planner)
+    finally:
+        hotpath._load_level = real_load
+    check("cache: a verdict change re-plans instead of replaying",
+          len(calls) == 2, f"{len(calls)} native builds: {calls}")
+    check("cache: the same verdict still replays the frozen plan",
+          hotpath.plan_stats()["hits"] >= 1, str(hotpath.plan_stats()))
+
+    # ---- 3b. api_report asks WINDOWS, it does not grep the file -------
+    # The old report scanned the DLL's BYTES for "hookip_...", so ordinary
+    # text looked like an export, and because `present` and `unwrapped`
+    # both came from that one set, the two checks built on it could not
+    # fail on any file. This reproduces the reported failure exactly: a
+    # file whose bytes contain an export name must NOT produce that name
+    # unless Windows really exports it.
+    import tempfile as _tf
+    _fake_dir = _tf.mkdtemp(prefix="hookip_apireport_")
+    _fake = os.path.join(_fake_dir, "HookIPNative.dll")
+    with open(_fake, "wb") as _fh:
+        _fh.write(b"MZ" + b"\x00" * 60
+                  + b"hookip_exported\x00"
+                  + b"hookip_phantom_only_in_a_string\x00")
+    _saved_path = native._path
+    _saved_dll = native._dll
+    _saved_loaded = native._loaded
+    _saved_cands = native._candidates
+    try:
+        # _load() walks _candidates(), NOT _path: stubbing only the path
+        # left the real DLL loaded and made the report answer for it.
+        native._candidates = lambda: [_fake]
+        native._dll = None
+        native._loaded = False
+        native._path = _fake
+        _fp = native.api_report()
+    finally:
+        native._path = _saved_path
+        native._candidates = _saved_cands
+        native._dll = _saved_dll
+        native._loaded = _saved_loaded
+        shutil_shim = __import__("shutil")
+        shutil_shim.rmtree(_fake_dir, ignore_errors=True)
+    check("api report: a name that only exists in the bytes is NOT present",
+          "hookip_phantom_only_in_a_string" not in _fp["present"]
+          and "hookip_phantom_only_in_a_string" not in _fp["unwrapped"],
+          str(_fp["present"] + _fp["unwrapped"]))
+    check("api report: an unloadable DLL is reported honestly, not as OK",
+          _fp["present"] == [] and _fp["missing"] != [],
+          f"present={_fp['present']} missing={len(_fp['missing'])}")
+    # A DLL that will not LOAD is reported as empty + missing, so its bytes
+    # are never consulted at all - there is nothing to mark heuristic. The
+    # heuristic flag exists for the one case that still scans bytes: the
+    # library loads but Windows cannot name its exports.
+    check("api report: an unusable DLL never becomes a byte-scan verdict",
+          _fp["heuristic"] is False and _fp["present"] == [],
+          f"heuristic={_fp.get('heuristic')} present={_fp['present']}")
+    _h = getattr(_saved_dll, "_handle", None)
+    if _h:
+        _names, _reliable = native._exported_symbols(_saved_dll)
+        check("api report: a loaded DLL is read from its export table",
+              _reliable is True and len(_names) == len(native._API_MAP),
+              f"reliable={_reliable} names={len(_names)}")
+
+    # ---- 3c. the two sources MUST disagree somewhere -------------------
+    # Everything above can pass on a healthy build where the naive byte
+    # scan happens to find the same names - so it proves nothing on its
+    # own. Build a REAL DLL that exports NOTHING but whose bytes mention a
+    # wrapper name, and require the report to call it MISSING. The old
+    # byte scan called that same file "present" (this is the reported bug).
+    import shutil as _sh
+    import struct as _st
+    _dir = _tf.mkdtemp(prefix="hookip_fakedll_")
+    _path = os.path.join(_dir, "HookIPNative.dll")
+    _forged = False
+    try:
+        _real_dll = next((p for p in native._candidates()
+                          if p and os.path.isfile(p)), None)
+        if _real_dll:
+            with open(_real_dll, "rb") as _fh:
+                _img = bytearray(_fh.read())
+            _pe = _st.unpack_from("<I", _img, 0x3C)[0]
+            _opt = _pe + 24
+            _magic = _st.unpack_from("<H", _img, _opt)[0]
+            _ddir = _opt + (112 if _magic == 0x20B else 96)
+            # data directory 0 = the export table: zero its RVA and size,
+            # so the image still LOADS but exports nothing at all.
+            _st.pack_into("<II", _img, _ddir, 0, 0)
+            _img += b"\x00hookip_selftest\x00hookip_plan\x00"
+            with open(_path, "wb") as _fh:
+                _fh.write(_img)
+            _forged = True
+    except (OSError, IndexError, _st.error):
+        _forged = False
+    if _forged:
+        _sc, _sp, _sd, _sl = (native._candidates, native._path,
+                              native._dll, native._loaded)
+        try:
+            # the forged image LOADS (only its export table is blank), so
+            # this is the one state where the byte-scan fallback really
+            # runs - exactly where the old report called a planted name
+            # "present" and no wrapper "missing".
+            native._candidates = lambda: [_path]
+            native._dll = None
+            native._loaded = False
+            _nr = native.api_report()
+        finally:
+            native._candidates = _sc
+            native._path, native._dll, native._loaded = _sp, _sd, _sl
+        # HONEST SCOPE: with _path left empty by a rejected candidate, the
+        # OLD byte scan also had nothing to read, so these three checks do
+        # not reach back and fail the old code. They pin the state that
+        # matters instead: a DLL the loader refused is reported as empty +
+        # missing, never as "every wrapper present" and never blamed as C++
+        # dead code. The report's real source is pinned above by
+        # "read from its export table" and by api_report's 'present'
+        # equalling what GetProcAddress itself resolves.
+        check("api report: a DLL that will not load is never described by "
+              "its bytes",
+              _nr["present"] == []
+              and {"hookip_selftest", "hookip_plan"} <= set(_nr["missing"]),
+              f"present={_nr['present'][:4]} missing={len(_nr['missing'])}")
+        check("api report: ...and it is not blamed as C++ dead code",
+              not ({"hookip_selftest", "hookip_plan"}
+                   & set(_nr["unwrapped"])),
+              str(_nr["unwrapped"][:4]))
+        check("api report: planted byte strings never become exports",
+              "hookip_selftest" not in _nr["present"],
+              str(_nr["present"][:4]))
+    else:
+        print("SKIP api report: could not forge an export-free DLL")
+    _sh.rmtree(_dir, ignore_errors=True)
+
+    # ---- 4. the routing table matches the call graph -----------------
+    # The table must name the DEFAULT strategy or the measured win is
+    # never collected; chunk/coarse must stay out (they lose the
+    # crossing). Both halves are falsifiable.
+    check("routing: the default strategy plans natively",
+          "smart" in tlsfrag._NATIVE_WINS, str(sorted(tlsfrag._NATIVE_WINS)))
+    check("routing: chunk and coarse stay in Python",
+          not ({"chunk", "coarse"} & set(tlsfrag._NATIVE_WINS)),
+          str(sorted(tlsfrag._NATIVE_WINS)))
+    if available:
+        seen = []
+        real = native.plan_any_strategy
+
+        def spy(*a, **k):
+            seen.append(a[1] if len(a) > 1 else None)
+            return real(*a, **k)
+
+        native.plan_any_strategy = spy
+        tlsfrag._native.plan_any_strategy = spy
+        try:
+            for strat in STRATEGIES:
+                seen.clear()
+                tlsfrag.fragment(REC, strat, 2)
+                reached = bool(seen)
+                want = strat in tlsfrag._NATIVE_WINS
+                check(f"routing: '{strat}' reaches the helper == table",
+                      reached == want, f"table={want} reached={reached}")
+        finally:
+            native.plan_any_strategy = real
+            tlsfrag._native.plan_any_strategy = real
+        # the combined planner really serves every listed strategy, and
+        # every plan it returns is validated and lossless
+        for sid, strat in enumerate(STRATEGIES):
+            got = native.plan_any_strategy(REC, sid, 2)
+            ok = (got is None or got[1] is None
+                  or (b"".join(got[1]) == REC
+                      and len(got[1]) <= hotpath.MAX_PLAN_PARTS))
+            check(f"combine: the helper's '{strat}' plan is lossless",
+                  ok, "None" if got is None else f"{len(got[1] or [])} pieces")
+
+    # ---- 5. no wrapper claims to be wired when nothing calls it ------
+    # Every entry in _API_MAP needs a Python wrapper, and every wrapper in
+    # _LIVE_WRAPPERS needs a caller in hookip/. A wrapper that exists but
+    # is unreachable is REPORTED (api_report()["unreached"]) rather than
+    # counted as an active feature.
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    pkg = os.path.join(root, "hookip")
+    sources = {}
+    for name in sorted(os.listdir(pkg)):
+        if name.endswith(".py"):
+            with open(os.path.join(pkg, name), encoding="utf-8") as fh:
+                sources[name] = fh.read()
+    check("api: every live wrapper has a caller in hookip/",
+          all(any(f"{w}(" in src for fname, src in sources.items()
+                  if fname != "native.py")
+              for w in native._LIVE_WRAPPERS),
+          str(sorted(w for w in native._LIVE_WRAPPERS
+                     if not any(f"{w}(" in src
+                                for fname, src in sources.items()
+                                if fname != "native.py"))))
+    check("api: the report names the wrapped-but-unreachable wrappers",
+          available and isinstance(native.api_report().get("unreached"), list)
+          or not available, str(native.api_report().get("unreached")))
+    # every exported symbol that has a wrapper is either live or reported
+    report = native.api_report()
+    overlap = set(report["unreached"]) & set(native._LIVE_WRAPPERS)
+    check("api: a live wrapper is never also reported unreached",
+          not overlap, str(sorted(overlap)))
+
+    # ---- 6. no fallback path returns success while doing nothing -----
+    # Every wrapper that can decline must say WHY, so a user reading
+    # Diagnostics can tell "the helper is not there" from "the helper
+    # answered wrong". An empty reason on a None answer is a silent no-op.
+    native.reset_fallback_counters()
+    native.refuse("test: silence check")
+    try:
+        before = set(native.fallback_report())
+        for probe in (lambda: native.plan_any_strategy(REC, 0, 2),
+                      lambda: native.plan_under_load(REC),
+                      lambda: native.split_copy(REC, [0], [len(REC)],
+                                                bytearray(len(REC)))):
+            probe()
+        after = native.fallback_report()
+    finally:
+        native.reset_refusal()
+    kinds = set(after) - before
+    check("silence: every declining wrapper records a reason kind",
+          kinds == {"retired"}, str(sorted(kinds)))
+    check("silence: the reason is user-readable text",
+          native.last_reason().startswith("native")
+          or native.last_reason() == "", repr(native.last_reason()))
+
+    passed = sum(1 for _n, ok in RESULTS if ok)
+    print(f"\nSummary: {passed}/{len(RESULTS)} passed")
+    return 0 if passed == len(RESULTS) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

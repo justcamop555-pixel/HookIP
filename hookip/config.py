@@ -120,7 +120,33 @@ DEFAULTS = {
     "strat_memory": {},           # host -> ClientHello strategy that last worked (persisted)
     "log_retention_days": 14,     # session logs older than this are purged; 0 = keep forever
     "win_geometry": "",           # last window size/position, restored on launch (remember=on)
-}                                  # "" = first run / forgotten: use the built-in default
+    # OPT-IN DIAGNOSTICS (hookip/diagupload.py). Declared HERE because
+    # Config.load() keeps only keys that exist in DEFAULTS - an undeclared
+    # flag would be saved and then silently discarded on the next launch,
+    # which is the worst possible behavior for a consent decision.
+    "diag_consent": False,        # the user said YES to sharing scrubbed WARN/ERROR
+    "diag_consent_asked": False,  # the card was shown once; a "no" is final
+    "diag_install_id": "",        # random 128-bit id, NOT a machine fingerprint
+    # AUTO-SEND: how eagerly a queued report is uploaded.
+    #   "now"   - within a few seconds of the error (default): the report
+    #             describes a failure the user just hit, so it is most
+    #             useful while that is fresh.
+    #   "hourly" - batched, for a metered or slow connection where an
+    #             upload per error costs data. Nothing is lost: the queue
+    #             holds up to 500 rows and retries.
+    #   "manual" - only when the user presses "Send now" in Settings.
+    "diag_autosend": "now",
+    # Diagnostics toasts: tell the user ONCE that reports stopped going
+    # out (a refused key, a dropped table). Silence here meant a broken
+    # upload looked exactly like a working one.
+    "diag_told_blocked": False,
+    # Which configuration warnings the user has already been shown. A bad
+    # exclusion ("*.local" covering a whole TLD) is re-detected on every
+    # Start; warning each time flooded BOTH the log and - with error
+    # reporting on - the server with identical rows. Persisted, so the
+    # advice is given once per distinct problem for the life of the config.
+    "warned_config": [],          # list of "kind:pattern" strings
+}
 
 
 class Config:

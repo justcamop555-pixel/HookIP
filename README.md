@@ -10,7 +10,7 @@
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2B-blue?style=flat-square)
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue?style=flat-square&logo=python&logoColor=white)
 ![Portable](https://img.shields.io/badge/portable-no%20install-blue?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-3390%20checks-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-4549%20checks-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
 
 <img src="assets/screenshot.png" width="820" alt="HookIP main window — dashboard with live stats, VPN pill and one-click Start">
@@ -48,6 +48,7 @@ no-admin, user-space idea and pushes it much further.
 | Per-domain exclusions | ✅ wildcard list — bypassed in **every** proxy mode (Windows bypass list / PAC `DIRECT`), with **one verdict per pattern on all three sides** (tunnel, served PAC, Windows bypass list — the same junk filter, the same wildcard semantics); `.example.com` and `user@host`/pasted-URL patterns normalized everywhere, a too-long list **warns** that Windows truncates the manual bypass list (~2 KB; PAC has no limit) |
 | DeepAI Code keep-online | ✅ `deepai.org` (web/API/auth/API2/downloads) and the desktop updater host are **always DIRECT** in the tunnel, PAC and Windows override — long-lived DeepAI API/download flows are not fragmented through the local proxy, so they stay up while DeepAI is running (those hosts are deliberately not DPI-protected) |
 | Live dashboard | ✅ **connections, active, data up/down, failed, blocked + live traffic graph + top-domains table** |
+| Site detection | ✅ **the dashboard names the SITE, not the IP**: a browser resolves the name itself and sends `CONNECT 93.184.216.34:443`, so the old code could only show that address — which every CDN edge changes and which no exclusion list matches. HookIP now reads the **SNI out of the ClientHello it already holds** (before a byte is dialed) and uses it as the site label for Top domains, per-byte accounting and the exclusion match, while every socket, DNS lookup and upstream CONNECT still uses the address the client actually asked for. Three edges of one site collapse into **one row**, and IDN names (`bücher.de`) are decoded as UTF-8 instead of being blanked |
 | Windows display scaling | ✅ tested at **100%, 125% and 150%**; unsupported custom scales above 150% force the compact scroll layout so controls never clip, and a bad/NaN scale falls back to 100% instead of producing impossible geometry |
 | Activity log | ✅ color-coded, importance filter **+ live 🔍 text find**, horizontal scroll (nothing clipped), **↓ latest** jump when you scroll up, crash records, per-session encrypted file |
 | Diagnostics | ✅ **one-click checks**: system/antivirus, every DoH resolver, port availability (**reserved-range detection** — Hyper-V/WSL blocks are named as such), end-to-end tunnel test — with **Copy report** |
@@ -57,6 +58,8 @@ no-admin, user-space idea and pushes it much further.
 | System tray | ✅ X hides to tray and keeps protecting; native tray menu (show/restore/start-stop/Check for updates/exit) with a live-port tooltip |
 | Notifications | ✅ Windows toasts for start, stop, restore, crash-recovery — click a toast to bring HookIP up **quietly** (no 'already running' popup on top of the raised window); identical repeated toasts are **auto-coalesced**, informational ones **expire** from the Action Center, and the every-Start confirmation is **silent** (no sound) |
 | Tooltips everywhere | ✅ every control explains itself — including disabled ones ("why can't I click this yet") and the tab headers — with a calm **fade+drift entrance** that still works over every inner widget (stat-card numbers included) |
+| Filtering devices | ✅ **names the filter instead of pretending to beat it**: NextDNS / ControlD (their own resolver ranges) and Cisco Umbrella/OpenDNS (block-page range) are recognized **and named**, on-path rewrites (Cloudflare Gateway-style block pages, 0.0.0.0 sinkholes) are proven from the answers, Windows **NRPT policy rules** and the **system DoH policy** are reported, and an intercepted network never earns the *"the LAN resolver answered"* trust that would switch secure DNS off for a domain. The device's own resolver is read from Windows (so "the filter owns this device" can actually be said), and **one range is never two things**: ControlD's *filtering* ranges are refused as a LAN authority, while the plain resolver HookIP itself ships (`freedns.controld.com`) is not. GoGuardian / LightSpeed / Linewize / Securly are not identifiable by address — theirs is named by the block page, never by a guessed range |
+| Trusted DNS methods | ✅ **a resolver that "stops or ignores" is named and refused**: Diagnostics proves, per METHOD, whether its answers can be trusted — every DoH endpoint, the public plaintext servers and Windows' own resolver are judged by their answers against a fresh authenticated DoH answer, so a block page, a 0.0.0.0 sinkhole, an HTTP 403, a certificate this machine cannot verify or "no answer at all" is named in words instead of being counted as reachable. A method is called untrusted only on proof (two disagreeing answers, or a block-page address) and the verdict is **enforced**: a proven rewritten plaintext wire has its answers refused rather than served or remembered as a DoH bypass |
 | No stray outlines | ✅ keyboard focus is drawn **in the app's own accent**, never as Tk's default dotted **black** rectangle through the selected tab's blue label, and the tab padding leaves room for it — focusing a tab no longer wraps its label onto a second line and jogs the whole strip |
 | Crash safety | ✅ encrypted registry backup, **TWO identical watchdog children** (killing one leaves the other), instant event-driven reaction, **heartbeat monitoring** (a frozen-but-alive app is detected ~40 s in), **sleep/resume-aware** (a suspended wait can never fire a restore under the live app), **proxy-drift self-heal** (if anything takes the system proxy while HookIP runs — a sleep/resume restore, a policy push, a manual change — it is detected within ~60 s and the full Start sequence re-applies it: backup, proxy, RunOnce, fresh watchdog twins), **shutdown/logoff restore** (Windows' WM_QUERYENDSESSION broadcast — invisible to the normal window close path — runs the real close sequence in the ~5 s shutdown window, so a reboot can never leave the machine pointed at a dead proxy), `RunOnce` restore, next-launch self-heal, emergency listener recovery, **plaintext recovery script fallback** (value-guarded cleanup included) when the encrypted backup can't be read, and a **WinHTTP bypass check** (a service-level proxy that makes some games/launchers skip HookIP is named at start, with the exact fix) |
 | CLI-tool routing | ✅ optional: sets `HTTP_PROXY`/`HTTPS_PROXY` while running so git/curl/pip/npm (which ignore the system proxy) connect on restricted networks — never hijacks another tool's values, cleaned up on stop and after crashes |
@@ -85,6 +88,46 @@ toasts**. Updating is a thing *you* do, in one click:
   closes cleanly (proxy stopped, internet restored, settings saved), swaps itself in
   **under the same name in the same folder**, and starts the new version automatically.
   No hunting in Downloads, no "already running" fight, your shortcuts keep working.
+
+## 🚀 v1.3.1 highlights
+
+- **Bug reports actually reach the server again.** The uploader sent its
+  key twice (as `apikey` and as a bearer token), so Supabase evaluated
+  every insert as the `authenticated` role - which the repair SQL had
+  revoked. Each report came back `42501 permission denied for table
+  hookip_diagnostics` and was kept as "not sent". The grants now cover
+  both roles, the INSERT policy names both, and the repair script
+  verifies itself. Proven with a live insert (HTTP 201) from the built
+  exe, and the marker row removed afterwards.
+- **Windows proxy settings are defended from the first millisecond.**
+  The registry starts pointing at HookIP before Start has finished
+  (the update is staged across event-loop turns), but every guard - the
+  kernel change-watch, the late-network re-apply and the drift repair -
+  only ran once `running` was set at the very end. A policy or VPN tool
+  rewriting the value in that window was never seen, and the log still
+  said "System proxy configured". An explicit engaged latch now arms the
+  watch the moment the write succeeds and is released when the restore
+  begins. A regression suite (`test_engagement.py`) fails if the old
+  `if not running: return` comes back.
+- **The startup overlay names its stage.** The line that was supposed to
+  say what Start is doing was written to a variable nothing painted, so
+  the overlay showed a bare progress bar; it now repaints per stage.
+- **Pinned-name checks no longer lose hosts.** A queue collected the
+  names observed during a burst and then discarded them whenever the
+  resolver answer arrived later than the rate limit - the pinned hosts
+  were never re-checked. The resolver snapshot is now read back and
+  merged, and the rate limit no longer applies to carried work.
+- **The watchdog reads its parent correctly.** The parent handle is a
+  real `HANDLE` (`None` on failure); a crash-restore path that could
+  have spun on an invalid handle is now covered by a test.
+- **Native helper report is honest.** `api_report()` answers from the
+  export table (`GetProcAddress`) first and marks any byte-scan fallback
+  as a heuristic, instead of reporting missing exports that are present.
+- **Updater:** the checksum prefetch asked a second, subtly different
+  version comparison; it now asks the one `_update_rule`, so a `-dev`
+  local build still prefetches a newer stable release.
+- **Docs:** the README test badge and tree show the real suite size
+  (these 4549 checks in 53 suites, run twice before every publish).
 
 ## 🚀 v1.3 highlights
 
@@ -115,7 +158,7 @@ toasts**. Updating is a thing *you* do, in one click:
   new **Unselect** button in the Activity log toolbar and *Copy all* now
   clear the selection and its painted mark together.
 - **Docs:** the README's test badge and tree show the real suite size
-  (these 3390 checks in 21 suites, run twice before every publish).
+  (these 3634 checks in 23 suites, run twice before every publish).
 
 ## 🚀 v1.2.22 highlights
 
@@ -144,12 +187,53 @@ toasts**. Updating is a thing *you* do, in one click:
   stored) comes back exactly that way - absent keys are cleared, stored
   ones restored verbatim, and unknown ones are never deleted.
 - **Ports / CLI:** a taken local port falls back instead of failing Start,
-  and already-open shells are named when CLI routing is armed.
+  and the fallback lasts only for that session - the next Start asks for
+  your own configured port again. Already-open shells are named when CLI
+  routing is armed.
+- **Session log:** every line is still encrypted at rest, but a burst of
+  entries is encrypted as one blob instead of one DPAPI call per line
+  (measured 0.34 ms -> 0.03 ms per line on an RTX-class desktop). A
+  connection burst no longer stalls the log writer; warn/error lines are
+  never delayed, and a burst that ends mid-batch is flushed by the app's
+  ordinary background tick.
 - **Mouse wheel:** every long pane (Dashboard, Activity log, Settings,
   Diagnostics, FAQ) now answers one gesture rule - plain wheel
   up/down anywhere over the page, Shift/Alt left/right, Ctrl 3x - and
   the wheel binding Tk applies to every Text is taken over once, so a
-  notch is one step instead of two.
+  notch is one step instead of two. Dropdowns and text boxes included:
+  Tk's own notch over them walks a dropdown's values and moves a text
+  caret, which left the Settings form dead under its seven inputs - the
+  wheel is claimed there and moves the page instead, while the control
+  keeps its value and its focus. A scrollbar and the exclusions box keep
+  their own wheel, so one notch never moves two things.
+- **Error reports say when they fail.** A send that cannot reach the server
+  used to be a log line only: the notification needed three *consecutive*
+  failures and lived inside a status poll, so pressing **Send now** with the
+  network gone produced nothing, twice. An explicit press is now announced
+  on its first failure (background retries still wait out a blip), the
+  message names the cause - a disconnected network, a timeout, a refusal,
+  an intercepted HTTPS connection - and no longer repeats its own sentence.
+  **Send now** also ends the doubling retry wait instead of queueing behind
+  it. Proven offline with no sockets in `tests/test_diag_offline_toast.py`.
+- **The reporting database is locked down and self-checking.** PostgreSQL
+  grants EXECUTE on a new function to PUBLIC, so the key that ships inside
+  the exe could call `hookip_purge_expired` - which deletes every detail
+  row. All housekeeping functions are now revoked from the published key,
+  and the deployment file's verification reports storage headroom, rows
+  past retention, whether the scheduled rollup+purge actually succeeded
+  recently, and whether the revoke held. Its column-default check also
+  matched the wrong text (`interval '24 hours'` vs the rendered
+  `'24:00:00'::interval`), so it reported a correct schema as broken.
+- **Tooltips stay on the screen.** The placement clamp measured Tk's
+  *virtual* desktop (every monitor joined, 1920×1080 here) instead of the
+  real work area (1920×994), so a tip near the bottom edge was "clamped" to
+  a position under the taskbar; a control whose own bottom was below the
+  edge clamped it right back; and the fade's first frames were never
+  clamped at all. Measured before → after with the same requests: worst
+  bottom **1072 → 985** in a 994 px work area. A reused tip window also
+  re-measures a changed text now, so a short tip replaced by a wrapped one
+  no longer keeps its old height. Pinned by
+  `tests/test_tooltip_geometry.py`, which fails against the old rule.
 - **Sleep:** resuming drops pre-sleep DNS/strategy state, sends one silent
   toast, and a wall-clock gap watcher catches a missed power broadcast.
 - **Idle cost:** the redraw and background passes now share one owner each
@@ -221,18 +305,72 @@ checkout or an ARM64 build still runs even without the native library.
 - Native sources: `native/hookip_native.cpp`; C++ tests:
   `native/tests/test_native.cpp`; built runner:
   `native/build/test_native.exe`; Python bridge/parity:
-  `tests/test_native.py` (in the normal 21-suite battery).
+  `tests/test_native.py` (in the normal 24-suite battery).
 - The published x64 exe bundles `assets\HookIPNative.dll`; **Diagnostics →
-  Native parser** shows whether C++ or Python is active. Set
-  `HOOKIP_NATIVE=0` to force the Python parser for troubleshooting.
-  The C++ chunk-fragment planner is opt-in with `HOOKIP_NATIVE_FRAG=1`;
-  the default Python loop is faster for typical 1–3 KB hellos.
+  Native parser** shows whether C++ or Python is active, *why* each Python
+  fallback happened (counted by kind) and how often a frozen plan was
+  reused. Set `HOOKIP_NATIVE=0` to force the Python parser.
+- **One planner for every strategy.** `hookip_plan_strategy` parses *and*
+  plans smart, chunk, random and coarse in a single native call, with the
+  same piece sizes and the same no-whole-hostname rule as the Python side
+  (which re-validates every plan). Before it, `random` and `coarse` planned
+  in Python on **every** connection even with a healthy DLL, and `chunk`
+  sat behind `HOOKIP_NATIVE_FRAG=1` — and the branch that used it turned
+  out to be a no-op (identical plans either way), so it was removed. A
+  damaged planner is caught by the DLL's own self-test, which exercises
+  all four strategies.
+- **The helper is held to measured numbers.** The ctypes bridge was the
+  cost, not the C++: plans are bulk-decoded and validated in one pass, and
+  each worker thread seeds its split points from clock + thread id instead
+  of an OS CSPRNG round trip. The planner allocates nothing per call.
+- **Each strategy is planned on the side that actually measured faster.**
+  A re-measurement over interleaved trials found the crossing (~1.1 µs)
+  only pays for itself when the Python side is expensive per record:
+  `random` is **2.0× faster in C++** (~50 Python `randint` calls per split
+  replaced by one native call), while `chunk` (**1.8×**) and `coarse`
+  (**2.0×**) are faster in Python. HookIP routes accordingly — native only
+  where it wins — instead of sending every strategy through the DLL and
+  silently losing on three of four. Planning in Python is the intended path
+  for the rest, so Diagnostics does not report it as a fallback.
+- **`smart` — the default strategy — now plans in C++.** It was kept in
+  Python as "a tie", but a re-measurement (median of five interleaved
+  rounds, on a 117-byte hello and a 6 KB padded one) shows the helper ahead
+  by **~1.6 µs small / ~0.9 µs padded (~19 %)**, so the default connection
+  path is faster. `chunk` and `coarse` are still measured as losing and
+  stay in Python.
+- **Every native plan proves itself before it reaches the socket.** The
+  bridge checks that a plan is contiguous; `fragment()` additionally joins
+  the pieces and compares them with the record the plan was built for, so a
+  helper that returns plausible offsets into the wrong buffer can no longer
+  put a malformed ClientHello on the wire — the Python planner takes over
+  and Diagnostics records it (a *truncated plan* test guards this).
+- **The plan cache keys on the CPU/RAM verdict too.** A cost-first plan
+  built while the machine was hot used to be replayed as the ordinary
+  scatter plan after it cooled down, and the reverse — freezing a scatter
+  plan while idle and replaying it exactly when the cheap path exists to
+  avoid it. The verdict is now part of the cache key.
+- **Wrapped is not wired.** `api_report()` also lists the wrappers the
+  running app never reaches (today: `parse_client_hello`, `plan_smart`,
+  `fragment_chunk`, `split_copy`, which exist for the C++ self-test and
+  the test binary). Diagnostics shows them as information, so a helper
+  that is tested, correct and never called reads as exactly that instead
+  of looking like an active feature.
+- **Removed the dead `HOOKIP_NATIVE_FRAG` branch.** It could only run after
+  the combined planner had *already* failed, and toggling the variable
+  produced byte-identical plans (43 pieces either way) — it looked like a
+  feature but did nothing.
+- **Busy CPU/RAM now really changes the plan.** The app mirrors its own
+  load verdict into the DLL; at level 2 the planner answers with a coarse
+  cost-first plan and `tlsfrag` asks for it — it used to ask for nothing.
+  That plan still splits the hostname: it previously handed DPI the whole
+  SNI in one 93-byte segment *exactly while the machine was loaded*.
+
 
 ## 📦 Downloads
 | Version | Download | Notes |
 |---|---|---|
-| **v1.3** | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/latest) | portable, ~14 MB, no Python needed |
-| v1.2.22 | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/tag/v1.2.22) | previous release |
+| **v1.3.1** | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/latest) | portable, ~14 MB, no Python needed |
+| v1.3 | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/tag/v1.3) | previous release |
 
 Every version lives under [**Releases**](https://github.com/justcamop555-pixel/HookIP/releases) —
 each release ships its built `HookIP.exe`, a `HookIP.exe.sha256` checksum, the
@@ -321,7 +459,7 @@ HookIP/
 ├── HookIP.exe              ← the runnable build (only on machines that built it)
 ├── run_hookip.py           ← entry point (source)
 ├── hookip/                 ← the application package (proxy, DoH, UI, tray, …)
-├── tests/                  ← 3390 self-contained checks — `python tests/run_all.py`
+├── tests/                  ← 3634 self-contained checks — `python tests/run_all.py`
 ├── assets/                 ← logos (published blue + test orange, .ico + PNG sizes), screenshot
 ├── packaging/              ← PyInstaller build script + version info
 ├── install.ps1             ← one-line installer (also attached to each release)
@@ -333,7 +471,7 @@ HookIP/
 
 | Setting | Default | What it does |
 |---|:---:|---|
-| Local port | `8890` | Port the proxy listens on — live availability probe beside the field (works while running too: "free — press Stop, then Start to switch"), reserved-range and in-use errors told apart |
+| Local port | `8890` | Port the proxy listens on — live availability probe beside the field (works while running too: "free — press Stop, then Start to switch"), reserved-range and in-use errors told apart. **Find free** fills the field with a **random** free port from the classic 9000–9899 band (a wider range only if that band is exhausted) — every click is a new pick, never the number already in the field, and Windows-reserved or in-use numbers are skipped. All of these verdicts — the field, Find free and Start's own bind — come from one probe, so they can never disagree. An app configured with the `[::1]` loopback literal is *not* HookIP (the port number is per address family); the field says so when that twin is taken. A program that grabs the port before Start is left alone but named, and Start falls back to another port for the session |
 | Fragment size | `2` | Bytes per TCP segment while splitting the ClientHello (1–255; 2 is stealthiest). After a DPI kill the adaptive retry goes *at least* this small automatically |
 | Strategy | `smart` | `smart` = split at the SNI hostname · `chunk` = uniform pieces · `random` = randomized desync. Failed hosts remember what worked |
 | System proxy mode | `manual` | `pac` serves a PAC file · **`both`** sets manual + PAC together for the widest app coverage |
@@ -389,9 +527,14 @@ Data protection** and **Anti-tamper**.
 
 ## 🩺 If something stops working
 
-- **Microsoft Store / UWP apps**: Windows blocks them from loopback proxies; HookIP tells
-  Windows its settings changed properly, and the diagnostics tab shows exactly what state
-  each mechanism is in
+- **Microsoft Store / UWP apps**: Windows keeps packaged apps in an AppContainer that cannot
+  reach a loopback address at all, so a Store app only goes through HookIP after an admin grants
+  that package a one-time loopback exemption (`CheckNetIsolation LoopbackExempt -a
+  -n=<package family name>`), which then persists across sessions. HookIP never asks for
+  elevation; instead **Diagnostics → System** names the packages that *are* exempted, the
+  installed ones that will bypass it (with the exact command), and says plainly when the
+  non-exempted set is only Windows' own runtime packages — no invented alarm. Full answer in
+  the FAQ: "Can a Microsoft Store (UWP) app go through HookIP?"
 - **Restricted / captive-portal Wi-Fi**: HookIP probes the network on every Start **and again on
   every network change** (Wi-Fi ↔ Ethernet mid-session re-detects the new network's own proxy
   without a manual Stop/Start), chains through the network's own proxy when it must, and warns

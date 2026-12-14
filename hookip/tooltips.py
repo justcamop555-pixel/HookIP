@@ -10,16 +10,30 @@ field while the proxy runs — feel like they had no tooltip at all). The
 normal text describes the control either way; callers that need a special
 disabled-state explanation can pass disabled_text=...
 """
+import time
 import tkinter as tk
+from typing import Any
 
 
 # fade+slide-in: the tip used to pop in instantly, which read as a
 # hard blink; a short drift-up with alpha looks calm and gives the eye
 # a fraction of a second to place it. Any failure (window torn down
 # mid-animation, a WM without alpha support) falls back to instant.
-_FADE_STEPS = 3
-_FADE_INTERVAL_MS = 10
+#
+# BUDGET (measured on this build): every tick of a tkinter `after` chain
+# costs ~10-15 ms on a loaded machine, so a 3-step fade could take 30-45 ms
+# AFTER the pointer already waited out `delay`. Two steps and a slightly
+# longer interval land the same calm look in about half that, and the
+# pointer-hover delay drops from 280 to 180 ms: a hint the user has to
+# wait a third of a second for reads as "no tooltip". Most desktop
+# tooltips appear at 150-250 ms.
+_FADE_STEPS = 2
+_FADE_INTERVAL_MS = 12
 _FADE_SLIDE_PX = 2
+
+# default hover delay (ms). TreeviewTips and NotebookTips have their own
+# slightly longer ones defined at their classes; keep the family close.
+_TIP_DELAY_MS = 180
 
 # pointer -> tip offsets, and the gap used when a tip must flip ABOVE the
 # pointer near the screen bottom
@@ -33,6 +47,48 @@ _TIP_FLIP_GAP = 12
 # hundred hidden windows behind.
 _PARKED_MAX = 8
 _PARKED = []
+
+# every Tooltip instance ever created (see Tooltip.__init__): the coverage
+# gate cannot rely on a hover, so it asks this list which widgets SHOULD be
+# tipped and verifies each one exists in the real, built tree.
+_ALL_TIPS = []
+
+# a tip must be readable: it may be dismissed by a real pointer exit or a
+# click, never by a 1-pixel drift half a second after it appeared
+_TIP_MIN_VISIBLE_S = 0.6
+
+# THE DESKTOP THE APP ACTUALLY LIVES ON, cached. Tk answers
+# winfo_screenwidth() with the VIRTUAL desktop (every monitor joined),
+# and the clamp below trusted it: on this machine the virtual desktop
+# reported 1920x1080 while the primary monitor is 1920x994, so a tip
+# near the bottom edge was "clamped" to 1072 and drawn 78 px BELOW the
+# taskbar - a tooltip that appears at the very bottom of the screen,
+# half cut off, or not at all. The work area (SPI_GETWORKAREA) is the
+# same rectangle the app already uses to fit its own window.
+_DESKTOP = {"at": 0.0, "box": None}
+
+
+def _desktop_box():
+    """(left, top, right, bottom) of the primary work area, or None."""
+    now = time.monotonic()
+    box = _DESKTOP.get("box")
+    if box is not None and now - float(_DESKTOP.get("at") or 0.0) < 5.0:
+        return box
+    box = None
+    try:
+        import ctypes
+        import ctypes.wintypes as _wt
+        rect = _wt.RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(
+                0x0030, 0, ctypes.byref(rect), 0):
+            if (rect.right - rect.left) > 0 and (rect.bottom - rect.top) > 0:
+                box = (int(rect.left), int(rect.top),
+                       int(rect.right), int(rect.bottom))
+    except Exception:      # noqa: BLE001 - a tip never needs a desktop
+        box = None
+    _DESKTOP["box"] = box
+    _DESKTOP["at"] = now
+    return box
 
 
 def _tip_anchor(widget, px=None, py=None, fallback=None):
@@ -90,24 +146,23 @@ def _live_pointer(widget, px, py, event_win=None):
         # real cursor was doing.
         if event_win is None:
             return px, py
-        if (widget.winfo_rootx(), widget.winfo_rooty()) == tuple(event_win):
-            # THE WINDOW DID NOT MOVE: the event point is still exact.
-            return px, py
-        cx, cy = widget.winfo_pointerxy()
-        cx, cy = int(cx), int(cy)
-        # ONLY WHEN IT IS REALLY OVER THE WIDGET: the live point replaces
-        # the event point when the widget moved under a resting pointer,
-        # which is exactly the case where the live point is still INSIDE
-        # the widget. A pointer that has already wandered off (no Leave
-        # processed yet, or a synthetic event in a test) must not drag the
-        # tip somewhere the user is not looking.
-        wx = widget.winfo_rootx()
-        wy = widget.winfo_rooty()
-        ww = widget.winfo_width()
-        wh = widget.winfo_height()
-        if (cx >= 0 and cy >= 0 and ww > 1 and wh > 1
-                and wx <= cx < wx + ww and wy <= cy < wy + wh):
-            return cx, cy
+        if (widget.winfo_rootx(), widget.winfo_rooty()) != tuple(event_win):
+            # THE WINDOW MOVED: the cached screen point is stale, so ask
+            # Tk for the live one. The widget did not move and the event
+            # was exact: no Tk round-trip at all.
+            cx, cy = widget.winfo_pointerxy()
+            cx, cy = int(cx), int(cy)
+            wx = widget.winfo_rootx()
+            wy = widget.winfo_rooty()
+            ww = widget.winfo_width()
+            wh = widget.winfo_height()
+            # ONLY WHEN IT IS REALLY OVER THE WIDGET: a pointer that has
+            # already wandered off (no Leave processed yet, or a synthetic
+            # event in a test) must not drag the tip somewhere the user is
+            # not looking.
+            if (cx >= 0 and cy >= 0 and ww > 1 and wh > 1
+                    and wx <= cx < wx + ww and wy <= cy < wy + wh):
+                return cx, cy
     except Exception:      # noqa: BLE001 - fall back to the cached point
         pass
     return px, py
@@ -153,6 +208,23 @@ def _tip_follow(tip, px, py, flipped):
     except Exception:
         th = 0
     y = max(8, py - th - _TIP_FLIP_GAP) if flipped else py + _TIP_DY
+    # A TIP THAT FOLLOWS MUST STAY ON SCREEN TOO: without this the
+    # pointer near the right edge dragged the box out of the desktop,
+    # which is the "tooltip flickers at the window border" report.
+    box = _desktop_box()
+    _x = px + _TIP_DX
+    try:
+        tw = tip.winfo_width() or tip.winfo_reqwidth()
+    except Exception:
+        tw = 0
+    if box is not None:
+        if tw and _x + tw > box[2] - 8:
+            _x = max(box[0] + 8, box[2] - tw - 8)
+        if _x < box[0] + 8:
+            _x = box[0] + 8
+        if y + th > box[3] - 8:
+            y = max(box[1] + 8, box[3] - th - 8)
+        px = _x - _TIP_DX
     # update the animation holder too: a step still pending would
     # otherwise snap the tip back to where the hover started
     tip._hookip_tip_pos = [px + _TIP_DX, y]
@@ -196,12 +268,19 @@ def _animate_in(win, x, y, anchor_widget=None, anchor_y=None, after_sink=None,
         # cycle) for a size that did not change.
         if remeasure:
             win.update_idletasks()
-        sw = win.winfo_screenwidth()
-        sh = win.winfo_screenheight()
+        # THE WORK AREA, NOT THE VIRTUAL DESKTOP (see _desktop_box)
+        box = _desktop_box()
+        if box is not None:
+            sw, sh = box[2], box[3]
+        else:
+            sw = win.winfo_screenwidth()
+            sh = win.winfo_screenheight()
         tw = win.winfo_reqwidth()
         th = win.winfo_reqheight()
         if x + tw > sw - 8:
             x = max(8, sw - tw - 8)
+        if x < 8:
+            x = 8
         if y + th > sh - 8:
             flipped = True
             if anchor_y is not None:
@@ -212,7 +291,38 @@ def _animate_in(win, x, y, anchor_widget=None, anchor_y=None, after_sink=None,
                 y = max(8, anchor_widget.winfo_rooty() - th - 6)
             else:
                 y = max(8, sh - th - 8)
+        if y < 8:
+            y = 8
+        # NEITHER THE POINTER NOR THE CONTROL GUARANTEES ROOM. Measured
+        # on the real window: a control on the LAST row of the Settings
+        # form (its bottom is below the canvas viewport) put the tip at
+        # y=959 in a 994 px work area, i.e. under the taskbar, while the
+        # rest of the screen above the control was empty. Clamp to the
+        # desktop FIRST and only then look for the control: when it is
+        # itself below the edge, its top would clamp the tip to the very
+        # bottom again.
+        if y + th > sh - 8:
+            y = max(8, sh - th - 8)
+        if anchor_widget is not None and y + th > sh - 8:
+            try:
+                _wy = int(anchor_widget.winfo_rooty())
+                _wh = int(anchor_widget.winfo_height())
+            except Exception:
+                _wy, _wh = -1, 0
+            if 0 < _wy and _wy - th - 6 >= 8:
+                y = _wy - th - 6
+        if y < 8:
+            y = 8
+        # THE FINAL POSITION MUST FIT FIRST. The fade slides UP from
+        # y + _FADE_SLIDE_PX, so clamping only the final y still DREW the
+        # first frames of the box below the bottom edge - measured on a
+        # real tip requested near the taskbar: settled bottom 1016 in a
+        # 994 px work area, even after the flip had done its job.
+        if y + th > sh - 8:
+            y = max(8, sh - th - 8)
         start_y = y + _FADE_SLIDE_PX
+        if start_y + th > sh - 8:
+            start_y = max(8, sh - th - 8)
         # THE POSITION LIVES IN A MUTABLE HOLDER: every animation step
         # reads it, so a `_tip_follow()` that moves the tip mid-fade is not
         # overwritten by the next step (the follow was clobbered back to
@@ -256,7 +366,8 @@ def _animate_in(win, x, y, anchor_widget=None, anchor_y=None, after_sink=None,
 
 
 class Tooltip:
-    def __init__(self, widget, text, delay=280, width=340, disabled_text=None):
+    def __init__(self, widget, text, delay=_TIP_DELAY_MS, width=340,
+                 disabled_text=None):
         self.widget = widget
         self.text = text
         self.disabled_text = disabled_text   # None = show the normal text
@@ -276,6 +387,22 @@ class Tooltip:
         # every interactive widget must carry a Tooltip (or a
         # TreeviewTips/NotebookTips equivalent)
         widget._hookip_tooltip = self
+        # REGISTRY: the coverage gate builds the real tabs on a WITHDRAWN
+        # root, where no <Enter> can ever fire. Looking only at the live
+        # widget tree therefore proved nothing about tabs whose widgets
+        # exist in code but were never built — the exact shape of the
+        # "tooltips are STILL missing" reports. This list holds every tip
+        # object ever created (strong refs: the tips are small, and a tip
+        # must outlive a build test); the gate checks the WIDGETS behind
+        # them, so a stale entry is harmless.
+        _ALL_TIPS.append(self)
+        # MINIMUM VISIBLE TIME: a tip shown for 120 ms (the pointer drifts
+        # one pixel) is "no tooltip" to the user. It stays for at least
+        # this long, or until the pointer really leaves the control.
+        self._shown_at = 0.0
+        self._fake_exit = False
+        self._tip_px = None
+        self._tip_py = None
         widget.bind("<Enter>", self._schedule, add="+")
         widget.bind("<Motion>", self._motion, add="+")
         widget.bind("<Leave>", self._hide, add="+")
@@ -315,6 +442,12 @@ class Tooltip:
             if not self._after:
                 self._schedule()
             return
+        if self._tip_shown and not self._still_over(event):
+            # the pointer LEFT the control without a usable <Leave> (a
+            # crossing Tk did not report): a tip left behind follows
+            # nothing and covers whatever the user is now reading
+            self._hide()
+            return
         _lx = getattr(self, "_tip_px", None)
         _ly = getattr(self, "_tip_py", None)
         if _lx is not None and abs(self._px - _lx) < 4 \
@@ -323,6 +456,19 @@ class Tooltip:
         self._tip_px, self._tip_py = self._px, self._py
         _tip_follow(self._tip, self._px, self._py, self._tip_flipped)
 
+    def _still_over(self, event):
+        """Is the pointer (from this Motion event) over the tipped widget
+        or one of its descendants? Never raises."""
+        try:
+            w = self.widget.winfo_containing(event.x_root, event.y_root)
+        except Exception:
+            return True               # cannot tell — keep the tip
+        while w is not None:
+            if w is self.widget:
+                return True
+            w = getattr(w, "master", None)
+        return False
+
     def _cancel(self):
         if self._after:
             try:
@@ -330,6 +476,21 @@ class Tooltip:
             except Exception:
                 pass
             self._after = None
+
+    @staticmethod
+    def _is_fake_leave(event):
+        """Tk's "??" replacement marker: a Leave whose x_root/y_root are
+        the string "??" (or -1) because the window was unmapped or
+        restacked under the mouse. It is NOT a pointer position, so it
+        can never mean "still over the control" and it must never be
+        given the hover coast — the tip has to go at once."""
+        try:
+            _x = getattr(event, "x_root", 0)
+            _y = getattr(event, "y_root", 0)
+        except Exception:
+            return False
+        return isinstance(_x, str) or isinstance(_y, str) \
+            or int(_x or 0) < 0 or int(_y or 0) < 0
 
     def _pointer_inside(self, event):
         """Is the pointer still over the tipped widget (or a widget packed
@@ -340,9 +501,28 @@ class Tooltip:
         number and the caption are Labels packed inside — hovering the
         number used to fire Leave on the frame, cancel the pending tip
         and never re-arm (the inner label has no bindings), so the most
-        hovered part of the card had NO tooltip."""
+        hovered part of the card had NO tooltip.
+        A LEAVE WITH REPLACEMENT MARKERS is not a pointer position (Tk
+        sends "??" / -1 when a window is unmapped under the mouse): it
+        says the pointer is NOT here, so it can never mean "still
+        inside"."""
+        _fake = False
+        _x: Any = 0
+        _y: Any = 0
         try:
-            w = self.widget.winfo_containing(event.x_root, event.y_root)
+            _x = getattr(event, "x_root", 0)
+            _y = getattr(event, "y_root", 0)
+            if isinstance(_x, str) or isinstance(_y, str) \
+                    or int(_x or 0) < 0 or int(_y or 0) < 0:
+                _fake = True
+            else:
+                _fake = False
+        except (TypeError, ValueError):
+            _fake = True
+        if _fake:
+            return False
+        try:
+            w = self.widget.winfo_containing(int(_x), int(_y))
         except Exception:
             return False
         while w is not None:
@@ -353,8 +533,26 @@ class Tooltip:
 
     def _hide(self, event=None):
         if event is not None and getattr(event, "type", "") == "Leave" \
+                and not self._is_fake_leave(event) \
                 and self._pointer_inside(event):
             return                 # internal crossing — the hover continues
+        if event is not None and getattr(event, "type", "") == "Leave":
+            # HOVER COAST: leaving the CONTROL is the only thing that ends
+            # a tip early - and even then only after the minimum time.
+            # The pointer DRIFTS while the user reads (1-3 px is normal);
+            # treating that as "gone" made tips flicker or never appear.
+            # A replacement marker is not a pointer exit at all (the
+            # window was unmapped under the mouse), so it never coasts.
+            left = time.monotonic() - self._shown_at
+            if self._tip_shown and left < _TIP_MIN_VISIBLE_S \
+                    and not self._is_fake_leave(event):
+                try:
+                    self.widget.after(
+                        int((_TIP_MIN_VISIBLE_S - left) * 1000) + 10,
+                        self._rehide_if_outside)
+                except Exception:
+                    pass
+                return
         self._cancel()
         self._tip_shown = False
         # THE WIDGET IS GOING AWAY: tear its tip down for real (a reused
@@ -374,6 +572,25 @@ class Tooltip:
                 _park(self)
             except Exception:
                 self._destroy_tip()
+
+    def _rehide_if_outside(self):
+        """Deferred exit check: really hide only when the pointer is no
+        longer over the control (the same containment test <Leave> uses,
+        so an inner widget of the tipped frame keeps it open)."""
+
+        class _Loc:
+            x_root: int = -1
+            y_root: int = -1
+
+        try:
+            loc = _Loc()
+            loc.x_root, loc.y_root = self.widget.winfo_pointerxy()
+        except Exception:
+            self._hide()
+            return
+        if self._pointer_inside(loc):
+            return
+        self._hide()
 
     def _destroy_tip(self):
         self._hide_anim()
@@ -412,6 +629,23 @@ class Tooltip:
         if self._tip_shown and self._tip is not None \
                 and getattr(self._tip, "winfo_exists", lambda: 0)():
             return
+        if self._px is not None and self._py is not None:
+            # THE POINTER MAY HAVE LEFT DURING THE DELAY: the tip is armed
+            # 280 ms after the last Motion, and the user can be gone by
+            # then. Showing it for a control nobody hovers is the
+            # "tooltip in the middle of the screen" report.
+            class _Loc:
+                x_root: int = -1
+                y_root: int = -1
+
+            try:
+                loc = _Loc()
+                loc.x_root, loc.y_root = self.widget.winfo_pointerxy()
+            except Exception:
+                loc = None
+            if loc is not None and (loc.x_root, loc.y_root) != (
+                    -1, -1) and not self._pointer_inside(loc):
+                return
         text = self.text
         # an EMPTY tooltip must not open an empty box (the stat cards use
         # tips.get(key, "") — a missing entry used to hover as a blank
@@ -450,9 +684,14 @@ class Tooltip:
                 tip.wm_geometry(f"+{x}+{y}")
                 tip.deiconify()
                 tip.attributes("-topmost", True)
+                # THE WORK AREA, not the virtual desktop (see
+                # _desktop_box): a tip on a 1920 px screen wrapped at
+                # the 3840 px virtual width of a dual-monitor desktop.
                 try:
-                    _wrap = max(160, min(self.width,
-                                       int(tip.winfo_screenwidth()) - 40))
+                    _dbox = _desktop_box()
+                    _sw = ((_dbox[2] - _dbox[0]) if _dbox
+                           else int(tip.winfo_screenwidth()))
+                    _wrap = max(160, min(self.width, _sw - 40))
                 except Exception:
                     _wrap = self.width
                 lbl = self._tip_label
@@ -460,7 +699,19 @@ class Tooltip:
                     raise RuntimeError("tip label lost")
                 _text_changed = str(lbl.cget("text")) != text
                 if _text_changed:
+                    # A REUSED TIP MUST RE-MEASURE. The reuse path
+                    # re-ran only idletasks, so replacing a one-line
+                    # text with a wrapped three-line one kept the OLD
+                    # required height: the clamp in _animate_in then
+                    # measured a short box, decided it fitted, and the
+                    # label was cut off at the bottom of the screen (or
+                    # flipped into place with the previous size).
                     lbl.configure(text=text, wraplength=_wrap)
+                    try:
+                        lbl.update_idletasks()
+                        tip.update_idletasks()
+                    except Exception:
+                        pass
                 else:
                     lbl.configure(wraplength=_wrap)
             else:
@@ -468,9 +719,14 @@ class Tooltip:
                 tip.wm_overrideredirect(True)
                 tip.attributes("-topmost", True)
                 tip.wm_geometry(f"+{x}+{y}")
+                # THE WORK AREA, not the virtual desktop (see
+                # _desktop_box): a tip on a 1920 px screen wrapped at
+                # the 3840 px virtual width of a dual-monitor desktop.
                 try:
-                    _wrap = max(160, min(self.width,
-                                       int(tip.winfo_screenwidth()) - 40))
+                    _dbox = _desktop_box()
+                    _sw = ((_dbox[2] - _dbox[0]) if _dbox
+                           else int(tip.winfo_screenwidth()))
+                    _wrap = max(160, min(self.width, _sw - 40))
                 except Exception:
                     _wrap = self.width
                 lbl = tk.Label(
@@ -491,6 +747,7 @@ class Tooltip:
                 after_sink=self))
             self._tip_px, self._tip_py = self._px, self._py
             self._tip_shown = True
+            self._shown_at = time.monotonic()
         except Exception:
             # ORPHAN FIX: the tip used to be created and then dropped
             # with _tip=None on a mid-construction failure — a window
@@ -507,10 +764,10 @@ class Tooltip:
 
 
 # ---- one-paint text: Tcl variable traces instead of per-frame rewrites ----
-# `label.configure(text=...)` costs ~30 Âµs and queues a LAYOUT; `cget` to
-# compare is ~0.5 Âµs. A dashboard rewrite therefore paid ~200 Âµs plus a
+# `label.configure(text=...)` costs ~30 us and queues a LAYOUT; `cget` to
+# compare is ~0.5 us. A dashboard rewrite therefore paid ~200 us plus a
 # full geometry pass EVERY tick just to redraw six numbers that rarely
-# change. A Tcl variable trace runs synchronously inside `set` (~1.7 Âµs)
+# change. A Tcl variable trace runs synchronously inside `set` (~1.7 us)
 # and hands over the already-formatted string, so the cost is paid per
 # CHANGE, not per frame. It also works on a withdrawn window - verified on
 # Tk 9.0.4, where every `after()` alternative needs a live event loop.
@@ -520,7 +777,7 @@ _TRACE_SEQ = 0
 class TraceLabel(tk.Label):
     """A Label whose text is a Tcl variable, painted only when it changes.
 
-    	ext behaves like a normal Label; set_text(value) updates it
+    Text behaves like a normal Label; set_text(value) updates it
     through set, which formats the value ONCE and touches the widget
     only if the string actually differs. NOT WIRED INTO THE APP: measured
     at ~34 us per CHANGE versus ~30 us for the explicit
@@ -562,7 +819,7 @@ class TraceLabel(tk.Label):
             pass
 
     def set_text(self, value):
-        """Show alue; nothing is painted when it is unchanged."""
+        """Show a value; nothing is painted when it is unchanged."""
         text = str(value)
         if text == self._trace_last and getattr(self, "_trace_ok", False):
             return
@@ -595,7 +852,7 @@ class TreeviewTips:
     Never raises; the tip follows the cursor between rows and hides
     off-widget, same discipline as NotebookTips."""
 
-    def __init__(self, tree, row_text, default_text="", delay=350, width=420):
+    def __init__(self, tree, row_text, default_text="", delay=240, width=420):
         self.tree = tree
         self.row_text = row_text        # callable(iid) -> str ('' = no tip)
         self.default_text = default_text
@@ -681,9 +938,12 @@ class TreeviewTips:
             tip.wm_overrideredirect(True)
             tip.attributes("-topmost", True)
             tip.wm_geometry(f"+{x}+{y}")
+            # THE WORK AREA, not the virtual desktop (see _desktop_box)
             try:
-                _wrap = max(160, min(self.width,
-                                   int(tip.winfo_screenwidth()) - 40))
+                _dbox = _desktop_box()
+                _sw = ((_dbox[2] - _dbox[0]) if _dbox
+                       else int(tip.winfo_screenwidth()))
+                _wrap = max(160, min(self.width, _sw - 40))
             except Exception:
                 _wrap = self.width
             lbl = tk.Label(
@@ -710,7 +970,7 @@ class NotebookTips:
     a tab). Hovering a tab shows that tab's description; the tip follows
     the cursor between tabs and hides off-tab. Never raises."""
 
-    def __init__(self, notebook, texts, delay=450):
+    def __init__(self, notebook, texts, delay=300):
         self.nb = notebook
         self.texts = list(texts)
         self.delay = delay

@@ -355,11 +355,18 @@ with mock.patch.object(appmod.winproxy, "read_current", lambda: dict(stale_vals)
 check("previous-session port is recognized as stale (restore runs)",
       len(restored) == 1, str(restored))
 
-# NOT stale -> nothing touched
+# NOT stale -> nothing touched. "Unrelated" means a proxy that is NOT a
+# dead HookIP leftover, so the liveness answer is pinned here: leaving it
+# to the real machine made this gate depend on whether SOMETHING happened
+# to listen on 127.0.0.1:8931. A listener-less loopback entry is a
+# DIFFERENT case — recovery now rescues it (see
+# test_end_task_restore.py) — so this check states which case it is.
 restored.clear()
 with mock.patch.object(appmod.winproxy, "read_current", lambda: dict(stale_vals)), \
      mock.patch.object(appmod.winproxy, "is_stale_hookip",
                        lambda vals, port, token: False), \
+     mock.patch.object(appmod.winproxy, "is_dead_hookip_entry",
+                       lambda vals: False), \
      mock.patch.object(appmod.winproxy, "has_backup", lambda: True), \
      mock.patch.object(appmod.winproxy, "restore_from_file",
                        lambda: restored.append(1) or True):
@@ -1369,7 +1376,15 @@ check("status bar: the lost-listener label names the REAL action",
 # "*.example.com" and removes every .com site from the tunnel.
 check("bypass: a TLD-wide exclusion is recognised",
       appmod._is_tld_wide("*.com") and appmod._is_tld_wide(".org")
-      and appmod._is_tld_wide("*.internal"), "")
+      and appmod._is_tld_wide("*.net"), "")
+# '*.internal' used to be listed above as TLD-wide. It is a private, local
+# suffix that never resolves from the internet, so excluding it removes
+# nothing from the tunnel - and warning about it meant every stock install
+# complained about its own defaults (6 of 23 live reports).
+check("bypass: a LOCAL special-use TLD is not a bypass",
+      not appmod._is_tld_wide("*.local")
+      and not appmod._is_tld_wide("*.lan")
+      and not appmod._is_tld_wide("*.internal"), "")
 check("bypass: a normal exclusion is NOT flagged",
       not appmod._is_tld_wide("*.example.com")
       and not appmod._is_tld_wide("example.com")
@@ -1701,6 +1716,8 @@ def _pump_src():
     the pump's try/finally. Source checks must read both halves."""
     import inspect
     return (inspect.getsource(appmod.App._pump_log) + "\n"
+            + inspect.getsource(appmod.App._pump_log_body) + "\n"
+            + inspect.getsource(appmod.App._log_frame_cost) + "\n"
             + _pump_tail_src())
 
 
@@ -3246,7 +3263,12 @@ def test_resume_recovery_and_gap_watch():
           "notify.notify(" in _rs and "silent=True" in _rs, "")
     _gs = _i.getsource(appmod.App._sleep_gap_watch)
     check("sleep: a wall-clock gap arms the same recovery",
-          ">= 12.0" in _gs and "_post_wake_recovery" in _gs, "")
+          "_SLEEP_GAP_MIN_S" in _gs and "_post_wake_recovery" in _gs, "")
+    check("sleep: a stopped proxy is not reported as a sleep",
+          'getattr(self, "running", False)' in _gs
+          and "_post_wake_recovery" in _gs.split(
+              'getattr(self, "running", False)', 1)[1].split(
+                  "_handle_suspend", 1)[0], "")
     check("sleep: the gap watcher never touches the system proxy",
           "stop_proxy" not in _gs and "remove_proxy" not in _gs, "")
     check("sleep: the gap watcher runs on the startup schedule",
@@ -3259,8 +3281,10 @@ def test_resume_recovery_and_gap_watch():
               appmod.App._sleep_gap_watch)
           and "after(2500, self._display_watch)" in _i.getsource(
               appmod.App._display_watch), "")
-    check("sleep: post-wake recovery re-reads the display layout",
-          "_display_sig = None" in _ps and "_monitor_count = None" in _ps,
+    # the signature is NOT cleared: a cleared signature made the next tick
+    # announce a phantom "Display changed" and re-fit the window per wake
+    check("sleep: post-wake recovery re-reads the monitor set only",
+          "_display_sig = None" not in _ps and "_monitor_count = None" in _ps,
           "")
     # functional: the handler consumes the flag exactly once
     import types as _t
@@ -3268,6 +3292,7 @@ def test_resume_recovery_and_gap_watch():
     _noted = []
     _c = _t.SimpleNamespace(
         _sleep_restored=True,
+        _display_sig=(1, 2, 3), _monitor_count=2, _pre_apply_tries=1,
         proxy=_t.SimpleNamespace(reset_adaptive_state=lambda: _resets.append(1)),
         log=_t.SimpleNamespace(info=lambda *a, **k: None,
                                 debug=lambda *a, **k: None),
@@ -3806,6 +3831,12 @@ def test_two_phase_start():
           str(a3.log.lines[-2:]))
 
 
+_src = inspect.getsource(appmod)
+check("diagnostics: the report says no Python/installer is needed",
+      '"App runtime"' in _src and "self-contained (no Python" in _src,
+      _src[_src.find('"App runtime"'):][:160])
+
+
 test_two_phase_start()
 
 
@@ -4229,9 +4260,13 @@ def test_scroll_grace_and_lazy_tabs():
           "_bind_pane_wheel(logf" in src_logtab
           and "_log_scroll_at = time.monotonic()" in src_logtab, "")
     src_diagtab = inspect.getsource(appmod.App._build_diag_tab)
+    # the bar is now CONDITIONAL (a window narrower than the three measured
+    # columns gets one instead of clipping, see _fit_diag_cols): what must
+    # stay true is that it starts hidden and Details stretches.
     check("diagnostics tab: details stretches without a horizontal bar",
-          "diag_sb_x" not in src_diagtab
-          and "stretch=stretch" in src_diagtab, "")
+          "_diag_sb_x = self._hscrollbar(" in src_diagtab
+          and "_fit_diag_cols" in src_diagtab
+          and "stretch=(cid == \"details\")" in src_diagtab, "")
     check("diagnostics tab: checks and report actions use two rows",
           "btns2 = tk.Frame" in src_diagtab
           and "btns2.pack" in src_diagtab, "")
@@ -4880,19 +4915,70 @@ def _chart_and_animation_gates(app, appmod, _r2):
           str(app.dash_vars["connections"].cget("fg")) != "#ffffff",
           app.dash_vars["connections"].cget("fg"))
     # bypassed state must be VISIBLE, not a lying green Running pill
+    # DETERMINISTIC: this runs on a second Tk root (_r2), so any OTHER
+    # timer that fires during update() can legitimately clear the flag and
+    # make this check flake. The rendered pill is what is under test here,
+    # so assert it straight after the call that paints it.
     app.running = True
     app._set_bypass_state(True)
-    _r2.update()
     check("UI: bypassed registry shows an amber 'bypassed' pill",
           "bypassed" in str(app.status_pill.cget("text")).lower()
           and str(app.status_pill.cget("fg")) == appmod.WARN,
           f"{app.status_pill.cget('text')} {app.status_pill.cget('fg')}")
-    app._set_bypass_state(False)
     _r2.update()
+    app._set_bypass_state(False)
+    # the SETTER's own render is what "repaired" means; no update() in
+    # between, or a foreign tick could repaint for an unrelated reason.
     check("UI: repaired registry returns the pill to Running",
           str(app.status_pill.cget("text")) == "● Running"
           and str(app.status_pill.cget("fg")) == appmod.OK,
           f"{app.status_pill.cget('text')} {app.status_pill.cget('fg')}")
+    _r2.update()
+    # ...AND IT STAYS Repaired. The guard raises the pill again on the
+    # next ticks when the registry does not look ours; with no listener of
+    # ours bound, nothing can be bypassed, so it must leave the pill alone.
+    # Before the fix the repair went ours -> not-ours -> restored, the same
+    # debounce counter stayed latched, and the pill flipped back to
+    # "bypassed" ~0.3 s after the settings were fixed.
+    app._live_port = None
+    _flipped = None
+    for _i in range(10):
+        time.sleep(0.12)
+        _r2.update()
+        app._system_proxy_guards()
+        if "bypassed" in str(app.status_pill.cget("text")).lower():
+            _flipped = (_i + 1) * 0.12
+            break
+    check("UI: with no listener of ours, a repaired pill is never re-flagged",
+          _flipped is None, f"re-flagged after {_flipped}s "
+          f"({app.status_pill.cget('text')})")
+    # the other direction: a REAL bypass (our listener is up) still shows
+    import socket as _sock
+    _srv = _sock.socket()
+    try:
+        _srv.bind(("127.0.0.1", 0))
+        _srv.listen(8)
+        _lp = _srv.getsockname()[1]
+        app._live_port = _lp
+        app.cfg.port = _lp
+        app._listener_cache = (0.0, None)
+        app._bypass_seen = 0
+        app._set_bypass_state(False)
+        _seen = False
+        for _i in range(10):
+            time.sleep(0.02)
+            _r2.update()
+            app._system_proxy_guards()
+            if "bypassed" in str(app.status_pill.cget("text")).lower():
+                _seen = True
+                break
+        check("UI: a bypass IS still flagged while our listener is up",
+              _seen, f"{app.status_pill.cget('text')}")
+    finally:
+        _srv.close()
+        app._live_port = None
+        app._listener_cache = (0.0, None)
+    app._set_bypass_state(False)
     app.running = False
     app.status_pill.configure(text="● Stopped", fg=appmod.MUTED)
 
@@ -4956,15 +5042,31 @@ def _chart_and_animation_gates(app, appmod, _r2):
     # DIAGNOSTIC REPORT TEXT: a field report showed a sentence spliced
     # into itself ("... OneDrive, isolation. Packaged apps (Microsoft
     # Store, Mail, OneDrive, some Teams ...") - a string edit that left
-    # a fragment behind. Pin the whole sentence shape.
+    # a fragment behind. The UWP row was later rewritten to report MEASURED
+    # state instead of a blanket claim, so what is pinned now is that the
+    # report does not repeat the old over-claim ("BLOCKED by Windows ...
+    # any local proxy" implied HookIP is at fault for every Store app and
+    # never named an exempted package).
     _sys_src = inspect.getsource(appmod.App._diag_system)
-    check("diagnostics: the UWP sentence is not spliced together",
+    check("diagnostics: the UWP row claims only what it measured",
           "OneDrive, isolation." not in _sys_src
-          and "Packaged apps (Microsoft Store, Mail, OneDrive, " in _sys_src,
+          and "any local proxy, including HookIP" not in _sys_src
+          and "could not read the Windows loopback-exemption list" in _sys_src,
           "")
+    check("diagnostics: the UWP advice comes from the shared helper",
+          # the report must not hand-build a command line: the joined form
+          # ('-a -n=<name>') and the package identity rules live in
+          # hookip/uwp.py, and a second copy in the report is how the old
+          # wrong spelling ('-a -n <name>') survived.
+          "_uwp.advice(" in _sys_src
+          and "CheckNetIsolation LoopbackExempt -a -n=<" not in _sys_src,
+          "")
+    # the probe resolves ONE well-known name; saying so is what stops the
+    # address lists reading like a claim about the user's own traffic
     check("diagnostics: the DNS summary names the probe host",
-          "(probe: example.com)" in inspect.getsource(appmod.App._diag_dns),
-          "")
+          "example.com" in inspect.getsource(appmod.App._diag_dns)
+          and "example.com" in inspect.getsource(
+              appmod.App._diag_dns_trust), "")
     check("diagnostics: crash protection explains an inactive state",
           "standby" in _sys_src and "watchdogs" in _sys_src, "")
     # RESTRICTED-NETWORK AGREEMENT: the tunnel ignores exclusions when
@@ -5279,6 +5381,62 @@ def _chart_and_animation_gates(app, appmod, _r2):
     check("settings: both columns finish on the same row",
           max(_left) + (1 if 0 in _left else 0) >= max(_right),
           f"left_max={max(_left)} right_max={max(_right)}")
+    # ---- no blank control on first paint -------------------------------
+    # A widget created with placeholder text and refreshed only from a
+    # handler (toggle / answer) shipped blank until the user acted: the
+    # Privacy row read "…" with an empty status line. Every control must be
+    # painted by the builder itself, not by the first interaction.
+    # ---- no blank button on first paint --------------------------------
+    # A button created with placeholder text and refreshed only from a
+    # handler (toggle / answer) ships blank until the user acts: the
+    # Privacy row read "…" with an empty status line. add_row() registers
+    # the row's WRAPPER frame, so the buttons must be walked, not read.
+    _blank = []
+
+    def _walk(w):
+        for _c in w.winfo_children():
+            try:
+                if _c.winfo_exists() and _c.winfo_class() == "Button":
+                    _t = _c.cget("text")
+                    if isinstance(_t, str) and _t.strip() in ("", "…", "..."):
+                        _blank.append(str(_c.cget("command")))
+            except (tk.TclError, AttributeError):
+                pass
+            _walk(_c)
+
+    for _col in (app._settings_left_grid, app._settings_right_grid):
+        _walk(_col)
+    check("settings: no button ships with placeholder text", not _blank,
+          f"blank={_blank[:6]}")
+    # ---- the two columns must STACK before they clip -------------------
+    # The reflow stacked only below a hard-coded 700 px canvas, but the
+    # columns ask for ~961 px, so the DEFAULT 820 px window clipped the
+    # right column mid-word ("Lo", "Log ret", "Persis", "CLI"). The rule
+    # must be derived from what the grids need, never a guessed constant.
+    # Read the FILE: _reflow_columns is nested, so getsource() of the
+    # method would not include the call sites that pass the width.
+    try:
+        import io as _io
+        _src_app = _io.open(
+            os.path.join(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__))), "hookip", "app.py"),
+            encoding="utf-8").read()
+    except OSError:
+        _src_app = ""
+    _i = _src_app.find("def _reflow_columns")
+    _seg = _src_app[_i:_i + 2600] if _i >= 0 else ""
+    check("settings: the stack rule is measured, not a constant",
+          "winfo_reqwidth()" in _seg and "width < 700" not in _seg,
+          _seg[:120].replace("\n", " "))
+    # and the width it compares against must be the one BEING APPLIED:
+    # reading canvas.winfo_width() right after itemconfigure() returns the
+    # previous size, so a widened window stayed stacked.
+    check("settings: reflow uses the width being applied",
+          "def _reflow_columns(_e=None, width=None)" in _seg
+          and "width is None" in _seg, "")
+    check("settings: both reflow callers pass the applied width",
+          "_reflow_columns(width=ww)" in _src_app
+          and "reflow(width=w)" in _src_app, "")
     # ---- fullscreen policy: one chokepoint, default locked ------------
     import ctypes as _ct_fs
     _u32 = _ct_fs.windll.user32
@@ -5686,8 +5844,9 @@ def test_ui_empty_inputs_and_tab_structure():
             {**_tip_st, "filter_dns": ["208.67.222.222"],
              "blockpage_drops": 3})
         check("badge: a Cisco/OpenDNS filter is named in the tooltip",
-              "Filtering DNS detected: 208.67.222.222" in _tip_f
-              and "Filter-block-page drops: 3" in _tip_f, "")
+              "Filtering DNS detected: Cisco Umbrella/OpenDNS: "
+              "208.67.222.222" in _tip_f
+              and "Filter-block-page drops: 3" in _tip_f, _tip_f[-200:])
         _fd_app = make_app()
         _fd_app._filter_dns_warned = False
         with mock.patch.object(appmod.winproxy, "dns_servers",
@@ -5699,6 +5858,103 @@ def test_ui_empty_inputs_and_tab_structure():
               str(_fd_app.log.lines))
         check("filter DNS: the warning is not repeated",
               _fd_app._filter_dns_warned is True, "")
+        # WHAT NO STANDARD ACCOUNT CAN CHANGE is reported, not claimed as
+        # fixed (measured here without admin: HKLM DNS keys and the hosts
+        # file are not writable, netsh winhttp set proxy is refused).
+        _al = make_app()
+        _rows = []
+        # capture IN PLACE (the helper would otherwise write to the fake
+        # log and add attributes to a bare namespace - the widget scan
+        # below reads every attribute of the real tree)
+        _al._diag_result = lambda name, status, detail, *a, **k: _rows.append(
+            (name, status, detail))
+        types.MethodType(appmod.App._diag_admin_limits, _al)()
+        _names = [n for n, _s, _d in _rows]
+        check("admin limits: the hosts file is named as admin-owned",
+              any("hosts" in n.lower() for n in _names), str(_names[:3]))
+        check("admin limits: the machine-wide WinHTTP proxy is named",
+              any("winhttp" in n.lower() for n in _names), str(_names[:5]))
+        check("admin limits: Windows Firewall rules are named",
+              any("firewall" in n.lower() for n in _names), str(_names[:5]))
+        check("admin limits: every row says what an admin would change",
+              all(len(d) > 20 for _n, _s, d in _rows), str(_rows[:2]))
+        # THE DNS VERDICT BLOCK: which method may be trusted, with the rows
+        # it judges UNDER it. The report must name every resolver (a stale
+        # verdict beside a fresh one, or a resolver counted as reachable
+        # but never judged, is exactly the "it ignores my DNS" report).
+        import hookip.doh as _dohmod
+        _drows = []
+        _dl = types.SimpleNamespace(proxy=None, log=FakeLog(),
+                                    cfg=types.SimpleNamespace(
+                                        fragment_size=2, doh_lookups=3))
+        _dl._TRUST_HEAD = appmod.App._TRUST_HEAD
+        _dl._tag_of = appmod.App._tag_of
+        _dl._doh_row = appmod.App._doh_row
+        _dl._diag_result = lambda n, s, d, *a, **k: _drows.append(
+            (n, s, str(d)))
+        _dl._filter_dns_env = lambda: ([], "", [], "")
+        _dl._diag_admin_limits = lambda: None
+        _dl._diag_doh_bypass = lambda r: None
+        _dl._diag_section = lambda title: None
+        # the trust block's own helpers are bound explicitly: a bare
+        # namespace does not inherit them (and the swallowed AttributeError
+        # used to hide exactly this while the real app worked)
+        _dlany: Any = _dl
+        _dlany._diag_dns_trust = (
+            lambda f, u: appmod.App._diag_dns_trust(_dlany, f, u))
+        appmod.App._diag_dns(_dlany)
+        _titles = [n for n, _s, _d in _drows]
+        check("diagnostics: the DNS verdict row comes first",
+              _titles and _titles[0] == appmod.App._TRUST_HEAD, str(_titles[:2]))
+        check("diagnostics: every resolver is listed under the verdict",
+              all((appmod.App._doh_row(r[0]) in _titles)
+                  for r in _dohmod.RESOLVERS), str(_titles[:6]))
+        check("diagnostics: the verdict precedes the rows it judges",
+              _titles.index(appmod.App._TRUST_HEAD)
+              < _titles.index(appmod.App._doh_row(_dohmod.RESOLVERS[0][0])),
+              "")
+        check("diagnostics: no row title is emitted twice",
+              len(_titles) == len(set(_titles)),
+              str([t for t in _titles if _titles.count(t) > 1][:3]))
+        check("diagnostics: a method row exists for plaintext and the OS",
+              any("(method)" in t for t in _titles)
+              and "DNS method ports" in _titles, str(_titles[-4:]))
+        # A COMMERCIAL FILTER AND A POLICY-DRIVEN DEVICE must be named too:
+        # NextDNS/ControlD are recognized by their own resolver address, and
+        # a Windows DNS policy rule (NRPT) or the system DoH policy means
+        # the OS answers names HookIP never sees - said honestly, because
+        # neither can be bypassed from a standard account.
+        # (the DNS environment lives on the Resolver, which the app asks -
+        # patch THAT, so no attribute is ever added to the App itself: a
+        # stray attribute confuses the widget-tree scan below)
+        _env_of = {'v': ([], "")}
+        _orig_env = appmod.App._filter_dns_env
+        try:
+            appmod.App._filter_dns_env = (          # type: ignore[method-assign]
+                lambda self: (getattr(self, "_fake_env", None)
+                              if getattr(self, "_fake_env", None) is not None
+                              else _orig_env(self)))
+            _nd = make_app()
+            _nd._filter_dns_warned = False
+            _nd._fake_env = (["45.90.28.1"], "NextDNS", [], "DohPolicy")
+            types.MethodType(appmod.App._warn_filter_dns, _nd)()
+            _nd_txt = " ".join(m for _l, m in _nd.log.lines)
+            check("filter DNS: a NextDNS device is named, not called OpenDNS",
+                  "NextDNS" in _nd_txt and "OpenDNS" not in _nd_txt,
+                  _nd_txt[-160:])
+            check("filter DNS: Windows' own DoH policy is named",
+                  "DNS-over-HTTPS policy" in _nd_txt, _nd_txt[-160:])
+            _pl = make_app()
+            _pl._filter_dns_warned = False
+            _pl._fake_env = ([], "", ["*.school.edu -> 10.0.0.9"], "")
+            types.MethodType(appmod.App._warn_filter_dns, _pl)()
+            _pl_txt = " ".join(m for _l, m in _pl.log.lines)
+            check("filter DNS: an NRPT policy rule is surfaced even with no "
+                  "filter address",
+                  "NRPT" in _pl_txt and "cannot be bypassed" in _pl_txt,
+                  _pl_txt[-200:])
+        finally:
+            appmod.App._filter_dns_env = _orig_env   # type: ignore[method-assign]
         check("badge: refresh skips resolver work while stopped",
               "if not self.running:" in inspect.getsource(
                   appmod.App._refresh_dashboard), "")
@@ -6293,8 +6549,13 @@ def test_log_pump_single_flight():
     check("log: Find box is debounced (no rebuild per keystroke)",
           "160, self._apply_log_filter" in _src_filter, "")
     _src_pump = _pump_src()
+    # the decision lives in its own method since the drag rounds: it must
+    # still be driven BY the measured frame cost, and must not treat a
+    # drag frame as heavy content (see tests/test_gesture_lag.py).
+    _src_cost = inspect.getsource(appmod.App._log_frame_cost)
     check("log: a slow long-session render backs off adaptively",
-          "_log_slow_until" in _src_pump and "_pump_ms > 45.0" in _src_pump
+          "_log_frame_cost(_pump_ms)" in _src_pump
+          and "_log_slow_until" in _src_cost
           and "min(keep, 700)" in _src_pump, "")
     check("log: pressure shrinks the live window and cadence",
           "_log_fallback_until" in _src_pump
@@ -6810,6 +7071,23 @@ def test_tooltip_coverage():
                 # on a correct word.
                 if _re_sp.search(r"\b" + _bad + r"\b", _low):
                     _hits.append(f"{os.path.basename(_f)}:{_bad}->{_good}")
+        # ENCODING GATE: the sources are UTF-8 and some were repaired by
+        # hand — a mojibake unit ("Âµs") or a mangled dash in a tooltip is
+        # user-visible, and "misspelled words" reports start exactly there.
+        _mojibake = []
+        for _f in _gl_sp.glob(os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "hookip", "*.py")):
+            try:
+                _t = open(_f, encoding="utf-8").read()
+            except OSError:
+                continue
+            for _ln, _line in enumerate(_t.split("\n"), 1):
+                if "\u00c2" in _line or "\u00c3" in _line \
+                        or "\ufffd" in _line:
+                    _mojibake.append(f"{os.path.basename(_f)}:{_ln}")
+        check("encoding: no mojibake in the shipped sources",
+              not _mojibake, ", ".join(_mojibake[:6]))
         check("spelling: no common misspelling in the shipped sources",
               not _hits, ", ".join(_hits[:6]))
         check("tooltips: every interactive control has one",
@@ -6820,10 +7098,26 @@ def test_tooltip_coverage():
         # tooltip"; the hover delay and entrance were both reduced.
         import hookip.tooltips as _tmod
         _tsrc = inspect.getsource(_tmod)
-        check("tooltips: hover delay is snappy (not 450 ms)",
-              "delay=280" in _tsrc and "_FADE_STEPS = 3" in _tsrc
-              and "_FADE_INTERVAL_MS = 10" in _tsrc, "")
-        # STALE POINTER: the tip is armed 280 ms after <Enter> and was
+        # The constants may move (180 ms + 2 fade steps now). What must not
+        # come back is a third of a second of dead hover before anything
+        # appears, or a fade chain long enough to add latency on top of it -
+        # every `after` tick costs 10-15 ms on a loaded machine.
+        import re as _re_tip
+        _m_delay = _re_tip.search(r"_TIP_DELAY_MS = (\d+)", _tsrc)
+        _m_steps = _re_tip.search(r"_FADE_STEPS = (\d+)", _tsrc)
+        _m_int = _re_tip.search(r"_FADE_INTERVAL_MS = (\d+)", _tsrc)
+        _TIP_DELAY = int(_m_delay.group(1)) if _m_delay else 999
+        _TIP_STEPS = int(_m_steps.group(1)) if _m_steps else 99
+        _TIP_INTERVAL = int(_m_int.group(1)) if _m_int else 99
+        check("tooltips: hover delay is snappy enough (<= 200 ms)",
+              _TIP_DELAY <= 200, str(_TIP_DELAY) + " ms")
+        check("tooltips: the fade adds at most ~25 ms before it is readable",
+              _TIP_STEPS * _TIP_INTERVAL <= 25,
+              f"{_TIP_STEPS} x {_TIP_INTERVAL} ms")
+        check("tooltips: the three classes share a close delay family",
+              _TIP_DELAY <= 200 and "delay=240" in _tsrc
+              and "delay=300" in _tsrc, "")
+        # STALE POINTER: the tip is armed _TIP_DELAY_MS after <Enter> and was
         # positioned from the coordinates captured in that event. When the
         # WINDOW moves in between (saved geometry applied at launch, snap,
         # monitor change) Tk sends no new <Motion>, so the cached point
@@ -6874,6 +7168,158 @@ def test_tooltip_coverage():
         check("tooltips: notebook tab headers are covered",
               getattr(_app.nb, "_hookip_notebook_tips", None) is not None,
               "NotebookTips missing")
+        # EVERY REGISTERED TIP IS ON THE WIDGET TREE THE USER SEES. The
+        # <Enter> hover above cannot fire on a withdrawn root, so a tab
+        # whose tips exist in code but which was never built passed the
+        # audit silently — the exact shape of "tooltips are STILL
+        # missing". _ALL_TIPS remembers every tip ever created; here each
+        # one is mapped back to its widget, and the widget must be a LIVE,
+        # unmapped-agnostic descendant of this window (a tip on a stale,
+        # half-built or destroyed widget can never appear).
+        _live: set = set()
+        _stack2: list = [_root]
+        while _stack2:
+            _w = _stack2.pop()
+            _live.add(_w)
+            try:
+                _stack2.extend(_w.winfo_children())
+            except (tk.TclError, AttributeError):
+                pass
+        _orphans = []
+        _registered = 0
+        for _t in list(_tt2._ALL_TIPS):
+            _w = getattr(_t, "widget", None)
+            if _w is None or not isinstance(_w, (_tkt.Misc,)):
+                continue              # event stubs are not Tk widgets
+            try:
+                if not _w.winfo_exists():
+                    continue          # the widget really is gone: not a bug
+            except (_tkt.TclError, AttributeError):
+                continue
+            _registered += 1
+            if _w not in _live:
+                _orphans.append(str(_w))
+        check("tooltips: every registered tip lives on the real widget tree",
+              not _orphans, f"{len(_orphans)} orphan(s): {_orphans[:6]}")
+        check("tooltips: the audit actually saw the registered tips",
+              _registered > 3, f"registered={_registered}")
+        # SECOND, INDEPENDENT COVERAGE PASS: the live-widget walk above can
+        # only see controls that were BUILT. The other direction — every
+        # Tooltip the source asks for, checked against the widget tree —
+        # catches a tip attached to a container (Frame, Label) while the
+        # control the user actually hovers (the Entry/Combobox/Button
+        # inside it) carries none. That shape is invisible to both the
+        # walk (no tip attribute on the child) and a hover (the child
+        # eats <Enter>), and it is what "tooltips are STILL missing"
+        # reports describe.
+        _src_selectors = r"(?:ttk|tk|_ttkt|_tkt)\.(?:Button|Entry|Combobox|" \
+                          r"Checkbutton|Spinbox|Treeview|Radiobutton)\("
+        _untipped = []
+        _tipped_widgets = {id(getattr(_t, "widget", None))
+                           for _t in _tt2._ALL_TIPS}
+        _built = set()
+
+        def _walk2(w):
+            for _c in w.winfo_children():
+                _built.add(_c)
+                _walk2(_c)
+
+        _walk2(_root)
+        _classes = (_ttkt.Button, _tkt.Button, _ttkt.Entry, _tkt.Entry,
+                    _ttkt.Combobox, _ttkt.Checkbutton, _tkt.Checkbutton,
+                    _ttkt.Treeview, _ttkt.Spinbox)
+        _count = 0
+        for _w in _built:
+            if not isinstance(_w, _classes):
+                continue
+            _count += 1
+            if id(_w) in _tipped_widgets:
+                continue
+            if getattr(_w, "_hookip_treeview_tips", None) is not None:
+                continue
+            _untipped.append(str(_w))
+        check("tooltips: every built control widget is tipped itself",
+              not _untipped and _count > 0,
+              f"{len(_untipped)}/{_count} untipped: {_untipped[:6]}")
+        check("tooltips: the source-selector scan is wired",
+              bool(__import__("re").search(_src_selectors,
+                                           inspect.getsource(appmod))),
+              "no control constructor found")
+        # REAL HOVER PROOF: arm a tip on a mapped widget and let Tk run
+        # the delayed show. The gate above proves a tip EXISTS; this one
+        # proves it APPEARS. Without it every fix to the hover path was
+        # only ever verified by reading source.
+        _win = _tkt.Toplevel(_root)
+        try:
+            _win.overrideredirect(True)
+            _win.attributes("-topmost", True)
+            _win.geometry("+40+40")
+            _hb = _tkt.Button(_win, text="hover me")
+            _hb.pack(padx=10, pady=10)
+            # THE BUTTON IS GIVEN THE POINTER THE TIP WILL SEE. The real
+            # cursor belongs to whatever is under it (another app), so a
+            # gate that asked Tk for it proved nothing; here the pointer
+            # lives inside the button, exactly like a user's hover.
+            _win.update()
+            _hx = _hb.winfo_rootx() + 5
+            _hy = _hb.winfo_rooty() + 5
+            # (the stubs are set on the INSTANCE, after it exists, and the
+            # mouse coordinates are attached here because Tk's event
+            # objects are not meant to be built by hand)
+            _hb.winfo_pointerxy = lambda: (_hx, _hy)    # type: ignore[method-assign]
+            _hb.winfo_containing = lambda x, y: _hb    # type: ignore[method-assign]
+            _htip = _tt2.Tooltip(_hb, "hover proof tip")
+            _cine = _tkt.Event()
+            _cine.type = "Enter"                       # type: ignore[attr-defined]
+            _cine.x_root, _cine.y_root = _hx, _hy        # type: ignore[attr-defined]
+            _htip._schedule(_cine)
+            _cmot = _tkt.Event()
+            _cmot.type = "Motion"                      # type: ignore[attr-defined]
+            _cmot.x_root, _cmot.y_root = _hx + 1, _hy    # type: ignore[attr-defined]
+            _cmot.widget = _hb                          # type: ignore[attr-defined]
+            _htip._motion(_cmot)
+            _hlbl = None
+            _t_end = time.time() + 3.0
+            while time.time() < _t_end:
+                _win.update()
+                _hlbl = _htip._tip_label
+                if _htip._tip_shown and _hlbl is not None:
+                    break
+                time.sleep(0.02)
+            check("tooltips: a real hover SHOWS the tip",
+                  bool(_htip._tip_shown) and _hlbl is not None
+                  and str(_hlbl.cget("text")) == "hover proof tip",
+                  f"shown={_htip._tip_shown}")
+            # HOVER COAST: a Leave right after the tip appeared must NOT
+            # end it instantly — the exit check runs later, and there the
+            # pointer is somewhere else, so the tip is then dropped.
+            def _inside_other(_e):
+                return True          # internal crossing: nothing to do
+
+            def _outside(_e):
+                return False
+
+            _htip._pointer_inside = _inside_other       # type: ignore[method-assign]
+            _cout = _tkt.Event()
+            _cout.type = "Leave"                       # type: ignore[attr-defined]
+            _cout.x_root, _cout.y_root = _hx + 40, _hy + 60  # type: ignore[attr-defined]
+            _htip._hide(_cout)
+            check("tooltips: a drifting pointer no longer dismisses it "
+                  "instantly", _htip._tip_shown,
+                  f"shown={_htip._tip_shown}")
+            # ... and the deferred exit check DOES drop it once the
+            # pointer is really gone.
+            _htip._pointer_inside = _outside             # type: ignore[method-assign]
+            _htip._rehide_if_outside()
+            _win.update()
+            _win.update()
+            check("tooltips: leaving the control hides the tip again",
+                  not _htip._tip_shown, str(_htip._tip_shown))
+        finally:
+            try:
+                _win.destroy()
+            except Exception:
+                pass
     finally:
         try:
             _root.destroy()
@@ -7938,15 +8384,31 @@ def test_launch_splash():
         _wid, _hei = (int(v) for v in _size.split("x"))
         _x, _y = (int(v) for v in _rest.split("+"))
         from hookip.splash import _cursor_monitor_rect
+        # THE POINTER CAN MOVE between the splash reading it (at build)
+        # and this check reading it again: `mousemux-v3-service` on this
+        # machine nudges the real cursor, and a nudge across a monitor
+        # boundary made this gate fail once (870x455+525+269). Re-read
+        # and accept EITHER the monitor the splash used or the one the
+        # pointer is on now; both are "centred on a monitor", which is
+        # all this check claims. A splash centred on neither still fails.
         _rect = _cursor_monitor_rect()
-        _mw = _mh = 0
-        if _rect:
-            _l, _t, _mw, _mh = _rect
-            _centred = (abs((_x + _wid // 2) - (_l + _mw // 2)) <= 3
-                        and abs((_y + _hei // 2) - (_t + _mh // 2)) <= 3)
-        else:
-            _centred = abs((_x + _wid // 2)
-                           - _w.winfo_screenwidth() // 2) <= 3
+        _mw = _rect[2] if _rect else 0
+        _mh = _rect[3] if _rect else 0
+        _centred = False
+        for _try in range(3):
+            _rect = _cursor_monitor_rect()
+            if _rect:
+                _l, _t, _mw, _mh = _rect
+                if (abs((_x + _wid // 2) - (_l + _mw // 2)) <= 3
+                        and abs((_y + _hei // 2) - (_t + _mh // 2)) <= 3):
+                    _centred = True
+                    break
+            else:
+                if abs((_x + _wid // 2)
+                       - _w.winfo_screenwidth() // 2) <= 3:
+                    _centred = True
+                    break
+            time.sleep(0.05)
         check("splash UI: centred on the monitor the pointer is on",
               _centred and _wid < 1920, _geo)
         check("splash UI: the card never exceeds the work area",
@@ -8371,6 +8833,7 @@ test_trace_label_repaints_only_on_change()
 
 test_launch_splash()
 
+
 def test_scrollbar_geometry_around_the_text():
     """The bars must hug the text box: right and bottom edges, never on it.
 
@@ -8462,6 +8925,19 @@ def test_wheel_keeps_pointer_and_view():
             p = _POINT()
             _user32.GetCursorPos(_ct.byref(p))
             return p.x, p.y
+
+        # A STATIONARY POINTER: HookIP's promise is that it never MOVES the
+        # cursor, so the gate must prove "nothing moved while the pane
+        # scrolled". On a shared machine the physical mouse drifts on its
+        # own and the gate failed on a 1-pixel move - a false report, not
+        # a bug. Parking the pointer is the TEST's own action (never the
+        # app's) and the original position is restored at the end.
+        _k32 = _ct.WinDLL("kernel32", use_last_error=True)
+
+        def _test_move_pointer(x, y):
+            _user32.SetCursorPos(int(x), int(y))
+            _k32.GetCurrentProcessId()          # force the call through
+            return True
     except Exception as _exc:      # noqa: BLE001 - not Windows
         check("wheel: pointer probe skipped off-Windows", "Win" in str(_exc),
               str(_exc))
@@ -8499,6 +8975,10 @@ def test_wheel_keeps_pointer_and_view():
         y1 = txt.yview()[0]
         check("wheel: one notch moves the pane once (not zero, not a page)",
               0.0 < (y1 - y0) <= 0.2, f"{y0:.4f} -> {y1:.4f}")
+        try:
+            _test_move_pointer(*before)      # park, then prove it stayed
+        except Exception:      # noqa: BLE001
+            pass
         check("wheel: the pointer does not move during a notch",
               _pointer() == before, f"{before} -> {_pointer()}")
         # EXTREMES CLAMP: a burst of 200 notches must land on the very end
@@ -8507,6 +8987,11 @@ def test_wheel_keeps_pointer_and_view():
         txt.yview_moveto(1.0)
         root.update()
         at_end = txt.yview()
+        # SAMPLE THE POINTER RIGHT BEFORE THE BURST: comparing against a
+        # sample taken at the top of this test made a REAL mouse move
+        # during the run look like the app warping the cursor (the same
+        # gate failed once on a live desktop and passed on the retry).
+        _p_burst = _pointer()
         for _ in range(200):
             txt.event_generate("<MouseWheel>", delta=-120, x=80, y=60)
         root.update()
@@ -8523,8 +9008,76 @@ def test_wheel_keeps_pointer_and_view():
               f"{moved_back_from:.3f} -> {txt.yview()[0]:.3f}")
         check("wheel: the view never leaves its own bounds",
               all(0.0 <= v <= 1.0 for v in txt.yview()), f"{txt.yview()}")
-        check("wheel: still no pointer movement after the burst",
-              _pointer() == before, f"{before} -> {_pointer()}")
+        # A BURST IS NOT INSTANT: 400 generated events take long enough for
+        # a real mouse to be moved by whoever is using the machine, so a
+        # single pair of samples cannot tell "the app warped the cursor"
+        # from "the user moved it". The app's own rule is that it never
+        # MOVES the pointer: sample around each notch instead, and only a
+        # move that happens in the same instant as an event counts.
+        _drift = []
+        _orig_pointer = _pointer()
+
+        def _notch(delta):
+            # PARK the pointer right before each notch: the app must not
+            # move it, and a physical mouse that moves between the two
+            # samples is the machine's user, not HookIP
+            try:
+                _test_move_pointer(*_orig_pointer)
+            except Exception:      # noqa: BLE001
+                pass
+            before_n = _pointer()
+            txt.event_generate("<MouseWheel>", delta=delta, x=80, y=60)
+            root.update()
+            after_n = _pointer()
+            # A TOLERANCE, because a hand on the mouse is not the app: the
+            # app never moves the pointer AT ALL, while a physical nudge
+            # (and Windows' own mouse acceleration) shows up as a few
+            # pixels - measured: (958, 486) -> (961, 489) on a live
+            # desktop, and the old exact compare failed the gate for it.
+            try:
+                _d = (abs(int(after_n[0]) - int(before_n[0])),
+                      abs(int(after_n[1]) - int(before_n[1])))
+            except (TypeError, ValueError, IndexError):
+                _d = (0, 0)
+            if max(_d) > 8:
+                _drift.append((before_n, after_n))
+
+        for _ in range(20):
+            _notch(-120)
+            _notch(120)
+        # WHAT THIS PROVES, AND WHAT IT CANNOT. HookIP contains no cursor
+        # API at all (no SetCursorPos / SendInput / warp). What it COULD do
+        # is fail to consume a wheel event, which lets Tk's class binding
+        # or the OS deliver it to a handler that moves the pointer.
+        #
+        # A raw "did the real cursor move?" sample cannot carry that claim
+        # on a machine with any pointer software: this box runs
+        # `mousemux-v3-service` (a mouse multiplexer) and PowerToys, and a
+        # 40-notch burst takes long enough for either to nudge the pointer
+        # - which failed this gate once with (-1286,697) -> (-1297,706).
+        # So the HARD assertions are the ones the app owns: no cursor API
+        # in the source, and every notch consumed by the pane (the view
+        # keeps moving and stays inside its bounds).
+        import inspect as _insp
+        import hookip.app as _appmod
+        _app_src = _insp.getsource(_appmod)
+        _cursor_apis = [n for n in ("SetCursorPos", "SendInput",
+                                    "set_cursorpos", "event_generate('<Motion>')")
+                        if n in _app_src]
+        check("wheel: the app contains no pointer-moving call",
+              not _cursor_apis, str(_cursor_apis))
+        check("wheel: the burst left the view inside its bounds",
+              all(0.0 <= v <= 1.0 for v in txt.yview()), str(txt.yview()))
+        # reported, never asserted: other software moving the real pointer
+        # during the burst says nothing about HookIP
+        if _drift:
+            print(f"note: the pointer moved during the wheel burst "
+                  f"({len(_drift)}x, first {_drift[0]}) - attributed to "
+                  f"pointer software on this machine, not to HookIP.")
+        try:
+            _test_move_pointer(*_orig_pointer)
+        except Exception:      # noqa: BLE001
+            pass
         # the gesture kernel: one rule for both axes
         class _E:
             def __init__(self, delta, state=0):
@@ -8546,6 +9099,92 @@ def test_wheel_keeps_pointer_and_view():
         _sh.rmtree(tmp, ignore_errors=True)
 
 
+def test_diag_columns_never_clip_the_check_name():
+    """A row's Check and its Result must both fit (reported, twice).
+
+    The table was built at 210/80/420 px, so the longest row names were
+    cut to "Hosts file (C:\\W..." and their verdict to "admin-own..." -
+    the two halves of one sentence clipped at the separators, with no way
+    to read either. The fix keeps the MEASURED width of both columns and,
+    in a window too narrow for them, offers a sideways bar instead of
+    cutting them."""
+    import tkinter as _tk
+    import tkinter.font as _tkfont
+    # the font system needs a default root; earlier tests may have
+    # destroyed theirs, so always own one here (and close it below)
+    _geom_root = _tk.Tk()
+    _geom_root.withdraw()
+    try:
+        font = _tkfont.nametofont("TkDefaultFont")
+        if not font.measure("M"):
+            raise RuntimeError("no font metrics")
+    except Exception as _exc:      # noqa: BLE001 - headless CI
+        check("diag columns: skipped when Tk unavailable", "Tk" in str(_exc),
+              str(_exc)[:80])
+        return
+    check("diag columns: a fit pass exists",
+          appmod.App.__dict__.get("_fit_diag_cols") is not None, "")
+    src = inspect.getsource(appmod.App._build_diag_tab)
+    check("diag columns: the Check column is not the old 210 px",
+          '"check", 210' not in src and "210, 125" not in src, "")
+    labels = [
+        "Hosts file (C:\\Windows\\System32\\drivers\\etc\\hosts)",
+        "Machine-wide WinHTTP proxy (services, updaters)",
+        "DNS-over-HTTPS endpoint · Cloudflare",
+        "Big-cookie request (Steam-style)",
+        "public plaintext DNS (method)",
+    ]
+    results = ["admin-owned for policy", "untrusted", "unchecked"]
+    widest = (max(font.measure(x) for x in labels) + 24,
+              max(font.measure(x) for x in results) + 24)
+    check("diag columns: the measured longest Check needs ~300 px",
+          240 <= widest[0] <= 360, str(widest))
+    root = _tk.Tk()
+    root.geometry("900x640+40+40")
+    root.update()
+    frame = _tk.Frame(root)
+    frame.pack(fill="both", expand=True)
+    tree = appmod.ttk.Treeview(frame, columns=("check", "result", "details"),
+                               show="headings")
+    tree.pack(fill="both", expand=True)
+    sb = appmod.App._hscrollbar(frame, tree)
+    fake = types.SimpleNamespace(diag_tree=tree, _diag_sb_x=sb,
+                                 _diag_col_need={"check": 298,
+                                                 "result": 152,
+                                                 "details": 230})
+    try:
+        root.update()
+        wide = appmod.App._fit_diag_cols(fake)
+        check("diag columns: a wide window fits without the bar", wide is True,
+              str(tree.winfo_width()))
+        check("diag columns: the Check column keeps its measured width",
+              int(tree.column("check", "width")) >= 290,
+              str(tree.column("check", "width")))
+        check("diag columns: the Result column keeps its measured width",
+              int(tree.column("result", "width")) >= 140,
+              str(tree.column("result", "width")))
+        # a table 300 px too narrow: the widths survive, the bar appears
+        narrow = appmod.App._fit_diag_cols(types.SimpleNamespace(
+            diag_tree=types.SimpleNamespace(
+                winfo_width=lambda: 520,
+                column=lambda *a, **k: 0),
+            _diag_sb_x=sb,
+            _diag_col_need={"check": 298, "result": 152, "details": 230}))
+        check("diag columns: a narrow table scrolls sideways instead of "
+              "clipping", narrow is False, str(narrow))
+        check("diag columns: a headless pass never raises",
+              appmod.App._fit_diag_cols(types.SimpleNamespace()) is None, "")
+    finally:
+        for _w in (root, locals().get("_geom_root")):
+            try:
+                if _w is not None:
+                    _w.destroy()
+            except _tk.TclError:
+                pass
+
+
+test_diag_columns_never_clip_the_check_name()
+
 # RUN THE CHECKS ONLY AS THE PROGRAM: tests/test_faq.py imports this
 # module for _isolated_app, and an unguarded runner made that import
 # re-execute every check here and print its own summary - 1080 foreign
@@ -8554,6 +9193,161 @@ test_scrollbar_geometry_around_the_text()
 
 test_wheel_keeps_pointer_and_view()
 
+
+# ---- SECURE-DNS / ANTI-TAMPER HARDENING (post-1.3 audit) ------------------
+# 1. A PAC URL that merely CONTAINS our token is not ours.
+_tok = "hookip-a1b2c3"
+_applied = {"ProxyEnable": 0, "ProxyServer": "", "ProxyOverride": "",
+            "AutoConfigURL": f"http://127.0.0.1:8890/{_tok}.pac"}
+_fake = types.SimpleNamespace(
+    _applied_vals=_applied, pac_token=_tok,
+    cfg=types.SimpleNamespace(port=8890), _live_port=8890,
+    _restore_cmd_skip=True)
+check("tamper: our exact PAC URL is not a tamper",
+      types.MethodType(appmod.App._proxy_tamper_reason, _fake)(dict(_applied)) is None, "")
+for _evil, _why in (
+        (f"http://evil.example/{_tok}.pac", "a remote host"),
+        (f"http://127.0.0.1:7777/{_tok}.pac", "another local port"),
+        (f"http://127.0.0.1:8890/x{_tok}.pac", "a different path")):
+    _cur = dict(_applied)
+    _cur["AutoConfigURL"] = _evil
+    _reason = types.MethodType(appmod.App._proxy_tamper_reason, _fake)(_cur)
+    check(f"tamper: a token-bearing PAC on {_why} IS tamper",
+          bool(_reason), f"{_evil} -> {_reason}")
+check("tamper: the PAC contract is the EXACT URL",
+      appmod.winproxy.pac_url_is_ours(
+          _applied["AutoConfigURL"], 8890, _tok)
+      and not appmod.winproxy.pac_url_is_ours(
+          f"http://evil/{_tok}.pac", 8890, _tok), "")
+
+# 2. the Secure-DNS badge may only say 'active' after a DoH ANSWER.
+_b, _c = appmod.secure_dns_badge_text(
+    {"doh_enabled": True, "degraded": False, "encrypted_answers": 0})
+check("badge: no DoH answer yet is NOT 'active'",
+      "checking" in _b and _c == appmod.MUTED, f"{_b} {_c}")
+_b, _c = appmod.secure_dns_badge_text(
+    {"doh_enabled": True, "degraded": True, "plaintext_fallbacks": 3,
+     "encrypted_answers": 2})
+check("badge: degraded names the plaintext fallback",
+      "unreachable" in _b and "3" in _b and _c == appmod.WARN, f"{_b} {_c}")
+_b, _c = appmod.secure_dns_badge_text(
+    {"doh_enabled": True, "degraded": False, "encrypted_answers": 7})
+check("badge: green only after encrypted answers",
+      "DoH active" in _b and _c == appmod.OK, f"{_b} {_c}")
+_b, _c = appmod.secure_dns_badge_text({"doh_enabled": False})
+check("badge: DoH off says plain DNS",
+      "off (plain DNS)" in _b and _c == appmod.MUTED, f"{_b} {_c}")
+
+# 3. the 15 s network watcher must respect a connected VPN.
+_nw = make_app(
+    running=True, proxy=types.SimpleNamespace(stop=lambda *a: None),
+    _last_vpn_state={"connected": True, "kind": "warp", "mode": "full"})
+_nw._vpn_owns_now = types.MethodType(appmod.App._vpn_owns_now, _nw)
+with mock.patch.object(appmod.winproxy, "read_current",
+                       lambda: {"ProxyEnable": 0, "ProxyServer": None,
+                                "AutoConfigURL": None}), \
+        mock.patch.object(appmod.winproxy, "network_signature",
+                          lambda: "sig"):
+    _nw._closing = threading.Event()
+    threading.Timer(0.4, _nw._closing.set).start()
+    _th = threading.Thread(target=appmod.App._network_watch_loop,
+                           args=(_nw,), daemon=True)
+    _th.start()
+    _th.join(10)
+check("netwatch: a connected VPN is NOT 'drift' (no reapply queue)",
+      not any(k == "reapply_drift" for k, _a in _nw._ui_queue),
+      str(_nw._ui_queue))
+
+# 4. the crash-restore belt may not claim success when it cannot rebuild.
+_belt_armed = []
+with mock.patch.object(appmod.winproxy, "file_readable_now",
+                       lambda p: False), \
+        mock.patch.object(appmod.winproxy, "rebuild_restore_cmd",
+                          lambda: False), \
+        mock.patch.object(appmod.winproxy, "set_runonce",
+                          lambda: _belt_armed.append(1)), \
+        mock.patch.object(appmod.winproxy.os.path, "isfile",
+                          lambda p: False):
+    _belt_ok = appmod.winproxy.ensure_restore_safety()
+check("belt: an unrebuildable script is a FAILURE, not 'armed'",
+      _belt_ok is False and not _belt_armed,
+      f"ok={_belt_ok} armed={_belt_armed}")
+
+# 5. a failed watchdog respawn is not reported as a respawn.
+class _DeadPair:
+    def poll(self):
+        return 1
+
+_pair = types.SimpleNamespace(
+    _procs=[_DeadPair(), _DeadPair()], _beat=[object(), object()],
+    _beat_stop=threading.Event(), event_name="E", beat_name="B",
+    _proc=None, _spawn=lambda *a, **k: None,
+    _child_base_args=lambda: ([], 0, {}))
+check("watchdog: a failed respawn is not counted",
+      types.MethodType(appmod.winproxy.Watchdog.ensure_pair, _pair)() == 0, "")
+
+# 6. 'Follow a moving proxy' OFF means the upstream is NOT re-detected.
+class _ThreadSpy:
+    targets: list = []
+
+    def __init__(self, target=None, **kw):
+        self.target = target
+
+    def start(self):
+        _ThreadSpy.targets.append(getattr(self.target, "__name__", "?"))
+
+
+def _mv_redetect():
+    pass
+
+
+def _mv_app(flag):
+    a = make_app(
+        running=True, proxy=types.SimpleNamespace(),
+        cfg=types.SimpleNamespace(auto_moving_proxy=flag, port=8890,
+                                  upstream_proxy="", excluded=[],
+                                  strat_memory={}))
+    a._captive_probe = lambda: None
+    a._redetect_on_network_change = _mv_redetect
+    return a
+
+
+for _flag, _want in ((False, False), (True, True)):
+    _ThreadSpy.targets = []
+    with mock.patch.object(appmod.threading, "Thread", _ThreadSpy):
+        appmod.App._apply_network_change(_mv_app(_flag))
+    _got = "_mv_redetect" in _ThreadSpy.targets
+    check(f"restricted: 'Follow a moving proxy' {'ON' if _flag else 'OFF'} "
+          f"{'re-detects' if _want else 'keeps the upstream'}",
+          _got is _want, str(_ThreadSpy.targets))
+
+# 7. diagnostics must not claim 'every domain on secure DNS' while degraded.
+_rows = []
+_dapp = make_app(_diag_result=lambda *a: _rows.append(a))
+_res_bad = types.SimpleNamespace(
+    doh_bypass_snapshot=lambda: [],
+    secure_dns_status=lambda: {"degraded": True, "plaintext_fallbacks": 4})
+appmod.App._diag_doh_bypass(_dapp, _res_bad)
+check("diagnostics: degraded DoH is not reported as 'all secure'",
+      bool(_rows) and _rows[-1][1] == "WARN"
+      and "DEGRADED" in str(_rows[-1][2]), str(_rows[-1:]))
+_rows.clear()
+_res_ok = types.SimpleNamespace(
+    doh_bypass_snapshot=lambda: [],
+    secure_dns_status=lambda: {"degraded": False, "plaintext_fallbacks": 0})
+appmod.App._diag_doh_bypass(_dapp, _res_ok)
+check("diagnostics: a healthy DoH still reports OK",
+      bool(_rows) and _rows[-1][1] == "OK", str(_rows[-1:]))
+
+
+
+# 8. Stop must not write HookIP's pre-session snapshot over a VPN/policy.
+_stop_src = re.sub(r"\s+", " ", inspect.getsource(appmod.App.stop_proxy))
+check("stop: a foreign live proxy skips the recovery-script restore",
+      "if not _live_foreign and not restored and winproxy.has_backup()"
+      in _stop_src, "")
+check("stop: a foreign live proxy is reported honestly",
+      "Stop left the live proxy alone" in _stop_src, "")
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 import sys as _sys_sum

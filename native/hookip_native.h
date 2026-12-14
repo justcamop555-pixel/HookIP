@@ -79,6 +79,22 @@ HOOKIP_API int hookip_plan(uint32_t strategy,     // 0 = smart (GCM + one
                             HookipHelloInfo* out, uint32_t* offsets,
                             uint32_t* lengths, uint32_t capacity);
 
+// ONE planner for EVERY strategy the Python side offers, in ONE boundary
+// crossing: parse + split for smart(0), chunk(1), random(2), coarse(3).
+// The separate per-strategy entry points above only ever served smart and
+// chunk, so 'random' (the slowest: ~70 randint calls per connection) and
+// 'coarse' planned entirely in Python even with a healthy DLL. Chunk sizes
+// are drawn from the same distribution as Python's (uniform 1..n inside the
+// hostname, never the whole hostname, 1..n through it for 'random'), so a
+// plan produced here is interchangeable with the Python one. Returns
+// 1 + number of pieces, or 0 when the record cannot be planned (the caller
+// then plans in Python). Same parsing/validation contract as hookip_plan.
+HOOKIP_API int hookip_plan_strategy(uint32_t strategy,
+                                    const unsigned char* data, uint32_t len,
+                                    int allow_partial, uint32_t chunk_size,
+                                    HookipHelloInfo* out, uint32_t* offsets,
+                                    uint32_t* lengths, uint32_t capacity);
+
 // In-binary verification: 0 = the helper really works. Called by
 // native.selfcheck() at startup so a damaged/foreign DLL is named
 // instead of trusted.

@@ -176,6 +176,7 @@ python -m PyInstaller --onefile --windowed %CLEAN% --noconfirm ^
   --add-data "assets\hookip_test.ico;assets" ^
   --add-data "assets\hookip_32.png;assets" ^
   --add-data "assets\hookip_test_32.png;assets" ^
+  --add-data "assets\certs;certs" ^
   --add-data "FAQ.txt;." ^
   run_hookip.py
 if errorlevel 1 (
@@ -247,8 +248,16 @@ rem symbol fails the build before PyInstaller spends two minutes.
 where dumpbin >nul 2>&1
 if errorlevel 1 exit /b 2
 set "MISSING="
+rem EVERY SYMBOL hookip/native.py MAPS, not a sample of six. The list used
+rem to stop at selftest, so a DLL that lost hookip_plan_strategy - the ONE
+rem planner the connection path uses for the 'smart' and 'random'
+rem strategies - still shipped, and every connection quietly planned in
+rem Python instead of the native helper. Keep this list in step with
+rem native._API_MAP: test_native_fallback.py asserts they agree.
 for %%e in (hookip_native_abi hookip_parse_client_hello hookip_fragment_chunk ^
-            hookip_plan hookip_split_copy hookip_selftest) do (
+            hookip_plan hookip_plan_strategy hookip_plan_load ^
+            hookip_load_level hookip_set_load hookip_split_copy ^
+            hookip_selftest hookip_spring01) do (
   dumpbin /nologo /exports "%~1" 2>nul | findstr /r /c:" %%e$" >nul 2>&1
   if errorlevel 1 set "MISSING=!MISSING! %%e"
 )
@@ -256,5 +265,5 @@ if defined MISSING (
   echo FAILED: HookIPNative.dll is missing exports:!MISSING!
   exit /b 1
 )
-echo Native exports verified: abi, parse_client_hello, fragment_chunk, plan, split_copy, selftest
+echo Native exports verified: abi, parse_client_hello, fragment_chunk, plan, plan_strategy, plan_load, load_level, set_load, split_copy, selftest, spring01
 exit /b 0

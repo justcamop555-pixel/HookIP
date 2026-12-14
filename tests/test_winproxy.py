@@ -1546,6 +1546,17 @@ def test_winhttp_proxy_detection():
                            lambda *a, **k: mkproc("garbage", rc=1)):
         check("winhttp: netsh failure -> None (never raises)",
               wpx.winhttp_proxy_string() is None)
+    # 'netsh winhttp reset proxy' stores the ASCII value -1 in the service
+    # key, which Windows itself reads as 'no proxy'. Warning about it would
+    # be a false alarm on a clean image.
+    for sentinel in ("-1", "0"):
+        with mock.patch.object(wpx.subprocess, "run",
+                               lambda *a, **k: mkproc(
+                                   "Current WinHTTP proxy settings:\n\n"
+                                   f"    Proxy Server(s) :  {sentinel}\n")):
+            check(f"winhttp: '{sentinel}' is Windows' own 'direct', not a "
+                  "proxy", wpx.winhttp_proxy_string() is None,
+                  str(wpx.winhttp_proxy_string()))
 
     def boom(*a, **k):
         raise OSError("netsh not available")
