@@ -1,0 +1,290 @@
+# Setup
+
+Everything about getting HookIP running, running it the way *you* want, and
+building it from source. If something already broke, go to
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md) instead.
+
+- [Requirements](#requirements)
+- [Install](#install)
+- [First run](#first-run)
+- [Running from source](#running-from-source)
+- [Portable mode](#portable-mode)
+- [Data locations](#data-locations)
+- [Updating](#updating)
+- [Uninstalling](#uninstalling)
+- [Building the exe yourself](#building-the-exe-yourself)
+- [Project layout](#project-layout)
+
+---
+
+## Requirements
+
+| | |
+|---|---|
+| **OS** | Windows 10 or Windows 11 |
+| **CPU** | x64 (`HookIP_x64.exe`) or ARM64 (`HookIP_ARM64.exe`); other builds use the Python parser |
+| **Rights** | A normal user account. No admin, no services, no drivers |
+| **Runtime** | None for the release exe. From source: Python 3.9+ with `tkinter` (included in the python.org installer) |
+| **Disk** | ~15 MB for the exe; data normally lives in `%LOCALAPPDATA%\HookIP` |
+
+**Browsers:** Chrome, Edge, Firefox (must be set to *Use system proxy
+settings*), Opera, Brave and anything else that follows the Windows system
+proxy. **Apps:** Steam, Discord, Spotify, Epic and most launchers — restart apps
+that read the proxy only at start-up.
+
+**What does not go through a user proxy:** Windows services (Store downloads,
+Windows Update), and Store/UWP apps until an admin grants them a loopback
+exemption (see [TROUBLESHOOTING.md](TROUBLESHOOTING.md#store-and-uwp-apps)).
+That exemption is optional and was never required for HookIP itself to work.
+
+---
+
+## Install
+
+### One line
+
+```powershell
+irm https://github.com/justcamop555-pixel/HookIP/releases/latest/download/install.ps1 | iex
+```
+
+The installer enforces TLS 1.2 (so it works on older Windows PowerShell 5.1),
+prefers the GitHub CLI when present, falls back from the GitHub API to the
+release redirect URL when one route is blocked, refuses anything that is not a
+real PE executable, verifies the SHA-256 before starting it, and reuses an
+existing HookIP download when it is already there. It is also attached to each
+release, so it works where `raw.githubusercontent.com` is blocked.
+
+### Manual
+
+1. Open [Releases](https://github.com/justcamop555-pixel/HookIP/releases/latest).
+2. Download `HookIP.exe` and `HookIP.exe.sha256`.
+3. Verify:
+
+   ```powershell
+   Get-FileHash .\HookIP.exe -Algorithm SHA256
+   Get-Content .\HookIP.exe.sha256
+   ```
+
+   The two hashes must match. If they do not, delete the download.
+4. Run `HookIP.exe`. Put it wherever you like — Desktop, a tools folder, a USB
+   stick.
+
+> **SmartScreen:** the exe is not code-signed, so the first launch may show
+> *"Windows protected your PC"*. Choose **More info → Run anyway**. That prompt
+> is caused by the missing signature, not by a detection; see
+> [TROUBLESHOOTING.md](TROUBLESHOOTING.md#smartscreen-and-antivirus).
+
+---
+
+## First run
+
+1. **Start.** Press the green **Start** button. A toast confirms HookIP is
+   protecting you; the dashboard begins counting connections.
+2. **Browser check.** Open the site that was blocked. The dashboard's *Top
+   domains* names the site (not an IP) once it connects.
+3. **Settings to consider:**
+   - **Start with Windows** — per-user autostart (HKCU `Run` key, no admin).
+   - **Start again after sleep** — on by default; resume re-applies protection
+     unless you pressed Stop while the machine slept.
+   - **CLI tools** — sets `HTTP_PROXY`/`HTTPS_PROXY` while HookIP runs, for git,
+     curl, pip and npm (they ignore the Windows system proxy).
+   - **Excluded domains** — sites that should bypass HookIP in every mode.
+4. **Stop.** Press **Stop** when you are done. Your original proxy settings are
+   restored instantly.
+
+**Tray behaviour:** pressing **X** hides HookIP to the tray and keeps
+protecting. Use the tray menu to show it again, toggle it, check for updates or
+exit for real. Settings → *Hide to tray on X* turns that off.
+
+**Restore internet (↺):** the rescue button. It works at any time — after a
+crash, after a force-kill, and for leftovers from a previous session.
+
+---
+
+## Running from source
+
+```bat
+python run_hookip.py
+```
+
+Requirements: Python 3.9+ from [python.org](https://www.python.org/downloads/)
+with the *tcl/tk* option (it is on by default). **No other packages** — HookIP
+uses the standard library only.
+
+Useful switches:
+
+| Command | What it does |
+|---|---|
+| `python run_hookip.py` | Start the desktop app |
+| `python run_hookip.py --native-check` | Exit code 0 if the C++ parser DLL loads; prints why when it does not |
+| `python run_hookip.py --hookip-watchdog <backup> <ppid> <stop_event>` | Internal: the crash-safety watchdog HookIP spawns for itself |
+| `HOOKIP_NATIVE=0` (environment) | Force the pure-Python parser, even when the DLL is present |
+
+---
+
+## Portable mode
+
+Create an **empty file named** `HookIP.portable` next to `HookIP.exe`. Settings,
+encrypted logs, the crash backup and `restore.cmd` then live in that folder
+instead of `%LOCALAPPDATA%\HookIP`.
+
+It is opt-in through the marker file on purpose: an existing install can never
+silently move its data. Caveats (from the FAQ):
+
+- The encryption key is **machine-bound** (DPAPI). Copied to another PC, the
+  encrypted logs and settings cannot be opened.
+- The key registry half lives under `HKCU`, so a portable copy is still tied to
+  the Windows account that first ran it.
+- Do not remove the folder while HookIP is running.
+
+---
+
+## Data locations
+
+| What | Default | Portable mode |
+|---|---|---|
+| Settings (encrypted) | `%LOCALAPPDATA%\HookIP\settings.json` | `<exe folder>\settings.json` |
+| Session logs (encrypted `.hlog`) | `%LOCALAPPDATA%\HookIP\logs\` | `<exe folder>\logs\` |
+| Encrypted proxy backup | `%LOCALAPPDATA%\HookIP\proxy_backup.json` | `<exe folder>\` |
+| Last-resort recovery script | `restore.cmd` (deleted as soon as any restore succeeds) | same folder |
+| Key half B | `keystore3.bin` in the data folder | same |
+| Key half A + DPAPI recovery fallback | `HKCU\Software\HookIP` | same (always) |
+
+Logs are DPAPI-encrypted line by line, settings whole, and both storage
+locations are ACL-hardened to your account plus SYSTEM. Purging happens by
+retention (14 days by default).
+
+---
+
+## Updating
+
+HookIP updates **only when you ask**. There is one launch check (six seconds
+after the first paint) and a 30-minute retry **only after a failed** check —
+never polling, never an unsolicited install.
+
+**Settings → Updates → Check for updates** (or the tray menu).
+
+| Result | Meaning |
+|---|---|
+| *update available: vX.Y.Z* | Newer release published |
+| *up to date* | You are on the latest stable tag |
+| *pre-release ignored* | Your channel ignores pre-releases |
+| *build ahead of GitHub* | A local build is newer than any published tag — no downgrade is ever offered |
+
+Download → checksum verified against the release's `.sha256` (mismatch deletes
+the file; if no checksum can be obtained the download is refused) → **▶ Install
+now** closes HookIP cleanly, swaps the exe in place under the same name and
+folder, and relaunches it. Update bytes come from GitHub only, over https, with
+every redirect checked; an untrusted redirect aborts the download.
+
+To upgrade by hand instead: download the new exe, close HookIP, replace the
+old file.
+
+---
+
+## Uninstalling
+
+1. Press **Stop** (or **↺ Restore internet**) and exit HookIP.
+2. Delete `HookIP.exe` (and `HookIP.portable` / `FAQ.txt` beside it, if present).
+3. Optional clean-up:
+   - `%LOCALAPPDATA%\HookIP` — settings and logs.
+   - `HKCU\Software\HookIP` — the key half.
+   - Settings → *Start with Windows* off (removes the `HKCU\Run` entry) before
+     deleting the file.
+4. If Windows proxy settings were ever left pointing at HookIP (it should not
+   happen — watchdogs exist for exactly this), *Settings → Network & Internet →
+   Proxy* → turn *Use a proxy server* off, or run the *Restore internet* button
+   from a still-installed copy.
+
+---
+
+## Building the exe yourself
+
+```bat
+packaging\build_exe.bat             :: published build: blue icon, HookIP_<arch>.exe
+packaging\build_exe.bat test        :: local test build: orange icon, HookIP-Test_<arch>.exe
+packaging\build_exe.bat fast        :: skip --clean and the pip check (developer loop)
+packaging\build_exe.bat test fast   :: arguments in any order
+```
+
+- Requires 64-bit Python and PyInstaller (the script installs PyInstaller if it
+  is missing). A 32-bit interpreter is refused outright: the published name must
+  describe the binary.
+- x64 builds also compile the C++ helper first (MSVC, see
+  [`native/README.md`](../native/README.md)); if that fails, the exe is **not**
+  built, because shipping without it would silently fall back to the slow parser.
+  The script then verifies with `dumpbin` that the DLL exports every symbol the
+  Python bridge calls.
+- The version resource is generated from `hookip/__init__.py::__version__` on
+  every build — the checked-in `packaging/version_info.txt` is only a template.
+- A failed build restores the previous exe instead of leaving a half-written one.
+- The published name copy is `HookIP.exe` + `HookIP.exe.sha256`, produced from
+  `HookIP_x64.exe`.
+- The test build is visually different (orange icon, `· TEST` in the titles) so it
+  can never be mistaken for, or uploaded over, a published release.
+
+For the full release procedure (test battery twice, live update check, VM
+install test) see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+---
+
+## Project layout
+
+```text
+HookIP/
+├── hookip/                     the application package
+│   ├── app.py                  the Tk UI, dashboard, tabs, Start/Stop sequence
+│   ├── proxy.py                the local HTTP CONNECT proxy
+│   ├── tlsfrag.py              ClientHello parsing, planning and fragmentation
+│   ├── hotpath.py              the shared C++/Python plan contract
+│   ├── doh.py                  SNI-less DNS-over-HTTPS + fallbacks
+│   ├── dnsmsg.py               DNS wire format
+│   ├── winproxy.py             Windows proxy settings (WinINET + registry)
+│   ├── watchdog.py             the crash-safety watchdog process
+│   ├── config.py               settings, portable mode, paths
+│   ├── dataguard.py            DPAPI encryption, split key, ACLs
+│   ├── diag*.py                diagnostics, report redaction, opt-in upload
+│   ├── vpn.py  netif.py  uwp.py      environment awareness
+│   ├── notify.py  tray.py  tooltips.py  faq.py  ...   UI support
+│   └── __init__.py             __version__ / __build_id__
+├── native/                     optional C++ helper (x64)
+│   ├── hookip_native.cpp/.h    parser, planner, split-copy, load mirror
+│   ├── tests/test_native.cpp   standalone C++ suite
+│   └── README.md               the developer notes for this folder
+├── packaging/
+│   ├── build_exe.bat           PyInstaller build (published / test / fast)
+│   ├── build_native.bat        MSVC build of the helper
+│   ├── gen_version_info.py     generates the PE version resource
+│   ├── version_info.txt        template only
+│   └── supabase_diagnostics.sql  server-side schema + self-verifying repair
+├── tests/                      the battery — `python tests\run_all.py`
+│   ├── run_all.py              the runner (suite list, TOTAL, canaries)
+│   ├── _netblock/              refuses every non-loopback connection
+│   ├── check_update_live.py    post-publish live update check (manual)
+│   └── data/                   fixture folders the uploader suite writes into
+├── docs/
+│   ├── FAQ.txt                 the single FAQ source (bundled beside the exe)
+│   ├── CHANGELOG.md            release notes
+│   ├── SETUP.md                this file
+│   ├── TROUBLESHOOTING.md      symptom → cause → fix
+│   ├── CONTRIBUTING.md         tests, conventions, release procedure
+│   └── README.miuix.md         the MIUI-style README edition
+├── assets/
+│   ├── hookip*.ico / *.png     published (blue) + test (orange) icons
+│   ├── screenshot.png          window screenshot
+│   └── certs/                  pinned CA roots for the bundled DoH resolvers
+├── run_hookip.py               source entry point + internal switches
+├── install.ps1                 one-line installer (attached to each release)
+├── pyrightconfig.json          type checking scope
+├── .gitignore
+├── LICENSE                     MIT
+└── README.md                   the front page
+```
+
+Everything the app needs at run time is inside `hookip/`, `assets/` and
+`docs/FAQ.txt`. `tests/`, `native/tests/` and `packaging/` never ship in the exe.
+
+---
+
+*Next: [TROUBLESHOOTING.md](TROUBLESHOOTING.md) if something is not working,
+[CONTRIBUTING.md](CONTRIBUTING.md) if you want to change the code.*

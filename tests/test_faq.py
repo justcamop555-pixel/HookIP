@@ -24,10 +24,17 @@ sys.path.insert(0, ROOT)
 
 from hookip import faq as faqmod      # noqa: E402
 
-FAQ_FILE = os.path.join(ROOT, "FAQ.txt")
+# the repository keeps the single FAQ source under docs/ (the build
+# copies it beside the exe); a root copy is still accepted so an old
+# checkout keeps working
+FAQ_FILE = os.path.join(ROOT, "docs", "FAQ.txt")
+if not os.path.isfile(FAQ_FILE):
+    FAQ_FILE = os.path.join(ROOT, "FAQ.txt")
 
 # ---- the shipped file itself ------------------------------------------
-check("faq: the repository carries FAQ.txt", os.path.isfile(FAQ_FILE), FAQ_FILE)
+check("faq: the repository carries docs/FAQ.txt",
+      os.path.isfile(os.path.join(ROOT, "docs", "FAQ.txt")),
+      os.path.join(ROOT, "docs", "FAQ.txt"))
 text = faqmod.read_text(FAQ_FILE)
 check("faq: FAQ.txt is readable and not empty", len(text) > 2000,
       str(len(text)))

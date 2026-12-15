@@ -1,10 +1,10 @@
 """The FAQ the app can SHOW, not only the file the repository carries.
 
-FAQ.txt is the single source: the GitHub copy, the shipped copy and the
-"FAQ" tab in the window all read this one file, so an answer can never
-exist in two different versions. The file is copied beside the exe by
-packaging/build_exe.bat and read at run time, which is also what lets a
-user edit it or replace it with an updated one without a rebuild.
+FAQ.txt is the single source: the GitHub copy (docs/FAQ.txt), the shipped
+copy and the "FAQ" tab in the window all read this one file, so an answer
+can never exist in two different versions. The file is copied beside the
+exe by packaging/build_exe.bat and read at run time, which is also what
+lets a user edit it or replace it with an updated one without a rebuild.
 
 Layout of FAQ.txt (one file, no markup language):
 
@@ -123,7 +123,11 @@ def faq_candidates():
                                 "FAQ.txt"))
     try:
         here = os.path.dirname(os.path.abspath(__file__))
-        out.append(os.path.join(os.path.dirname(here), "FAQ.txt"))
+        root = os.path.dirname(here)
+        out.append(os.path.join(root, "FAQ.txt"))
+        # the repository keeps FAQ.txt under docs/ — a source checkout
+        # (and a release zip) finds it there; the exe never needs it
+        out.append(os.path.join(root, "docs", "FAQ.txt"))
     except OSError:
         pass
     seen = set()

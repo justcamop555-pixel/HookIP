@@ -177,7 +177,7 @@ python -m PyInstaller --onefile --windowed %CLEAN% --noconfirm ^
   --add-data "assets\hookip_32.png;assets" ^
   --add-data "assets\hookip_test_32.png;assets" ^
   --add-data "assets\certs;certs" ^
-  --add-data "FAQ.txt;." ^
+  --add-data "docs\FAQ.txt;." ^
   run_hookip.py
 if errorlevel 1 (
   echo.
@@ -204,16 +204,16 @@ rem but a visible copy is what the user can read, correct and replace
 rem without a rebuild - and it keeps the FAQ tab and the GitHub copy one
 rem file. A missing copy is copied here; an EXISTING one is never
 rem overwritten unless it is an exact copy of the shipped one.
-if exist "FAQ.txt" (
+if exist "docs\FAQ.txt" (
   if exist "dist\FAQ.txt" (
-    fc /b "FAQ.txt" "dist\FAQ.txt" >nul 2>&1
+    fc /b "docs\FAQ.txt" "dist\FAQ.txt" >nul 2>&1
     if errorlevel 1 (
       echo Note: dist\FAQ.txt is your local copy - left untouched.
     ) else (
-      copy /y "FAQ.txt" "dist\FAQ.txt" >nul
+      copy /y "docs\FAQ.txt" "dist\FAQ.txt" >nul
     )
   ) else (
-    copy /y "FAQ.txt" "dist\FAQ.txt" >nul
+    copy /y "docs\FAQ.txt" "dist\FAQ.txt" >nul
   )
 )
 if exist "dist\FAQ.txt" (
