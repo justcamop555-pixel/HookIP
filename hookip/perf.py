@@ -6,6 +6,7 @@ thread/connection budgets, DoH pool sizes and cache caps all scale.
 Everything stays within stdlib — no third-party hardware libraries.
 """
 import ctypes
+import gc
 import os
 import threading
 
@@ -223,6 +224,84 @@ class Profile:
         except Exception:       # noqa: BLE001 - tuning is best-effort
             return ""
         return ""
+# ---- THE GARBAGE COLLECTOR IS PART OF THE CPU BUDGET -------------------
+# CPython's default thresholds are (700, 10, 10): the young generation is
+# collected every 700 net allocations, and a FULL collection runs every
+# 700 * 10 * 10 = 70 000 allocations. The full pass walks EVERY tracked
+# object - the whole Tk widget graph, the log history, the config - and in
+# the packaged exe that measured over 20 ms. It lands in the middle of a
+# drag or a keystroke, and that is the "not responding" the user sees.
+#
+# Two moves, both cheap:
+#   * raise the young threshold, so the eager pass runs less often;
+#   * FREEZE the long-lived set once the UI is built, so the full pass
+#     only ever walks the proxy's churn.
+#
+# A WEAK MACHINE KEEPS THE DEFAULT: its RAM is the scarce resource, so it
+# wants the collector to run MORE often, not less.
+_GC_THRESHOLDS = {
+    "low": (700, 10, 10),
+    "mid": (1500, 15, 15),
+    "high": (2500, 20, 20),
+}
+
+
+def gc_thresholds(tier=None):
+    """(gen0, gen1, gen2) collection thresholds for this tier."""
+    tier = tier or (profile().tier if _PROFILE is not None else "mid")
+    return _GC_THRESHOLDS.get(tier, _GC_THRESHOLDS["mid"])
+
+
+def apply_gc_policy(tier=None):
+    """Apply the tier's collection thresholds (never raises)."""
+    try:
+        if tier is None:
+            # the profile is CREATED here if it does not exist yet: the
+            # tier is what decides the thresholds, and the app asks for
+            # the policy before anything else touched the profile.
+            tier = profile().tier
+        thr = tuple(gc_thresholds(tier))
+        if tuple(gc.get_threshold()) != thr:
+            gc.set_threshold(*thr)
+        return thr
+    except Exception:       # noqa: BLE001 - best effort
+        return ()
+
+
+def freeze_ui_heap(full=False):
+    """Move the long-lived objects out of the collector's reach.
+
+    Called once the UI exists. Everything alive right now is a widget, a
+    label, a log line, a config entry or a closure over them - none of it
+    is garbage, and all of it is walked by every FULL garbage collection.
+    The proxy allocates hard while it runs, so a full collection lands
+    every 70 000 allocations - which, mid-session, is a >20 ms pause in
+    the middle of a drag.
+
+    The freeze moves that whole set into the collector's permanent
+    generation, so the full pass only walks the proxy's churn.
+
+    THE COLLECTOR RUNS FIRST: `freeze` moves EVERY tracked object into the
+    permanent generation, garbage included, and a frozen object can never
+    be collected. Sweeping first means the permanent set holds live
+    objects only. `full=True` sweeps all three generations (the start-up
+    call, where a one-off pause costs nothing); `full=False` sweeps only
+    the young two (a lazily built tab, where a full sweep would cost the
+    user the tab-switch speed the freeze is meant to protect).
+
+    SAFE TO CALL AGAIN: a lazily built tab adds thousands of long-lived
+    widgets after the first freeze; a second call moves those too.
+
+    Returns True when the freeze happened.
+    """
+    try:
+        gc.collect(2 if full else 1)
+        gc.freeze()
+        return True
+    except Exception:       # noqa: BLE001 - best effort
+        return False
+
+
 _PROFILE = None
 _profile_lock = threading.Lock()
 

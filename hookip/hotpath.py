@@ -6,27 +6,39 @@ copy-pasted into tlsfrag, proxy and native.py in slightly different
 shapes, which is how a caller drifts: one helper validated a plan, the
 next trusted it; one caught ``Exception``, the next caught two types.
 
-Everything here is deliberately tiny and total:
-  * ``plan()``       - the DLL's chosen strategy frozen once per record;
-  * ``with_native``  - call the DLL, translate ANY failure into ``None``;
-  * ``slices_of`` / ``joined`` - the pure-Python replay a plan must match;
-  * ``max_piece_in_hostname`` - the shared no-whole-hostname rule.
+THE LIVE SURFACE - what the running app actually reaches:
+  * ``MAX_PLAN_PARTS`` - the piece bound (tlsfrag, native);
+  * ``max_piece_in_hostname`` / ``pieces_carry_hostname`` - the ONE
+    no-whole-hostname rule, used by the native bridge AND by the Python
+    planner (it used to be written out three times: in the bridge, in
+    tlsfrag and in the C++ helper, so a fix could land on the wrong copy);
+  * ``smart_plan`` - the ONE pure-Python ``smart`` planner (tlsfrag's
+    ``_py_smart_plan`` used to be a second, near-identical copy of the
+    one that lived here).
 
 WHAT IS NOT HERE ANY MORE: the docstring used to advertise ``Segment``
 and ``segments()`` - a segment type and a replay that were removed with
 their callers, leaving the module's own summary describing code nobody
-could import. ``plan()`` itself has no production caller either (tlsfrag
-plans through one combined call, native.plan_any_strategy, which returns
-the parse AND the plan at once); it stays because its cache contract is
-tested and it is the only frozen-plan path should a caller need one
-again. Everything the connection path really uses is exercised by
-test_native.py and test_native_fallback.py.
+could import. ``python_plan`` and ``split_inside`` went the same way:
+``python_plan`` was a second copy of the ``smart`` planner (the live one
+lives in tlsfrag), and ``split_inside`` claimed to be "the one operation
+the no-whole-hostname guarantee is built on" while no caller used it -
+and it cut inside a PIECE, not inside the HOSTNAME, so it could not keep
+that promise anyway. ``plan()`` itself has no production caller either
+(tlsfrag plans through one combined call, native.plan_any_strategy,
+which returns the parse AND the plan at once); it stays because its
+cache contract is tested and it is the only frozen-plan path should a
+caller need one again. Everything the connection path really uses is
+exercised by test_native.py and test_native_fallback.py.
 
-No state, no locks, no I/O: a caller can use these on a hot path.
+THE ONLY STATE is the frozen-plan cache (``_plan_cache``) guarded by
+``_plan_lock``: it holds at most ``_PLAN_CACHE_MAX`` records and every
+other function here is pure. Nothing here does I/O.
 """
 from __future__ import annotations
 
 import threading
+from collections import OrderedDict
 from typing import Any, Callable, Iterable, Optional, Sequence
 
 # A plan is validated against the record it was built from; holding more
@@ -40,7 +52,7 @@ _PLAN_CACHE_MAX = 256
 MAX_PLAN_PARTS = 512
 
 _plan_lock = threading.Lock()
-_plan_cache: dict = {}
+_plan_cache: OrderedDict = OrderedDict()   # insertion/LRU order matters
 _plan_hits = 0
 _plan_falls = 0
 
@@ -109,8 +121,16 @@ def _plan_key(data: bytes, strategy: str, chunk: int, load: int) -> tuple:
     a scatter plan frozen while idle was replayed at level 2, exactly
     when the cost-first path exists to avoid it. The cache is then wrong
     in both directions for as long as the record stays cached.
+
+    THE BYTES ARE PART OF THE KEY, NOT THEIR HASH. ``hash(data)`` is
+    truncated on 64-bit builds and two different records can share it;
+    a cached plan served for a colliding record would be replayed
+    against the WRONG ClientHello - and because the pieces still join
+    to a same-length record, ``plan()``'s losslessness check would pass
+    it. The key keeps the exact bytes so a hit can only ever be the
+    record the plan was built for.
     """
-    return (len(data), hash(data), strategy, int(chunk), int(load))
+    return (data, strategy, int(chunk), int(load))
 
 
 def plan(data: bytes, strategy: str, chunk_size: int,
@@ -120,8 +140,8 @@ def plan(data: bytes, strategy: str, chunk_size: int,
     Why cache: a browser retries the same ClientHello several times per
     handshake (DPI kills, reconnect ladders), and every rebuild pays the
     same ctypes boundary crossing plus offset validation. The KEY carries
-    the record's hash, so a plan can only ever be replayed against the
-    very bytes it was planned for.
+    the record's EXACT bytes, so a plan can only ever be replayed against
+    the very bytes it was planned for.
 
     Returns ``None`` (caller uses Python) when the helper is unavailable,
     the strategy has no native implementation, or the plan is not
@@ -131,6 +151,13 @@ def plan(data: bytes, strategy: str, chunk_size: int,
     key = _plan_key(data, strategy, chunk_size, _load_level())
     with _plan_lock:
         hit = _plan_cache.get(key)
+        if hit is not None:
+            # TRUE LRU: a hit moves the key to the young end, so the
+            # records a session actually keeps re-handshaking (a browser
+            # retry ladder, a chatty tab) survive while one-off hellos
+            # age out. The old code CLEARED the whole cache at the limit,
+            # throwing every warmed plan away at once.
+            _plan_cache.move_to_end(key)
     if hit is not None:
         _bump(hit=True)
         return list(hit)
@@ -156,8 +183,8 @@ def plan(data: bytes, strategy: str, chunk_size: int,
             _note_native_fallback("declined")
         return None
     with _plan_lock:
-        if len(_plan_cache) >= _PLAN_CACHE_MAX:
-            _plan_cache.clear()
+        while len(_plan_cache) >= _PLAN_CACHE_MAX:
+            _plan_cache.popitem(last=False)    # evict the oldest record only
         _plan_cache[key] = tuple(parts)
     return parts
 
@@ -182,23 +209,16 @@ def _note_native_fallback(kind: str) -> None:
         pass
 
 
-def split_inside(a: int, b: int, pick: Callable[[int, int], int]) -> list:
-    """Split a part [a, b) into two pieces at ``pick(a, b)``.
-
-    The one operation the no-whole-hostname guarantee is built on: both
-    callers (Python's ``_ensure_sni_split`` and the C++ planner) must cut
-    inside the hostname, and the cut must be RANDOM - the same relative
-    byte on every connection is itself a fingerprint."""
-    cut = pick(a, b)
-    if not (a < cut < b):
-        cut = (a + b) // 2
-    return [(a, cut), (cut, b)]
-
-
-def python_plan(data: bytes, sni: tuple, chunk_size: int,
-                rng: Callable[[int, int], int]) -> list:
+def smart_plan(data: bytes, sni: tuple, chunk_size: int,
+               rng: Callable[[int, int], int]) -> list:
     """The ``smart`` strategy in pure Python: pre-SNI whole, the hostname
     in 1..n byte pieces, then the rest of the record whole.
+
+    THE ONE implementation. This used to exist TWICE - here (as
+    ``python_plan``) and in tlsfrag (as ``_py_smart_plan``) - and the two
+    copies could drift: a change to the no-whole-hostname rule reached
+    one of them only. tlsfrag's planner calls this, so the shape the
+    native planner mirrors is written down exactly once.
 
     Returns [(offset, length)] - the native planner and this one must
     agree on the SHAPE (never a whole hostname in one piece), which
@@ -217,7 +237,7 @@ def python_plan(data: bytes, sni: tuple, chunk_size: int,
             size = end - i
         # NEVER the whole hostname, even when n >= its length
         if i == start and size == end - start and size >= 2:
-            size = 1 + (rng(1, end - start - 1) - 1) % (end - start - 1)
+            size = rng(1, end - start - 1)
         span.append((i, i + size))
         i += size
     if end < len(data):
@@ -225,21 +245,43 @@ def python_plan(data: bytes, sni: tuple, chunk_size: int,
     return span
 
 
-def max_piece_in_hostname(parts: Sequence[bytes], start: int,
+def max_piece_in_hostname(lengths: Sequence[int], start: int,
                           end: int) -> int:
     """The longest single piece that lies INSIDE the hostname range.
 
     The contract the user's bypass rests on: this must always be smaller
     than the hostname. Returns the hostname length for a plan that puts
-    it in one piece."""
+    it in one piece.
+
+    ``lengths`` are the piece SIZES in order, not the pieces: the native
+    bridge already has them (it decodes the plan's length array once),
+    so the rule can be applied without a len() call per piece - the
+    per-piece len() calls were the single biggest Python cost in the
+    bridge's validation pass."""
     worst = 0
     pos = 0
-    for p in parts:
-        a, b = pos, pos + len(p)
-        pos = b
-        lo, hi = max(a, start), min(b, end)
+    for ln in lengths:
+        b = pos + int(ln)
+        lo, hi = max(pos, start), min(b, end)
         worst = max(worst, hi - lo)
+        pos = b
     return worst
+
+
+def pieces_carry_hostname(lengths: Sequence[int], start: int,
+                          end: int) -> bool:
+    """True when ONE piece carries the WHOLE hostname.
+
+    The single no-whole-hostname rule, in one place. It was written out
+    three times (in the native bridge, in tlsfrag and - in C++ - in the
+    helper), so a fix could land on the wrong copy and the bypass could
+    quietly be switched off on one path only. Every plan that reaches a
+    socket is checked with THIS.
+
+    A hostname of one byte cannot be split and is not a violation."""
+    if start is None or end is None or end - start < 2:
+        return False
+    return max_piece_in_hostname(lengths, start, end) >= end - start
 
 
 def replay_is_exact(data: bytes, parts: Sequence[bytes]) -> bool:

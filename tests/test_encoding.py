@@ -27,6 +27,16 @@ SIGNATURES = [
     _A2 + "\u0153",        # left double quote
     _A2 + "\u009d",        # right double quote
     _A2 + "\u00a6",        # ellipsis
+    # THE ARROW NOBODY CHECKED: an arrow (U+2192) damaged the SAME way -
+    # decoded as latin-1 and re-encoded - becomes a lead byte plus two
+    # whole BMP characters, so the result IS valid UTF-8 and the six
+    # sequences above never matched it. It shipped 13 times in
+    # hookip/proxy.py, three of them inside user-facing error text
+    # ("check the user:pass@ in Settings -> Upstream proxy"). Same for the
+    # multiplication sign (x) inside a rate string.
+    _A2 + "\u2020\u2019",  # arrow (U+2192)
+    _A2 + "\u00b7",        # middle dot (U+00B7)
+    _A2 + "\u2030",        # per mille (U+2030)
     "\u00c3\u00a9",        # e-acute
     "\u00c3\u00a8",        # e-grave
 ]

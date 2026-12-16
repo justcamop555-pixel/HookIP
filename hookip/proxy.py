@@ -26,8 +26,62 @@ class ClientAbortError(OSError):
     proxy failure and must not be counted or alarmed as one."""
 
 
+class AckTimeout(ClientAbortError):
+    """The CONNECT was never acknowledged: no upstream answered in time.
+
+    THE "PROXY ON, INTERNET OFF" STATE. The tunnel used to send the 200
+    at the very START of its attempt (a call to `_connect_with_alternates`
+    is still seconds away), so a request whose upstream then hung or
+    failed had ALREADY been told "Connection established". Measured with a
+    hanging upstream: the 200 went out at 0.001 s and the client sat for
+    the full 10 s hello timeout, every request, across every strategy. The
+    browser saw a proxy that answers and then does nothing.
+
+    A subclass of ClientAbortError keeps every existing handler's meaning
+    (a client-side outcome, never counted as a proxy failure) while
+    letting the watchdog name the cause.
+    """
+
+
+def _upstream_unavailable(self):
+    """True when a settled network condition says no upstream can be used:
+
+    * the network's own proxy (upstream) is configured and its circuit
+      breaker is currently OPEN (it refused every recent attempt), or
+    * the listen port that apps are being TOLD to use is not the one
+      actually bound.
+
+    Both would fail every CONNECT, so there is no honest 200 to send.
+    Deliberately conservative: no probe here, only facts already recorded.
+    """
+    try:
+        upstream = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
+        if upstream and self._up_circuit_open():
+            return True
+        live = getattr(self, "_lsock", None)
+        if live is not None:
+            try:
+                return int(live.getsockname()[1]) != int(self.cfg.port)
+            except (OSError, TypeError, ValueError, IndexError):
+                return False
+    except Exception:      # noqa: BLE001 - a watch must never break a tunnel
+        return False
+    return False
+
+
 # patchable for tests: adaptive backoff between DPI-killed attempts
 _SLEEP = time.sleep
+
+# HOW LONG THE CLIENT MAY WAIT FOR THE 200. No upstream is opened before the
+# tunnel acknowledges the CONNECT; a client that hears NOTHING for this long
+# is told the truth instead of waiting out its own (much longer) timeout. A
+# too-short window would break throughput on a slow mobile link/roaming, so
+# it is generous - it only exists so a hung relay cannot look like a dead
+# proxy indefinitely.
+_ACK_DEADLINE_S = 8.0
+# A failed upstream leaves nothing useful to say in the tunnel, and a browser
+# retries a CLOSED socket immediately: close after ONE silence window.
+_ACK_FAIL_S = 1.5
 
 
 class DpiReset(OSError):
@@ -989,7 +1043,7 @@ def _is_ip_literal(host):
 _CRED_WARNED = False      # module-level: note ONCE per session
 _AUTH_WARNED = False      # module-level: 407 warning ONCE per session
 
-_UP_FAIL_OPEN = 3         # consecutive dead-upstream attempts â†’ circuit opens
+_UP_FAIL_OPEN = 3         # consecutive dead-upstream attempts → circuit opens
 _UP_COOLDOWN = 20.0       # direct-failover window before a half-open probe
 
 
@@ -1026,7 +1080,7 @@ def _note_upstream_407(log, up):
         # password/username looked like a config field that was ignored.
         log.warn(
             "The network's own proxy REJECTED the configured credentials "
-            "(HTTP 407) — check the user:pass@ in Settings â†’ Upstream "
+            "(HTTP 407) — check the user:pass@ in Settings → Upstream "
             f"proxy for {target}. The credentials are sent only to that "
             "proxy (Proxy-Authorization: Basic) and never logged.")
         return
@@ -1035,7 +1089,7 @@ def _note_upstream_407(log, up):
         "HookIP chains without credentials, so connections through it "
         "fail. Fix: enter it as user:pass@"
         + target
-        + " in Settings â†’ Upstream proxy (HookIP then sends the "
+        + " in Settings → Upstream proxy (HookIP then sends the "
         "credentials to that proxy only).")
 
 
@@ -1055,12 +1109,24 @@ class ProxyServer:
         self.stats = stats
         self.pac_token = pac_token
         self.resolver = Resolver(cfg, log, chunk=cfg.fragment_size)
-        # PER-CONNECTION ack flag for the CONNECT tunnel: True once
+        # PER-CONNECTION ack state for the CONNECT tunnel: True once
         # "200 Connection established" reached the client. Thread-local
         # because one handler thread serves exactly one connection, and
         # the refusal path must never write a status line into a tunnel
         # the client already treats as TLS.
         self._ack_state = threading.local()
+        # ...AND AN ORDINARY SHARED OBJECT FOR THE WATCHDOG. The watchdog
+        # runs on its OWN thread (see _handle/_ack_watch), so everything it
+        # wrote into the thread-local above landed in storage the handler
+        # thread can never read. Measured consequence: `ran` read back as ""
+        # on the handler, so the "send a 502 when the upstream never came up"
+        # branch was DEAD CODE and every hung upstream closed the client with
+        # ZERO bytes after 8 s (the user's log: 33 "upstream still not
+        # connected", no status line, browsers showing a bare
+        # "connection closed"). A plain dict is visible to both threads; the
+        # per-connection lifecycle is already serialised (a thread-local is
+        # reset at the start of every _handle).
+        self._ack_cross = {}
         self._native_retired_logged = False   # the C++ helper fell back
         self._strat_pref = {}                 # host -> strategy that last worked
         self._strat_ts = {}                   # host -> epoch of the last put
@@ -1605,7 +1671,7 @@ class ProxyServer:
             r._last_udp_source = None
             r._last_nx_servers = []
         # the POOLED DoH SESSIONS were established over the OLD network:
-        # a Wi-Fiâ†’Ethernet (or VPN toggle) move leaves keep-alive TLS
+        # a Wi-Fi→Ethernet (or VPN toggle) move leaves keep-alive TLS
         # connections whose TCP route is gone — every lookup on them
         # would pay a failed request + fresh-session retry first. Same
         # discipline as clear_cache: checked-out conns are marked dead
@@ -1976,6 +2042,78 @@ class ProxyServer:
             self._conns.discard(csock)
 
     # ------------------------------------------------------------------
+    def _ack_watch(self, csock, host, port, stop=None):
+        """Hold the CONNECT's 200 until an upstream connection really exists.
+
+        WHY IT EXISTS (the "proxy on, internet off" state): the tunnel sent
+        `200 Connection established` as its FIRST act, then spent its
+        attempts on `_connect_with_alternates` - so an upstream that hung
+        left the client already told "established", waiting out its own
+        multi-second timeout on every request. MEASURED with a hanging
+        upstream: the 200 went out at 0.001 s and the socket was silent
+        for the full 10 s hello timeout.
+
+        A browser handed a CLOSED socket retries at once (and on another
+        connection), so a failed upstream is closed after one short
+        silence window; a relay that is merely SLOW also gets closed after
+        the longer deadline, with the real reason in the log. `.ran` in the
+        SHARED `_ack_cross` tells `_tunnel` which answer to give.
+
+        THIS RUNS ON ITS OWN THREAD, so it must read and write the shared
+        `_ack_cross` object only: the thread-local `_ack_state` it used
+        before gave it a private copy of `ready`/`skip`/`failed`, so its
+        verdict never reached the handler and the 502 branch that depends on
+        it could never fire.
+        """
+        ack = self._ack_cross
+        t0 = time.monotonic()
+        while not ack.get("skip", False) and not ack.get("ready", False):
+            # THE TUNNEL IS DONE (it raised, or it owns the status line).
+            # Without this the watchdog spun on its 20 ms tick forever after
+            # the tunnel returned - a daemon thread per connection burning
+            # CPU for the life of the session.
+            if stop is not None and stop.is_set():
+                return
+            # A settled condition that fails EVERY connection: stop waiting
+            if _upstream_unavailable(self):
+                ack["ran"] = "unavailable"
+                ack["sent"] = False
+                raise AckTimeout(
+                    f"{host}:{port} no upstream is usable right now (the "
+                    "network proxy is unreachable or the listen port "
+                    "changed) - not acknowledging the CONNECT")
+            waited = time.monotonic() - t0
+            if ack.get("failed", False):
+                if waited >= _ACK_FAIL_S:
+                    ack["ran"] = "failed"
+                    ack["sent"] = False
+                    raise AckTimeout(
+                        f"{host}:{port} no upstream connection could be "
+                        f"opened ({ack.get('reason') or 'unknown'}) - closed "
+                        f"instead of a tunnel that would silently hang")
+                _SLEEP(0.02)
+                continue
+            if waited >= _ACK_DEADLINE_S:
+                ack["ran"] = "deadline"
+                ack["sent"] = False
+                raise AckTimeout(
+                    f"{host}:{port} upstream still not connected after "
+                    f"{_ACK_DEADLINE_S:.0f} s - closed instead of leaving "
+                    "the client with a silent tunnel")
+            _SLEEP(0.02)
+        if ack.get("skip", False):
+            ack["ran"] = "skip"     # the tunnel path owns the status line
+            return
+        # The relay is genuinely connected (or about to be): acknowledge
+        try:
+            csock.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        except OSError as exc:
+            ack["sent"] = False
+            raise ClientAbortError(
+                f"{host}:{port} client aborted (gone before connect)") from exc
+        ack["sent"] = True
+        ack["ran"] = "sent"
+
     def _handle(self, csock):
         if not self._native_retired_logged and _native.refused_reason():
             # The runtime breaker retired the C++ helper (a DLL that keeps
@@ -2091,7 +2229,79 @@ class ProxyServer:
                 # measured with curl). The refusal below must only be
                 # written when the client has NOT been acknowledged.
                 self._ack_state.sent = False   # per-connection (thread-local)
-                ssock = self._tunnel(csock, host, port, _tail)
+                self._ack_state.ready = False
+                self._ack_state.skip = False
+                self._ack_state.ran = ""
+                self._ack_state.watch = True   # _tunnel may hold the 200
+                # THE WATCHDOG'S COPY: it runs on its own thread, so it can
+                # only see this shared dict (see _ack_watch). `watch` is
+                # mirrored here because the tunnel checks it too.
+                self._ack_cross.clear()
+                self._ack_cross.update(sent=False, ready=False, skip=False,
+                                       ran="", watch=True, failed=False)
+                # WATCHED, NOT EAGERLY ACKNOWLEDGED: the 200 must not go out
+                # before an upstream exists (see _ack_watch).
+                _ack_stop = threading.Event()
+
+                def _ack_watchdog(sock=csock, _h=host, _p=port, _stop=_ack_stop):
+                    try:
+                        self._ack_watch(sock, _h, _p, _stop)
+                    except AckTimeout as _exc:
+                        self.log.info(f"{_exc}")
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                    except (OSError, AttributeError, RuntimeError):
+                        pass          # the tunnel path handles its own socket
+
+                _ack_th = threading.Thread(target=_ack_watchdog, daemon=True)
+                _ack_th.start()
+                try:
+                    ssock = self._tunnel(csock, host, port, _tail)
+                finally:
+                    # the tunnel is done: no watchdog may touch the socket
+                    self._ack_state.skip = True
+                    # `skip` IS NOT MIRRORED INTO _ack_cross HERE. The shared
+                    # dict is the WATCHDOG's view, and "skip" is its exit
+                    # signal: publishing it from this finally made a watchdog
+                    # that was still waiting see "skip" and return WITHOUT a
+                    # verdict, so the 200 went out before any upstream existed
+                    # - the exact "200 then silence" state _ack_watch exists
+                    # to prevent. The stop event above is this thread's own
+                    # way to end the watchdog; only the tunnel itself marks
+                    # `skip` in _ack_cross, when it really owns the answer.
+                    _ack_stop.set()
+                # A SLOW TUNNEL THAT IS STILL TRYING GETS ITS VERDICT: the
+                # watchdog stops at the deadline, and _tunnel may still be
+                # running its retry ladder. Wait a bounded moment for its own
+                # verdict before deciding, so a genuinely-hung upstream is
+                # told the truth instead of a premature status line.
+                try:
+                    _ack_th.join(timeout=0.25)
+                except (RuntimeError, AttributeError):
+                    pass
+                # THE WATCHDOG'S VERDICT LIVES IN `_ack_cross`, NOT in the
+                # thread-local. Read from there or this branch never fires:
+                # `ran` was written on the watchdog thread and read here as
+                # "" forever, so a hung upstream closed the client with ZERO
+                # bytes after 8 s instead of this 502.
+                _ack_ran = str(self._ack_cross.get("ran", "")
+                               or getattr(self._ack_state, "ran", ""))
+                _ack_sent = bool(self._ack_cross.get("sent", False)
+                                 or getattr(self._ack_state, "sent", False))
+                if _ack_ran in ("failed", "deadline", "unavailable") \
+                        and not _ack_sent:
+                    # The upstream never came up: the client was NOT told
+                    # "established", so the honest answer is still possible
+                    # while it is in HTTP mode. A 502 is what every browser,
+                    # curl and .NET dialog calls "the proxy is broken" - it
+                    # fails fast instead of waiting out its own timeout.
+                    try:
+                        csock.sendall(b"HTTP/1.1 502 Bad Gateway\r\n"
+                                      b"Connection: close\r\n\r\n")
+                    except OSError:
+                        pass
                 # a SUCCESSFUL connection clears the repeat-failure cap
                 # (this runs after the connection ends, not instantly): a
                 # host that flapped once used to stay capped for its full
@@ -2106,7 +2316,7 @@ class ProxyServer:
                 # same host:port attribution the CONNECT branch has (bare
                 # relay errors from _plain_http would otherwise log with
                 # no host at all). Parse EXACTLY like _plain_http does:
-                # _parse_hostport on the full URI mis-parses (two colons â†’
+                # _parse_hostport on the full URI mis-parses (two colons →
                 # the whole URI as 'host') and the prefix would be garbage.
                 _hp = target.split("://", 1)
                 if len(_hp) == 2:
@@ -2128,7 +2338,7 @@ class ProxyServer:
             # relay's mid-transfer deaths raise bare OSErrors). Tag the
             # connection target on when the message does not already
             # carry it, so every warn stays host:port-complete by design.
-            # host empty (e.g. 'non-absolute URI target') â†’ no prefix: the
+            # host empty (e.g. 'non-absolute URI target') → no prefix: the
             # ValueError branch already names the target verbatim
             if opened and host and msg and \
                     not msg.startswith((f"{host}:{port}",
@@ -2715,6 +2925,23 @@ class ProxyServer:
         def _mark_tried(strategy, frag):
             tried_combos.add((strategy, None if strategy == "raw" else frag))
 
+        def _ack_failed(reason):
+            """Tell the watchdog no upstream exists: it closes the CONNECT
+            after one short silence window instead of letting the client
+            wait out its own timeout on a tunnel nothing serves."""
+            try:
+                self._ack_state.failed = True
+                self._ack_state.reason = str(reason)[:120]
+            except (AttributeError, RuntimeError):
+                pass
+            # THE WATCHDOG IS ANOTHER THREAD: publish the reason where it
+            # can actually see it (see _ack_watch / _ack_cross).
+            try:
+                self._ack_cross["failed"] = True
+                self._ack_cross["reason"] = str(reason)[:120]
+            except (AttributeError, TypeError, RuntimeError):
+                pass
+
         last_err = None
         attempt_errors = []
         saw_dpi = False
@@ -2724,11 +2951,28 @@ class ProxyServer:
         t_start = time.time()      # flap-retry budget: total elapsed across
                                    # attempts must stay under ~6 s
         try:
-            csock.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
-            # the client is now in tunnel mode: every later byte is
-            # PROTOCOL data, never an HTTP status line. Thread-local:
-            # one handler thread serves exactly one client connection.
-            self._ack_state.sent = True
+            # NOTHING IS ACKNOWLEDGED YET FOR A BROWSER TUNNEL (443): the
+            # `_ack_watch` armed by _handle sends the 200 only once an
+            # upstream connection really exists, and skips it for the
+            # banner protocol below (a server-first protocol never asks for
+            # one). EVERY OTHER PORT KEEPS ITS IMMEDIATE 200: a server-first
+            # protocol (SSH, IMAPS) and any client that waits for the
+            # status line before sending its hello must not be held, and
+            # holding them for a slow upstream is a regression this branch
+            # does not take.
+            if port == 443 and getattr(self._ack_state, "watch", False):
+                # a real _handle() is watching this CONNECT (see _ack_watch)
+                self._ack_state.ready = True
+                # ...and so the watchdog, on its own thread
+                self._ack_cross["ready"] = True
+            else:
+                self._ack_state.skip = True
+                self._ack_cross["skip"] = True
+                csock.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                # the client is now in tunnel mode: every later byte is
+                # PROTOCOL data, never an HTTP status line.
+                self._ack_state.sent = True
+                self._ack_cross["sent"] = True
         except OSError as exc:
             # client hung up before we could even acknowledge — WinError
             # 10053/10054 here used to be miscounted as a proxy failure
@@ -2833,7 +3077,11 @@ class ProxyServer:
                     f"{host}:{port} client sent no data (browser preconnect)")
             # server-first protocol (SSH/SMTP/FTP via CONNECT): the client
             # waits for the SERVER's banner. Try one unfragmented attempt
-            # and let the relay carry the banner back.
+            # and let the relay carry the banner back. NO 200: a tunnel one
+            # was established for is acknowledged by the caller BEFORE this
+            # point (see _handle), and a server-first client must never be
+            # handed a ClientHello-less success line it would read as data.
+            self._ack_state.skip = True
             return self._tunnel_once(csock, host, port, "raw", b"", excl,
                                      force_no_frag=True)
         # a host whose memory says "raw" only accepts unfragmented handshakes
@@ -3009,7 +3257,7 @@ class ProxyServer:
             if need_backoff:
                 # DPI middleboxes commonly kill IMMEDIATE reconnects (the
                 # retry looks like the same flow). A short escalating
-                # pause defeats that cheaply: 0.05 â†’ 0.1 â†’ 0.2 s, capped
+                # pause defeats that cheaply: 0.05 → 0.1 → 0.2 s, capped
                 # at 0.25 s (the 6 s overall budget still governs).
                 _SLEEP(min(0.05 * (2 ** (dpi_kills - 1)), 0.25))
                 need_backoff = False
@@ -3101,6 +3349,12 @@ class ProxyServer:
                 last_err = exc
                 attempt_errors.append(f"{strategy}: {exc}")
                 self.log.debug(f"{host}: attempt {attempt+1} ({strategy}) failed: {exc}")
+                if not _silent_handshake_dead(exc):
+                    # THE TCP CONNECT ITSELF DIED: no upstream exists on this
+                    # path, so the watchdog must stop waiting and close the
+                    # CONNECT (a DPI kill is different - the socket is up and
+                    # the retries are the whole point).
+                    _ack_failed(f"{strategy}: {exc}")
                 if getattr(exc, "refused", False):
                     # POLICY REFUSAL: the network's proxy answered CONNECT
                     # with 403/407 for THIS hostname. The DNS answer and the
@@ -3961,7 +4215,7 @@ class ProxyServer:
             # session. When the circuit is open (_UP_FAIL_OPEN consecutive
             # network-level failures) and failover is on, skip the dead
             # proxy and go direct for this request; after the cooldown one
-            # real attempt goes upstream again (half-open â†’ success closes).
+            # real attempt goes upstream again (half-open → success closes).
             # AN AUTHENTICATED UPSTREAM IS NEVER BYPASSED: user:pass@ means a
             # corporate proxy that REQUIRES the credentials. Going direct
             # there means every request leaves WITHOUT them - blocked, or
@@ -4080,7 +4334,7 @@ class ProxyServer:
                     # registry values and can only ever find them gone)
                     extra = (" — this network may REQUIRE its own proxy; "
                              "stop and start HookIP to re-detect it, or "
-                             "enter it in Settings â†’ Upstream proxy")
+                             "enter it in Settings → Upstream proxy")
                 if _os_refused(exc):
                     # THE OS SAID NO - say so. A restrictive firewall makes
                     # this the ONLY error of the session, and
@@ -4157,7 +4411,7 @@ class ProxyServer:
                 raise
 
             if first:
-                # Detect immediate RST/close (DPI kill) â†’ propagate to caller
+                # Detect immediate RST/close (DPI kill) → propagate to caller
                 # so the outer loop can retry with a different strategy.
                 # (Any error here propagates — swallowing it would relay on a
                 # dead socket instead of retrying.)
@@ -4378,7 +4632,7 @@ class ProxyServer:
                     if not data:
                         if s is server:
                             # request sent but zero bytes ever came back and
-                            # the upstream closed â†’ died mid-handshake;
+                            # the upstream closed → died mid-handshake;
                             # anything else is a normal end of stream
                             outcome = "server" if (sent and not down_progress) \
                                 else "ok"
@@ -4601,7 +4855,7 @@ class ProxyServer:
                         f"network proxy {_masked_up(upstream)} looks DEAD "
                         "(" + str(self._up_fail_n) + " failed attempts) — "
                         "trying DIRECT for " + str(int(_UP_COOLDOWN)) + "s "
-                        "per request until it answers again (Settings â†’ "
+                        "per request until it answers again (Settings → "
                         "Upstream proxy can turn this off)")
                 use_up = False          # fall through to the direct rebuild
             else:

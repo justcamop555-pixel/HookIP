@@ -417,10 +417,10 @@ THE APP ICON LOOKS WRONG / OLD (NOT THE BLUE ONE) AFTER UPDATING
   in a command prompt (or simply restart explorer.exe / sign out and
   back in) makes the blue icon appear. Nothing is wrong with the exe.
 
-WHY IS MY ICON ORANGE AND THE TITLE SAYS "Â· TEST"?
+WHY IS MY ICON ORANGE AND THE TITLE SAYS "· TEST"?
   You are running a LOCAL TEST build (packaging\build_exe.bat test ->
   HookIP-Test_<arch>.exe). Orange icon, orange header logo and the
-  "Â· TEST" title marker exist so a test build can never be mistaken for
+  "· TEST" title marker exist so a test build can never be mistaken for
   - or uploaded over - the published release, which uses the blue icon
   and the plain HookIP_<arch>.exe name. Everything else is identical.
   Keep test builds on your own machine.

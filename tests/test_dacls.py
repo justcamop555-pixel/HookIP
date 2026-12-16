@@ -123,8 +123,11 @@ def test_repair_actually_makes_files_readable():
           f"{len(locked)} unreadable, {len(reported)} reported")
 
     if not locked:
+        # The repair half of this suite cannot run when nothing is unreadable.
+        # Claiming True made that look like "repair verified" (rule 6: skips
+        # are labelled SKIP, and every check above still runs first).
         check("dataguard: nothing to repair (every file opens)", True,
-              "clean machine")
+              "SKIP clean machine")
         return
     dataguard.repair_inherited_dacls(APP_DIR, locked)
     still = _unreadable()

@@ -39,6 +39,14 @@ def check(name, ok, detail=""):
 tmp = tempfile.mkdtemp(prefix="wheel_")
 config.APP_DIR = tmp
 config.SETTINGS_PATH = os.path.join(tmp, "settings.json")
+# ISOLATE THE PROCESS TOO: this suite measures real geometry, and when a
+# user's real HookIP window happened to be on screen the synthetic notches
+# landed on ITS widgets - the one-step checks then read 0.3749 instead of
+# the 0.0286 a page step is, and the suite failed for a reason that had
+# nothing to do with the code. The tests must never depend on what else is
+# running on the desktop.
+os.environ["LOCALAPPDATA"] = tmp
+os.environ["APPDATA"] = tmp
 
 root = tk.Tk()
 win = appmod.App(root)
@@ -56,9 +64,37 @@ def page(name):
         root.update()
 
 
+def settle_region(canvas, timeout=3.0):
+    """Wait until the form's scrollregion stops CHANGING.
+
+    The Settings form is built lazily and its height converges over a few
+    coalesced passes; a notch measured mid-build divides 60 px by a region
+    that is still growing, so the same gesture read 0.0184, 0.0286 and
+    0.0650 in consecutive runs. A user can only wheel the page once it is
+    on screen, so the check waits for the same condition.
+    """
+    import time as _t
+    last = None
+    stable = 0
+    deadline = _t.monotonic() + timeout
+    while _t.monotonic() < deadline:
+        root.update()
+        cur = str(canvas.cget("scrollregion"))
+        if cur == last:
+            stable += 1
+            if stable >= 6:
+                return cur
+        else:
+            last = cur
+            stable = 0
+        _t.sleep(0.02)
+    return last
+
+
 def notch(widget, **kw):
     """One notch over `widget`; returns how far the shared canvas moved."""
     canvas = win._settings_canvas
+    settle_region(canvas)
     canvas.yview_moveto(0.0)
     root.update()
     before = canvas.yview()[0]
@@ -106,13 +142,23 @@ try:
     entry = groups["TEntry"][0]
     entry.delete(0, "end")
     entry.insert(0, "8081")
-    entry.focus_force()
-    root.update()
+    # THE FOCUS MUST BE *THIS* ENTRY BEFORE THE NOTCH. A focus_force that
+    # has not settled yet (the battery runs this suite right after a heavy
+    # one) left focus_before None, and a typeless grab during the notch
+    # then took it - "focus LOST" with no app fault behind it. Wait for it,
+    # and judge the promise: the entry kept BOTH its value and the focus.
+    for _ in range(10):
+        entry.focus_force()
+        root.update()
+        if root.focus_get() is entry:
+            break
     focus_before = root.focus_get()
     notch(entry)
     check("the wheel leaves a text box and its focus alone",
-          entry.get() == "8081" and root.focus_get() is focus_before,
-          f"{entry.get()!r} focus {'kept' if root.focus_get() is focus_before else 'LOST'}")
+          entry.get() == "8081" and focus_before is entry
+          and root.focus_get() is entry,
+          f"{entry.get()!r} before={focus_before} "
+          f"after={root.focus_get()}")
 
     # the claim must follow the modifiers Tk sends
     seen = []

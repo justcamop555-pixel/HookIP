@@ -9,9 +9,24 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from hookip import hotpath  # noqa: E402
 from hookip import tlsfrag as tf  # noqa: E402
 
 RESULTS = []
+
+
+def keeps_sni(parts, info):
+    """The ONE no-whole-hostname rule (hotpath), applied to real pieces.
+
+    The module-level helper this used to call is gone: the rule now has
+    ONE implementation, and the bridge and the Python planner both use
+    it."""
+    if not parts or info is None:
+        return False
+    s, e = info.get("sni_start"), info.get("sni_end")
+    if s is None or e is None:
+        return True
+    return not hotpath.pieces_carry_hostname([len(p) for p in parts], s, e)
 
 
 def check(name, cond, extra=""):
@@ -111,7 +126,7 @@ _unknown = tf.fragment(rec, "future-strategy", 2)
 _ui = tf.parse_client_hello(rec)
 check("unknown fragmentation strategy falls back safely",
       bool(_unknown) and b"".join(_unknown) == rec
-      and tf._parts_keep_sni(_unknown, _ui), str(len(_unknown)))
+      and keeps_sni(_unknown, _ui), str(len(_unknown)))
 tagged = rec + b"\x17\x03\x03\x00\x05hello"
 for strat in ("smart", "chunk", "random"):
     parts = tf.fragment(tagged, strat, 2)
@@ -122,12 +137,12 @@ check("parse offsets sane",
       info is not None and rec[info["sni_start"]:info["sni_end"]] == b"example.com"
       and info["host"] == "example.com" and info["total"] == len(rec))
 check("plan safety: a whole-SNI chunk is rejected",
-      info is not None and not tf._parts_keep_sni([rec], info))
+      info is not None and not keeps_sni([rec], info))
 if info is not None:
     _s, _e = info["sni_start"], info["sni_end"]
     _safe = [rec[:_s + 1], rec[_s + 1:_e], rec[_e:]]
     check("plan safety: split-SNI chunks accepted",
-          tf._parts_keep_sni(_safe, info) and b"".join(_safe) == rec)
+          keeps_sni(_safe, info) and b"".join(_safe) == rec)
 
 # SAFETY NET: a native parser that wrongly reports no SNI must not turn
 # fragmentation off for a valid hello. Force that native result and verify
@@ -158,7 +173,7 @@ if tf._native.available():
         _fp = tf.fragment(rec, "smart", 2)
         check("native planner exception falls back to Python",
               bool(_fp) and b"".join(_fp) == rec
-              and tf._parts_keep_sni(_fp, info),
+              and keeps_sni(_fp, info),
               str(len(_fp)))
     finally:
         tf._native.plan_smart = _native_plan

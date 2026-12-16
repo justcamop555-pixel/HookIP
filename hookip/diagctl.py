@@ -308,10 +308,30 @@ class DiagController:
                         pass
                 return
             _before = len(q)
-            q.push(lvl, message, app_version(),
-                   diagupload.install_id(self.cfg), self._context())
+            kept = q.push(lvl, message, app_version(),
+                          diagupload.install_id(self.cfg), self._context())
             if len(q) > _before:                 # a NEW row, not a merge
                 self.uploaded_this_session += 1
+            # A REPORT THAT IS NOT ON DISK IS LOST AT THE NEXT LAUNCH, and
+            # every toast in this module promises "nothing is lost". The
+            # row still lives in memory for this session, so this is a
+            # warning, not a failure - but the user must hear it while
+            # there is still time to act (free space, unlock the file,
+            # leave a synced folder). ONCE PER SESSION: a failing disk
+            # would otherwise log a line per error.
+            if kept is False and not getattr(self, "_queue_save_warned", False):
+                self._queue_save_warned = True
+                _log = self.log          # optional: a headless controller
+                try:
+                    if _log is not None:
+                        _log.warn("Error reports could not be written to "
+                                  "this PC's queue ("
+                                  + (getattr(q, "last_save_error", "")
+                                     or "unknown error")
+                                  + "). This session still holds them, but "
+                                  "they will not survive a restart.")
+                except Exception:      # noqa: BLE001
+                    pass
             # TELL THE SENDER THERE IS WORK. Without this the 60 s idle wait
             # in DiagSender._run() had to expire first, so a report sat on
             # disk for up to a minute after the error it describes - and

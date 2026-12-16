@@ -82,18 +82,23 @@ ART_PX_MAX = 33
 def _art_metrics(px):
     """(cell width, line height) of the art font at a pixel height.
 
-    Falls back to analytic estimates before Tk exists (a unit test, or a
-    very early call): 0.55 em per cell, 1.4 em per line for Consolas."""
+    THE PIXEL SIZE IS EXACT, THE FALLBACK IS NOT. Tk resolves a NEGATIVE
+    size in pixels directly, with no point scaling - measured on this
+    machine, Consolas at -20 px is 11 px per cell and 23 px per line,
+    i.e. 0.55 em and 1.15 em. The old fallback guessed 1.4 em per line,
+    so every call made before Tk existed over-estimated the height by
+    ~22 % and picked a smaller font than the room allowed. The fallback
+    only runs before Tk does (a unit test, or a very early call)."""
     try:
         f = tkfont.Font(family="Consolas", size=-int(px))
         return f.measure("0"), f.metrics("linespace")
     except (RuntimeError, tk.TclError):
         n = max(1, int(px))
-        return max(1, int(n * 0.55)), max(1, int(n * 1.4))
+        return max(1, int(round(n * 0.55))), max(1, int(round(n * 1.15)))
 
 
 def _art_chrome(px):
-    """(horizontal, vertical) pixels the card adds around the 64x13 art:
+    """(horizontal, vertical) pixels the card adds around the 64x14 art:
     the Text padding, the accent strip, the footer and its padding. Grows
     with the font so the fit is not optimistic at large sizes."""
     pad = max(14, px * 3 // 4)
@@ -102,7 +107,7 @@ def _art_chrome(px):
 
 def fit_art_px(avail_w, avail_h, cell=None, line=None,
                lo=ART_PX_MIN, hi=ART_PX_MAX, pad_w=None, pad_h=None):
-    """Largest pixel font height whose 64x13 art PLUS its chrome fits.
+    """Largest pixel font height whose 64x14 art PLUS its chrome fits.
 
     The card used to be one fixed 14 pt; on a 4K screen that is a stamp,
     and on an 800x600 netbook it can run off the work area.  This picks
@@ -122,6 +127,33 @@ def fit_art_px(avail_w, avail_h, cell=None, line=None,
                 and HEIGHT * line(px) + ch <= avail_h):
             best = px
     return best
+
+
+def usable_width(nb):
+    """Width in pixels the notebook actually gives a page - not `nb`'s own.
+
+    `winfo_width()` on a ttk.Notebook reports the WIDGET box, which the
+    notebook lays the pages INSIDE of: the tab strip (~28 px) and the
+    1 px border come off the top, the 5 px client border off each side.
+    A page therefore has ~11 px less than `winfo_width()` says. Fitting
+    the 64-column art to the notebook's width instead of the page's is
+    what made a resize pass through a size where the last two columns
+    were clipped. Falls back to the notebook width when no page exists."""
+    try:
+        w = int(nb.winfo_width())
+        h = int(nb.winfo_height())
+    except (AttributeError, tk.TclError):
+        return 640, 420
+    try:
+        idx = nb.index("current")
+        page = nb.nametowidget(nb.tabs()[idx]) if idx is not None else None
+        if page is not None and page.winfo_ismapped():
+            pw, ph = int(page.winfo_width()), int(page.winfo_height())
+            if pw > 40 and ph > 40:
+                return pw, ph
+    except (AttributeError, tk.TclError, IndexError):
+        pass
+    return max(0, w - 11), max(0, h - 28)
 
 
 def animations_enabled():
@@ -210,17 +242,23 @@ def art_text(parent, bg, fg, accent, muted, ok=None, teal=None,
 def disable_selection(t):
     """Make a read-only Text refusing to select anything.
 
-    The selection blue came from Tk's OWN class binding: a press on a Text
-    starts a selection even when the widget is disabled. Binding the same
-    sequences on the most specific bindtag ("Text") and returning "break"
-    stops Tk before its own handler starts the drag, so no selection is
-    ever created. The invisible selectbackground set above is the net
-    under that."""
+    The selection blue came from Tk's OWN class binding: a press on a
+    Text starts a selection even when the widget is disabled. The old
+    version bound `bind_class("Text", ...)` - the GLOBAL class binding
+    for EVERY Text in the process - so the launch splash, which is built
+    before the main window, silently made every Text in HookIP
+    unselectable: the Activity log could not be copied (there is a
+    "Copy all" button precisely because selecting the log is expected),
+    the FAQ answer could not be selected, and the report dialog's box
+    could not be edited. The fix binds the sequences on THIS widget
+    only (`add="+"` keeps any per-widget binding the caller already
+    made), and the invisible selectbackground set above stays as the net
+    under it."""
     for seq in ("<Button-1>", "<B1-Motion>", "<ButtonRelease-1>",
                 "<Double-Button-1>", "<Shift-Button-1>",
                 "<Control-Button-1>"):
         try:
-            t.bind_class("Text", seq, lambda e: "break")
+            t.bind(seq, lambda e: "break", add="+")
         except tk.TclError:
             pass
     try:
@@ -272,6 +310,11 @@ class Splash:
         self.painted_at = None
         self.step = 0
         self.detail = ""        # see note(): the real stage, one line
+        # HOW MANY START-UP STAGES THE APP HAS ANNOUNCED. settle() is
+        # called BEFORE each stage and only some of them announce a
+        # detail, so the stage count - not the clock - is what keeps the
+        # art advancing during the long ones (see settle()).
+        self.stages = 0
         self.closed = False
         win = tk.Toplevel(root)
         self.window = win
@@ -382,24 +425,44 @@ class Splash:
             return
         self.detail = detail
 
+    # The start-up stages the app announces, in order: session log, native
+    # helper, "creating tabs", "window styled". Each one is a real,
+    # roughly equal share of a launch, so the picture advances a quarter
+    # per stage.
+    STAGE_COUNT = 4
+
     def settle(self):
         """Called by the app between startup stages: repaint the splash
         WITHOUT pumping events (no re-entrancy into the half-built app).
-        Time-based like the Start overlay: a slow stage must not leave the
-        art frozen at 0% for the whole build."""
+
+        THE FRAME IS THE LATER OF TWO CLOCKS, and both exist for a reason:
+
+        * the wall clock - a slow stage must not leave the art frozen at
+          0 % for the whole build (a cold antivirus scan of ~150 widget
+          creations takes seconds);
+        * the STAGE count - the widget build is a SINGLE stage on this
+          machine (measured), so on a slow disk or a big DPI scale it
+          outlasts the clock's whole budget and the card sat on the 79 %
+          frame, bar crawling, with nothing visibly moving for seconds.
+          A stage boundary is real progress even when the clock has run
+          out.
+        """
         if self.closed:
             return
+        _n_stages = max(1, int(getattr(self, "STAGE_COUNT", 4)))
+        self.stages = min(getattr(self, "stages", 0) + 1, _n_stages)
         if not self.animate:
             # no frame stepping: hold one complete-looking frame
             self.step = LAST_PROGRESS_STEP
             self._paint(self.step)
             return
         base = self.painted_at if self.painted_at is not None else self.t0
+        by_clock = int((time.time() - base) / (TICK_MS / 1000.0))
+        by_stage = int(LAST_PROGRESS_STEP * self.stages / _n_stages)
         # NEVER reach the "ready" caption here: this runs while the app is
         # still being built. finish() plays the last frames once Start is
         # actually done.
-        self.step = min(int((time.time() - base) / (TICK_MS / 1000.0)),
-                        LAST_PROGRESS_STEP)
+        self.step = min(max(by_clock, by_stage), LAST_PROGRESS_STEP)
         self._paint(self.step)
         try:
             self.text.update_idletasks()

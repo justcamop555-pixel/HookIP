@@ -13,7 +13,6 @@ from . import native as _native
 _INVISIBLE = re.compile("[\x00-\x20\x7f-\x9f]")
 
 
-
 def _parse_client_hello_py(data, allow_partial=False):
     """Parse the first TLS record if it is a ClientHello.
 
@@ -263,19 +262,15 @@ def _ensure_sni_split(parts, head, info):
     return [p for p in out if p]
 
 
-def _parts_keep_sni(parts, info):
-    """Validate a native plan before using it: contiguous offsets
-    already checked by the bridge; this enforces the no-whole-SNI rule on
-    the actual returned chunks. A bad C++ plan falls back to Python."""
-    if not parts or info is None:
-        return False
-    s, e = info.get("sni_start"), info.get("sni_end")
-    if s is None or e is None:
-        return True
-    if e - s < 2:
-        return True
-    # ONE definition of the rule, shared with the planner's own guarantee
-    return hotpath.max_piece_in_hostname(parts, s, e) < e - s
+# REMOVED: _parts_keep_sni(). It was a THIRD entry point to the
+# no-whole-hostname rule (the bridge had one, the C++ helper had one),
+# and nothing called it - its docstring promised "a bad C++ plan falls
+# back to Python" while that fallback actually lives in the bridge. The
+# rule now has ONE implementation (hotpath.pieces_carry_hostname): the
+# bridge applies it to every native plan it accepts, and the Python path
+# ENFORCES it by construction (_ensure_sni_split splits any piece that
+# spans the hostname). A separate verifier in this module could only
+# have been a third copy that could drift.
 
 
 # Max sendall calls for ONE first flight: beyond this the effective
@@ -295,7 +290,7 @@ _FRAG_SEND_CAP = 128
 # caching machinery in hotpath stays for its own tested contract.
 
 
-def _cost_first(data, strategy, planned):
+def _cost_first(data, strategy, planned, info=None):
     """Trade the scatter for a coarse split while the machine is loaded.
 
     The app measures its OWN CPU/RAM share and mirrors the verdict into the
@@ -305,9 +300,21 @@ def _cost_first(data, strategy, planned):
     already ARE the cheap shapes, and a plan is only replaced by one that is
     strictly cheaper AND still lossless - a busy machine must get a
     weaker-looking-but-correct split, never a broken or unfragmented one.
+
+    `info` is the parse the plan was made from. Its hostname range is
+    handed to the helper so the cost-first plan can be checked with the
+    same no-whole-hostname rule as every other plan: the under-load plan
+    used to be validated for losslessness ONLY, so the one moment nobody
+    watches the shape of the first flight (the machine is busy) was also
+    the one moment a wrong plan could reach the wire.
     """
     if strategy in ("coarse", "chunk"):
         return planned
+    sni = None
+    if info:
+        s, e = info.get("sni_start"), info.get("sni_end")
+        if s is not None and e is not None:
+            sni = (int(s), int(e))
     try:
         # ASK THE LEVEL FIRST: plan_under_load() answers None (and counts a
         # "no plan" fallback) below level 2, which would report a Python
@@ -315,7 +322,7 @@ def _cost_first(data, strategy, planned):
         # Diagnostics. One atomic read costs ~0.16 us.
         if _native.load_level() < 2:
             return planned
-        cheap = _native.plan_under_load(data)
+        cheap = _native.plan_under_load(data, sni)
     except Exception:      # noqa: BLE001 - the native path is optional
         return planned
     if not cheap or len(cheap) >= len(planned):
@@ -350,6 +357,23 @@ _NATIVE_STRATEGIES = {"smart": 0, "chunk": 1, "random": 2, "coarse": 3}
 # None, and the plan is re-checked for losslessness below.
 _NATIVE_WINS = frozenset({"smart", "random"})
 
+# AND ONLY FOR A SMALL PIECE SIZE. The helper's advantage is that ONE
+# call replaces a per-piece randint + slice in Python, so it needs ENOUGH
+# pieces to pay for the crossing (measured 2.1 us for the call itself,
+# plus ~1.3 us of Python-side validation). With a LARGE configured
+# fragment size the plan has a handful of pieces and the Python planner
+# is the cheaper side - the table used to route those records to the
+# helper anyway, so a user on 64-byte fragments paid a crossing to be
+# SLOWER than the pure-Python path.
+#
+# Measured 2026-12-15 on this build (median of 11 rounds x 300 calls,
+# realistic 500 B and 1.7 KB post-quantum hellos, three hostnames):
+#   piece size  1 / 2 / 4  -> native wins or ties (0.99x - 1.85x)
+#   piece size 16         -> a wash (0.93x - 1.21x)
+#   piece size 64 / 255   -> PYTHON wins (0.63x - 1.04x)
+# The default (2) and the adaptive escalation (1-2) are safely inside.
+_NATIVE_MAX_CHUNK = 16
+
 
 def native_plan_strategy(data, strategy, chunk_size):
     """(info, parts) from the ONE combined native planner, or None.
@@ -361,6 +385,15 @@ def native_plan_strategy(data, strategy, chunk_size):
     from scratch"."""
     sid = _NATIVE_STRATEGIES.get(strategy)
     if sid is None or not data or strategy not in _NATIVE_WINS:
+        return None
+    # NOT FOR EVERY PIECE SIZE. The helper only pays off while the plan
+    # has enough pieces to cover the crossing (see _NATIVE_MAX_CHUNK): a
+    # large configured fragment size makes the Python planner the cheaper
+    # side, and the table must not send those records to the helper.
+    try:
+        if int(chunk_size) > _NATIVE_MAX_CHUNK:
+            return None
+    except (TypeError, ValueError):
         return None
     # NO available() GATE HERE. This used to return early when the helper
     # was unavailable, which skipped plan_any_strategy entirely - and that
@@ -377,24 +410,14 @@ def native_plan_strategy(data, strategy, chunk_size):
 
 
 def _py_smart_plan(data, info, n):
-    """Pure-Python ``smart`` plan: [(offset, length)] (see hotpath)."""
-    start, end = info["sni_start"], info["sni_end"]
-    span = []
-    if start:
-        span.append((0, start))
-    i = start
-    while i < end:
-        size = random.randint(1, n) if n > 1 else 1
-        size = min(size, end - i)
-        # NEVER the whole hostname: with n >= its length the first piece
-        # used to be the entire name (a fixed fingerprint AND no split)
-        if i == start and size == end - start and size >= 2:
-            size = random.randint(1, end - start - 1)
-        span.append((i, i + size))
-        i += size
-    if end < len(data):
-        span.append((end, len(data)))
-    return span
+    """Pure-Python ``smart`` plan: [(offset, length)] (see hotpath).
+
+    ONE implementation: hotpath.smart_plan holds it. This used to exist
+    twice - here and in hotpath (as python_plan) - and the two copies
+    could drift, so a change to the no-whole-hostname rule reached one
+    of them only."""
+    return hotpath.smart_plan(data, (info["sni_start"], info["sni_end"]),
+                               n, random.randint)
 
 
 def fragment(data, strategy="smart", chunk_size=2):
@@ -432,19 +455,19 @@ def fragment(data, strategy="smart", chunk_size=2):
     # the parts bound lives in hotpath (MAX_PLAN_PARTS), one rule for the
     # cache and for what is allowed onto the wire
     if parts_n and len(parts_n) <= hotpath.MAX_PLAN_PARTS:
-        # PROVE THE PLAN BEFORE IT REACHES A SOCKET. The bridge already
-        # checks the offsets are contiguous, but this branch used to trust
-        # that and return - while the docstring of _parts_keep_sni promised
-        # "a bad C++ plan falls back to Python". A future bridge change, or
-        # a helper that returns plausible offsets into the wrong buffer,
-        # would then put a malformed ClientHello on the wire with no
-        # Python second opinion. One join compares the pieces to the record
-        # the plan was made for; it is the same test hotpath.plan() applies
-        # and it costs ~0.4 us against the ~5 us call it guards.
+        # PROVE THE PLAN BEFORE IT REACHES A SOCKET. The bridge checks the
+        # plan twice - the pieces are the record (lossless) and no piece
+        # carries the whole hostname (hotpath.pieces_carry_hostname, the
+        # ONE rule) - but this branch re-checks the join itself, so a
+        # future bridge change, or a helper that returns plausible offsets
+        # into the wrong buffer, cannot put a malformed ClientHello on the
+        # wire with no Python second opinion. One join compares the pieces
+        # to the record the plan was made for; it costs ~0.4 us against
+        # the ~5 us call it guards.
         if b"".join(parts_n) != data:
             _native._note_fallback("not lossless")
         else:
-            parts_n = _cost_first(data, strategy, parts_n)
+            parts_n = _cost_first(data, strategy, parts_n, info)
             return parts_n
         # the native parse is still good: reuse it and plan in Python
         # below rather than paying a second parse for the same record.

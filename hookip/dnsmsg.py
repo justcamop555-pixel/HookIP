@@ -5,6 +5,7 @@ import struct
 
 TYPE_A = 1
 TYPE_AAAA = 28
+TYPE_PTR = 12
 
 
 def encode_query(name, qtype=TYPE_A, randomize_case=False):
@@ -231,6 +232,14 @@ def _parse_response_inner(data, qname=None):
         elif rtype == 5:  # CNAME — parse so callers can follow if needed
             cname, _ = _read_name(data, off - rdlen)
             raw.append((name, rtype, ttl, cname))
+        elif rtype == TYPE_PTR and rdlen:
+            # PTR — used by the DNS self-name probe (doh.self_name_probe:
+            # did a resolver answer about ITSELF or hand back a filter's
+            # block page?). Without this the answer parsed to nothing and
+            # an OpenDNS endpoint answered "no answer", which the probe
+            # correctly refuses to call a filter.
+            ptr, _ = _read_name(data, off - rdlen)
+            raw.append((name, rtype, ttl, ptr))
 
     if expect is None:
         return rcode, raw

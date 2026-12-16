@@ -82,7 +82,7 @@ for lvl in ("WARN", "ERROR", "warn", "error"):
 # ---- it must never raise, whatever a log line contains ---------------
 for junk in ("", None, 12345, "x" * 5000, "\x00\x01\x02",
              "bücher.de", "\\\\?\\C:\\very\\long\\path\\" * 40,
-             "a@b.c", "::1", "1.2.3.4", "%s %d {}", "日本語.example"):
+             "a@b.c", "::1", "1.2.3.4", "%s %d {}", "bücher.example"):
     try:
         D.scrub_message(junk, SALT)
         D.scrub_line("ERROR", junk, SALT)

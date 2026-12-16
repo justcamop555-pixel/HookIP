@@ -8,6 +8,144 @@ CREATE_NO_WINDOW = 0x08000000
 
 PROTOCOL_KEY = r"Software\Classes\hookip"
 
+# THE TOAST APP IDENTITY. Windows addresses a toast by an AppUserModelID
+# (AUMID) and only shows it when that id is KNOWN to the shell. A bare
+# CreateToastNotifier("<id>") for an id that was never registered still
+# returns without an exception - and the toast is silently dropped, which
+# is exactly the "some Windows never show our notifications" report:
+# Windows 10/11 differ, a fresh profile has no entry, and nothing in the
+# log ever said so.
+#
+# The id is registered for THIS USER (HKCU, zero admin) with a display
+# name and the icon/binary the Shell attributes the toast to, and the
+# process sets the very same string through SetCurrentProcessExplicit-
+# AppUserModelID (app.run does that too - the two MUST stay identical,
+# which tests/test_notify.py asserts).
+AUMID = "HookIP.Desktop"
+AUMID_KEY = r"Software\Classes\AppUserModelId" + "\\" + AUMID
+
+
+def register_aumid(exe_path=None):
+    """Make AUMID a shell-known app id for this user (HKCU, no admin).
+
+    Idempotent and best-effort: a failure never blocks a notification
+    (the toast path still tries), but a SUCCESS is what lets Windows
+    actually display it and lets the user find HookIP under
+    Settings > System > Notifications.
+    """
+    try:
+        import winreg
+        if exe_path is None:
+            exe_path = sys_executable()
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, AUMID_KEY) as k:
+            winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ,
+                              "HookIP")
+            # show it in the Windows notification settings list, so a user
+            # who muted us can turn it back on instead of reinstalling
+            winreg.SetValueEx(k, "ShowInSettings", 0, winreg.REG_DWORD, 1)
+            try:
+                exe_path = os.path.abspath(exe_path)
+                if os.path.isfile(exe_path):
+                    winreg.SetValueEx(k, "IconUri", 0, winreg.REG_SZ,
+                                      exe_path)
+                    with winreg.CreateKey(
+                            winreg.HKEY_CURRENT_USER,
+                            AUMID_KEY + r"\CustomActivator") as ck:
+                        winreg.SetValueEx(ck, "Executable", 0,
+                                          winreg.REG_SZ, exe_path)
+            except OSError:
+                pass
+        return True
+    except (OSError, ImportError, ValueError):
+        return False
+
+
+def notifications_allowed():
+    """(allowed, reason): will Windows actually DISPLAY a toast for us?
+
+    THREE THINGS SILENTLY SWALLOW A TOAST, and none of them raises:
+    the user's global toast switch (Settings > Notifications), our own
+    per-app entry being turned off, and a policy disabling toasts. The
+    old code could not tell "shown" from "discarded", so the app believed
+    it had notified somebody who saw nothing - the field report "some
+    Windows didn't respond to the notification". Reading the switches is
+    the only honest answer; it is advisory (a policy write can race it),
+    so `notify()` still sends regardless.
+    """
+    try:
+        import winreg
+    except ImportError:
+        return True, ""
+    # a machine/user policy that turns toasts off wins over everything
+    for root, path, name in (
+            (winreg.HKEY_CURRENT_USER,
+             r"Software\Policies\Microsoft\Windows\Explorer",
+             "NoNotificationCenter"),
+            (winreg.HKEY_LOCAL_MACHINE,
+             r"SOFTWARE\Policies\Microsoft\Windows\CurrentVersion"
+             r"\PushNotifications",
+             "NoToastApplicationNotification")):
+        try:
+            with winreg.OpenKey(root, path) as k:
+                if winreg.QueryValueEx(k, name)[0]:
+                    return False, "a Windows policy has turned notifications off"
+        except OSError:
+            pass
+    try:
+        with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion"
+                r"\PushNotifications") as k:
+            enabled = winreg.QueryValueEx(k, "ToastEnabled")[0]
+            if int(enabled) == 0:
+                return False, "notifications are switched off in Windows Settings"
+    except (OSError, ValueError, TypeError):
+        pass
+    # the per-app switch: 0/absent = on, 1 = muted for this app id
+    try:
+        with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Notifications"
+                r"\Settings\\" + AUMID) as k:
+            for name in ("Enabled", "NOC_GLOBAL_SETTING_TOASTS_ENABLED"):
+                try:
+                    if int(winreg.QueryValueEx(k, name)[0]) == 0:
+                        return False, ("notifications are muted for HookIP "
+                                       "in Windows Settings")
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return True, ""
+
+
+_AUMID_LOCK = threading.Lock()
+_AUMID_DONE = [False]
+
+
+def _ensure_aumid():
+    """Register AUMID and set the process id once per process.
+
+    The process id matters as much as the registry entry: a toast shown
+    from a process whose explicit AUMID differs from the id passed to
+    CreateToastNotifier is attributed elsewhere and can be suppressed by
+    that app's own notification settings. Both sides use AUMID.
+    """
+    with _AUMID_LOCK:
+        if _AUMID_DONE[0]:
+            return True
+        ok = register_aumid()
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                AUMID)
+        except (OSError, AttributeError, ImportError):
+            pass
+        # memoize even on failure: a broken registry must not cost a write
+        # attempt (and a lock) on every single toast
+        _AUMID_DONE[0] = True
+        return ok
+
 
 def ensure_protocol(exe_path=None):
     """Register hookip:// for this user (no admin) so toast clicks can open
@@ -204,6 +342,11 @@ def notify(title, message, timeout_s=8, cooldown_s=_COOLDOWN_S, force=False,
                 for k in [k for k, t in _last_fired.items() if t < cutoff]:
                     _last_fired.pop(k, None)
     try:
+        # THE ID MUST BE KNOWN TO THE SHELL FIRST. Registering is one cheap
+        # HKCU write per process (memoized below); without it Windows
+        # accepts Show() and drops the toast without a trace on a profile
+        # that never saw HookIP's notifications before.
+        _ensure_aumid()
         # verified live: a plain [System.DateTimeOffset] assignment
         # converts into the WinRT type PowerShell expects
         if expiration_min:
@@ -220,7 +363,7 @@ def notify(title, message, timeout_s=8, cooldown_s=_COOLDOWN_S, force=False,
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
 $xml.LoadXml('<toast activationType="protocol" launch="hookip:show" scenario="default"><visual><binding template="ToastGeneric"><text>{_esc(title)}</text><text>{_esc(message)}</text></binding></visual>{audio}</toast>')
 $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
-{expiration_line}[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('HookIP.Desktop').Show($toast)
+{expiration_line}[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{AUMID}').Show($toast)
 """
         # ENCODED COMMAND, no temp file. The old transport wrote a
         # plaintext .ps1 into the SHARED %TEMP% and spawned PowerShell
@@ -280,3 +423,34 @@ $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
             with _cooldown_lock:
                 _inflight.discard(key)
         return False
+
+
+_MUTE_WARNED = [False]
+
+
+def notify_checked(title, message, **kw):
+    """`notify()` plus HONESTY: returns (shown, reason).
+
+    THE APP USED TO TRUST True, and True only ever meant "a PowerShell
+    child was spawned". If Windows had toasts switched off, or HookIP
+    muted in Settings > Notifications, the child still exited 0 and the
+    toast was discarded - so a user who never saw a single notification
+    got no hint at all, and the activity log claimed the user was told.
+    This wrapper asks Windows first, logs the real reason ONCE per
+    session (not per toast - that would be a log storm), and still sends
+    so the switch cannot swallow the very toast that would explain it.
+    """
+    allowed, reason = notifications_allowed()
+    ok = notify(title, message, **kw)
+    if ok and not allowed and not _MUTE_WARNED[0]:
+        _MUTE_WARNED[0] = True
+        try:
+            from .logutil import Log
+            Log().warn(
+                f"Notifications could not be shown: {reason}. HookIP still "
+                "tried to send them — turn notifications back on in "
+                "Settings > System > Notifications (HookIP appears in the "
+                "list) to see them.")
+        except Exception:      # noqa: BLE001 - a warning must never raise
+            pass
+    return ok, ("" if allowed else reason)

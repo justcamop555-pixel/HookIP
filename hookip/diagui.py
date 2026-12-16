@@ -13,9 +13,60 @@ import tkinter as tk
 from tkinter import ttk
 
 from . import diagscrub, diagupload
+from .tooltips import Tooltip
 
 _SAMPLE = ("www.youtube.com:443 failed after TimeoutError; "
            "signed in as alice@school.edu on C:\\Users\\alice\\Desktop")
+
+
+def bind_wheel(pane):
+    """Let the MOUSE WHEEL and a TRACKPAD scroll `pane` (a Text).
+
+    These report windows live OUTSIDE the main app, so they never get the
+    app's wheel wiring - and the app EMPTIES Tk's own Text class wheel
+    binding (App._own_class_wheel) to stop double-scrolling its own panes.
+    That disarm is global to the interpreter, so a bare tk.Text here had
+    NO wheel handling at all: the scrollbar's thumb was the only way
+    through a long report (measured: a notch left the view at 0.000).
+
+    One handler owns the notch on both platforms (Windows/macOS send
+    <MouseWheel> with a +/-120 delta, X11 sends Button-4/Button-5), with
+    Shift for the sideways gesture. It never raises: a report window must
+    open even if a binding is refused.
+    """
+    def _notch(event):
+        try:
+            num = getattr(event, "num", 0)
+            # Tk 9.0.4/win32 reaches a <Button-4> script with num=8 and a
+            # <Button-5> script with num=9, and reports type '4' for BOTH.
+            # Testing `num in (4, 5)` alone therefore read every Button
+            # wheel event as "delta 0 -> force UP" and a scroll-down notch
+            # moved the report the wrong way (or nowhere, at the top).
+            if num in (4, 5):
+                up = num == 4
+            elif num in (8, 9):
+                up = num == 8
+            else:
+                delta = int(getattr(event, "delta", 0) or 0)
+                if not delta:
+                    return "break"
+                up = delta > 0
+            shift = bool(getattr(event, "state", 0) & 0x0001)
+            if shift:
+                pane.xview_scroll(-3 if up else 3, "units")
+            else:
+                pane.yview_scroll(-3 if up else 3, "units")
+        except (tk.TclError, AttributeError, TypeError, ValueError):
+            pass
+        return "break"
+
+    for _seq in ("<MouseWheel>", "<Button-4>", "<Button-5>",
+                 "<Shift-MouseWheel>", "<Shift-Button-4>", "<Shift-Button-5>"):
+        try:
+            pane.bind(_seq, _notch, add="+")
+        except (tk.TclError, AttributeError):
+            return pane
+    return pane
 
 
 def _wrap_for(screen_w: int) -> int:
@@ -168,6 +219,16 @@ def ask_consent(parent, salt, on_answer, context="", install_id=""):
     preview.insert("1.0", "Press “What exactly is sent?” to see the "
                            "message this would send.")
     preview.configure(state="disabled")
+    bind_wheel(preview)
+    # the preview is a real scrollable, selectable surface inside the
+    # dialog; it had no tip while every main-window control does.
+    Tooltip(preview,
+            "The exact message that would be sent if you share. It is the "
+            "real payload with personal details removed - read it before "
+            "choosing. You can scroll it if it is taller than the box.")
+    Tooltip(vsb,
+            "Scroll the example message. It only appears when the message "
+            "is longer than the box.")
 
     _SHOWN = "Hide the example"
     _HIDDEN = "What exactly is sent?"
@@ -196,6 +257,9 @@ def ask_consent(parent, salt, on_answer, context="", install_id=""):
             _pv_row.grid_remove()
             win.update_idletasks()
             toggle.configure(text=_HIDDEN)
+            toggle_tip.set_text(
+                "Show the exact message that would be sent, so you can "
+                "read it before deciding. Click again to hide the example.")
             win.geometry("")
             win.update_idletasks()
             _recentre()
@@ -240,6 +304,9 @@ def ask_consent(parent, salt, on_answer, context="", install_id=""):
         preview.configure(state="disabled", height=max(4, min(lines + 1, 20,
                                                                room)))
         toggle.configure(text=_SHOWN)
+        toggle_tip.set_text(
+            "Put the example message away and go back to the short card. "
+            "Your answer is not affected.")
         win.geometry("")
         win.update_idletasks()
         _recentre()
@@ -259,6 +326,12 @@ def ask_consent(parent, salt, on_answer, context="", install_id=""):
                        font=("Segoe UI", 9, "underline"), cursor="hand2",
                        command=_show)
     toggle.grid(row=4, column=0, sticky="w", pady=(4, 0))
+    # the label toggles between two texts, so the tip must move with it:
+    # one fixed tip would describe the opposite action half the time.
+    toggle_tip = Tooltip(toggle,
+                         "Show the exact message that would be sent, so you "
+                         "can read it before deciding. Click again to hide "
+                         "the example.")
 
     answered = {"done": False}
 
@@ -280,12 +353,26 @@ def ask_consent(parent, salt, on_answer, context="", install_id=""):
                        activebackground="#1f242d", font=("Segoe UI", 10),
                        padx=16, pady=6, cursor="hand2")
     no_btn.pack(side="right")
+    # A PRIVACY DECISION MUST EXPLAIN BOTH ANSWERS. These three controls
+    # carried no tooltip at all, while every control in the main window
+    # does (rule 4): the one dialog where a user is asked to make an
+    # irreversible-feeling choice was the least explained surface in the
+    # app. Each tip says what the button does AND what happens after, so
+    # neither answer can be mistaken for "close this".
+    Tooltip(no_btn,
+            "Keep error reports on this PC only. Nothing is uploaded. You "
+            "can change this later in Settings, and saying no will not be "
+            "asked of you again.")
     yes_btn = tk.Button(buttons, text="Share error reports",
                         command=lambda: _answer(True), bg="#3fb950",
                         fg="#0f1115", relief="flat", activebackground="#4fd060",
                         font=("Segoe UI", 10, "bold"), padx=18, pady=6,
                         cursor="hand2")
     yes_btn.pack(side="right", padx=(0, 10))
+    Tooltip(yes_btn,
+            "Send anonymous error reports so bugs can be found and fixed. "
+            "Only the error type and the app's own technical details are "
+            "sent - never your browsing history or any site you visited.")
 
     win.protocol("WM_DELETE_WINDOW", lambda: _answer(False))
     win.bind("<Escape>", lambda _e: _answer(False))
@@ -313,6 +400,64 @@ def failure_text(status) -> str:
     """
     err = str(status.get("last_error") or "")
     low = err.lower()
+    # A CLASSIFIED REASON COMES FIRST. hookip.reach turns the exception the
+    # sender already caught into "<kind>: <sentence> — <action>", which is
+    # strictly better than pattern-matching a raw stack string: it names
+    # the cause AND what the user can do. Matching the kind before the
+    # keyword branches also stops a sentence like "the connection was cut
+    # ... firewall" from being re-read as a timeout.
+    if ":" in err:
+        _kind, _rest = err.split(":", 1)
+        _k = _kind.strip().lower()
+        if _k in ("offline", "refused", "blocked_local", "timeout", "reset",
+                   "tls_scan", "portal", "dns_block", "tls_egress",
+                   "app_blocked", "no_internet", "captive", "radio_off",
+                   "no_link", "no_rule", "firewall_off"):
+            _why, _, _act = _rest.partition("—")
+            _why = _why.strip().rstrip(".")
+            _act = _act.strip()
+            if _k == "blocked_local":
+                _msg = ("Windows refused the connection from HookIP itself, "
+                        "so a firewall or antivirus is blocking HookIP.exe. ")
+            elif _k == "app_blocked":
+                # THE STRONGEST VERDICT: a rule names this exact app.
+                _msg = ("Windows Firewall has an outbound BLOCK rule for "
+                        "HookIP itself, so nothing this app sends can leave "
+                        "this PC. ")
+            elif _k == "captive":
+                _msg = ("The network is behind a sign-in or filter page "
+                        "(connected, but no internet). ")
+            elif _k == "radio_off":
+                _msg = ("The Wi-Fi radio is switched off and nothing else "
+                        "is online. ")
+            elif _k == "no_link":
+                _msg = "This PC has no network connection. "
+            elif _k == "no_internet":
+                _msg = ("Windows reports no internet on this network. ")
+            elif _k == "offline":
+                _msg = ("This PC has no working connection right now. ")
+            elif _k == "dns_block":
+                _msg = ("The server's name could not be looked up even though "
+                         "this PC is online, so DNS is being filtered. ")
+            elif _k in ("timeout", "reset"):
+                _msg = ("The connection to the reporting server was blocked "
+                        "or cut and nothing came back in time, which is what "
+                        "a firewall or a network filter does. ")
+            elif _k == "tls_scan":
+                _msg = ("A security product is scanning HTTPS, so the "
+                        "secure connection could not be trusted. ")
+            elif _k == "portal":
+                _msg = ("A login or filter page answered instead of the "
+                        "reporting server. ")
+            elif _k == "refused":
+                _msg = (f"The reporting server refused the connection"
+                        f"{' (' + _why + ')' if _why else ''}. ")
+            else:
+                _msg = f"{_why.capitalize() + '. ' if _why else ''}"
+            _msg += "Reports stay on this PC and are retried automatically."
+            if _act:
+                _msg += f" What helps: {_act}"
+            return _msg
     if "timeout" in low or "timed out" in low:
         return ("Could not reach the reporting server in time. A firewall "
                 "or filtered network is the usual cause. Reports stay on "
@@ -328,17 +473,50 @@ def failure_text(status) -> str:
     # "reset by peer"), 113 / 111 elsewhere - and none of the cases above
     # matches it, so the user got the generic sentence with no cause at
     # all. ure.error.reason is "reason: No route to host" style text.
+    # "urlopen error" USED TO BE IN THIS LIST and it is a WRAPPER: urllib
+    # prefixes it to EVERY transport failure, including a refused LOCAL
+    # proxy (HookIP's own port, stopped or restored too late) and a TLS
+    # reset by a school firewall. Measured on a machine with live Ethernet:
+    # a stale 127.0.0.1 proxy produced "This PC has no working connection
+    # right now" - the sentence the maintainer screenshotted while their
+    # connection was perfect. Only a genuine loss of route says that.
+    # WINDOWS WRITES "[WinError 10061]", NOT "errno 10061". Matching only
+    # the POSIX spelling meant the branch never fired on the platform this
+    # app ships for: every real refusal fell through to the generic
+    # sentence. Both spellings are checked now.
+    if ("no connection could be made" in low
+            or "actively refused" in low
+            or "errno 10061" in low or "winerror 10061" in low):
+        return ("HookIP could not reach the reporting server through the "
+                "proxy this PC is using (it was off or not listening). The "
+                "report is kept on this PC and retried directly. If it keeps "
+                "happening, stop and restart HookIP.")
+    # A RESET OR A BLACKHOLED ROUTE IS NOT "NO INTERNET". 10054 (reset by
+    # peer) and 10060 (timeout) are exactly what a school firewall or a
+    # captive portal does to a POST while the connection is perfectly
+    # usable for browsing - telling that user "this PC has no working
+    # connection" sends them to restart their router over nothing.
+    if ("reset by peer" in low
+            or "errno 10054" in low or "winerror 10054" in low
+            or "errno 10060" in low or "winerror 10060" in low
+            or "connection reset" in low or "connection aborted" in low
+            or "connection was forcibly closed" in low
+            or "unexpected eof" in low):
+        return ("The connection was cut after HookIP sent the report - a "
+                "firewall or filter in the middle is the usual cause. The "
+                "report is kept on this PC and retried automatically.")
     if ("network is unreachable" in low or "no route to host" in low
             or "network is down" in low
-            or "connection refused" in low
-            or "reset by peer" in low
-            or "errno 10051" in low or "errno 10054" in low
-            or "errno 10065" in low
-            or "errno 111" in low or "errno 113" in low
-            or "urlopen error" in low):
+            or "errno 10051" in low or "winerror 10051" in low
+            or "errno 10065" in low or "winerror 10065" in low
+            or "errno 111" in low or "winerror 111" in low
+            or "errno 113" in low or "winerror 113" in low):
         return ("This PC has no working connection right now, so the "
                 "report could not be sent. Reports stay on this PC and "
                 "are sent automatically once the connection returns.")
+    if "test guard" in low:
+        return ("Not sent: this is a test process, where the network is "
+                "disabled on purpose. Nothing was queued.")
     if "certificate" in low or "ssl" in low:
         return ("The secure connection to the reporting server was "
                 "intercepted, so HookIP refused to send. Reports stay on "
@@ -360,6 +538,40 @@ def failure_text(status) -> str:
     if "http 404" in low or "42p01" in low or "pgrst205" in low:
         return ("The reporting server has no place to store HookIP reports "
                 "(the table is missing). Reports stay on this PC.")
+    # A REFUSAL IS NOT "COULD NOT SEND". When the server ANSWERS with a
+    # status (HTTP 400 and friends) the connection was fine and the ROWS
+    # were rejected - a different problem with a different owner, and the
+    # one the user actually hit: 11 rows, "could not send" forever, on a
+    # perfect connection (PGRST102, a mixed-column batch). Saying only
+    # "could not send" hid that the server had answered at all.
+    import re as _re
+    _m = _re.search(r"http (\d{3})\s*(.*)", low)
+    if _m:
+        _code = _m.group(1)
+        _tail = _m.group(2).strip()
+        _tag = ""
+        for _cand in ("PGRST102", "PGRST205", "23502", "42501", "23514"):
+            if _cand.lower() in _tail:
+                _tag = _cand
+                break
+        if _tag == "PGRST102":
+            _why = ("the server refused the batch because the queued rows "
+                    "disagree about which columns they carry")
+        elif _tag == "42501":
+            _why = "the server does not allow adding reports with this key"
+        elif _tag == "23502":
+            _why = "a required column was empty in the batch"
+        elif _code.startswith("5"):
+            # a SERVER-side fault is not a refusal of our rows
+            return (f"The reporting server had a problem of its own "
+                    f"(HTTP {_code}). Nothing on this PC is wrong - the "
+                    "reports stay here and are retried automatically.")
+        else:
+            _why = "the server rejected the request"
+        return (f"The reporting server answered but refused the reports "
+                f"(HTTP {_code}: {_why}). Your connection is fine - nothing "
+                "is lost, the reports stay on this PC and are retried "
+                "automatically.")
     if err:
         return ("Could not send the reports. Reports stay on this PC and "
                 "are retried automatically.")
@@ -392,6 +604,17 @@ def status_text(ctl) -> str:
         why = failure_text(st)
         return (f"On — {q} waiting, but the server refused them. "
                 + (why if why else "Nothing is lost; kept on this PC."))
+    # A CEILING THE USER CANNOT SEE IS A SILENT LOSS. Past the per-session
+    # limit the app keeps logging locally and uploads nothing more, so the
+    # row must say WHY a new failure did not appear on the server.
+    #
+    # CHECKED BEFORE THE FAILURE BRANCHES: with the cap reached AND a failed
+    # send, the row used to promise "retried automatically" - which the cap
+    # makes false. A promise the app will not keep is worse than no line.
+    if st.get("capped"):
+        return (f"On — {st.get('cap', 60)} distinct failures reported this "
+                "run. New ones stay in the activity log until you restart "
+                "HookIP, so one broken machine cannot flood the server.")
     # A FAILING SENDER MUST SAY SO, even when it is not "blocked": a
     # timeout is exactly what a firewall produces, and the old text said
     # "sending shortly" forever.
@@ -405,13 +628,6 @@ def status_text(ctl) -> str:
         return f"On — {q} waiting, {when}."
     if st.get("failed") and not q:
         return f"On — nothing waiting. Last send failed: {failure_text(st)}"
-    # A CEILING THE USER CANNOT SEE IS A SILENT LOSS. Past the per-session
-    # limit the app keeps logging locally and uploads nothing more, so the
-    # row must say WHY a new failure did not appear on the server.
-    if st.get("capped"):
-        return (f"On — {st.get('cap', 60)} distinct failures reported this "
-                "run. New ones stay in the activity log until you restart "
-                "HookIP, so one broken machine cannot flood the server.")
     return "On — everything has been sent."
 
 def show_preview(parent, rows, salt, context="", install_id=""):
@@ -468,6 +684,8 @@ def show_preview(parent, rows, salt, context="", install_id=""):
                         activebackground="#2a303b", bd=0,
                         highlightthickness=0)
     txt.configure(yscrollcommand=_vb.set)
+    # a long report is read with the wheel, not by dragging this thumb
+    bind_wheel(txt)
     _vb.pack(side="right", fill="y")
     txt.pack(in_=_txt_row, side="left", fill="both", expand=True)
     txt.insert("1.0", payload)
@@ -484,8 +702,15 @@ def show_preview(parent, rows, salt, context="", install_id=""):
     except (tk.TclError, TypeError, ValueError, IndexError):
         pass
     txt.configure(state="disabled")
-    tk.Button(body, text="Close", command=win.destroy, bg="#1f242d",
-              fg="#e6edf3", relief="flat", activebackground="#2a303b",
-              padx=14, pady=4, cursor="hand2").pack(anchor="e", pady=(10, 0))
+    _close_btn = tk.Button(body, text="Close", command=win.destroy,
+                           bg="#1f242d", fg="#e6edf3", relief="flat",
+                           activebackground="#2a303b", padx=14, pady=4,
+                           cursor="hand2")
+    _close_btn.pack(anchor="e", pady=(10, 0))
+    # a plain "Close" says nothing about whether anything was sent; the tip
+    # makes clear this box only previews and that closing sends nothing.
+    Tooltip(_close_btn,
+            "Close this preview. Nothing is sent from here - this box only "
+            "shows what a report would contain.")
     win.bind("<Escape>", lambda _e: win.destroy())
     return win

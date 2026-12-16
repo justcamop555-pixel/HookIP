@@ -65,6 +65,17 @@ def _offline(*a, **k):
     raise urllib.error.URLError(OSError(10051, "Network is unreachable"))
 
 
+def _offline_direct(req):
+    """The proxy-free retry must be offline too, or the test proves nothing.
+
+    _send retries WITHOUT the system proxy (a dead local HookIP port must
+    not be reported as "no internet"), so a stub on urlopen alone is
+    bypassed by a real socket. Measured: this test got ok=True from the
+    live server while asserting an outage.
+    """
+    raise OSError(10051, "Network is unreachable")
+
+
 tmp = tempfile.mkdtemp(prefix="notify_")
 _saved_open = diagupload.urlopen
 diagupload.urlopen = _offline
@@ -72,6 +83,7 @@ try:
     ctl = diagctl.DiagController(Cfg(), tmp)
     q = diagupload.DiagQueue(os.path.join(tmp, "q.json"), salt="s")
     snd = diagupload.DiagSender(q, mode="now")
+    snd._open_direct = _offline_direct
     ctl.sender = snd
 
     # ---- 1. the press the user asked for is announced ----------------

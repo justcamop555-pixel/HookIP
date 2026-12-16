@@ -12,8 +12,13 @@
 #include <random>
 
 static int failures = 0;
-static void check(const char* name, bool ok) {
-    std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
+static void check(const char* name, bool ok, const std::string& extra = "") {
+    std::fflush(stdout);      // a child process writing to a pipe block-
+                              // buffers its own output, so a printf from a
+                              // test would land AFTER the next PASS line
+    std::printf("%s %s%s%s\n", ok ? "PASS" : "FAIL", name,
+                extra.empty() ? "" : " ", extra.c_str());
+    std::fflush(stdout);
     if (!ok) ++failures;
 }
 static void put16(std::vector<unsigned char>& v, uint16_t x) {
@@ -24,6 +29,13 @@ static std::vector<unsigned char> hello(const std::string& host,
                                         bool zero_list = false,
                                         bool sni = true,
                                         bool zero_name = false) {
+    // A ClientHello EXTENSION is type(2) + length(2) + payload. This
+    // helper wrote only the 2-byte TYPE and the payload, so every fixture
+    // was malformed: the parser read ext_total from whatever followed
+    // (0, ln) and reported "an SNI-less hello". The suite then proved
+    // that a broken record parses consistently in both languages - never
+    // that a REAL hello does. (tests/test_native.py carries the same fix
+    // for the Python-side fixtures.)
     std::vector<unsigned char> ext;
     if (sni) {
         std::vector<unsigned char> e;
@@ -43,7 +55,7 @@ static std::vector<unsigned char> hello(const std::string& host,
         ext.insert(ext.end(), e.begin(), e.end());
     }
     put16(ext, 0x0017);
-    put16(ext, 0);
+    put16(ext, 0);                     // extension type 23, empty payload
     std::vector<unsigned char> hs;
     hs.push_back(0x01);
     hs.push_back(0); hs.push_back(0); hs.push_back(0);  // patched below
@@ -132,6 +144,19 @@ static int cli(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     if (argc > 1) return cli(argc, argv);
+    // STATIC PLAN BUFFERS, not per-block stack arrays: the old function
+    // had several 4096-entry pairs live at once - more than a quarter of a
+    // megabyte of stack - which Visual Studio's analyzer reports as C6262
+    // (a stack-usage warning /WX turns into an error). The plans are only
+    // read as soon as each block is computed, so shared buffers are fine.
+    static uint32_t s_offs[4096];
+    static uint32_t s_lens[4096];
+    static uint32_t s_offs_mirror[4096];      // plan A (hookip_plan)
+    static uint32_t s_lens_mirror[4096];
+    static uint32_t s_offs_strategy[4096];    // plan B (hookip_plan_strategy)
+    static uint32_t s_lens_strategy[4096];
+    static uint32_t s_offs_spare[4096];       // a third, independent plan
+    static uint32_t s_lens_spare[4096];
     check("ABI version", hookip_native_abi() == 1);
     check("spring curve endpoints 0..1",
           hookip_spring01(0.0) == 0.0 && hookip_spring01(1.0) == 1.0);
@@ -190,7 +215,8 @@ int main(int argc, char** argv) {
     // Native chunk planner: contiguous, lossless, and never one chunk
     // carrying the whole SNI (including a chunk size larger than the host).
     for (uint32_t cs : {0u, 1u, 2u, 255u, 100000u}) {
-        uint32_t offs[4096], lens[4096];
+        uint32_t* offs = s_offs;
+        uint32_t* lens = s_lens;
         int count = hookip_fragment_chunk(
             rec.data(), (uint32_t)rec.size(), cs, offs, lens, 4096);
         bool ok = count > 0;
@@ -206,6 +232,53 @@ int main(int argc, char** argv) {
         }
         std::printf("  chunk_size=%u chunks=%d\n", cs, count);
         check("fragment plan: contiguous, lossless, SNI-safe",
+              ok && pos == rec.size());
+    }
+
+    // ONE PLANNER: every entry point that can produce a chunk plan must
+    // produce the SAME plan. They used to be separate copies (the old
+    // chunk planner built a second std::vector), so they could disagree
+    // about the shape of the first flight - and the Python side compares
+    // the helper's plan with its own.
+    {
+        uint32_t* fo = s_offs;
+        uint32_t* fl = s_lens;
+        uint32_t* go = s_offs_mirror;
+        uint32_t* gl = s_lens_mirror;
+        uint32_t* po = s_offs_strategy;
+        uint32_t* pl = s_lens_strategy;
+        HookipHelloInfo fi{}, gi{}, pi{};
+        const int fc = hookip_fragment_chunk(rec.data(), (uint32_t)rec.size(),
+                                              2, fo, fl, 4096);
+        const int gc = hookip_plan(1, rec.data(), (uint32_t)rec.size(), 0, 2,
+                                   &gi, go, gl, 4096) - 1;
+        const int pc = hookip_plan_strategy(1, rec.data(),
+                                            (uint32_t)rec.size(), 0, 2, &pi,
+                                            po, pl, 4096) - 1;
+        bool same = fc == gc && gc == pc;
+        for (int i = 0; same && i < fc; ++i)
+            same = (fo[i] == go[i] && fo[i] == po[i] &&
+                    fl[i] == gl[i] && fl[i] == pl[i]);
+        check("the chunk plan is the SAME through every entry point", same);
+        // and the compatibility entry point keeps the same CONTRACT. The
+        // 'smart' plan draws its piece sizes at random, so two calls are
+        // not byte-identical - what must hold is the shape: lossless,
+        // contiguous, and no piece carrying the whole hostname.
+        uint32_t* ao = s_offs_spare;
+        uint32_t* al = s_lens_spare;
+        HookipHelloInfo ai{};
+        const int ac = hookip_plan(0, rec.data(), (uint32_t)rec.size(), 0, 2,
+                                   &ai, ao, al, 4096);
+        bool ok = ac >= 2;
+        uint32_t pos = 0;
+        for (int i = 0; ok && i < ac - 1; ++i) {
+            if (al[i] == 0 || ao[i] != pos || ao[i] + al[i] > rec.size())
+                ok = false;
+            if (ao[i] <= ai.sni_start && ai.sni_end <= ao[i] + al[i])
+                ok = false;              // whole hostname in one piece
+            pos = ao[i] + al[i];
+        }
+        check("the compatibility planner keeps the plan contract",
               ok && pos == rec.size());
     }
 
@@ -252,7 +325,8 @@ int main(int argc, char** argv) {
               hookip_parse_client_hello(part2.data(), (uint32_t)part2.size(),
                                         1, &pi) == 1
               && pi.total <= part2.size() && pi.sni_end <= part2.size());
-        uint32_t po[4096], pl[4096];
+        uint32_t* po = s_offs_spare;
+        uint32_t* pl = s_lens_spare;
         HookipHelloInfo ci2{};
         int c2 = hookip_plan(1u, part2.data(), (uint32_t)part2.size(), 1, 2u,
                              &ci2, po, pl, 4096u);
@@ -263,7 +337,8 @@ int main(int argc, char** argv) {
         // BOTH strategies must answer on the same record: one that silently
         // returned 0 would make Python fall back per connection.
         for (uint32_t strat : {0u, 1u}) {
-            uint32_t s0[4096], s1[4096];
+            uint32_t* s0 = s_offs_spare;
+            uint32_t* s1 = s_lens_spare;
             HookipHelloInfo ci{};
             (void)hookip_plan(strat, rec.data(), (uint32_t)rec.size(), 0,
                               2u, &ci, s0, s1, 4096u);
@@ -325,8 +400,8 @@ int main(int argc, char** argv) {
         big.push_back(0xAA);
         big.push_back(0xBB);
         HookipHelloInfo li{};
-        uint32_t offs[64]{};
-        uint32_t lens[64]{};
+        uint32_t* offs = s_offs;
+        uint32_t* lens = s_lens;
         int pr = hookip_plan_load(big.data(), (uint32_t)big.size(), 2,
                                   offs, lens, 64);
         bool ok = pr >= 2 &&
@@ -387,6 +462,207 @@ int main(int argc, char** argv) {
     // a FAILING self-test must be reported per-stage, not as a bare 1
     check("hookip_selftest returns 0 (not just truthiness)",
           hookip_selftest() == 0);
+
+    // ---- ROUND 2: invariants found by reading the source ---------------
+    // Every block below guards a contract the Python bridge relies on but
+    // the suite above never exercised. A silent violation in any of them
+    // reaches the wire as a UNFRAGMENTED hello (DPI sees the hostname) or
+    // as a wrong byte order, so they are asserted here, in the binary the
+    // bridge links against.
+
+    // A PARTIAL RECORD MUST NOT REPORT A DECLARED LENGTH IT NEVER GOT.
+    // `total` is validated by Python against the received length; a parser
+    // that answered the record header's length would be rejected there and
+    // every truncated hello would silently lose its fragmentation.
+    {
+        bool ok = true;
+        for (uint32_t cut_len = 6; cut_len <= 40; ++cut_len) {
+            std::vector<unsigned char> cut_rec(rec.begin(),
+                                               rec.begin() + (size_t)cut_len);
+            HookipHelloInfo ci{};
+            const int rc = hookip_parse_client_hello(cut_rec.data(), cut_len, 1,
+                                                     &ci);
+            if (rc == 1 && ci.total > cut_len) ok = false;
+            if (rc == 4 - 4 + 0 && ci.total != 0) ok = false;
+        }
+        check("partial parse never reports bytes it did not receive", ok);
+    }
+
+    // A REJECTED RECORD LEAVES `out` ZEROED. Callers reuse one struct.
+    {
+        HookipHelloInfo dirt{};
+        dirt.total = 999;
+        dirt.sni_start = 999;
+        dirt.sni_end = 999;
+        dirt.has_sni = 1;
+        const unsigned char garbage[6] = {0x16, 0x03, 0x01, 0x00, 0x10, 0x02};
+        const int rc = hookip_parse_client_hello(garbage, 6, 0, &dirt);
+        check("a rejected record zeroes the caller's struct",
+              rc == 0 && dirt.total == 0 && dirt.sni_start == 0 &&
+              dirt.sni_end == 0 && dirt.has_sni == 0);
+    }
+
+    // CAPACITY IS A CONTRACT, NOT A HINT. When the plan plus the extra
+    // hostname-cut piece does not fit, the answer must be "no plan"
+    // (Python then plans), never a plan that instead hands DPI the whole
+    // hostname or quietly drops the tail of the record.
+    {
+        uint32_t* offs = s_offs;
+        uint32_t* lens = s_lens;
+        // baseline: how many pieces does each strategy really need?
+        for (uint32_t strat = 0; strat <= 3; ++strat) {
+            HookipHelloInfo bi{};
+            const int need = hookip_plan_strategy(
+                strat, rec.data(), (uint32_t)rec.size(), 0, 2, &bi, offs,
+                lens, 4096) - 1;
+            bool ok = need >= 2;
+            for (uint32_t cap = 1; ok && cap < (uint32_t)need; ++cap) {
+                HookipHelloInfo ci{};
+                uint32_t* o = s_offs;
+                uint32_t* l = s_lens;
+                const int rc = hookip_plan_strategy(
+                    strat, rec.data(), (uint32_t)rec.size(), 0, 2, &ci, o, l,
+                    cap);
+                // either "no plan" or a COMPLETE, SNI-safe plan that fits
+                if (rc == 0) continue;
+                uint32_t pos = 0;
+                for (int i = 0; i < rc - 1; ++i) {
+                    if (pos != o[i] || l[i] == 0 ||
+                        o[i] + l[i] > rec.size()) { ok = false; break; }
+                    if (i >= (int)cap) { ok = false; break; }
+                    if (o[i] <= ci.sni_start && ci.sni_end <= o[i] + l[i])
+                        ok = false;              // whole hostname in a piece
+                    pos = o[i] + l[i];
+                }
+                if (pos != rec.size()) ok = false;   // bounded plan lost bytes
+            }
+            std::printf("  strategy=%u pieces=%d\n", strat, need);
+            check("a too-small capacity yields no plan, never a partial one", ok);
+        }
+    }
+
+    // GARBAGE AND NO-SNI ARE NOT "PARSED, NO PLAN" - the bridge reads
+    // 0 as "declined" and falls back for the WHOLE record.
+    {
+        const unsigned char junk[3] = {0x16, 0x03, 0x01};
+        HookipHelloInfo gi{};
+        uint32_t o[8], l[8];
+        check("the strategy planner declines garbage",
+              hookip_plan_strategy(0, junk, 3, 0, 2, &gi, o, l, 8) == 0);
+        auto no_sni2 = hello("", false, false);
+        HookipHelloInfo ni{};
+        check("the strategy planner declines a no-SNI hello "
+              "(the Python planner owns it)",
+              hookip_plan_strategy(0, no_sni2.data(), (uint32_t)no_sni2.size(),
+                                    0, 2, &ni, o, l, 8) == 0);
+
+        // THE UNDER-LOAD PLANNER follows the same rules.
+        hookip_set_load(2);
+        HookipHelloInfo li{};
+        check("the under-load planner declines garbage",
+              hookip_plan_load(junk, 3, 2, o, l, 8) == 0);
+        check("the under-load planner declines a no-SNI hello",
+              hookip_plan_load(no_sni2.data(), (uint32_t)no_sni2.size(), 2, o,
+                               l, 8) == 0);
+        hookip_set_load(0);
+        check("the under-load planner declines while the machine is cold",
+              hookip_plan_load(rec.data(), (uint32_t)rec.size(), 2, o, l, 8)
+              == 0);
+    }
+
+    // EVERY PLANNER'S SHAPE, per strategy (not only "lossless").
+    {
+        uint32_t* o = s_offs;
+        uint32_t* l = s_lens;
+
+        // smart: the first piece is exactly the bytes before the hostname,
+        // and the last record piece ends where the record does.
+        HookipHelloInfo si{};
+        const int sc = hookip_plan_strategy(0, rec.data(), (uint32_t)rec.size(),
+                                            0, 2, &si, o, l, 4096) - 1;
+        check("smart plan: prefix piece is exactly the pre-SNI bytes",
+              sc >= 3 && o[0] == 0 && l[0] == si.sni_start,
+              std::to_string(sc));
+        // coarse: ~1400-byte pieces THROUGH THE RECORD; everything AFTER
+        // it rides as one trailing piece by design (add_trailing), so the
+        // bound applies to the pieces before `total`, not to the tail.
+        HookipHelloInfo ci{};
+        std::vector<unsigned char> big = rec;
+        big.resize(6000, 0x41);                 // trailing application bytes
+        const int cc = hookip_plan_strategy(3, big.data(), (uint32_t)big.size(),
+                                            0, 2, &ci, o, l, 4096) - 1;
+        bool coarse_ok = cc >= 2 && ci.total == rec.size();
+        uint32_t seen = 0;
+        std::printf("  coarse pieces=%d total=%u\n", cc, ci.total);
+        for (int i = 0; coarse_ok && i < cc; ++i) {
+            if (l[i] == 0) coarse_ok = false;
+            if (seen < ci.total && l[i] > 1400) coarse_ok = false;
+            seen += l[i];
+        }
+        check("coarse plan: every in-record piece is <= 1400 bytes",
+              coarse_ok);
+        check("every strategy keeps the trailing bytes (lossless tail)",
+              seen == big.size());
+    }
+
+    // THE CLI BRIDGE ON EMPTY INPUT: the Python suite writes a fixture
+    // file, and an empty one must print zeroed offsets, not stack garbage.
+    {
+        HookipHelloInfo ei{};
+        const int rc = hookip_parse_client_hello(nullptr, 0, 1, &ei);
+        check("an empty record is declined with a zeroed struct",
+              rc == 0 && ei.total == 0 && ei.sni_start == 0 && ei.sni_end == 0
+              && ei.has_sni == 0);
+    }
+
+    // A server_name extension with NO payload (type + length only) is legal
+    // and must not fabricate a hostname: writing this extension is exactly
+    // where the builder above used to drop the type/length header.
+    {
+        std::vector<unsigned char> ext;
+        put16(ext, 0);                     // extension type: server_name
+        put16(ext, 0);                     // ... with no payload at all
+        put16(ext, 0x0017);
+        put16(ext, 0);
+        std::vector<unsigned char> hs;
+        hs.push_back(0x01);
+        hs.push_back(0); hs.push_back(0); hs.push_back(0);
+        hs.push_back(3); hs.push_back(3);
+        for (int i = 0; i < 32; ++i) hs.push_back(0x11);
+        hs.push_back(0);
+        put16(hs, 2); hs.push_back(0x13); hs.push_back(0x01);
+        hs.push_back(1); hs.push_back(0);
+        put16(hs, (uint16_t)ext.size());
+        hs.insert(hs.end(), ext.begin(), ext.end());
+        uint32_t hlen = (uint32_t)hs.size() - 4;
+        hs[1] = (unsigned char)(hlen >> 16);
+        hs[2] = (unsigned char)(hlen >> 8);
+        hs[3] = (unsigned char)(hlen);
+        std::vector<unsigned char> rec_e;
+        rec_e.push_back(0x16); rec_e.push_back(3); rec_e.push_back(1);
+        put16(rec_e, (uint16_t)hs.size());
+        rec_e.insert(rec_e.end(), hs.begin(), hs.end());
+        HookipHelloInfo e{};
+        check("an empty server_name extension fabricates no hostname",
+              hookip_parse_client_hello(rec_e.data(), (uint32_t)rec_e.size(),
+                                        0, &e) == 1
+              && e.sni_end == e.sni_start,
+              std::to_string(e.sni_start) + "/" + std::to_string(e.sni_end));
+    }
+
+    // THE fixture canary for the C++ side: `hello()` must build a record
+    // BOTH parsers accept AND find the hostname in. It wrote a 2-byte
+    // extension header for a long time, and every plan check below then
+    // exercised the "no SNI" path while printing PASS.
+    {
+        HookipHelloInfo ci{};
+        auto good = hello("example.com");
+        const int rc = hookip_parse_client_hello(good.data(),
+                                                 (uint32_t)good.size(), 0, &ci);
+        check("fixture canary: hello() is a real ClientHello with the SNI",
+              rc == 1 && ci.has_sni && slice_is(good, ci, "example.com"),
+              std::to_string(rc) + "/" + std::to_string(ci.has_sni));
+    }
 
     std::printf("Summary: %s (%d failure(s))\n",
                 failures ? "FAIL" : "PASS", failures);

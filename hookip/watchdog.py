@@ -96,7 +96,50 @@ def _parse_backup(text):
     return None
 
 
-def _do_restore(backup_path, mem_backup, mem_vals=None):
+def _read_current_now():
+    """Windows' CURRENT proxy setting, or None when it cannot be read."""
+    try:
+        from .winproxy import read_current
+        return read_current()
+    except Exception:      # noqa: BLE001 - unreadable means "no evidence"
+        return None
+
+
+def _upon_live_proxy(cur):
+    """Is the machine USING a loopback proxy that really answers?
+
+    A LIVE third-party proxy (Clash, Fiddler, a local V2Ray) is someone
+    else's working configuration, not something HookIP may disable. Its
+    rescue may fix its OWN entry (or clear a dead one); it must never
+    switch off a server it did not configure. Evidence from the failing
+    check: pre=1|127.0.0.1:60990, post=0|127.0.0.1:60990 - the server
+    stayed, the proxy switch did not.
+    """
+    try:
+        _probe = cur
+        if not isinstance(_probe, dict):
+            # NOBODY READ IT YET: ask Windows. The rescue must never decide
+            # "there is nothing to protect" from a missing snapshot.
+            _probe = _read_current_now() or {}
+        if not _probe.get("ProxyEnable"):
+            return False
+        if _probe.get("AutoConfigURL"):
+            return False            # a PAC points elsewhere anyway
+        from .winproxy import is_dead_hookip_entry
+        _srv = str(_probe.get("ProxyServer") or "").strip()
+        if not _srv or _srv.lower() in ("none", "direct"):
+            # NO ADDRESS, SO NO SERVER TO PROTECT (Windows writes "none"
+            # for a direct setting): only a LOOPBACK address can be a live
+            # local proxy, and the DIRECT reset disables nothing that was
+            # already direct.
+            return False
+        return not is_dead_hookip_entry(_probe)
+    except Exception:      # noqa: BLE001 - never block a restore
+        return False
+
+
+def _do_restore(backup_path, mem_backup, mem_vals=None, cur=None,
+                apply_memory=True):
     """Restore the saved proxy settings, best effort.
 
     Order: (1) the backup file as-is, (2) rewritten from the in-memory
@@ -121,6 +164,14 @@ def _do_restore(backup_path, mem_backup, mem_vals=None):
     delays = (0.2, 0.4, 0.8, 1.6, 2.4, 3.2)
     for _i, _pause in enumerate(delays):
         try:
+            # A LIVE THIRD-PARTY PROXY ENDS THE WAIT AT ONCE. Without a
+            # backup file there is nothing to apply, and waiting ~10 s for
+            # one to appear is right only while HookIP's own dead entry is
+            # the one Windows is pointed at - when a proxy that ANSWERS is
+            # in use, the wait is pure delay before the caller's rescue.
+            if _upon_live_proxy(cur if cur is not None else
+                                _read_current_now()):
+                break
             if restore_from_file(backup_path):
                 return True
         except OSError:
@@ -133,7 +184,7 @@ def _do_restore(backup_path, mem_backup, mem_vals=None):
         # registry/DPAPI lock burned the whole retry budget instantly
         # instead of outlasting it
         time.sleep(_pause)
-    if isinstance(mem_vals, dict):
+    if isinstance(mem_vals, dict) and apply_memory and not _upon_live_proxy(cur):
         try:
             _write_proxy(mem_vals)
             # the direct-write path must clean up like restore_from_file
@@ -299,11 +350,31 @@ def _restore_and_notify(backup_path, mem_backup, parent_pid=0, reason=None,
     except OSError:
         owned = True                        # dedupe is an optimization —
         h_mutex = h_done = None             # restoring is the critical action
+    # WAS THE SETTING OURS WHEN THIS RESTORE STARTED? Without that evidence
+    # "the proxy is now direct" proves nothing (the machine may never have
+    # pointed at HookIP). READ BEFORE THE RETRIES, not after: _do_restore
+    # spends ~10 s retrying while a backup the crashing app was still
+    # writing becomes readable, and in that window another program can
+    # disable the proxy itself - reading afterwards then sees a plain
+    # "direct" setting and cannot tell "HookIP's dead entry was cleared for
+    # us" from "this PC was never proxied".
+    _was_ours_at_start = False
+    _cur_at_start = {}
     try:
-        restored = _do_restore(backup_path, mem_backup, mem_vals)
+        from .winproxy import read_current as _rc, \
+            is_dead_hookip_entry as _dead, looks_like_ours as _ours
+        _cur_at_start = _rc() or {}
+        _start_cur = _cur_at_start
+        _was_ours_at_start = bool(_dead(_start_cur) or _ours(_start_cur))
+    except Exception:      # noqa: BLE001 - evidence is best effort
+        _was_ours_at_start = False
+    try:
+        restored = _do_restore(backup_path, mem_backup, mem_vals,
+                               _cur_at_start)
     except OSError:
         restored = False
     _by_rescue = False
+    _already_direct = False
     if not restored:
         # DIRECT-CONNECTION RESCUE: nothing could be applied — no backup,
         # an unreadable one, or a file that never appeared. If Windows is
@@ -316,10 +387,60 @@ def _restore_and_notify(backup_path, mem_backup, parent_pid=0, reason=None,
         try:
             from .winproxy import read_current, is_dead_hookip_entry, \
                 remove_proxy
-            if is_dead_hookip_entry(read_current()):
-                remove_proxy()
+            _cur_now = read_current()
+            _dead_now = is_dead_hookip_entry(_cur_now)
+            _upon_live = _upon_live_proxy(_cur_now)
+            _applied = bool(
+                _upon_live and mem_vals is not None
+                and _do_restore(backup_path, mem_backup, mem_vals,
+                                apply_memory=False))
+            # CLEAR THE DEAD ENTRY. The comment above promises it ("clearing
+            # it is strictly better") but nothing performed it: the branch
+            # only set its flags, so a watchdog rescue left the very entry
+            # the user cannot browse through - measured `ok=True
+            # trapped=True` on a planted 127.0.0.1:<dead port> in a fresh
+            # process, which is exactly the state this rescue exists for.
+            # remove_proxy() switches the proxy OFF and KEEPS the written
+            # override/server values, so the user's own settings survive;
+            # a live third-party server is never touched (the dead test
+            # above answers False for it).
+            if _dead_now:
+                try:
+                    remove_proxy()
+                except OSError:
+                    pass
+            if _dead_now or _applied:
+                # A LIVE THIRD-PARTY PROXY IS NEVER SWITCHED OFF. The rescue
+                # only clears entries nobody answers; when the machine is
+                # USING a loopback proxy that DOES answer and HookIP has its
+                # own settings in memory, the answer is to put those back.
+                # (The memory path is why: the child can outlive the Start
+                # that wrote them, and writing them over a live server is
+                # the bug this branch exists for. Evidence: a check left
+                # pre=1|127.0.0.1:<live> post=0.)
                 restored = True
                 _by_rescue = True
+            elif _was_ours_at_start and not _cur_now.get("ProxyEnable") \
+                    and not _cur_now.get("AutoConfigURL"):
+                # SOMEONE ELSE ALREADY FIXED IT. _do_restore retries for
+                # ~10 s (an End task can land while the backup is still
+                # being written), and in that window Windows may switch to
+                # a DIRECT connection on its own: WinINET refreshes from
+                # its own copy, a VPN client (WARP, a corporate agent) or
+                # the user's own reset disables the proxy. The rescue then
+                # found "nothing to rescue" and the app announced
+                # "HookIP stopped but your settings could not be restored —
+                # press Restore internet" over a connection that was
+                # already working. Measured on this machine (WARP running):
+                # identical inputs returned ok=True once and ok=False twice.
+                #
+                # THIS NEEDS EVIDENCE A CONNECTION WAS REALLY RESTORED: the
+                # setting must have been OURS when the restore started. A
+                # machine that was simply on a foreign/direct configuration
+                # all along proves nothing about the crash restore, so the
+                # "action needed" answer stays for it.
+                restored = True
+                _already_direct = True
         except Exception:      # noqa: BLE001 - rescue is best effort
             pass
     if not restored and mem_backup:
@@ -365,6 +486,17 @@ def _restore_and_notify(backup_path, mem_backup, parent_pid=0, reason=None,
                 "applied, so Windows was set to a DIRECT connection. If you "
                 "use a corporate proxy, set it again in Windows.",
                 timeout_s=20, expiration_min=30)
+        elif _already_direct:
+            # TRUE BUT MODEST: the connection is direct because something
+            # else already switched it (WinINET refresh, a VPN client, the
+            # user). Claiming "your normal settings are back" would be
+            # wrong, and "action needed" would be a false alarm.
+            notify.notify(
+                "HookIP — internet is direct",
+                "HookIP stopped, and Windows is already on a DIRECT "
+                "connection, so there is nothing to restore. If you use a "
+                "corporate proxy, set it again in Windows.",
+                timeout_s=15, expiration_min=30)
         elif restored:
             if reason == "unresponsive":
                 notify.notify(

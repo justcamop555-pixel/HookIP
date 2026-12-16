@@ -11,6 +11,7 @@ import struct
 import subprocess
 import time
 import sys
+import ctypes
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -29,12 +30,18 @@ def check(name, cond, extra=""):
 
 
 def _hello(host, sni=True):
+    # A server_name extension is type(2) + length(2) + listlen(2) + entries.
+    # The header below is the WHOLE extension format; writing only the
+    # 2-byte listlen left the type/length fields off, so every fixture was
+    # malformed (the parser read ext_total from whatever followed) and the
+    # parity checks below compared "rejected" with "rejected". The suite is
+    # anchored by the parse checks above, which assert a REAL hello parses.
     name = host.encode("ascii")
     ext = b""
     if sni:
-        ext = (struct.pack(">HH", 0, len(name) + 5)
-               + struct.pack(">H", len(name) + 3)
-               + b"\x00" + struct.pack(">H", len(name)) + name)
+        entry = b"\x00" + struct.pack(">H", len(name)) + name
+        ext = (struct.pack(">HH", 0, len(entry) + 2)
+               + struct.pack(">H", len(entry)) + entry)
     ext += struct.pack(">HH", 0x0017, 0)
     body = (b"\x03\x03" + b"\x11" * 32 + b"\x00"
             + b"\x00\x02\x13\x01" + b"\x01\x00"
@@ -63,6 +70,48 @@ check("native: a source run tries its own build before Python.exe",
       str(_src_cands[:2]))
 
 exe = os.path.join(ROOT, "native", "build", "test_native.exe")
+# A STALE HELPER MAKES EVERY PARITY CHECK BELOW MEANINGLESS: the Python
+# bridge and the C++ suite would both describe a build nobody ships, and
+# the failure looks like a parser bug. build_native.bat is incremental, so
+# this costs nothing when the build is current - and when it is not, the
+# suite BUILDS it (the same command the release uses) instead of skipping.
+_NATIVE_SRCS = [os.path.join(ROOT, "native", name)
+                for name in ("hookip_native.cpp", "hookip_native.h",
+                             os.path.join("tests", "test_native.cpp"))]
+_NATIVE_OUT = [os.path.join(ROOT, "native", "build", name)
+               for name in ("HookIPNative.dll", "test_native.exe")]
+
+
+def _oldest(missing):
+    try:
+        return min(os.path.getmtime(p) for p in missing)
+    except OSError:
+        return None
+
+
+def _native_is_stale():
+    if not all(os.path.isfile(p) for p in _NATIVE_OUT):
+        return True
+    out = _oldest(_NATIVE_OUT)
+    src = _oldest(_NATIVE_SRCS) if all(os.path.isfile(p)
+                                       for p in _NATIVE_SRCS) else None
+    return out is None or src is None or src > out
+
+
+_stale = _native_is_stale()
+_build_out = ""
+if _stale:
+    print("native: the C++ helper is older than its sources - rebuilding "
+          "(packaging\\build_native.bat)", flush=True)
+    try:
+        _rb = subprocess.run(
+            ["cmd", "/c", os.path.join(ROOT, "packaging", "build_native.bat")],
+            capture_output=True, text=True, timeout=600, cwd=ROOT)
+        _build_out = (_rb.stdout or "")[-300:] + (_rb.stderr or "")[-200:]
+    except (OSError, subprocess.SubprocessError) as _exc:   # noqa: BLE001
+        _build_out = f"{type(_exc).__name__}: {_exc}"
+check("native: the C++ helper is not stale (built from the current "
+      "sources)", not _native_is_stale(), _build_out)
 # The standalone C++ suite does not depend on the Python bridge. Run it
 # even when the DLL is unavailable (HOOKIP_NATIVE=0, AV lock, wrong
 # bitness) so a C++ regression is still caught; the Python bridge checks
@@ -241,6 +290,22 @@ else:
             break
     check("native: parser parity with Python fallback", not mismatches,
           str(mismatches[:1]))
+    #
+    # CANARY: the fixtures must be REAL ClientHellos. This suite's builders
+    # (here and in native/tests/test_native.cpp) once wrote a 2-byte
+    # extension header, so every parity comparison below proved that two
+    # parsers agree on REJECTING a broken record. The anchor now asserts
+    # that the hello is accepted AND that its hostname is found.
+    _canary = tlsfrag._parse_client_hello_py(_hello("example.com")) or {}
+    check("native: fixture canary - the parity hello is a real ClientHello",
+          _canary.get("host") == "example.com"
+          and _canary.get("sni_end", 0) > _canary.get("sni_start", 0),
+          str(_canary))
+    _canary2 = tlsfrag._parse_client_hello_py(_hello("no-sni.example",
+                                                      sni=False)) or {}
+    check("native: fixture canary - the no-SNI hello parses without one",
+          _canary2.get("total") and _canary2.get("sni_start") is None,
+          str(_canary2))
     _zero_list = (struct.pack(">H", 3) + b"\x00" + struct.pack(">H", 0))
     _zero_ext = (struct.pack(">HH", 0, len(_zero_list)) + _zero_list
                  + struct.pack(">HH", 0x0017, 0))
@@ -451,6 +516,105 @@ else:
           native.split_copy(planning, [0xFFFFFFF0], [32], _out) is None, "")
     check("native: split copy refuses a zero-length chunk",
           native.split_copy(planning, [0], [0], _out) is None, "")
+    # AN UNUSABLE BUFFER IS A MALFORMED CALL, NOT A CRASH. The docstring
+    # promises None for every unusable input ("the plan is not
+    # disjoint/ordered/in bounds, in which case the caller must use the
+    # plain slicing path"), and this sits on the CONNECTION path: a raise
+    # here is an exception out of fragment() into the proxy's handler.
+    # Measured: out=None raised TypeError("object of type 'NoneType' has no
+    # len()") from the `len(out) < len(raw)` guard.
+    for _bad_label, _bad_out in (("None", None), ("empty", bytearray(0)),
+                                 ("str", ""), ("int", 7)):
+        try:
+            _r = native.split_copy(planning, [0], [1], _bad_out)
+            check(f"native: split copy survives an unusable buffer "
+                  f"({_bad_label})", _r is None, repr(_r))
+        except Exception as _exc:       # noqa: BLE001 - that is the failure
+            check(f"native: split copy survives an unusable buffer "
+                  f"({_bad_label})", False, f"{type(_exc).__name__}: {_exc}")
+
+    # The busy plan is ONE cut hostname piece plus ~1400-byte pieces plus a
+    # trailing piece, so it is SHORTER than the scatter it replaces. The
+    # bridge used to ask for exactly 8 slots: a record whose coarse plan
+    # needed 9 (a 10 KB body, one piece past the cut) was REFUSED, and the
+    # busy machine - the only state that asks for the cheap plan - kept
+    # the ~10-40-piece scatter it exists to avoid. Measured on the DEFAULT
+    # path (tlsfrag.fragment, strategy smart): a 80-byte hello answered
+    # "no plan" and fell back to the scatter. A bigger capacity is a
+    # REFUSAL-SAFE change: the helper never writes past what it needs, and
+    # the C++ suite asserts a too-small capacity yields no plan at all.
+    _head = _hello("example.com")
+    random.seed(0xB1)
+    _fallbacks = 0
+    for _pad in (0, 1400, 1400 * 3, 1400 * 6, 1400 * 7 + 40):
+        _rec = _head + b"A" * _pad
+        _normal = tlsfrag.fragment(_rec, "smart", 2)
+        native.set_load(2)
+        try:
+            _busy = tlsfrag.fragment(_rec, "smart", 2)
+        finally:
+            native.set_load(0)
+        if _busy == _normal:
+            _fallbacks += 1
+        _info = tlsfrag.parse_client_hello(_rec) or {}
+        check(f"native: a {len(_rec)}-byte first flight is CHEAPER under "
+              f"load ({len(_busy)} vs {len(_normal)} pieces)",
+              b"".join(_busy) == _rec and len(_busy) < len(_normal)
+              and _info.get("sni_start") is not None
+              and len(_busy) <= -(-len(_rec) // 1400) + 4,
+              str(len(_busy)))
+        check("native: the cold level is restored after the capacity check",
+              native.load_level() == 0, str(native.load_level()))
+    check("native: the cost-first plan never silently falls back to the "
+          "scatter", _fallbacks == 0, str(_fallbacks))
+
+    # THE RECORDS THE OLD CAPACITY (8 slots) REFUSED. Measured with the
+    # fixed bridge: every one of these answered None, because the plan
+    # needs one slot more than its coarse body count. The sweep is what
+    # makes this a regression check - the refusal boundary MOVES with the
+    # record length, and fragment() hides it behind a silent fallback.
+    _refused = []
+    for _size in (1400, 3000, 4000, 5600, 8400, 9800):
+        _rec = _head + b"B" * max(0, _size - len(_head))
+        native.set_load(2)
+        try:
+            _p = native.plan_under_load(_rec, (61, 72))
+        finally:
+            native.set_load(0)
+        if _p is None or b"".join(_p) != _rec:
+            _refused.append(_size)
+    check("native: the cost-first planner serves EVERY busy first flight "
+          "(no silent refusal)", not _refused, str(_refused))
+
+    # AND IT ASKS THE HELPER FOR ENOUGH ROOM. The capacity is a hard
+    # refusal in C++ (asserted there), so a fixed 8 made the bridge
+    # silently drop the plan for a ~1-3 KB first flight - the one the
+    # cost-first path exists for. The bound is derived from the record:
+    # one piece per 1400 bytes, plus the cut piece and the tail.
+    _asked = []
+    for _size in (300, 1400, 3000, 6000, 12000, 40000):
+        _need = max(8, _size // 1400 + 3)   # cut piece + coarse + tail
+        _got = native._load_plan_capacity(_size)
+        if _got < _need:
+            _asked.append((_size, _got, _need))
+    check("native: the cost-first request reserves a slot per 1400 bytes "
+          "(plus the cut piece and the tail)", not _asked, str(_asked))
+    check("native: the cost-first capacity stays bounded (no 64 KB array "
+          "per connection)",
+          all(native._load_plan_capacity(n) <= max(8, n // 1400 + 3)
+              for n in (0, 76, 1400, 40000, 65540)), "")
+
+    # A MALFORMED ARGUMENT IS "NOT SERVED", NOT AN EXCEPTION: split_copy
+    # sits on the connection path, and the caller expects None there.
+    for _bad in (([0, "x"], [10, 10]), ([None], [10]), ("ab", [2]),
+                 ([0], None), ([0], "ab")):
+        _r = None
+        try:
+            _r = native.split_copy(planning, _bad[0], _bad[1], _out)
+        except Exception as _exc:        # noqa: BLE001 - the point of the test
+            _r = f"raised {type(_exc).__name__}"
+        check(f"native: split_copy declines malformed plan {_bad!r}",
+              _r is None, str(_r))
 
     # CROSS-LANGUAGE BRIDGE: write Python-generated fixtures, ask the SAME
     # C++ test executable to parse/plan them, and compare with Python.
@@ -575,6 +739,32 @@ else:
                 pass
     check("native: combined plan bridge is lossless and SNI-safe",
           not plan_bad, str(plan_bad[:2]))
+    # DEGENERATE INPUT THROUGH THE BRIDGE. An empty or 2-byte fixture is the
+    # case where a native binary is most likely to print uninitialised
+    # stack values, and the Python side PARSES this output as the parser's
+    # answer. `HookipHelloInfo` must start zeroed on every path.
+    _degenerate = []
+    for _blob in (b"", b"\x16", b"\x16\x03\x01\x00\x05", b"\x00" * 8):
+        _tmp = tempfile.NamedTemporaryFile(delete=False)
+        try:
+            _tmp.write(_blob); _tmp.close()
+            for _flag in ("--parse", "--parse-partial"):
+                _cp = subprocess.run([exe, _flag, _tmp.name],
+                                     capture_output=True, text=True,
+                                     timeout=20)
+                _bits = (_cp.stdout or "").split()
+                if _cp.returncode != 0 or len(_bits) != 5:
+                    _degenerate.append((_flag, len(_blob), "exit/format",
+                                        _cp.returncode, _cp.stdout))
+                elif tuple(map(int, _bits)) != (0, 0, 0, 0, 0):
+                    _degenerate.append((_flag, len(_blob), tuple(_bits)))
+        finally:
+            try:
+                os.unlink(_tmp.name)
+            except OSError:
+                pass
+    check("native: the C++ bridge zeroes a declined degenerate record",
+          not _degenerate, str(_degenerate[:2]))
     sv = [native.spring01(x) for x in (0.0, 0.2, 0.5, 1.0)]
     check("native: spring curve endpoints/bounds/parity",
           sv[0] == 0.0 and sv[-1] == 1.0

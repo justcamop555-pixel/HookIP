@@ -21,6 +21,7 @@ import os
 import random
 import threading
 import time
+from typing import Any, Callable
 
 from . import diagscrub, tzinfo
 
@@ -209,6 +210,9 @@ class DiagQueue:
         self.log = log
         self._lock = threading.Lock()
         self._rows: list[dict] = []
+        # WHY THE LAST SAVE FAILED ("" = it worked). Read by push() and by
+        # the consent/send toasts so "kept on this PC" is never a guess.
+        self.last_save_error = ""
         self._load()
 
     # -- disk ------------------------------------------------------------
@@ -230,13 +234,32 @@ class DiagQueue:
             except OSError:
                 pass
 
-    def _save(self) -> None:
+    def _save(self) -> bool:
+        """Persist the queue. True when the rows are really on disk.
+
+        THIS RETURN VALUE IS THE POINT. It used to swallow every error, so
+        push() could answer True ("kept") for a row that was never written:
+        a read-only profile, a locked/AV-held file, a full disk or a
+        synced folder that refuses the rename left the queue empty on disk
+        while the app promised "Nothing is lost; kept on this PC". The
+        reports - the only channel that says something is broken - then
+        vanished at the next launch with no line explaining why.
+
+        A memory-only queue (`path` empty) and a test process are NOT
+        failures: there is nothing to persist by design, so both answer
+        True (the row is genuinely held, just not for the next run).
+        """
         # NO PATH = MEMORY ONLY. The consent card builds a sample row
         # through push() so the preview cannot drift from the wire; with an
         # empty path the old code wrote a stray ".tmp" into the working
         # directory (and os.replace then failed silently).
         if not self.path:
-            return
+            return True
+        # A TEST PROCESS OWNS NOTHING ON DISK (see push): its rows may be
+        # read, asserted and thrown away, but they must never reach the
+        # user's real queue file.
+        if _test_block() is not None:
+            return True
         try:
             os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
             tmp = self.path + ".tmp"
@@ -244,8 +267,18 @@ class DiagQueue:
                 json.dump(self._rows, f)
             os.replace(tmp, self.path)   # atomic: a crash mid-write leaves
                                           # the previous file intact
-        except Exception:      # noqa: BLE001 - never break a log write
-            pass
+            return True
+        except Exception as exc:   # noqa: BLE001 - never break a log write
+            # REMEMBER WHY, so the caller can tell the user instead of
+            # claiming the row was kept. Never raises: a failing save must
+            # not break logging.
+            self.last_save_error = f"{type(exc).__name__}: {exc}"
+            try:
+                if self.path and os.path.exists(self.path + ".tmp"):
+                    os.remove(self.path + ".tmp")
+            except OSError:
+                pass
+            return False
 
     # -- validation ------------------------------------------------------
     def _acceptable(self, row) -> bool:
@@ -304,7 +337,21 @@ class DiagQueue:
     # -- api -------------------------------------------------------------
     def push(self, level: str, msg: str, app_version: str,
              install_id: str, context: str = "") -> bool:
-        """Scrub and enqueue ONE log line. Returns True when it was kept."""
+        """Scrub and enqueue ONE log line. Returns True when it was kept.
+
+        A TEST PROCESS MUST NEVER FILL A REAL QUEUE. The battery installs
+        the network guard (socket.connect refuses), and _send correctly
+        refuses to post under it - but "refused to post" used to mean "the
+        row stays queued", so every suite that exercised a network-failure
+        path left its SYNTHETIC rows in the user's own
+        diagnostics_queue.json. Measured on the maintainer's machine: 12 of
+        29 pending reports were fabricated ("the test suite tried to reach
+        ...", "...lf...:443 failed", "Direct unproxied internet probe
+        failed"), and the next real app run would have uploaded all of them
+        to the live table as if a user had hit those errors. A test process
+        keeps its findings in memory only: the queue is not persisted, so
+        nothing can survive the process.
+        """
         rec = diagscrub.scrub_line(level, msg, self.salt)
         if not rec:
             return False
@@ -358,14 +405,18 @@ class DiagQueue:
                     over = len(self._rows) - MAX_QUEUE
                     if over > 0:                 # bounded, as before
                         del self._rows[:over]
-                    self._save()
-                    return True
+                    # A MERGE IS KEPT ONLY IF THE UPDATED FILE IS ON DISK:
+                    # the count is meaningless if the next launch reads an
+                    # older file (or none).
+                    return self._save()
             self._rows.append(row)
             # BOUNDED: drop the oldest, never grow without limit
             if len(self._rows) > MAX_QUEUE:
                 del self._rows[:len(self._rows) - MAX_QUEUE]
-            self._save()
-        return True
+            saved = self._save()
+            # THE ROW STAYS IN MEMORY EITHER WAY, so the running session
+            # still tries to upload it; `False` only means "not on disk".
+            return saved
 
     def snapshot(self) -> list[dict]:
         with self._lock:
@@ -416,6 +467,11 @@ class DiagSender:
         # out of the way of a drag (see App._upload_live): the send itself is
         # on this thread, but everything it logs is painted on the UI one.
         self._inflight = False
+        # Test seam: when tests replace the module's urlopen with a stub to
+        # fake an outage, the proxy-free retry must go through the SAME
+        # seam instead of opening a real socket. None means "open one",
+        # and it returns (status, body) like an http.client exchange.
+        self._open_direct: Callable[..., Any] | None = None
         self._stop = threading.Event()
         self._thread = None
         self._backoff = 0.0
@@ -543,7 +599,15 @@ class DiagSender:
             # delay, and then skipped, because a pre-set Event made wait()
             # return instantly - a firewalled host was retried every ~3 s
             # forever. Sleep a plain interval while still reacting to stop().
-            self._backoff = min(3600.0, max(30.0, self._backoff * 2 or 60.0))
+            #
+            # THE CEILING IS 5 MINUTES, NOT AN HOUR. An offline or
+            # captive-portal failure clears the moment the network is back,
+            # and a report about a failure is worth little an hour later.
+            # Combined with the per-link retry below, this is what made
+            # "could not send reports while Ethernet and Wi-Fi are both on"
+            # last so long: one transient route pick during the handover
+            # cost a full hour of not trying.
+            self._backoff = min(300.0, max(30.0, self._backoff * 2 or 60.0))
             stop_at = time.monotonic() + self._backoff
             while not self._stop.is_set() and time.monotonic() < stop_at:
                 # 0.25 s slices: short enough that a press reacts at once,
@@ -556,6 +620,24 @@ class DiagSender:
                     self._wake.clear()
                     time.sleep(min(0.75, max(0.0, stop_at - time.monotonic())))
             self._wake.clear()
+
+    def _target_is_local(self) -> bool:
+        """Is the FAILING attempt aimed at this machine's own proxy?
+
+        Only then may a bare `TimeoutError("timed out")` be called a local
+        problem. Windows gives no address in that exception (measured), so
+        guessing from the message alone would mislabel a real remote
+        timeout - and the UI would tell the user to restart HookIP over
+        what is actually a filtered network.
+        """
+        try:
+            from .winproxy import read_current
+            cur = read_current() or {}
+            srv = str(cur.get("ProxyServer") or "").lower()
+            return any(h in srv for h in ("127.0.0.1", "localhost",
+                                          "::1", "0.0.0.0"))
+        except Exception:      # noqa: BLE001 - a hint must never raise
+            return False
 
     def _log_send(self, ok, rows, why, ms):
         """One line in the Activity log per ATTEMPT, so a failure is visible.
@@ -606,7 +688,27 @@ class DiagSender:
         test_guard = _test_block() is not None
         _real_open = getattr(urllib.request, "urlopen", None)
         if test_guard and urlopen is _real_open:
-            return False, "test guard: network disabled in this process"
+            # NOT A FAILURE: a test process simply has no network on
+            # purpose. Reporting it as a failure made every suite that
+            # touches the uploader log "could not send" and (before the
+            # push()/save guard) queue a synthetic row for the next real
+            # run to upload.
+            return True, ""
+        # POSTGREST REFUSES A MIXED BATCH: "All object keys must match"
+        # (PGRST102, HTTP 400). PostgREST builds ONE `insert into ... values
+        # (...)` for the whole array, so every row must carry the SAME
+        # columns. Rows queued by an older build (or merged "repeats" by a
+        # newer one) differ by that one key - and the result was the field
+        # report: 11 perfectly good rows, an HTTP 400 that the caller cannot
+        # act on, and the user told "could not send" forever while the
+        # network was fine. Measured against the real table: 2 rows without
+        # `repeats` -> 201, 2 rows with it -> 201, ONE OF EACH -> 400
+        # PGRST102 (the shipped state), all-equal -> 201.
+        #
+        # `repeats` carries a table default of 1, so an explicit 1 is the
+        # exact semantics of the absent key: filling it in changes no
+        # meaning and makes the batch uniform.
+        rows = _uniform_rows(rows)
         body = json.dumps(rows).encode()
         req = urllib.request.Request(
             f"{self.url}/rest/v1/{self.table}", data=body, method="POST",
@@ -629,12 +731,229 @@ class DiagSender:
             except Exception:      # noqa: BLE001
                 txt = ""
             why = f"HTTP {exc.code} {txt}"
+            # PGRST102 STILL MEANS "ONE BATCH, TWO SHAPES". `_uniform_rows`
+            # fills in the keys whose default is known; if a FUTURE key is
+            # added to only some rows, one whole batch would still fail and
+            # every report would sit on the disk forever. Send the shapes
+            # separately instead: the rows go out, only the batching
+            # changes.
+            if exc.code == 400 and "PGRST102" in txt:
+                batches = _split_by_shape(rows)
+                if len(batches) > 1:
+                    all_ok = True
+                    last_why = why
+                    for group in batches:
+                        ok, w = self._post_rows(group, _t0)
+                        if not ok:
+                            all_ok = False
+                            last_why = w
+                    self._log_send(all_ok, rows, "" if all_ok else last_why,
+                                   (_time.monotonic() - _t0) * 1000)
+                    # log may be None (a headless sender) - every other
+                    # logging path here goes through _log_send, which
+                    # checks; this one did not.
+                    if all_ok and self.log is not None:
+                        self.log.debug(
+                            "Error reports sent in "
+                            f"{len(batches)} batches: the queue held "
+                            "rows with different columns (PostgREST "
+                            "refuses a mixed insert). Nothing was lost.")
+                    return all_ok, ("" if all_ok else last_why)
             self._log_send(False, rows, why, (_time.monotonic() - _t0) * 1000)
             return False, why
         except Exception as exc:   # noqa: BLE001 - offline is normal
+            # A CONNECTION TO THIS MACHINE'S OWN PROXY IS NOT "THE NETWORK".
+            # Windows raises a bare `TimeoutError("timed out")` for a port
+            # that no longer listens, with no address to read - so the hint
+            # has to come from here, which knows the system proxy in use.
             why = f"{type(exc).__name__}: {exc}"
+            _local = self._target_is_local()
+            # A DEAD OR STALE LOCAL PROXY IS NOT "NO INTERNET". urllib
+            # follows the Windows system proxy, and while HookIP runs that
+            # proxy IS HookIP: if the listener was stopped, the port was
+            # taken, the restore failed, or a stale registry value points at
+            # a session that no longer exists, the POST dies with WinError
+            # 10061 on a PERFECT Ethernet/Wi-Fi connection - and the user was
+            # told "This PC has no working connection right now" (the
+            # maintainer's own screenshot). Try ONCE more with no proxy at
+            # all: reporting must work whenever the machine has internet,
+            # running proxy or not.
+            direct = self._send_direct(req, rows, _t0)
+            if direct is not None:
+                # THE DIRECT ATTEMPT OWNS THE ANSWER. When it ran, ITS
+                # reason is the honest one: the first error usually just
+                # says "the local proxy refused" (a stopped HookIP
+                # listener), while the retry actually tests the internet
+                # path the user cares about. Returning (False, direct)
+                # unchanged is what let a classified firewall reason reach
+                # failure_text() at all.
+                return direct
+            # THE RETRY ITSELF COULD NOT RUN (cancelled or short-circuited).
+            # The first failure is then all there is - classify it, and say
+            # so when it was our own listener, instead of handing the user a
+            # raw "URLError: <urlopen error ...>".
+            try:
+                from .reach import classify, stage_of
+                _k, _s, _a = classify(exc, stage=stage_of(exc),
+                                      host_is_local=_local)
+                why = f"{_k}: {_s}" + (f" — {_a}" if _a else "")
+            except Exception:      # noqa: BLE001
+                pass
             self._log_send(False, rows, why, (_time.monotonic() - _t0) * 1000)
             return False, why
+
+    def _post_rows(self, rows, t0):
+        """POST one already-uniform group. (ok, why). Never raises.
+
+        Used only by the PGRST102 rescue: the group goes through the same
+        urlopen + body judgement as a normal send, so "sent" still means
+        the server stored it.
+        """
+        import urllib.error
+        import urllib.request
+        import time as _time
+        try:
+            body = json.dumps(_uniform_rows(rows)).encode()
+            req = urllib.request.Request(
+                f"{self.url}/rest/v1/{self.table}", data=body, method="POST",
+                headers={"apikey": self.key,
+                         "Authorization": "Bearer " + self.key,
+                         "Content-Type": "application/json",
+                         "Prefer": "return=minimal"})
+            with urlopen(req, timeout=20) as resp:
+                if not (200 <= resp.status < 300):
+                    return False, f"HTTP {resp.status}"
+                return self._judge_body(resp)
+        except urllib.error.HTTPError as exc:
+            try:
+                txt = exc.read().decode(errors="replace")[:200]
+            except Exception:      # noqa: BLE001
+                txt = ""
+            return False, f"HTTP {exc.code} {txt}"
+        except Exception as exc:   # noqa: BLE001
+            return False, f"{type(exc).__name__}: {exc}"
+
+    def _send_direct(self, req, rows, t0):
+        """Retry the POST with NO proxy. Returns (ok, why) or None.
+
+        Only used after the system-proxy attempt failed for a transport
+        reason. The site is reached exactly as a browser with the proxy off
+        would reach it, so this cannot sidestep a user's own firewall - it
+        only skips the LOCAL proxy HookIP sits behind.
+
+        `build_opener(ProxyHandler({}))` IS NOT ENOUGH: an EMPTY
+        ProxyHandler falls back to the environment/registry lookup, so the
+        retry took the same dead proxy and failed identically (measured).
+        The connection is therefore opened here, directly, and HTTPS wrapped
+        by hand - the same route the direct internet probe uses.
+        """
+        import http.client
+        import ssl
+        import time as _time
+        import urllib.parse
+        try:
+            # THE SAME OVERRIDE POINT AS _send. A test that stubs the
+            # uploader to be offline must not be bypassed by the retry
+            # reaching the real server (measured: a suite that fakes
+            # "Network is unreachable" got ok=True from this path and
+            # failed its own assertion).
+            open_direct = getattr(self, "_open_direct", None)
+            parts = urllib.parse.urlsplit(req.full_url)
+            host = parts.hostname or ""
+            path = parts.path + (("?" + parts.query) if parts.query else "")
+            ctx = ssl.create_default_context()
+            if open_direct is None:
+                # SECURE NAME RESOLUTION AS THE LAST STEP. On a network that
+                # blocks or hijacks plain DNS the OS lookup fails and this
+                # retry died with gaierror - so the user could not send the
+                # report about being unable to send reports, while HookIP's
+                # own DoH resolver had the address all along. Only used
+                # when the OS lookup actually fails; the name still rides
+                # in the Host header and SNI, so the server sees no change.
+                connect_to = host
+                try:
+                    from .app import App
+                    _ip = App._secure_ip_if_os_dns_fails(
+                        host, getattr(self, "cfg", None), self.log)
+                    if _ip:
+                        connect_to = _ip
+                except Exception:      # noqa: BLE001 - a fallback, never a gate
+                    connect_to = host
+                _hdrs = dict(req.header_items())
+                if connect_to != host:
+                    _hdrs.setdefault("Host", host)
+                if parts.scheme == "https":
+                    conn = http.client.HTTPSConnection(
+                        connect_to, parts.port or 443, timeout=20, context=ctx)
+                else:
+                    conn = http.client.HTTPConnection(
+                        connect_to, parts.port or 80, timeout=20)
+                if connect_to != host:
+                    conn.host = host     # SNI + cert check use the NAME
+                try:
+                    conn.request("POST", path, body=req.data, headers=_hdrs)
+                    resp = conn.getresponse()
+                    status = resp.status
+                    raw = resp.read()
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:      # noqa: BLE001
+                        pass
+            else:
+                status, raw = open_direct(req)
+            if not (200 <= status < 300):
+                return False, f"HTTP {status}"
+            ok, why = self._judge_raw(raw)
+            self._log_send(ok, rows, why, (_time.monotonic() - t0) * 1000)
+            return ok, why
+        except Exception as exc:   # noqa: BLE001 - genuinely offline
+            # KEEP THE REASON. This used to `except Exception: return None`
+            # with the exception thrown away, so when the direct retry was
+            # the ONLY attempt the caller had nothing to report and the user
+            # saw the generic "Could not send the reports." - the exact
+            # "we know nothing what causes it" report. The classified cause
+            # is returned as the detail so failure_text() can explain it.
+            try:
+                from .reach import classify, stage_of
+                _k, _s, _a = classify(exc, stage=stage_of(exc),
+                                      host_is_local=self._target_is_local())
+                detail = f"{_k}: {_s}" + (f" — {_a}" if _a else "")
+            except Exception:      # noqa: BLE001 - a diagnosis must not raise
+                detail = f"{type(exc).__name__}: {exc}"
+            # A LOCAL BLOCK OVERRIDES THE SOCKET SYMPTOM. If Windows
+            # Firewall holds an outbound BLOCK rule for this exe, or the
+            # network is a sign-in page with the radio off, then "timed
+            # out" is only the symptom - and the user cannot fix a symptom.
+            # Users said HookIP never detected exactly this.
+            try:
+                from .app import App
+                _local = App._local_block_note()
+                if _local:
+                    detail = (f"{_local.get('kind') or 'blocked'}: "
+                              f"{_local.get('why') or ''}"
+                              + (f" — {_local.get('action')}" if
+                                 _local.get("action") else ""))
+            except Exception:      # noqa: BLE001 - never mask the real error
+                pass
+            self._log_send(False, rows, detail,
+                           (_time.monotonic() - t0) * 1000)
+            return False, detail
+
+    @staticmethod
+    def _judge_raw(raw):
+        """_judge_body for a body already read (the direct path)."""
+
+        class _R:
+            def __init__(self, b):
+                self._b = b
+
+            def read(self):
+                return self._b
+
+        return DiagSender._judge_body(_R(raw))
+
+
     @staticmethod
     def _judge_body(resp):
         """(ok, detail) from the response body. A 2xx alone is NOT enough.
@@ -671,21 +990,88 @@ class DiagSender:
         return True, ""
 
 
+def _uniform_rows(rows):
+    """Give every row in one POST the SAME keys (PostgREST requires it).
+
+    PostgREST turns a JSON array into ONE multi-row `insert`, so a mixed
+    batch is refused with PGRST102 "All object keys must match" and NOTHING
+    is stored. Rows differ in practice because a queue survives upgrades
+    (a build that wrote `repeats` next to one that did not) and because
+    `repeats` is only added once a line repeats.
+
+    The union of the keys is used for every row. A key that is absent from
+    a row is filled with the column's own default rather than a guess, so
+    the stored meaning is exactly what "absent" meant:
+      repeats  -> 1   (the table's `not null default 1`)
+    Any OTHER key that only some rows carry cannot be guessed safely, so
+    when that happens the batch is SPLIT by shape instead (see
+    `_split_by_shape`) - correctness first, one extra request second.
+    Returns the rows it was given when they already agree.
+    """
+    if not rows:
+        return rows
+    try:
+        keysets = {frozenset(r) for r in rows if isinstance(r, dict)}
+    except TypeError:
+        return rows
+    if len(keysets) <= 1:
+        return rows
+    # only a key we KNOW the default of may be filled in
+    known = {"repeats": 1}
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            out.append(r)
+            continue
+        r = dict(r)
+        for k in set().union(*keysets):
+            if k not in r and k in known:
+                r[k] = known[k]
+        out.append(r)
+    return out
+
+
+def _split_by_shape(rows):
+    """Group rows by their exact key set (PostgREST needs uniform batches).
+
+    Order is preserved inside each group so the newest rows still go first
+    within their shape; the groups themselves are sent in the order their
+    first row appeared, so the newest batch is attempted first.
+    """
+    groups: dict = {}
+    for r in rows:
+        k = tuple(sorted(r)) if isinstance(r, dict) else ("",)
+        groups.setdefault(k, []).append(r)
+    return list(groups.values())
+
+
 def _is_blocking(detail: str) -> bool:
-    """'Stop trying this session' versus transient?"""
-    d = detail.lower()
-    if "401" in d or "403" in d or "permission denied" in d:
+    """'Stop trying this session' versus transient?
+
+    A SUBSRING TEST ON "403" IS NOT AN HTTP STATUS. `d = detail.lower()` and
+    `"403" in d` also matches a WinError, a port number, a byte count or a
+    timestamp that happens to contain those digits - and a single such
+    false match muted reporting for the WHOLE session, which is how a user
+    with a working connection kept seeing "could not send". The status is
+    now read where it actually is (the `HTTP <code>` prefix `_send` writes).
+
+    An upstream proxy's 407 or a transient 401/403 is NOT proof that the key
+    is wrong, so it must not latch the session either: the rows stay queued
+    and the normal backoff retries them.
+    """
+    d = detail.strip().lower()
+    if d.startswith("http "):
+        try:
+            code = int(d[5:8])
+        except ValueError:
+            code = 0
+        # 401/403 = the key was refused; 404 = no table. Those are config
+        # faults the retry cannot fix.
+        if code in (401, 403, 404):
+            return True
+        # 400 (a bad row), 407 (proxy auth), 409, 429 (rate limit) and 5xx
+        # are transient or per-row: keep the rows and keep trying.
+        return False
+    if "permission denied" in d or "42p01" in d or "pgrst205" in d:
         return True
-    if "42p01" in d or "pgrst205" in d:      # the table is missing
-        return True
-    # A dropped table comes back as a BARE "HTTP 404" (PostgREST never sees
-    # the table, so there is no PostgreSQL code to match). Without this the
-    # sender retried a permanently broken endpoint with exponential backoff
-    # for the whole session.
-    if "http 404" in d:
-        return True
-    # A captive portal ("Sign in to WiFi") is TRANSIENT: the rows are kept
-    # and the backoff retries them once the user logs in. It must NOT stop
-    # the session, or a single login page would mute reporting until the
-    # app is restarted.
     return False

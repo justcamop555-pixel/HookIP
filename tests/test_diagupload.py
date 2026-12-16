@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import tempfile
+from unittest import mock
 
 sys.path.insert(0, r"C:\Users\justc\OneDrive\Desktop\SNIper\HookIP")
 
@@ -144,6 +145,43 @@ check("...and is moved aside, not silently overwritten",
 q5.push("ERROR", "x.example:443 refused", "1.3.0", "i1")
 check("...and the queue works again", len(q5) == 1)
 
+# ---- 7b. a queue that CANNOT be written must not claim "kept" ---------
+# The old _save() swallowed every error and push() returned True, so the
+# app promised "Nothing is lost; kept on this PC" for rows that were gone
+# at the next launch. The failure must be injected AFTER construction:
+# _load() moves an unreadable path aside (".bad"), which would otherwise
+# free the very name the save is supposed to fail on.
+q7 = fresh(tmp)                        # its own file, own rows
+_blocker = os.path.join(tmp, "blocker")
+os.makedirs(_blocker, exist_ok=True)
+q7.path = _blocker                     # a directory: os.replace fails
+# THE BATTERY'S NETWORK GUARD ALSO MAKES _save A NO-OP BY DESIGN ("a test
+# process owns nothing on disk"), which would answer True here and make
+# this check inspect nothing. Pin the guard off for the assertion only.
+_guard = diagupload._test_block
+with mock.patch.object(diagupload, "_test_block", lambda: None):
+    check("an unwritable queue reports the save failure",
+          q7._save() is False and bool(q7.last_save_error),
+          q7.last_save_error)
+    kept = q7.push("ERROR", "c.example:443 refused", "1.3.0", "i1")
+check("...and push() never claims the row was kept", kept is False, str(kept))
+check("...while the row is still held in memory for this session",
+      len(q7) == 1)
+check("...and no half-written temp file is left behind",
+      not os.path.exists(_blocker + ".tmp"))
+# WHICHEVER MODE THIS PROCESS IS IN, _save MUST AGREE WITH ITSELF: under
+# the battery's guard a test process owns nothing on disk, so the answer
+# is True; a plain run must report the real (failing) result.
+_guarded = _guard() is not None
+check("...and _save stays consistent with the test guard",
+      (q7._save() is True) == _guarded, f"guarded={_guarded}")
+# A memory-only queue (the consent-card preview) has nothing to persist
+# and must stay a success, not a warning.
+q8 = diagupload.DiagQueue("", salt="t-salt")
+check("a memory-only queue is not a failure",
+      q8._save() is True
+      and q8.push("ERROR", "d.example:443 refused", "1.3.0", "i1") is True)
+
 # ---- 8. clear() really clears (the delete-my-data path) --------------
 n = q5.clear()
 check("clear() reports what it removed", n == 1, str(n))
@@ -185,13 +223,27 @@ finally:
     diagupload.urlopen = _real_open
 check("a 201 counts as delivered", ok, detail)
 
+# THE PROXY-FREE RETRY IS A SECOND SEAM. _send falls back to a direct
+# connection when the proxied attempt dies with a transport error (a dead
+# local HookIP port must not read as "no internet"), so a stub on urlopen
+# alone would be bypassed by a REAL socket and the live server would answer.
+# Both seams go offline here.
+_saved_direct = getattr(sender, "_open_direct", None)
+
+
+def _boom_direct(*a, **k):
+    raise OSError(10051, "network is down")
+
+
 try:
     def _boom(*a, **k):
         raise OSError("network is down")
     diagupload.urlopen = _boom
+    sender._open_direct = _boom_direct
     ok2, detail2 = sender._send(q6.snapshot())
 finally:
     diagupload.urlopen = _real_open
+    sender._open_direct = _saved_direct
 check("an offline send reports failure, not success", not ok2, detail2)
 
 # a failed send must NOT delete the rows

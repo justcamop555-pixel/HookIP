@@ -62,6 +62,15 @@ def main():
     root = tk.Tk()
     root.geometry("1000x700+60+60")
     app = App(root)
+    # THIS SUITE DRIVES A REAL Start (section 2) AND A REAL Stop below, and
+    # an App() built by hand does not inherit the runner's environment. A
+    # non-dry Start writes the user's live Internet Settings (rule 6) AND
+    # snapshots them as the "original" into the real backup, so the Stop
+    # that follows 'restored' HookIP's own engagement value - which is how
+    # the machine was left with ProxyEnable=1 pointing at a dead port for
+    # later suites (and after the battery). The logging behaviour this
+    # suite checks is identical under the dry run.
+    app._test_suite = True
     root.update()
     tab = app._log_tab
 
@@ -80,10 +89,17 @@ def main():
         pending = app.log.has_pending()
         asleep = app._log_pump_asleep()
         if why == "while running":
-            # A running proxy keeps a visible log on its cadence no matter
-            # what the queue holds: that is the reported bug, so assert it.
-            check("log live: a VISIBLE tab is never 'asleep' while running",
-                  asleep is False, f"asleep={asleep} pending={pending}")
+            # A VISIBLE tab with WORK QUEUED is never asleep while running,
+            # whatever the state - that is the reported bug. (With nothing
+            # queued the pump is ALLOWED to sleep: `log.has_pending()` is
+            # False for microseconds before the timer drains it, so asserting
+            # "never asleep" here measured the race, not the contract.)
+            if pending:
+                check("log live: a VISIBLE tab is never 'asleep' while running",
+                      asleep is False, f"asleep={asleep} pending={pending}")
+            else:
+                check("log live: a drained visible tab MAY sleep while running",
+                      asleep is True, f"asleep={asleep} pending={pending}")
         return (not pending) or (asleep is False)
 
     # a STOPPED session may sleep once the queue is drained (cheap idle)...

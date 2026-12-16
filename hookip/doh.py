@@ -34,6 +34,7 @@ import struct
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from . import dnsmsg
@@ -181,8 +182,28 @@ _FILTERING_NETS = (
 )
 
 
-def _is_filtering_resolver(ip):
-    """True for a resolver whose answers are a FILTER's, not a LAN's."""
+def is_filtering_range(ip):
+    """True for a resolver whose RANGE belongs to a filtering service.
+
+    DELIBERATELY WIDER than _is_filtering_resolver(): it also covers the
+    control-plane answers an Umbrella/OpenDNS endpoint gives to its OWN
+    anycast addresses (208.67.222.222 is persistently the LAN router's
+    address, 208.67.222.220 is a hit-nxdomain page, 2620:119:35::35 has a
+    CNAME onto blocked.opendns.com).
+
+    WHICH SET IS READ WHERE (they used to be one set, and the callers
+    disagreed about the same address):
+      - is_filtering_range(): "is this DEVICE configured for a filter?" -
+        the position classifier, the Start notice and Diagnostics. True
+        for a NextDNS/Umbrella/OpenDNS device.
+      - _is_filtering_resolver(): "may an ANSWER from here be treated as
+        the LAN's own authority?" - the split-horizon rule only. NextDNS
+        and Umbrella/OpenDNS are internet resolvers, never a LAN, so
+        their answers may not mint a per-domain secure-DNS bypass. It is
+        narrower on purpose: ControlD's freedns.controld.com address that
+        HookIP itself ships (76.76.2.0/24, 76.76.10.0/24) is trustworthy
+        and must not be refused as an authority.
+    """
     try:
         a = ipaddress.ip_address(str(ip).strip("[]"))
     except ValueError:
@@ -190,18 +211,36 @@ def _is_filtering_resolver(ip):
     return any(a in net for net in _FILTERING_NETS)
 
 
+def _is_filtering_resolver(ip):
+    """True for a resolver whose answers are a FILTER's, not a LAN's."""
+    return is_filtering_range(ip)
+
+
+# IPv6 anycast ranges, by product (the profiles above are IPv4-only, so an
+# IPv6-configured device used to be detected and left nameless).
+_PRODUCT_V6 = (
+    ("NextDNS", ipaddress.ip_network("2a07:a8c0::/32")),
+    ("NextDNS", ipaddress.ip_network("2a07:a8c1::/32")),
+    ("Cisco Umbrella/OpenDNS", ipaddress.ip_network("2620:119::/32")),
+)
+_FILTERING_SERVICE_V4 = (
+    ("ControlD", ipaddress.ip_network("76.76.3.0/24")),     # filtering
+    ("ControlD", ipaddress.ip_network("76.76.11.0/24")),
+)
+
+
 def filter_product_of(ip):
     """'NextDNS' | 'ControlD' | 'Cisco Umbrella/OpenDNS' for a filter
-    resolver, else ''.
+    resolver address, else ''.
 
-    ONE naming function for every caller. It used to answer only for the
-    products identified BY RANGE, so a device configured for Cisco
-    Umbrella/OpenDNS - the classic school/work filter, and the one
-    is_filter_dns_server() was written for - was correctly DETECTED as a
-    filter's resolver and then left unnamed: the console said "the network
-    filters DNS" without saying who owns the device. The Umbrella ranges
-    were known to is_filter_dns_server() only, which is why the two
-    answers disagreed.
+    ONE naming function. The rule is the same one the detection uses:
+    every range in _FILTERING_NETS has exactly one owner, so a device is
+    never "detected but nameless". (It used to skip everything outside
+    the two provider profiles, so an Umbrella/OpenDNS device - the
+    classic school/work filter - and NextDNS over IPv6 were detected
+    and unnamed; the callers then fell back to GUESSING "Cisco
+    Umbrella/OpenDNS" for every unknown product, which is how a NextDNS
+    device could be labelled OpenDNS.)
     """
     try:
         a = ipaddress.ip_address(str(ip).strip("[]"))
@@ -210,9 +249,299 @@ def filter_product_of(ip):
     for label, nets in _KNOWN_FILTER_NETS.items():
         if any(a in net for net in nets):
             return label
+    for label, net in _PRODUCT_V6:
+        if a in net:
+            return label
+    for label, net in _FILTERING_SERVICE_V4:
+        if a in net:
+            return label
     if any(a in net for net in _FILTER_DNS_NETS):
         return "Cisco Umbrella/OpenDNS"
     return ""
+
+# WHAT A FILTER PRODUCT'S RESOLVER IS CALLED when it is not a known range
+# (a school's own box, a GoGuardian/Lightspeed/Securly resolver). These
+# products answer from ordinary hosting space, so they are never guessed
+# by address - the label only ever reaches a sentence that says "filter"
+# and never a product name HookIP cannot prove.
+GENERIC_FILTER = "DNS filter"
+
+# ----------------------------------------------------------------------
+# WHERE THE FILTER SITS: the position of a detected filter in this
+# machine's DNS path. "A filter was detected" is not actionable by itself;
+# "the filter IS your DNS server" or "your router forwards to one" or "an
+# on-path box rewrites the answers" decide whether secure DNS helps, what
+# can be bypassed at all, and what the user must ask an admin for.
+#
+#   device    the filter's resolver is CONFIGURED on an interface (a
+#             registry fact, not an inference) - the device's own DNS
+#             server forwards to a filtering service.
+#   policy    Windows' own resolver is overridden by a Name Resolution
+#             Policy Table (NRPT) rule or by the system DoH policy.
+#             Windows answers chosen names itself, HookIP never sees them.
+#   upstream  the local DNS server is not a known filter, and this
+#             session's plaintext answers came back rewritten (a block
+#             page, a learned block-page address, or a sinkhole). The
+#             filter is BEHIND the router/gateway - the common
+#             GoGuardian/Lightspeed/Securly deployment.
+#   onpath    the filter answers ABOUT ITSELF for its own name: a known
+#             filter address whose reverse name is the filter's block page
+#             (an OpenDNS hit-nxdomain page). This is the only
+#             configuration in which HookIP can prove interception from
+#             a registry read alone.
+# Threading: POS_CHECK calls plaintext DNS (<= 3 s) - never the UI thread.
+POS_DEVICE = "device"
+POS_POLICY = "policy"
+POS_UPSTREAM = "upstream"
+POS_ONPATH = "onpath"
+POS_NONE = "none"
+POS_UNKNOWN = "unknown"     # the detection itself could not read the machine
+
+
+def _ip_kind(server):
+    """'loopback' | 'private' | 'public' | 'invalid' for a resolver."""
+    try:
+        a = ipaddress.ip_address(str(server).strip("[]%").split("%")[0])
+    except ValueError:
+        return "invalid"
+    if a.is_loopback:
+        return "loopback"
+    if a.is_private or a.is_link_local:
+        return "private"
+    return "public"
+
+
+def _reverse_name(server):
+    """The name a resolver must say for ITSELF (the DNS self-name probe).
+
+    PTR 1.1.1.1 = one.one.one.one is AUTHENTICATED. When a resolver hands
+    back its own PRODUCT instead, it answered about the filter, not about
+    the address - the classic Cisco Umbrella/OpenDNS hit-nxdomain page
+    ("208.67.222.222" -> a name under blocked.opendns.com).
+    IPv4 reverse names are octets reversed plus .in-addr.arpa; IPv6
+    (unused by the probe) would be nibbles reversed plus .ip6.arpa."""
+    try:
+        a = ipaddress.ip_address(str(server).strip("[]%").split("%")[0])
+    except ValueError:
+        return ""
+    if a.version == 4:
+        return ".".join(reversed(str(a).split("."))) + ".in-addr.arpa"
+    full = a.exploded.replace(":", "")
+    return ".".join(reversed(full)) + ".ip6.arpa"
+
+
+# reverse-probe budget: one plaintext PTR per server, capped, so a Start
+# notice can never stall on a dead resolver
+_POS_PROBE_TIMEOUT = 2.5
+_POS_PROBE_KINDS = ("blockpage", "sinkhole")
+
+
+def filter_position(servers, nrpt=None, system_doh="", intercepted=False,
+                    probe=None, block_ips=None):
+    """Where a detected filter sits (see POS_* above).
+
+    Reads only its arguments plus the filter tables - except `probe`, an
+    INJECTED callable (`None` disables network use).
+
+    `probe(server) -> (kind, ips) | None` says whether ONE public resolver
+    told HookIP about itself instead of its own PTR name; `None` means it
+    did not answer (ignored - a failing probe is never an error). For a
+    server the mapping does not cover, the answer is "not measured yet",
+    NEVER a measurement: a memo is what a background worker has already
+    found.
+    `block_ips` are the block-page addresses this session already proved
+    (used only in the reason text).
+
+    Returns (position, reason): one sentence naming the position. An
+    `empty` mark is included for a detection that could not read the
+    machine, so the caller can say "unknown" instead of "no filter".
+    """
+    servers = [str(s) for s in (servers or []) if str(s).strip()]
+    rules = list(nrpt or [])
+    if not servers and not rules and not system_doh:
+        return POS_NONE, ""
+    kinds = {s: _ip_kind(s) for s in servers}
+    real = [s for s in servers if kinds[s] != "invalid"]
+    invalid = [s for s in servers if kinds[s] == "invalid"]
+    if not real:
+        return POS_UNKNOWN, ("!empty: the DNS server value could not be "
+                             "read (" + ", ".join(invalid[:2] or
+                                                  servers[:2]) + ")")
+    names = []
+    for s in real:
+        p = filter_product_of(s)
+        if p and p not in names:
+            names.append(p)
+    named = [s for s in real if filter_product_of(s)]
+    if named:
+        # the filter's range is CONFIGURED: a registry fact, not a guess
+        return POS_DEVICE, (
+            f"the device: Windows is configured with "
+            f"{' / '.join(names)} ({', '.join(named[:2])})"
+            + (" - your DNS server forwards to it" if len(named) < len(real)
+               else " - these ARE your DNS servers"))
+    if invalid:
+        return POS_UNKNOWN, ("!empty: only the other DNS value could be read "
+                             "- (" + ", ".join(invalid[:2]) + ") is not an "
+                             "address")
+    if rules or system_doh:
+        what = ([f"{len(rules)} Windows DNS policy rule(s) ({rules[0]})"]
+                if rules else [])
+        if system_doh:
+            what.append(f"the Windows DoH policy ({system_doh})")
+        return POS_POLICY, (
+            "Windows itself: " + " and ".join(what)
+            + (" cover names" if len(what) > 1 else " covers names")
+            + " outside the per-connection proxy, so those lookups never "
+            "reach HookIP - they stay blocked whatever HookIP does")
+    # nothing known and no policy: a resolver that is NOT a known filter
+    # product was configured - a filter can only show up in its ANSWERS
+    where = ", ".join(real[:3])
+    is_public = all(kinds[s] == "public" for s in real)
+    # a public resolver with no product name: NOT called a filter (its
+    # answers may still be hijacked, which the PTR probe below decides)
+    base = (f"your DNS server ({where}), which is not a known filter "
+            "product" if not is_public else
+            f"your DNS server ({where}) is a public resolver")
+    if intercepted:
+        extra = (f" - it answered with rewritten addresses this session"
+                 f" ({', '.join(block_ips[:2])})" if block_ips else
+                 " - this session's plaintext answers were rewritten")
+        return POS_UPSTREAM, (
+            base + extra + ", so the filter sits BEHIND it, on the router or "
+            "the network - a secure DNS bypass still gets its answer past it")
+    # THE PTR PROBE. Only a PUBLIC IPv4 resolver can prove this: a router's
+    # PTR record is its owner's choice, and IPv6 reverse zones are
+    # unreliable (one malformed suffix would be a false verdict). A bare
+    # callable is asked (the caller then pays the lookups); a MAPPING is a
+    # memo measured elsewhere (the dashboard's off-thread probe) and is
+    # read, never called.
+    # AN EMPTY MAPPING IS NOT A CALLABLE. "Measured, nothing to ask" and
+    # "no memo yet" are different facts, and the old code confused them:
+    # it kept a `memo` (a dict) and an `_ask` (anything else), so a
+    # MAPPING was still treated as something to call - `_ask = probe`, and
+    # `_ask(s)` on a dict raises, gets swallowed, and the PTR answer is
+    # never read (the reader only ever consulted `memo`). The dashboard's
+    # tick therefore fell through to its own inline probe on every tick of
+    # a session. Read the memo by KEY and call only a bare callable.
+    if isinstance(probe, Mapping):
+        _ask = probe.get
+    elif callable(probe):
+        _ask = probe
+    else:
+        _ask = None
+    for s in real:
+        if kinds[s] != "public" or ":" in s:
+            continue
+        try:
+            got = _ask(s) if _ask is not None else None
+        except Exception:           # noqa: BLE001 - a probe, not logic
+            got = None
+        if not got or not isinstance(got, (tuple, list)) or len(got) != 2:
+            continue
+        kind, ips = got
+        if kind in _POS_PROBE_KINDS and ips:
+            return POS_ONPATH, (
+                f"{s} does not resolve to its own name: it answered with "
+                f"its {'block page' if kind == 'blockpage' else 'sinkhole'}"
+                f" ({', '.join(str(x)[:40] for x in ips[:2])}) - the filter "
+                "sits ON THE PATH, so a plaintext answer here is already "
+                "filtered")
+    return POS_UNKNOWN, (
+        base + " - whether a filter sits behind it cannot be told yet (no "
+        "rewritten answer this session); it is named the moment one is seen")
+
+
+def machine_dns_servers():
+    """This machine's configured DNS servers (read-only, never raises).
+
+    The app, the badge and the position classifier all ask through here,
+    so one machine answer cannot be read three different ways."""
+    try:
+        from .winproxy import dns_servers as _dns_servers
+        return [str(s) for s in (_dns_servers() or []) if str(s).strip()]
+    except Exception:      # noqa: BLE001 — detection is best-effort
+        return []
+
+
+def blockpage_addresses():
+    """Block-page addresses this machine already proved (15 min window).
+
+    Only the addresses ANNOUNCED TWICE are returned: the position text
+    says "the filter sits behind it", and one sighting is not proof."""
+    now = time.time()
+    with _LEARNED_LOCK:
+        return [ip for ip, (exp, count) in _LEARNED_BLOCK_IPS.items()
+                if exp > now and count > 1]
+
+
+def self_name_probe(server, timeout=None):
+    """Ask ONE resolver about ITSELF, the way the filter would hijack it.
+
+    PTR <reversed addr> goes to `server` as a plain TCP/53 query (the same
+    path as _plain_query, so a middlebox answering on the wire is seen
+    too). The answer is "self" when it is the address's own name and
+    "blockpage"/"sinkhole" when the resolver handed back a filter's page
+    instead - the OpenDNS hit-nxdomain behavior, which proves
+    interception. Returns None for no answer (blocked port 53, timeout),
+    so an unreachable resolver is never called a filter.
+    """
+    import socket
+    from . import dnsmsg as _dm
+    name = _reverse_name(server)
+    if not name:
+        return None
+    budget = _POS_PROBE_TIMEOUT if timeout is None else float(timeout)
+    q = _dm.encode_query(name, 12)          # type 12 = PTR
+    sock = None
+    try:
+        sock = socket.create_connection((str(server).strip("[]"), 53),
+                                        timeout=max(0.5, min(budget, 2.0)))
+        sock.settimeout(max(0.5, budget))
+        sock.sendall(struct.pack(">H", len(q)) + q)
+        ln = _recv_exact(sock, 2)
+        if ln is None:
+            return None
+        resp = _recv_exact(sock, int.from_bytes(ln, "big"))
+        if resp is None:
+            return None
+        rcode, answers = _dm.parse_response(resp, qname=name)
+    except (OSError, ValueError, struct.error):
+        return None
+    finally:
+        try:
+            if sock is not None:
+                sock.close()
+        except OSError:
+            pass
+    ptrs = [v for (_n, t, _ttl, v) in answers if t == 12]
+    cnames = [v for (_n, t, _ttl, v) in answers if t == 5]
+    if any(is_filter_blockpage_name(v) for v in cnames + ptrs):
+        return ("blockpage", [v for v in cnames + ptrs
+                              if is_filter_blockpage_name(v)])
+    a_recs = [v for (_n, t, _ttl, v) in answers if t in (1, 28)]
+    if a_recs and all(is_sinkhole(x) for x in a_recs):
+        return ("sinkhole", a_recs)
+    if rcode == 0 and ptrs:
+        return ("self", [p.rstrip(".") for p in ptrs])
+    return None
+
+
+def _recv_exact(sock, n):
+    """Read exactly `n` bytes: bytes, or None when the peer closed early.
+
+    None (not b'') is the "did not answer" signal, so a zero-length frame
+    is never mistaken for a reply."""
+    buf = b""
+    while len(buf) < n:
+        try:
+            part = sock.recv(n - len(buf))
+        except OSError:
+            return None
+        if not part:
+            return None
+        buf += part
+    return buf
 
 
 def _plain_public_answer(host):
@@ -376,19 +705,13 @@ _RANGE_PROBE = "hookip-range-probe.invalid"
 # disagreeing answers (one stale or shared cache cannot condemn it)
 _WRONG_CONFIRM = {"system": 2, "plain": 2, "tcp": 2, "udp": 2, "doh": 3}
 
-
-def _answer_is_wrong(status, ips, truthful) -> bool:
-    """Is this answer disproved by the addresses we know are right?
-
-    `truthful` is the resolve-over-DoH answer ([] while that is unproven,
-    in which case only the filter's own signatures count as wrong). A
-    block-page address or a sinkhole is never a real destination - the one
-    case that can be told WITHOUT a reference answer."""
-    if status == "blockpage" or (status == "sinkhole" and ips):
-        return True
-    if not truthful or not ips:
-        return False
-    return not set(ips) & set(truthful)
+# REMOVED: _answer_is_wrong(). Nothing called it, and its rule was not the
+# one the app decides by: it required the reference answer to tell a
+# block page apart, while the live judge() below condemns a method as soon
+# as its evidence is "blockpage"/"sinkhole" - no reference needed - and
+# separates "disagrees with the reference" as its own "refuted" strike
+# (_WRONG_CONFIRM above). A second, divergent copy of that rule is how a
+# deadline gets fixed in one place and stays broken in the other.
 
 
 def _doh_label_of(name) -> str:
@@ -579,13 +902,10 @@ class DnsMethodTrust:
         self._device_state = UNCHECKED
         self._device_why = ""
         self._rtt: dict = {}
-        self._frozen = False
 
     # ------------------------------------------------------------ evidence
     def _bad(self, method, reason, name=""):
         """Record evidence that `method`'s answer cannot be trusted."""
-        if self._frozen:
-            return
         skey = f"{method}:{name}" if name else method
         # A REPEATED STRIKE COUNTS: "two disagreeing answers prove the
         # wire wrong" needs the second one too, so the count is kept.
@@ -616,8 +936,6 @@ class DnsMethodTrust:
         """One observation: status is a _plain_query()-style outcome."""
         if rtt is not None:
             self._rtt[method] = rtt
-        if self._frozen:
-            return
         if reason:
             self._bad(method, reason, name)
             return
@@ -732,8 +1050,6 @@ class DnsMethodTrust:
         """Resolver labels whose transport is trustworthy (a whitelist): a
         blocked network must not leave a resolver skipped for a whole
         session just because it answered a block page once."""
-        if self._frozen:
-            return []
         rows = self.rows()
         if not rows or not self._truth_ips:
             return []
@@ -743,12 +1059,15 @@ class DnsMethodTrust:
     def trust_for(self, name) -> str:
         return self._verdicts.get("doh", (UNCHECKED, ""))[0]
 
-    def freeze(self):
-        """Snapshot the proof: what was proven stays proven this session."""
-        self._frozen = True
-
-    def unfreeze(self):
-        self._frozen = False
+    # REMOVED: freeze() / unfreeze(). Nothing called them, and the switch
+    # they set could only make the verdicts WRONG: freeze() stopped
+    # _record() from taking any new observation (so a network that changed
+    # mid-session kept its old verdicts) and made trusted_labels() return
+    # [] (so every resolver lost its whitelist) while judge() carried on
+    # serving the frozen verdicts - an object that can no longer learn
+    # from what it sees, which is the opposite of what its own docstring
+    # promised ("what was proven stays proven"). A zero-caller switch
+    # that can only cause a silent denial of service is not a feature.
 
     # ------------------------------------------------------------ report
     def rows(self):
@@ -881,9 +1200,12 @@ GITHUB_ROOT_PINS = {
 }
 
 
-def _norm_fp(text):
-    """'AB:CD:…' / 'abcd…' / spaced hex -> lowercase hex, or ''."""
-    return "".join(str(text or "").split()).replace(":", "").lower()
+# REMOVED: _norm_fp(). It normalised a fingerprint into the lowercase form
+# the pins use, and NOTHING needed it: _pem_fingerprint() already returns
+# hashlib's lowercase hex, and the pins in GITHUB_ROOT_PINS are written in
+# that same form, so the comparison is exact. A normaliser with no
+# normalisation to do only invites a future caller to "fix" a mismatch
+# that is really a stale pin.
 
 
 def _pem_fingerprint(path):
@@ -1570,6 +1892,19 @@ class Resolver:
         # a plaintext answer WAS a filter's block page this session: port 53
         # is rewritten here, so "the LAN resolver answered" is not trust
         self._network_intercepted = False
+        # WHERE A DETECTED FILTER SITS (doh.filter_position): the self-name
+        # probe's memo and its in-flight flag. The probe is a network call,
+        # so the dashboard reads the memo and a background worker fills it.
+        # BUT AN EMPTY MAPPING IS THE END OF IT. _pos_probe_async refuses
+        # to start while "a memo exists", and an empty dict is a memo, so
+        # a network with no PUBLIC resolver was never measured again: the
+        # badge kept saying "cannot be told yet" for the whole session,
+        # even after the user moved from a LAN router to a public resolver.
+        # A memo is valid only for the server set it was measured on, so
+        # remember that set and ask again when it changes.
+        self._pos_probe = None        # dict(server -> (kind, ips) | None)
+        self._pos_probe_busy = False
+        self._pos_probe_for: frozenset = frozenset()
         # host -> (ts, [ips]) for the SYSTEM resolver's answers on public
         # names, compared against a fresh secure answer (see _via_system)
         self._pinned_ips = {}
@@ -2270,23 +2605,46 @@ class Resolver:
         are force-bypassed to plain DNS, and how many tamper-evidence
         events (sudden NXDOMAINs) have been seen this session."""
         # DNS filter product detection is a registry read; keep it OUTSIDE
-        # the resolver lock.
-        filter_dns = []
-        product = ""
-        machine_dns = []
-        try:
-            from .winproxy import dns_servers as _dns_servers
-            machine_dns = list(_dns_servers() or [])
-            filter_dns = [s for s in machine_dns if is_filter_dns_server(s)]
-            for s in machine_dns:
-                product = product or filter_product_of(s)
-        except Exception:      # noqa: BLE001 — detection is best-effort
-            filter_dns = []
+        # the resolver lock - and MEMOISE it (see _machine_filter_state):
+        # the walk enumerates every network interface, and the dashboard
+        # badge asked for it on every tick.
+        filter_dns, product = self._machine_filter_state()
         nrpt, sys_doh = [], ""
         try:
             nrpt, sys_doh = self._windows_dns_env()
         except Exception:      # noqa: BLE001 — best effort only
             pass
+        # WHERE THE FILTER SITS (doh.filter_position): the one-line
+        # "detected" text names a product; this says if it is the device's
+        # own resolver, a Windows policy, or a box upstream. The self-name
+        # probe is a NETWORK call, so it is served from a background memo -
+        # the dashboard asks for this snapshot on every tick and must never
+        # wait on DNS.
+        position, pos_reason = "", ""
+        try:
+            # ASK WHAT THE MACHINE SAYS, not what is already known. This
+            # block used to be gated on `filter_dns or product or nrpt or
+            # sys_doh or self._network_intercepted`, which skipped the
+            # position on exactly the network it is FOR: a router/DHCP
+            # resolver (1.1.1.1, 192.168.1.1 - no product name, no policy)
+            # that DOES filter. filter_position() answers that case with
+            # "cannot be told yet", which is the honest label and is what
+            # tells the badge tick to measure it.
+            servers = machine_dns_servers()
+            probed = self._pos_probe_get(servers)   # None until measured
+            if probed is None and not self._network_intercepted:
+                # NO MEMO YET: schedule the measurement and pass NO probe
+                # this time (None = offline). Passing the memo object here
+                # would RACE the worker that was just started - and passing
+                # a plain callable (an earlier version) made the very
+                # first tick of a session pay the whole probe budget on the
+                # UI thread. The next tick reads the filled memo.
+                self._pos_probe_async(servers)
+            position, pos_reason = filter_position(
+                servers, nrpt, sys_doh, bool(self._network_intercepted),
+                probe=probed, block_ips=blockpage_addresses())
+        except Exception:      # noqa: BLE001 - a label, never a blocker
+            position, pos_reason = "", ""
         with self._lock:
             bypassed = sum(1 for exp, _r in self._doh_bypass.values()
                            if exp > time.time())
@@ -2310,6 +2668,9 @@ class Resolver:
                 "nrpt_rules": list(nrpt),
                 "system_doh": sys_doh,
                 "intercepted": self._network_intercepted,
+                # WHERE it sits (doh.POS_*) and the sentence that says so
+                "filter_position": position,
+                "filter_position_reason": pos_reason,
                 "last_source": self._last_source,
                 # encrypted ANSWERS this session (per-resolver successes
                 # were already counted for Diagnostics; expose the total so
@@ -3197,6 +3558,46 @@ class Resolver:
     # answer around HookIP even while HookIP resolves securely.
     _ENV_TTL = 60.0
     _ENV_CACHE: dict = {}          # one shared 1-minute memo (see below)
+    # THE MACHINE'S DNS SERVERS ARE A MACHINE-WIDE FACT, NOT A LIVE VALUE.
+    # Reading them means enumerating every interface under
+    # HKLM\...\Tcpip\Parameters\Interfaces and reading two values from
+    # each - a BLOCKING registry walk on the UI thread, and the dashboard
+    # badge asked for it on EVERY tick (twice a second while traffic
+    # flows). It answers one question: "is this device configured with a
+    # filtering resolver?" - the answer changes when the user changes
+    # their DNS settings, not twice a second. A 30 s memo makes that
+    # question cost one registry walk every 30 s instead of every tick.
+    _FILTER_TTL = 30.0
+    _FILTER_CACHE: dict = {}       # one shared 30-second memo
+
+    @classmethod
+    def _machine_filter_state(cls):
+        """(filtering servers, product name) - detected at most every 30 s.
+
+        The detection is a read-only registry walk (see _FILTER_TTL). It
+        is memoised here, OUTSIDE the resolver lock, and the memo is
+        shared by every resolver instance - they all ask the same
+        machine-wide question.
+        """
+        now = time.monotonic()
+        cached = cls._FILTER_CACHE.get("filter")
+        if cached and now - cached[0] < cls._FILTER_TTL:
+            return cached[1], cached[2]
+        filter_dns = []
+        product = ""
+        try:
+            machine_dns = machine_dns_servers()
+            # ONE rule with App._filter_dns_env (the Start notice): the
+            # wide is_filtering_range(), not is_filter_dns_server() (Cisco
+            # only). The two readers used to disagree, so a NextDNS/ControlD
+            # device was named by the notice and left blank on the badge.
+            filter_dns = [s for s in machine_dns if is_filtering_range(s)]
+            for s in filter_dns:
+                product = product or filter_product_of(s)
+        except Exception:      # noqa: BLE001 — detection is best-effort
+            filter_dns = []
+        cls._FILTER_CACHE["filter"] = (now, list(filter_dns), product)
+        return list(filter_dns), product
 
     @staticmethod
     def _windows_dns_env():
@@ -3332,6 +3733,19 @@ class Resolver:
             return False
         return self._dns_server_is_local()
 
+    # ONE REUSED 64 KiB PARAMS BUFFER. This probe used to allocate a fresh
+    # 64 KiB ctypes buffer on every call - the largest single allocation in
+    # the resolver's steady state, and it runs each time the split-DNS
+    # trust gate is answered. The contents are copied out immediately, so
+    # the buffer is borrowed, never shared.
+    _NETPARAMS_BUF = None
+
+    def _netparams_buf(self):
+        if Resolver._NETPARAMS_BUF is None:
+            import ctypes as _c
+            Resolver._NETPARAMS_BUF = _c.create_string_buffer(65536)
+        return Resolver._NETPARAMS_BUF
+
     def _dns_server_is_local(self):
         """Is the system DNS server a LAN/loopback address (split DNS)?"""
         try:
@@ -3339,7 +3753,7 @@ class Resolver:
             from ctypes import wintypes as wt
             iphlp = ctypes.windll.iphlpapi
             size = wt.ULONG(65536)
-            buf = ctypes.create_string_buffer(size.value)
+            buf = self._netparams_buf()
             if iphlp.GetNetworkParams(buf, ctypes.byref(size)) != 0:
                 return False
             import ipaddress
@@ -3618,6 +4032,94 @@ class Resolver:
                              daemon=True).start()
         except RuntimeError:
             self._trust_watch_busy = False
+
+    def _pos_probe_get(self, servers=None):
+        """The self-name probe memo (server -> result), or None.
+
+        A memo measured on ANOTHER network says nothing about this one, so
+        it is dropped (the caller then schedules a fresh probe) instead of
+        reporting a stale label. "Another network" is decided by the
+        PUBLIC servers the memo was measured for: a memo that covers NONE
+        of them (an empty one, or one measured for a resolver the user has
+        since moved off) answers nothing about this network."""
+        memo = self._pos_probe
+        if not isinstance(memo, dict):
+            return None
+        if memo and servers is not None:
+            try:
+                want = frozenset(str(s) for s in servers
+                                 if ":" not in str(s)
+                                 and _ip_kind(s) == "public")
+            except Exception:      # noqa: BLE001 - a label, never a blocker
+                want = frozenset()
+            if not want:
+                return None        # no public resolver to read the memo for
+            # An UNRECORDED scope (no probe this session, a test double, an
+            # object restored from a snapshot) says nothing about where the
+            # memo came from, so the memo's own content is the scope.
+            covered = getattr(self, "_pos_probe_for", frozenset()) or \
+                frozenset(memo)
+            if not (covered & want):
+                return None
+        return dict(memo)
+
+    def _pos_probe_async(self, servers):
+        """Measure (in the background) whether a resolver hijacks DNS.
+
+        One plaintext PTR per PUBLIC IPv4 resolver, at most 8 s in total;
+        the result is a memo this object exposes to the dashboard. Never
+        runs twice at once and never raises - a probe is a label, not a
+        dependency.
+
+        THE BUSY FLAG IS SET BEFORE ANY BRANCH. It used to be set after
+        the "nothing to ask" return, and to assume it started False: an
+        object built without __init__ (a test double, or a snapshot of a
+        resolver whose state was never initialised) raised AttributeError
+        on the READ, which secure_dns_status's blanket `except` swallowed
+        - so the tick quietly fell back to an INLINE probe on every dash
+        frame, the exact stall it documents it must never pay. Every
+        branch now leaves the flag written and consistent."""
+        self._pos_probe_busy = True
+        try:
+            targets = [str(s) for s in (servers or [])
+                       if _ip_kind(s) == "public" and ":" not in str(s)][:2]
+        except Exception:          # noqa: BLE001 - a label, never a blocker
+            targets = []
+        covered = getattr(self, "_pos_probe_for", frozenset())
+        if targets and self._pos_probe is not None \
+                and covered == frozenset(targets):
+            # ALREADY MEASURED FOR THIS VERY SET.
+            # Each tick asks, so this is the normal path - and it must not
+            # start a worker per frame. A network with NOTHING to ask is
+            # handled below (it still has to record its empty memo).
+            self._pos_probe_busy = False
+            return
+        self._pos_probe_for = frozenset(targets)
+        if not targets:
+            # nothing to ask: a local resolver's PTR is its owner's choice
+            self._pos_probe = {}
+            self._pos_probe_busy = False
+            return
+
+        def work():
+            got = {}
+            try:
+                for s in targets:
+                    got[s] = self_name_probe(s)
+            except Exception as exc:      # noqa: BLE001 - never breaks
+                try:
+                    self.log.debug(f"DNS self-name probe failed: {exc}")
+                except Exception:         # noqa: BLE001
+                    pass
+            finally:
+                self._pos_probe = got
+                self._pos_probe_busy = False
+
+        try:
+            threading.Thread(target=work, name="hookip-dns-position",
+                             daemon=True).start()
+        except RuntimeError:
+            self._pos_probe_busy = False
 
     def _learn_blockpage(self, host, ips, answers=None):
         """Name the block page this network answered with (once per host).

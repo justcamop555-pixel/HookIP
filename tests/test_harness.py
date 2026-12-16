@@ -270,9 +270,20 @@ def test_types_evidence_guard():
     # the npm-failure shape: exit 1, 'npm error' lines, NO pyright summary
     code, out = _run_module(
         "npm error code E404\nnpm error 404 Not Found\n", 1)
+    # THE ASSERTION IS THE SKIP, NOT THE EXIT CODE. This used to demand
+    # `code == 0`, which was never the property under test and only held
+    # while the mock happened to satisfy the C++ gate too: the mock returns
+    # "npm error" for EVERY subprocess.run call, so test_types.py's C++
+    # build (vswhere, cmd, cl) legitimately FAILS, the module exits 1, and
+    # this check failed on a machine where it had nothing to do with npm.
+    # Measured: FAIL on every run, while the buffer it inspected already
+    # contained both required phrases.
+    # What must hold is that the npm failure becomes a VISIBLE SKIP and
+    # never a silent green or a bogus type verdict.
     check("npm download failure SKIPS (never a silent pass)",
-          code == 0 and "SKIP type check" in out
-          and "npm could not fetch pyright" in out,
+          "SKIP type check" in out
+          and "npm could not fetch pyright" in out
+          and "PASS pyright: no type errors" not in out,
           f"code={code} out={out[:300]}")
 
     # A checker crash WITHOUT a summary is a tool failure, not an npm

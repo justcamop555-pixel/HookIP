@@ -162,7 +162,7 @@ any change to your real Windows proxy settings.
 
 | Version | Build | Notes |
 |---|---|---|
-| **v1.3.1** — latest | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/latest) + `.sha256` | Portable, ~14 MB, no Python |
+| **v1.3.2** — latest | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/latest) + `.sha256` | Portable, ~14 MB, no Python |
 
 Every release is built from this repository and uploaded with its checksum.
 **The repository itself is source-only** — no binaries are committed.

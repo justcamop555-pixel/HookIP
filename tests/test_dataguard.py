@@ -231,6 +231,51 @@ check("orphan .log.migrating finished", conv4 == 1 and
       any("pypi.org:443" in (v or "") for v in vals4))
 check("orphan consumed", not os.path.exists(orphan))
 
+# e) THE LOCKED-SOURCE INVARIANT: nothing is written unless the source
+# could be CLAIMED first (remove-after-merge would let a locked .log
+# survive and re-append the same lines on every start). Count the writes
+# and make the claim rename fail.
+d_lock = tempfile.mkdtemp()
+s_lock = os.path.join(d_lock, "hookip_lock.log")
+with open(s_lock, "w", encoding="utf-8") as fh:
+    fh.write("[2026-01-08] [INFO] tunnel locked.org:443\n")
+_writes = []
+_real_open = open
+
+
+def _counting_open(path, *a, **kw):
+    if "w" in (a[0] if a else kw.get("mode", "r")):
+        _writes.append(str(path))
+    return _real_open(path, *a, **kw)
+
+
+_os_replace = dg.os.replace
+
+
+def _replace_claim_fails(src, dst, *a, **kw):
+    if str(dst).endswith(".migrating"):
+        raise PermissionError("AV lock on the source (simulated)")
+    return _os_replace(src, dst, *a, **kw)
+
+
+with mock.patch.object(dg.os, "replace", side_effect=_replace_claim_fails), \
+        mock.patch("builtins.open", _counting_open):
+    _convl, _totl = dg.migrate_plaintext_logs(d_lock)
+check("claim fails -> file skipped, nothing written (no .hlog, no temp)",
+      (_convl, _totl) == (0, 1) and _writes == []
+      and not os.path.exists(os.path.join(d_lock, "hookip_lock.hlog")),
+      f"{_convl}/{_totl} writes={_writes}")
+check("claim fails -> source .log left intact",
+      os.path.isfile(s_lock)
+      and not [n for n in os.listdir(d_lock) if n.endswith(".migrating")])
+convl2, _ = dg.migrate_plaintext_logs(d_lock)       # lock cleared
+valsl = [dec(dg.decrypt_line(x)) for x in
+         hlog_lines(os.path.join(d_lock, "hookip_lock.hlog"))]
+check("lock clears -> converted once, no duplicates",
+      convl2 == 1 and sum(1 for v in valsl if "locked.org:443" in v) == 1,
+      str(valsl))
+shutil.rmtree(d_lock, ignore_errors=True)
+
 # ---------------- ACL hardening (bugs 2 + 3) ---------------------------
 d5 = tempfile.mkdtemp()
 check("harden_dir by SID succeeds", dg.harden_dir(d5) is True)
@@ -282,10 +327,16 @@ def fake_run(cmd, **kw):
     return types.SimpleNamespace(returncode=0, stdout=sample, stderr="")
 
 
+def _fake_icacls(stdout):
+    """subprocess.run stand-in printing `stdout` (a real def, so `stdout`
+    is captured per call)."""
+    def run(*a, **k):
+        return types.SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+    return run
+
+
 def _acl_case(stdout):
-    with mock.patch.object(dg.subprocess, "run",
-                           lambda *a, **k: types.SimpleNamespace(
-                               returncode=0, stdout=stdout, stderr="")):
+    with mock.patch.object(dg.subprocess, "run", _fake_icacls(stdout)):
         return dg.acl_is_hardened(PATH)
 
 
@@ -311,6 +362,66 @@ def _acl_case_rc(returncode):
 check("acl_is_hardened: nonzero rc -> False", _acl_case_rc(2) is False)
 check("acl_is_hardened: not fooled by dir NAME with '(I)'",
       _acl_case(PATH + " weird (I) name account:(F)") is True)
+# the (I) marker can ONLY follow "account:" — '(OI)(CI)' is the
+# inheritance-STRIPPED half of a real hardened ACE, not an inherited one
+# (the old "lines[1:] only" logic reported this line as hardened)
+check("acl_is_hardened: (OI)(CI) is inheritance-STRIPPED, not inherited",
+      _acl_case(PATH + " DESKTOP\\user:(OI)(CI)(F)") is True,
+      "hardened ACE misread as inherited")
+# line 0 is where icacls puts the FIRST ACE — proving it is inspected
+check("acl_is_hardened: inherited ACE on line 0 only -> False",
+      _acl_case(PATH + " BUILTIN\\\\Users:(I)(RX)") is False)
+
+# harden_dir on a STALE profile path: config.APP_DIR is computed once per
+# process, so a data folder created by another Windows account (or before
+# a profile rename) no longer exists by that name and icacls failed - the
+# folder kept its inherited, other-accounts-readable ACL forever.
+# the existing path is created BEFORE any patch: many tests here patch
+# os.path.exists / builtins.open / os.replace process-wide
+_stale_probe = os.path.join(tempfile.mkdtemp(), "user")
+os.makedirs(_stale_probe)
+_subst_calls = []
+
+
+def _failexists(p):
+    return False
+
+
+def _subst_maps_justc(*a, **k):
+    return types.SimpleNamespace(returncode=0,
+                                 stdout="REAL_USER -> justc\n", stderr="")
+
+
+with mock.patch.object(dg.os.path, "exists", side_effect=_failexists), \
+        mock.patch.object(dg.subprocess, "run", _subst_maps_justc):
+    _rewritten = dg._icacls_path("C:\\Users\\justc\\AppData\\Local\\HookIP")
+check("_icacls_path rewrites a stale profile segment",
+      _rewritten == "C:\\Users\\REAL_USER\\AppData\\Local\\HookIP",
+      repr(_rewritten))
+# an EXISTING path is returned without even ASKING icacls (the normal case
+# every launch takes) — with the real os.path.exists in effect
+with mock.patch.object(dg.subprocess, "run",
+                       lambda *a, **k: _subst_calls.append(a) or
+                       types.SimpleNamespace(returncode=0, stdout="",
+                                             stderr="")):
+    _kept = dg._icacls_path(_stale_probe)
+check("_icacls_path untouched when the path exists (no icacls call)",
+      _kept == _stale_probe and _subst_calls == [],
+      f"{_kept!r} calls={_subst_calls}")
+
+
+def _fake_subst_rc(rc):
+    return mock.patch.object(dg.subprocess, "run",
+                             lambda *a, **k: types.SimpleNamespace(
+                                 returncode=rc, stdout="irrelevant -> x\n",
+                                 stderr=""))
+
+
+with mock.patch.object(dg.os.path, "exists", side_effect=lambda p: False), \
+        _fake_subst_rc(1):
+    check("_icacls_path falls back on a failed /L: substitution",
+          dg._icacls_path("C:\\Users\\justc\\HookIP")
+          == "C:\\Users\\justc\\HookIP")
 
 
 # ---------------- fourth-pass items ------------------------------------
@@ -863,17 +974,43 @@ try:
         def configure(self, **kw): self.text = kw.get("text", self.text)
     class _FakeBtn:
         def pack_forget(self): pass
+    fake_log_lines = []           # (level, message) for the wording gates
     fake_app = cast(Any, types.SimpleNamespace(   # duck-typed App stub
         _update_running=True, update_label=_FakeLbl(),
         update_pill=_FakeLbl(), _dl_btn=_FakeBtn(),
         log=types.SimpleNamespace(
-            debug=lambda *a, **k: None, ok=lambda *a, **k: None,
-            warn=lambda *a, **k: None, error=lambda *a, **k: None),
+            debug=lambda m="", *a, **k: fake_log_lines.append(("debug", m)),
+            ok=lambda m="", *a, **k: fake_log_lines.append(("ok", m)),
+            warn=lambda m="", *a, **k: fake_log_lines.append(("warn", m)),
+            error=lambda m="", *a, **k: fake_log_lines.append(("error", m))),
         _update_manual=False,
-        _schedule_update_recheck=lambda ms: None,
+        _schedule_update_recheck=lambda ms=None: None,
         _update_url=None, _update_asset=None, _update_sha=None,
         _update_body=None, _update_prerelease=False,
         _dl_btn_packed=False))
+
+    def _new_stub():
+        """A FRESH App stub: one check result must not leak into the next.
+
+        _update_result decides its branch from ITS ARGUMENTS, so a stub
+        reused across calls can only hide a wrong argument - the exact way
+        a passing test proves nothing.
+        """
+        lines = []
+        return cast(Any, types.SimpleNamespace(
+            _update_running=True, update_label=_FakeLbl(),
+            update_pill=_FakeLbl(), _dl_btn=_FakeBtn(),
+            log=types.SimpleNamespace(
+                debug=lambda m="", *a, **k: lines.append(("debug", m)),
+                ok=lambda m="", *a, **k: lines.append(("ok", m)),
+                warn=lambda m="", *a, **k: lines.append(("warn", m)),
+                error=lambda m="", *a, **k: lines.append(("error", m))),
+            log_lines=lines,
+            _update_manual=False,
+            _schedule_update_recheck=lambda ms=None: None,
+            _update_url=None, _update_asset=None, _update_sha=None,
+            _update_body=None, _update_prerelease=False,
+            _dl_btn_packed=False))
     _app.App._update_result(fake_app, None, None, offline=True,
                             http_error=429)
     check("HTTP 429 is NOT reported as offline",
@@ -886,8 +1023,57 @@ try:
           "bad response" in fake_app.update_label.text,
           fake_app.update_label.text)
     _app.App._update_result(fake_app, None, None, offline=True)
-    check("true offline still says offline",
-          "offline" in fake_app.update_label.text, fake_app.update_label.text)
+    # "offline — will re-check later" was the WHOLE answer for every
+    # transport failure, and it was often a lie (a firewall, an AV HTTPS
+    # scanner, a DNS filter). Without a diagnosis the label must now say
+    # the LINK was unreachable, not assert a cause it does not know.
+    check("an unexplained transport failure says 'network unreachable', "
+          "not a flat 'offline'",
+          "unreachable" in fake_app.update_label.text.lower()
+          and "will re-check" in fake_app.update_label.text.lower(),
+          fake_app.update_label.text)
+    # WITH a diagnosis the label must name the cause AND keep the promise
+    # to retry. A fresh stub per case: each _update_result call is a
+    # SEPARATE check result, and reusing one stub let a previous call's
+    # arguments leak into the next branch (measured: a leftover
+    # http_error=0 took the "HTTP answer" arm).
+    fake2 = _new_stub()
+    _app.App._update_result(
+        fake2, None, None, offline=True,
+        net_note={"kind": "blocked_local",
+                  "why": "Windows refused the connection from HookIP itself, "
+                         "so a firewall is blocking HookIP.exe",
+                  "action": "allow HookIP.exe in that product's app rules"})
+    check("a diagnosed failure names the CAUSE in the label",
+          "firewall" in fake2.update_label.text.lower()
+          and "github" in fake2.update_label.text.lower(),
+          fake2.update_label.text)
+    check("a diagnosed failure no longer claims to be 'offline'",
+          "offline" not in fake2.update_label.text.lower(),
+          fake2.update_label.text)
+    fake3 = _new_stub()
+    _app.App._update_result(
+        fake3, None, None, offline=True,
+        net_note={"kind": "captive",
+                  "why": "the network is behind a sign-in page",
+                  "action": "finish the network's sign-in page"})
+    check("a diagnosed failure logs the ACTION a user can take",
+          any("sign-in page" in m for _lv, m in fake3.log_lines),
+          [m for _lv, m in fake3.log_lines][-1:])
+    # A non-local cause (a timeout on a working link) must still be
+    # explained, but must NOT raise the "blocked" notification: a toast
+    # every 30 minutes for a network filter is noise, and the log already
+    # carries it.
+    fake4 = _new_stub()
+    fake4._alert_local_block = lambda note: fake4.log_lines.append(
+        ("alert", str(note)))
+    _app.App._update_result(
+        fake4, None, None, offline=True,
+        net_note={"kind": "timeout", "why": "no answer came back in time",
+                  "action": "try a phone hotspot to confirm"})
+    check("a non-local failure still logs WHAT HELPS the user",
+          any("phone hotspot" in m for _lv, m in fake4.log_lines),
+          [m for _lv, m in fake4.log_lines][-1:])
     check("config: bogus retention falls back to default",
           c.log_retention_days == _Cfg().log_retention_days,
           str(c.log_retention_days))
@@ -1256,6 +1442,72 @@ check("dacl: empty-DACL files are detected for repair",
       len(_found) > 0, str(len(_found)))
 check("dacl: detection is bounded (never walks a huge folder)",
       len(_found) <= dg._EMPTY_DACL_SCAN, str(len(_found)))
+
+# A CAP THAT IS MERELY LARGER THAN TODAY'S FOLDER JUST MOVES THE CLIFF.
+# The property that matters is "every locked file is found", because the
+# app's job here is to unlock the user's own settings.json and logs. This
+# used to be true only by accident: the loop checked every file while a
+# 64-file constant still promised a bound, so a folder past 64 files
+# silently dropped files - and this suite's earlier check only asserted
+# that the cap HELD, which a dropping scan satisfies. Prove the real
+# property on a folder deliberately larger than any count cap we would
+# plausibly write.
+_dacl_big = tempfile.mkdtemp(prefix="hookip_dacl_many_")
+try:
+    os.makedirs(os.path.join(_dacl_big, "logs"), exist_ok=True)
+    _many = 700
+    for _i in range(_many):
+        _sub = "logs" if _i % 2 else ""
+        with open(os.path.join(_dacl_big, _sub, f"hookip_{_i:04d}.hlog"),
+                  "w", encoding="utf-8") as _fh:
+            _fh.write("x")
+    dg._dacl_has_aces = lambda p: (True, 0)
+    try:
+        _all_found = dg.empty_dacl_paths(_dacl_big)
+    finally:
+        dg._dacl_has_aces = _saved_api
+    check("dacl: every locked file is found, not just the ones under a cap",
+          len(_all_found) == _many,
+          f"found {len(_all_found)} of {_many}")
+finally:
+    shutil.rmtree(_dacl_big, ignore_errors=True)
+
+# ...AND THE SCAN IS STILL BOUNDED. The ceiling is deliberately huge (it is
+# a backstop, not the working limit), so asserting against it proves
+# nothing - a scan with NO bound at all also satisfies it. The real bound is
+# the TIME budget, so prove that one engages: a folder that cannot be
+# finished inside the budget must stop instead of walking forever.
+_dacl_slow = tempfile.mkdtemp(prefix="hookip_dacl_slow_")
+try:
+    for _i in range(400):
+        with open(os.path.join(_dacl_slow, f"f_{_i:04d}.hlog"), "w",
+                  encoding="utf-8") as _fh:
+            _fh.write("x")
+    _seen = []
+
+    def _slow_api(p):
+        # each check is slow enough that the budget must cut the scan short
+        _seen.append(p)
+        time.sleep(dg._EMPTY_DACL_SECONDS / 8.0)
+        return (True, 0)
+
+    dg._dacl_has_aces = _slow_api
+    _t0 = time.monotonic()
+    try:
+        _partial = dg.empty_dacl_paths(_dacl_slow)
+    finally:
+        dg._dacl_has_aces = _saved_api
+    _elapsed = time.monotonic() - _t0
+    check("dacl: a pathologically slow scan gives up instead of hanging",
+          len(_seen) < 400,
+          f"inspected {len(_seen)} of 400 — the budget did not engage")
+    check("dacl: ...and it gives up within a small multiple of the budget",
+          _elapsed < dg._EMPTY_DACL_SECONDS * 4,
+          f"{_elapsed:.2f}s for a {dg._EMPTY_DACL_SECONDS}s budget")
+    check("dacl: a cut-short scan still returns what it verified",
+          isinstance(_partial, list), str(type(_partial)))
+finally:
+    shutil.rmtree(_dacl_slow, ignore_errors=True)
 
 # ---- per-file grant repair (the form that WORKS on filtered machines) ---
 import tempfile as _tf_acl

@@ -14,7 +14,32 @@ import struct
 import sys
 import threading
 
+# THE SHARED RULES live in hotpath: the no-whole-hostname check and the
+# Python 'smart' planner. hotpath imports NOTHING from this package at
+# module level (it reaches the bridge lazily, inside a function), so this
+# import cannot cycle - and it means the rule is written down ONCE
+# instead of once per native entry point.
+from . import hotpath
+
 _UINT32_MAX = 0xFFFFFFFF
+# The cost-first planner's own baseline capacity (see plan_under_load): the
+# cheap plan is coarse ~1400-byte pieces, so a record this size is served.
+_LOAD_PLAN_CAP = 8
+
+
+def _load_plan_capacity(nbytes):
+    """How many piece slots the cost-first planner must be granted.
+
+    The plan is ONE cut hostname piece plus ~1400-byte pieces through the
+    record plus a trailing piece. A fixed 8 slots made the helper refuse
+    (capacity is a hard refusal in C++, never a truncation) exactly for the
+    record sizes this cheap path exists for - measured: an 80-byte first
+    flight on the DEFAULT path (tlsfrag.fragment, smart) answered "no
+    plan" and quietly kept the 8-piece scatter. Derived from the record,
+    never guessed; the C++ suite asserts the refusal side.
+    """
+    return max(_LOAD_PLAN_CAP, min(-(-(nbytes + 1) // 1400) + 2,
+                                   nbytes + 2))
 
 
 class _Info(ctypes.Structure):
@@ -176,20 +201,57 @@ _FALLBACKS: dict = {}
 _FALLBACK_LOCK = threading.Lock()
 
 
+# THE FALLBACK VOCABULARY: every kind the counters can hold, written down
+# ONCE. It used to live only inside _kind(), which NOTHING called - every
+# call site handed _note_fallback() a hand-written string, and a kind that
+# was not in the vocabulary ("no plan", "too fragmented", "declined") had
+# nowhere to go. _kind() now normalises every kind through this set, so a
+# call site cannot invent a bucket and the Diagnostics row always reads
+# the same.
+_FALLBACK_KINDS = frozenset({
+    "retired",              # the helper was refused for this session
+    "disabled",             # HOOKIP_NATIVE=0
+    "unavailable",          # no DLL, or no such entry point
+    "empty input",          # nothing to parse
+    "empty sni",            # a hello with an empty hostname
+    "no sni",               # a hello without a hostname
+    "no plan",              # parsed, but the helper declined to plan
+    "rejected",             # the helper said "not mine"
+    "invalid native answer",   # a plan that is not lossless, or hides nothing
+    "call raised",          # the call itself blew up
+    "too fragmented",       # a usable plan with more pieces than allowed
+    "declined",             # no plan for this record
+    "other",                # anything unmapped
+})
+
+
 def _note_fallback(kind):
-    """Count one fallback under a coarse kind (see fallback_report)."""
+    """Count one fallback under a coarse kind (see fallback_report).
+
+    The kind is normalised through _kind(), so the counters only ever
+    hold names from _FALLBACK_KINDS: a call site cannot silently invent
+    a bucket, and two call sites that mean the same thing land in the
+    same one."""
+    k = _kind(kind)
+    if not k:
+        return
     with _FALLBACK_LOCK:
-        _FALLBACKS[kind] = _FALLBACKS.get(kind, 0) + 1
+        _FALLBACKS[k] = _FALLBACKS.get(k, 0) + 1
 
 
 def _kind(reason):
-    """Map a last_reason sentence onto one coarse fallback kind.
+    """Map a reason (or an already-chosen kind) onto ONE coarse kind.
 
     Order matters: 'native helper retired: <why>' must read as a retirement,
-    and 'native rejected the record' as a normal rejection, not a fault."""
+    and 'native rejected the record' as a normal rejection, not a fault.
+
+    A name that is already a kind is returned unchanged - that is what
+    makes this the normaliser for _note_fallback()."""
     r = str(reason or "").lower()
     if not r:
         return ""
+    if r in _FALLBACK_KINDS:
+        return r
     if r.startswith("native helper retired"):
         return "retired"
     if "disabled by" in r:
@@ -820,9 +882,14 @@ def plan_smart(data, allow_partial=True, chunk_size=2):
     if parts is None:
         # parsed, but the helper produced no plan at all: the Python
         # planner owns this record (normally a hello it cannot split).
+        # The reason is KEPT - a fallback happened, and the Diagnostics
+        # row reads it to tell "the helper is not there" from "the helper
+        # answered without a plan". It used to be set and then cleared on
+        # the next line, so nobody ever saw it.
         _last_reason = "native produced no plan"
         _note_fallback("no plan")
-    _last_reason = ""
+    else:
+        _last_reason = ""
     _ok()
     return ({"total": total, "sni_start": s, "sni_end": e, "host": host},
             parts)
@@ -854,10 +921,26 @@ def split_copy(data, offsets, lengths, out):
     except (TypeError, ValueError):
         return None
     count = len(offs)
-    if count == 0 or count != len(lens) or len(out) < len(raw):
+    if count == 0 or count != len(lens):
         return None
-    off_arr = (ctypes.c_uint32 * count)(*offs)
-    len_arr = (ctypes.c_uint32 * count)(*lens)
+    # `len(out)` USED TO RAISE when out was None (measured: TypeError escapes
+    # the documented "None means slice in Python" contract on the connection
+    # path - every other malformed input returns None). An unusable buffer is
+    # a malformed call, not a crash.
+    try:
+        if out is None or len(out) < len(raw):
+            return None
+    except TypeError:
+        return None
+    try:
+        # A NON-INTEGER ENTRY IS A MALFORMED PLAN, NOT A CRASH: this sits
+        # on the connection path, where the contract is "None means slice
+        # in Python". The ctypes conversion used to raise TypeError.
+        off_arr = (ctypes.c_uint32 * count)(*offs)
+        len_arr = (ctypes.c_uint32 * count)(*lens)
+    except (TypeError, ValueError, OverflowError):
+        _note_fallback("invalid native answer")
+        return None
     pos_arr = (ctypes.c_uint32 * count)()
     out_arr = (ctypes.c_uint32 * count)()
     src = raw      # c_char_p takes the bytes buffer directly
@@ -929,12 +1012,20 @@ def load_level():
     return int(_LOAD_LEVEL)
 
 
-def plan_under_load(data):
+def plan_under_load(data, sni=None):
     """Cost-first split while the app is loaded: parts or None.
 
     Returns None both when the helper is unavailable and when it declines
     (lint: the caller keeps its normal strategy). Never trusts a native
     plan that is not contiguous and lossless.
+
+    ``sni`` is the (start, end) byte range of the hostname, when the
+    caller knows it. The plan is then checked with the SAME
+    no-whole-hostname rule every other plan is checked with: the
+    under-load plan used to be validated for losslessness ONLY, so a
+    helper that answered a wrong plan here would have put the whole
+    hostname on the wire exactly while the machine was busy - the one
+    moment nobody is watching the shape of the first flight.
     """
     if _REFUSED:
         _note_fallback("retired")
@@ -951,7 +1042,10 @@ def plan_under_load(data):
         raw = bytes(data)
     except (TypeError, ValueError):
         return None
-    cap = 8
+    # CAPACITY: see _load_plan_capacity. A hand-rolled bound here drifted
+    # from the planner's own piece count and silently dropped the cheap
+    # plan (the capacity is a hard refusal in C++).
+    cap = _load_plan_capacity(len(raw))
     offs = (ctypes.c_uint32 * cap)()
     lens = (ctypes.c_uint32 * cap)()
     buf = raw          # c_char_p accepts the bytes buffer directly: the
@@ -967,6 +1061,7 @@ def plan_under_load(data):
         _note_fallback("no plan")        # declined (cold) - not a fault
         return None
     parts = []
+    lengths = []
     pos = 0
     for i in range(count):
         off, ln = int(offs[i]), int(lens[i])
@@ -975,11 +1070,27 @@ def plan_under_load(data):
             _note_fallback("invalid native answer")
             return None
         parts.append(raw[off:off + ln])
+        lengths.append(ln)
         pos = off + ln
     if pos != len(raw):
         _fault("native load plan is not lossless")
         _note_fallback("invalid native answer")
         return None
+    if sni is not None:
+        # NARROWED, not just parsed: the TYPE CHECKER cannot see that the
+        # None fallback is excluded by the guard that follows, and the
+        # contract of pieces_carry_hostname is two ints.
+        s: int | None
+        e: int | None
+        try:
+            s, e = int(sni[0]), int(sni[1])
+        except (TypeError, ValueError, IndexError):
+            s, e = None, None
+        if s is not None and e is not None \
+                and hotpath.pieces_carry_hostname(lengths, s, e):
+            _fault("native load plan carries the whole hostname")
+            _note_fallback("invalid native answer")
+            return None
     _ok()
     return parts
 
@@ -1065,25 +1176,35 @@ def plan_any_strategy(data, strategy, chunk_size=2, allow_partial=True):
         is_sni = int(info.has_sni)
         s, e = int(info.sni_start), int(info.sni_end)
         count = rc - 1
-        # ONE pass, consumed INSIDE the lock: the offsets are only valid
-        # until the next caller overwrites the shared buffers.
-        #
-        # BULK-DECODE the two arrays instead of indexing them per element.
-        # memoryview() does not support ctypes arrays on this build ("<L"
-        # is rejected), and arr[i] hands back a ctypes proxy that int()
-        # then unboxes - measured 2.4 us per 47-piece plan, 9.3 us inside
-        # the loop once slicing is included. struct.unpack over the array's
-        # bytes is the same values in 0.6 us.
-        off_list = struct.unpack(f"<{count}I", bytes(offs)[:count * 4])
-        len_list = struct.unpack(f"<{count}I", bytes(lens)[:count * 4])
+        # "PARSED, NO PLAN" IS NOT A FAULT. The combined planner's own
+        # contract is 0 = declined, but the older hookip_plan answers 1 for
+        # "parsed and nothing to plan". The old code read that 1 as "the
+        # plan lost bytes", counted a HARD fault and - after three such
+        # answers - retired the helper for the whole session, over a
+        # reply that was perfectly correct.
+        no_plan = count == 0
+        off_list = len_list = ()
         parts = []
         pos = 0
-        for ln, off in zip(len_list, off_list):
-            if ln <= 0 or off != pos or pos + ln > nraw:
-                _fault("native strategy plan is not lossless")
-                return None
-            parts.append(raw[pos:pos + ln])
-            pos += ln
+        if not no_plan:
+            # ONE pass, consumed INSIDE the lock: the offsets are only
+            # valid until the next caller overwrites the shared buffers.
+            #
+            # BULK-DECODE the two arrays instead of indexing them per
+            # element. memoryview() does not support ctypes arrays on this
+            # build ("<L" is rejected), and arr[i] hands back a ctypes
+            # proxy that int() then unboxes - measured 2.4 us per 47-piece
+            # plan, 9.3 us inside the loop once slicing is included.
+            # struct.unpack over the array's bytes is the same values in
+            # 0.6 us.
+            off_list = struct.unpack(f"<{count}I", bytes(offs)[:count * 4])
+            len_list = struct.unpack(f"<{count}I", bytes(lens)[:count * 4])
+            for ln, off in zip(len_list, off_list):
+                if ln <= 0 or off != pos or pos + ln > nraw:
+                    _fault("native strategy plan is not lossless")
+                    return None
+                parts.append(raw[pos:pos + ln])
+                pos += ln
     if total < 0 or total > nraw:
         _fault("native strategy planner returned an invalid total")
         return None
@@ -1098,22 +1219,26 @@ def plan_any_strategy(data, strategy, chunk_size=2, allow_partial=True):
             # split with them (the plan is still validated above)
             s = e = None
             is_sni = 0
-    if pos != nraw:
-        _fault("native strategy plan is not lossless")
-        return None
-    if is_sni and s is not None and e is not None and e - s >= 2:
-        # the no-whole-hostname rule, checked on the piece BOUNDARIES this
-        # loop already knows (the old version walked every part again and
-        # called len() on it - 50 len() calls per plan, measured as the
-        # single biggest Python cost in this function)
-        pos = 0
-        for ln in len_list:
-            nxt = pos + ln
-            if pos <= s and e <= nxt:
-                _fault("native strategy plan carries the whole hostname")
-                return None
-            pos = nxt
-    _last_reason = ""
+    if no_plan:
+        # The helper parsed the record and declined to plan it: the Python
+        # planner owns it. That is a fallback, so the reason is KEPT (it
+        # used to be set and then cleared on the next line, so the
+        # Diagnostics row never saw it).
+        _last_reason = "native produced no plan"
+        _note_fallback("no plan")
+    else:
+        if pos != nraw:
+            _fault("native strategy plan is not lossless")
+            return None
+        # THE ONE no-whole-hostname rule (hotpath), applied to the
+        # piece lengths this call already decoded - no len() call per
+        # piece. The rule used to be written out here AND in tlsfrag,
+        # so a fix could land on one copy only.
+        if (is_sni and s is not None and e is not None
+                and hotpath.pieces_carry_hostname(len_list, s, e)):
+            _fault("native strategy plan carries the whole hostname")
+            return None
+        _last_reason = ""
     _ok()
     return ({"total": total, "sni_start": s, "sni_end": e, "host": v},
             parts or None)
@@ -1211,6 +1336,7 @@ def fragment_chunk(data, chunk_size=2):
         return None
 
     parts = []
+    lengths = []
     pos = 0
     for i in range(count):
         off, size = int(offs[i]), int(lens[i])
@@ -1219,20 +1345,19 @@ def fragment_chunk(data, chunk_size=2):
             _note_fallback("invalid native answer")
             return None
         parts.append(raw[off:off + size])
+        lengths.append(size)
         pos += size
     if pos != len(raw):
         _fault("native fragment plan is not lossless")
         _note_fallback("invalid native answer")
         return None
     s, e = info["sni_start"], info["sni_end"]
-    if e - s >= 2:
-        pos = 0
-        for p in parts:
-            if pos <= s and e <= pos + len(p):
-                _fault("native planner returned a whole-SNI chunk")
-                _note_fallback("invalid native answer")
-                return None
-            pos += len(p)
+    # THE ONE no-whole-hostname rule (hotpath) - the same one the combined
+    # planner and the Python planner are checked with.
+    if hotpath.pieces_carry_hostname(lengths, s, e):
+        _fault("native planner returned a whole-SNI chunk")
+        _note_fallback("invalid native answer")
+        return None
     _last_reason = ""
     _ok()
     return parts

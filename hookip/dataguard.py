@@ -22,9 +22,11 @@ Guard, in layers (all stdlib/ctypes, still no admin):
 4. MIGRATION: at startup, any legacy plaintext .log files left by older
    versions are encrypted and merged into .hlog files. The source .log
    is claimed first by renaming it to foo.log.migrating (a locked file
-   is skipped without writing anything), the claim file is deleted
-   last, a leftover foo.log.migrating from a crashed run is finished on
-   the next run, and each merge writes ONE encrypted idempotency marker
+   is skipped without writing anything — nothing is ever appended to a
+   .hlog for a source that could not be claimed, so a lock cannot
+   duplicate lines), the claim file is deleted last, a leftover
+   foo.log.migrating from a crashed run is finished on the next run, and
+   each merge writes ONE encrypted idempotency marker
    ("# migrated <name> sha256=<hex>") as the last line of the migrated
    block — a rerun scans the .hlog for that marker and skips the merge
    if the same source file was already migrated, so no duplicates and
@@ -862,6 +864,38 @@ _cached_sid = None
 
 
 # -------------------------------------------------------------- ACLs
+def _icacls_path(path):
+    """The icacls spelling of `path`: a stale user-profile segment (the
+    folder was created by another Windows account, or the profile was
+    renamed) is rewritten to the real name via `icacls /L:`. Falls back to
+    the input untouched — best effort, never raises."""
+    if os.name != "nt":
+        return path
+    try:
+        old = os.environ.get("USERNAME") or ""
+        if not old or os.path.exists(path):
+            return path
+        from .config import PORTABLE      # lazy: config imports THIS module
+        if PORTABLE or old not in path:
+            return path
+        r = subprocess.run(["icacls", "/L:" + old, "/subst"],
+                           capture_output=True, text=True, errors="replace",
+                           timeout=10, creationflags=0x08000000)
+        if r.returncode != 0:
+            return path
+        for ln in (r.stdout or "").splitlines():
+            # output: "NEW_NAME -> OLD_NAME" (the console code page can
+            # mangle names, so only a mapping whose old half matches is used)
+            if "->" not in ln:
+                continue
+            new, _sep, was = ln.rpartition("->")
+            if was.strip().casefold() == old.casefold() and new.strip():
+                return path.replace(old, new.strip(), 1)
+    except Exception:      # noqa: BLE001 — a stale path only loses the ACL fix
+        pass
+    return path
+
+
 def harden_dir(path):
     """Strip inherited ACEs; grant full control to the current user's
     SID and to SYSTEM (both via *S-1-5-... so account-name ambiguity on
@@ -877,6 +911,16 @@ def harden_dir(path):
         sid = _current_user_sid()
         if not sid:
             return False
+        # STALE PROFILE PATH: config.APP_DIR is computed once per process at
+        # import. When the folder was created by ANOTHER Windows account (a
+        # machine- or OneDrive-synced LocalAppData, a renamed user profile),
+        # the saved path's old name no longer exists: icacls then fails with
+        # "system cannot find the path", harden_dir returned False and the
+        # data folder kept its inherited (other-accounts-readable) ACL
+        # forever. /L: rewrites a stale case/display name to the real path
+        # segment WITHOUT needing the path to exist (os.path.abspath would
+        # rewrite separators, and icacls parses that differently).
+        path = _icacls_path(path)
         # FIRST reset to inherited defaults: /inheritance:r only strips
         # INHERITED ACEs, so an explicit "Everyone: read" ACE left on a
         # pre-existing data folder survived the old grant:r and kept the
@@ -1000,8 +1044,27 @@ def empty_dacl_paths(app_dir):
         # EVERY file, not the newest 24: the user's whole session history
         # must be readable, and a bounded scan left 180 old logs locked
         # while the report said "access is restored".
-        for _mt, full in cands:
-            has, n = _dacl_has_aces(full)
+        #
+        # BOUNDED BY TIME, NOT BY A FILE COUNT. A count cap is the wrong
+        # tool here: the job is "find every locked file", so any cap below
+        # the folder's real size silently leaves logs locked (measured:
+        # with _EMPTY_DACL_SCAN = 512 and 700 files, 188 locked logs were
+        # dropped AND the old test still passed, because it only asserted
+        # the cap held). The genuine risk the cap was guarding against is
+        # a mis-set app_dir walking a huge tree, so the guard is a time
+        # budget plus a generous ceiling: normal folders finish in a few
+        # milliseconds, a pathological one gives up instead of hanging the
+        # startup path.
+        _deadline = time.monotonic() + _EMPTY_DACL_SECONDS
+        _ceiling = max(1, int(_EMPTY_DACL_SCAN))
+        for _i, (_mt, full) in enumerate(cands):
+            if _i >= _ceiling or time.monotonic() > _deadline:
+                break
+            try:
+                has, n = _dacl_has_aces(full)
+            except OSError:
+                # a path the scan cannot even open is not a crash
+                continue
             if has is True and n == 0:
                 out.append(full)
     except Exception:      # noqa: BLE001 - a diagnostic, never a crash
@@ -1009,12 +1072,16 @@ def empty_dacl_paths(app_dir):
     return out
 
 
-# How many files one scan may inspect. The point is a BOUND (a mis-set
-# app_dir must not walk thousands of files), not an exact count: the
-# number of files in the app's own folders grows as the project grows,
-# so a budget that equals the current file count fails the moment one is
-# added (it did, at 25 test files). Keep headroom.
-_EMPTY_DACL_SCAN = 64
+# HOW LONG one scan may spend, and the most files it will ever look at.
+#
+# The real guarantee is "every file in the app's own folders", so neither
+# number may bite in normal use: a folder of a few hundred logs finishes
+# in milliseconds, far inside both. They exist only so a MIS-SET app_dir
+# (a drive root, a redirected folder) cannot walk a huge tree on the
+# startup path. The seconds budget is the effective bound; the ceiling is
+# a backstop for an implausibly fast disk.
+_EMPTY_DACL_SECONDS = 2.0
+_EMPTY_DACL_SCAN = 50000
 
 
 def repair_inherited_dacls(app_dir, paths=None):
@@ -1104,19 +1171,16 @@ def _dacl_has_aces(path):
                         ("AceCount", ctypes.c_ushort),
                         ("Sbz2", ctypes.c_ushort)]
 
-        adv = ctypes.windll.advapi32
-        k32 = ctypes.windll.kernel32
-        adv.GetNamedSecurityInfoW.argtypes = [
-            wt.LPCWSTR, ctypes.c_int, wt.DWORD, ctypes.c_void_p,
-            ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p)]
-        adv.GetNamedSecurityInfoW.restype = wt.DWORD
+        # the module-level PRIVATE DLLs (declared once, below): ctypes.windll
+        # hands out the process-wide cached objects, and re-setting argtypes
+        # on them per call would fight every other module in this process
+        adv, k32 = _advapi32, _kernel32
         DACL_SECURITY_INFORMATION = 4
         SE_FILE_OBJECT = 1
         pdacl = ctypes.c_void_p()
         psd = ctypes.c_void_p()
         rc = adv.GetNamedSecurityInfoW(
-            os.fspath(path), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+            str(os.fspath(path)), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
             None, None, ctypes.byref(pdacl), None, ctypes.byref(psd))
         if rc != 0:
             return None, 0
@@ -1144,8 +1208,10 @@ def acl_is_hardened(path):
     account and a colon and is not localized.
 
     Limitations: this is a report-parse heuristic (icacls exposes no
-    structured API without admin), and a path containing the literal
-    ':(I)' would produce a false 'not hardened'. It also proves only
+    structured API without admin), and a path whose own text contains
+    ':(I)' (e.g. a folder named 'x.(I)y') reads as a false 'not
+    hardened' — a warning only, hardening itself is unaffected. It also
+    proves only
     that no ACEs are INHERITED: an explicit ACE for another principal
     still reads as hardened, and harden_dir's /grant:r does not remove
     such entries — acceptable for a freshly created data folder, whose
@@ -1158,21 +1224,24 @@ def acl_is_hardened(path):
         if r.returncode != 0:
             return False
         lines = (r.stdout or "").splitlines()
+        # EVERY line, INCLUDING line 0: icacls prints the first ACE on the
+        # SAME line as the path ("C:\\dir NT AUTHORITY\\SYSTEM:(I)(F)"), so
+        # lines[1:] (the old code) skipped a real ACE. ':(I)' always
+        # follows the account name and a colon and is not localized.
+        if any(":(I)" in ln for ln in lines):
+            return False
         # FAIL CLOSED ON UNPARSEABLE OUTPUT: "no (I) found" is NOT proof of
         # hardening when icacls printed nothing ACE-shaped (empty stdout, a
         # locale quirk, a wrapper intercepting icacls). The verification
         # exists to catch a hardening that did not take; returning True for
         # junk turns it into a rubber stamp.
         if not any("(" in ln and ")" in ln for ln in lines):
-            return False
-        if any(":(I)" in ln for ln in lines):
-            return False
-        # A DACL with NO ACEs grants nobody anything - and `icacls` prints
-        # no ACE lines for it, which the check above reads as "unparseable"
-        # (a FALSE failure that then warned on every start). Ask the API.
-        _has, _n = _dacl_has_aces(path)
-        if _has is True and _n == 0:
-            return True
+            # A DACL with NO ACEs grants nobody anything - and `icacls`
+            # prints no ACE lines for it, which reads as "unparseable" (a
+            # FALSE failure that then warned on every start). Ask the API:
+            # a real, empty DACL IS hardened.
+            has_dacl, n_aces = _dacl_has_aces(path)
+            return has_dacl is True and n_aces == 0
         return True
     except Exception:
         return False
@@ -1220,6 +1289,8 @@ _advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
 _advapi32.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR,
                                              ctypes.POINTER(ctypes.c_void_p)]
 _advapi32.ConvertStringSidToSidW.restype = wintypes.BOOL
+_advapi32.GetLengthSid.argtypes = [ctypes.c_void_p]
+_advapi32.GetLengthSid.restype = wintypes.DWORD
 
 
 def _key_reg_full_path():
@@ -1687,12 +1758,12 @@ def migrate_plaintext_logs(log_dir):
                 if os.path.exists(migrating):
                     continue
                 total += 1
-                # claim first: locked source -> rename fails -> skip,
-                # write nothing (a crash after this point leaves a
-                # finishable .migrating file, handled on the next run
-                # as a leftover entry). A fresh local (not the branch-
-                # shared `src`, which is None on the leftover path) keeps
-                # the rename provably str-typed.
+                # THE CLAIM: rename first, so a locked source (AV or
+                # OneDrive holding the .log) fails the rename and the file
+                # is skipped with NOTHING written — the .hlog is never
+                # appended for a source that could not be claimed, so a
+                # lock can never duplicate lines. From here on the
+                # plaintext lives only in the claim file.
                 os.replace(os.path.join(log_dir, name), migrating)
             with open(migrating, "rb") as fh:
                 raw = fh.read()
@@ -1700,7 +1771,9 @@ def migrate_plaintext_logs(log_dir):
 
             # read the existing .hlog FIRST and settle the leftover-marker
             # case BEFORE any decode/encrypt work — a claim whose merge
-            # already happened needs neither (reordering per review)
+            # already happened needs neither the .hlog scan nor the merge
+            # (reordering per review), and an UNREADABLE .hlog (AV lock) must
+            # abort before anything is encrypted or replaced
             existing = []
             if os.path.exists(dst):
                 with open(dst, "r", encoding="utf-8", errors="replace") as fh:

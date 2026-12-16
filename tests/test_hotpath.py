@@ -94,23 +94,24 @@ def main():
     # ---- the pure-Python smart plan ---------------------------------
     rec = b"0123456789"
     sni = (2, 8)
-    span = hotpath.python_plan(rec, sni, 2, lambda a, b: b)
-    piece = [b for a, b in span]
+    span = hotpath.smart_plan(rec, sni, 2, lambda a, b: b)
     check("hotpath: the smart plan covers the record once",
           all(span[i][1] == span[i + 1][0] for i in range(len(span) - 1))
           and span[0][0] == 0 and span[-1][1] == len(rec), str(span))
     check("hotpath: the smart plan keeps the hostname in pieces",
           max(b - a for a, b in span if a >= 2 and b <= 8) < 6, str(span))
+    check("hotpath: the smart plan NEVER puts the whole hostname in one "
+          "piece (n >= the hostname length)",
+          not hotpath.pieces_carry_hostname(
+              [b - a for a, b in
+               hotpath.smart_plan(rec, sni, 8, lambda a, b: b)], 2, 8), "")
     check("hotpath: max_piece_in_hostname measures the hostname span",
-          hotpath.max_piece_in_hostname([b"01", b"234567", b"89"], 2, 8) == 6
-          and hotpath.max_piece_in_hostname([b"01", b"23", b"45", b"67",
-                                             b"89"], 2, 8) == 2, "")
-    check("hotpath: split_inside never returns an empty piece",
-          all(0 < b - a < 10 for a, b in hotpath.split_inside(0, 10,
-                                                              lambda s, e: 0)), "")
-    check("hotpath: split_inside is random (a fixed cut is a fingerprint)",
-          len({hotpath.split_inside(0, 16, lambda s, e: 1 + (i * 3) % 15)[0][1]
-               for i in range(6)}) > 1, "")
+          hotpath.max_piece_in_hostname([2, 6, 2], 2, 8) == 6
+          and hotpath.max_piece_in_hostname([2, 2, 2, 2, 2], 2, 8) == 2, "")
+    check("hotpath: pieces_carry_hostname is the ONE no-whole-hostname rule",
+          hotpath.pieces_carry_hostname([2, 6], 2, 8)
+          and not hotpath.pieces_carry_hostname([2, 2, 2, 2, 2], 2, 8)
+          and not hotpath.pieces_carry_hostname([2, 6], 2, 3), "")
     passed = sum(1 for _n, ok in RESULTS if ok)
     print(f"Summary: {passed}/{len(RESULTS)} passed")
     return 0 if passed == len(RESULTS) else 1

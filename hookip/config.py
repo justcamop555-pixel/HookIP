@@ -115,6 +115,13 @@ DEFAULTS = {
     "upstream_proxy": "",         # network's own mandatory proxy (restricted Wi-Fi), "" = none
     "auto_moving_proxy": True,    # re-apply the proxy when the network
                                    # swaps it / re-addresses us mid-session
+    # SLEEP IS NOT A STOP. A suspend restores the system proxy (a sleeping
+    # machine must never point at a dead listener) and this decides what
+    # happens on resume: True = start protecting again by itself, which is
+    # what a user who never pressed Stop expects. Reported as "false
+    # positions for restore to internet while sleep in background that
+    # cause them auto turn off without knowing users".
+    "auto_resume": True,
     "env_proxy": False,           # (see below)
     "upstream_failover": True,    # when the network's proxy is DEAD (not refusing): try direct so the outage does not kill the whole session
     "strat_memory": {},           # host -> ClientHello strategy that last worked (persisted)
@@ -204,7 +211,7 @@ class Config:
             clean["proxy_mode"] = DEFAULTS["proxy_mode"]
         for k in ("doh_enabled", "verbose", "remember", "minimize_to_tray",
                   "start_with_windows", "env_proxy", "upstream_failover",
-                  "fullscreen_allowed"):
+                  "fullscreen_allowed", "auto_resume"):
             if not isinstance(clean.get(k), bool):
                 clean[k] = DEFAULTS[k]
         if not isinstance(clean.get("excluded"), list) or \

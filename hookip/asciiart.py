@@ -54,6 +54,22 @@ def _bar(frac, width=22):
     return "[" + "#" * (n - 1) + ">" + "." * (width - n) + "]"
 
 
+def _cuts_step(step, host=HOST):
+    """How many cuts frame `step` shows: ONE MORE per frame, none repeated.
+
+    The pass is `FRAMES` frames long and the hostname has `len-1` cut
+    positions, so a plain `step` ramp is already one cut per frame - and
+    clipped so the LAST frame always shows the fully split name. The old
+    form rounded `frac * (len-1)` independently of the frame index, which
+    produced duplicate frames (frame 0 and 1 both whole, then a repeated
+    cut mid-pass) inside a 24-frame animation, i.e. a visible stutter."""
+    n = len(host) - 1
+    step = max(0, int(step))
+    if step >= FRAMES - 1:
+        return n
+    return min(n, step)
+
+
 def _cut_points(k):
     """The first k cut positions (between characters), in a FIXED order.
 
@@ -101,26 +117,53 @@ def detail(frac, extra=None):
     stage detail the app reports (the listeners bound, the probe host, the
     system-proxy mechanism) and degrades to an honest step list when the
     caller has no detail to give - so the same picture reads correctly on
-    launch, in the Start overlay and in a bug-report screenshot."""
+    launch, in the Start overlay and in a bug-report screenshot.
+
+    THE NOTE GETS THE ROOM THE STAGE LEAVES, and it is never cut
+    mid-word. The generic stage line is 47-51 characters of the 51-column
+    field, so `(stage + "  |  " + note)[:51]` left the caller with
+    four characters of its own note - "log - session file attached -
+    encrypted  |  ui" (measured): a second, verified label silently cut to
+    a fragment. When there is no honest room for both, the caller's note
+    wins: it is the one that describes THIS launch.
+    """
     stage = _STAGE_DETAIL[0][1]
     for edge, text in _STAGE_DETAIL:
         if frac < edge:
             stage = text
             break
-    note = str(extra or "").strip()
-    return (stage + ("  |  " + note if note else ""))[:DETAIL_ROOM]
+    note = " ".join(str(extra or "").split())
+    if not note:
+        return stage[:DETAIL_ROOM]
+    joiner = "  |  "
+    room = DETAIL_ROOM - len(joiner)
+    if len(note) + len(stage) <= room:
+        return stage + joiner + note
+    # not both: the note describes this launch, the stage describes every
+    # launch - drop the stage and keep the note whole if it can stand on
+    # its own, otherwise cut the STAGE so the note survives
+    if len(note) <= DETAIL_ROOM:
+        return note[:DETAIL_ROOM]
+    keep = max(0, room - min(len(note), room // 2))
+    return (stage[:keep].rstrip() + joiner + note)[:DETAIL_ROOM]
 
 
 DETAIL_ROOM = WIDTH - 13      # "    " indent + the stage column
 # (upper bound of the progress fraction, the step being done) - every
-# string fits in DETAIL_ROOM so a fixed step is never cut mid-word
+# string fits in DETAIL_ROOM so a fixed step is never cut mid-word.
+# THE STAGE LABELS ARE SHORT ON PURPOSE. The caller's live note (what the
+# app is doing RIGHT NOW) shares this 51-column line with them, and the
+# old 45-character labels left it 6 characters - so `detail()` had to
+# throw the stage away to keep the note whole ("3 DoH ok" replaced the
+# whole caption, measured). A label is a step name, not a sentence: the
+# note is the part that describes this launch, and it must fit beside.
 _STAGE_DETAIL = (
-    (0.22, "handshake  -  hello read  -  SNI host located"),
-    (0.40, "splitter  -  the name cut into small pieces"),
-    (0.55, "log  -  session file attached  -  encrypted"),
-    (0.70, "listener  -  binding 127.0.0.1  -  loopback"),
-    (0.80, "dns  -  DoH probed  -  cache primed"),
-    (DETAIL_ROOM + 1.0, "system  -  Windows -> HookIP  -  belt armed"),
+    (0.22, "handshake  -  hello read"),
+    (0.40, "splitter  -  name in pieces"),
+    (0.55, "log  -  attached  -  encrypted"),
+    (0.70, "listener  -  loopback bound"),
+    (0.80, "dns  -  DoH probed  -  primed"),
+    (DETAIL_ROOM + 1.0, "system  -  Windows -> HookIP"),
 )
 READY_DETAIL = "proxy up  -  exclusions honoured  -  Stop restores it"
 
@@ -145,10 +188,12 @@ def _stage_frac(frac):
 def render(step, host=HOST, extra=None):
     """One frame of the animation, ASCII only, exactly WIDTH x HEIGHT."""
     frac = max(0.0, min(1.0, step / float(FRAMES - 1)))
-    spin = "|/-\\"[step % 4]
-    cuts = int(round(frac * (len(host) - 1)))
-    if frac >= 1.0:
-        cuts = len(host) - 1
+    # ONE BLADE PER FRAME. The spinner used to sit on the same blade for
+    # whole slots, and during Start the overlay repaints that same step
+    # several times (the 90 ms tick, a stage note, the pre-apply pass), so
+    # it read as frozen. A blade per step means every repaint shows motion.
+    spin = "|/-\\"[int(step) % 4]
+    cuts = _cuts_step(step, host)
     _p = pieces(cuts, host)
     if len(_p) <= 3:
         shown = " + ".join('"' + p + '"' for p in _p)

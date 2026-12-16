@@ -38,6 +38,10 @@ def _wait_until(pred, timeout=4.0, step=0.05):
         time.sleep(step)
     return pred()
 
+# a live third-party proxy that is NOT a dead HookIP pointer
+_LIVE_FOREIGN = {"ProxyEnable": 1, "ProxyServer": "proxy.corp.local:8080"}
+
+
 def fake_restore_fail(path=winproxy.BACKUP_PATH):
     return False
 
@@ -67,13 +71,27 @@ def test_do_restore_memory_fallback():
 
 # ---- 2. restore failure notifies honestly + RunOnce last resort --------
 def test_restore_and_notify_failure():
+    # ISOLATION: the direct-connection rescue reads the REAL registry, so a
+    # leftover 127.0.0.1 entry on this machine turned the "restore failed"
+    # case into a successful rescue (and a different toast). Pin the live
+    # setting to something that is NOT a dead HookIP pointer.
     runonce = []
     toasts = []
-    with mock.patch.object(wd, "restore_from_file", fake_restore_fail), \
-         mock.patch.object(wd, "set_runonce", lambda: runonce.append(1)), \
-         mock.patch.object(wd.notify, "notify",
-                           lambda *a, **k: toasts.append(a[0])):
+    _patches = [
+        mock.patch.object(wd, "restore_from_file", fake_restore_fail),
+        mock.patch.object(wd, "set_runonce", lambda: runonce.append(1)),
+        mock.patch("hookip.winproxy.read_current", lambda: _LIVE_FOREIGN),
+        mock.patch("hookip.winproxy.remove_proxy", lambda: None),
+        mock.patch.object(wd.notify, "notify",
+                          lambda *a, **k: toasts.append(a[0])),
+    ]
+    for _p in _patches:
+        _p.start()
+    try:
         wd._restore_and_notify(tempfile.mkdtemp(), '{"ProxyEnable": 0}')
+    finally:
+        for _p in reversed(_patches):
+            _p.stop()
     check("restore failure registers RunOnce fallback", len(runonce) == 1)
     check("restore failure tells the user (action needed)",
           len(toasts) == 1 and "action needed" in toasts[0].lower(), str(toasts))
@@ -427,14 +445,30 @@ try:
     check("restore succeeds from mem_vals when the file path keeps failing",
           ok is True and writes == [real_vals], str((ok, writes)))
 
-    # (b) mem_vals write raising OSError: falls through, RunOnce registered
+    # (b) mem_vals write raising OSError: falls through, RunOnce registered.
+    # THE REGISTRY MUST BE PINNED FOR THIS CHECK. It asserts the "nothing
+    # could be restored" verdict, but _restore_and_notify also rescues a
+    # LIVE dead-loopback entry - and on a machine where the real proxy
+    # happens to point at one (an earlier suite's leftover, a VPN/AV client
+    # such as WARP rewriting the setting mid-run) the rescue SUCCEEDS, so
+    # ok is legitimately True and RunOnce is never needed. That made this
+    # check depend on whatever the registry looked like at that moment.
+    # Pin both reads so the fall-through path alone is under test.
+    _nop = {"ProxyEnable": 0, "ProxyServer": None,
+            "ProxyOverride": None, "AutoConfigURL": None}
     runonce = []
     with mock.patch.object(wd, "restore_from_file", lambda p: False), \
          mock.patch.object(wd, "_write_proxy",
                            lambda v: (_ for _ in ()).throw(OSError("key gone"))), \
          mock.patch.object(wd, "set_runonce", lambda: runonce.append(1)), \
          mock.patch.object(wd.notify, "notify", lambda *a, **k: None):
-        ok = wd._restore_and_notify(d, enc_text, parent_pid=0, mem_vals=real_vals)
+        import hookip.winproxy as _wp
+        with mock.patch.object(_wp, "read_current", lambda: dict(_nop)), \
+                mock.patch.object(_wp, "is_dead_hookip_entry",
+                                  lambda v: False), \
+                mock.patch.object(_wp, "looks_like_ours", lambda v: False):
+            ok = wd._restore_and_notify(d, enc_text, parent_pid=0,
+                                        mem_vals=real_vals)
     check("all paths failing still returns False + RunOnce",
           ok is False and len(runonce) == 1, str((ok, runonce)))
 finally:

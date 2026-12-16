@@ -76,7 +76,7 @@ def main():
             parts = tlsfrag.fragment(REC, strat, 2)
             joined = b"".join(parts)
             worst = hotpath.max_piece_in_hostname(
-                parts, info["sni_start"], info["sni_end"])
+                [len(p) for p in parts], info["sni_start"], info["sni_end"])
             check(f"fallback: '{strat}' without the helper is lossless",
                   joined == REC, f"{len(parts)} pieces")
             check(f"fallback: '{strat}' without the helper hides the host",
@@ -114,8 +114,11 @@ def main():
                 tlsfrag._native.plan_any_strategy = real
             check(f"combine: a truncated '{strat}' plan is never sent",
                   b"".join(parts) == REC, f"{len(parts)} pieces")
+            # The kind is "invalid native answer": the bridge's vocabulary
+            # folds "not lossless" into it (one rule, one bucket), so the
+            # Diagnostics row still flags a rejected plan as a WARN.
             check(f"combine: the '{strat}' lossless gate really fires",
-                  native.fallback_report().get("not lossless") == 1,
+                  native.fallback_report().get("invalid native answer", 0) == 1,
                   str(native.fallback_report()))
         # ...and a HEALTHY helper reports no fallback for the same call,
         # or the gate would be firing on good plans (a silent slowdown).
@@ -323,21 +326,32 @@ def main():
     # _LIVE_WRAPPERS needs a caller in hookip/. A wrapper that exists but
     # is unreachable is REPORTED (api_report()["unreached"]) rather than
     # counted as an active feature.
+    #
+    # A REAL CALL GRAPH, NOT A TEXT SCAN. The old check asked "does the
+    # string 'plan_smart(' appear in some file?" - a mention in a comment
+    # or a docstring satisfied it, so a wrapper that had lost its caller
+    # could still pass the gate. This walks the AST and looks at actual
+    # Call nodes.
+    import ast as _ast
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     pkg = os.path.join(root, "hookip")
-    sources = {}
+    called = set()
     for name in sorted(os.listdir(pkg)):
-        if name.endswith(".py"):
-            with open(os.path.join(pkg, name), encoding="utf-8") as fh:
-                sources[name] = fh.read()
-    check("api: every live wrapper has a caller in hookip/",
-          all(any(f"{w}(" in src for fname, src in sources.items()
-                  if fname != "native.py")
-              for w in native._LIVE_WRAPPERS),
-          str(sorted(w for w in native._LIVE_WRAPPERS
-                     if not any(f"{w}(" in src
-                                for fname, src in sources.items()
-                                if fname != "native.py"))))
+        if not name.endswith(".py") or name == "native.py":
+            continue
+        with open(os.path.join(pkg, name), encoding="utf-8") as fh:
+            tree = _ast.parse(fh.read(), filename=name)
+        for node in _ast.walk(tree):
+            if not isinstance(node, _ast.Call):
+                continue
+            fn = node.func
+            if isinstance(fn, _ast.Attribute):
+                called.add(fn.attr)
+            elif isinstance(fn, _ast.Name):
+                called.add(fn.id)
+    check("api: every live wrapper has a REAL caller in hookip/",
+          all(w in called for w in native._LIVE_WRAPPERS),
+          str(sorted(w for w in native._LIVE_WRAPPERS if w not in called)))
     check("api: the report names the wrapped-but-unreachable wrappers",
           available and isinstance(native.api_report().get("unreached"), list)
           or not available, str(native.api_report().get("unreached")))
@@ -369,6 +383,116 @@ def main():
     check("silence: the reason is user-readable text",
           native.last_reason().startswith("native")
           or native.last_reason() == "", repr(native.last_reason()))
+
+    # ---- 7. the vocabulary is ONE place -------------------------------
+    # Every kind the counters can hold is written down once, and a kind
+    # that is not in the vocabulary is folded into "other" instead of
+    # inventing a bucket. The old _kind() mapped reason sentences but
+    # NOTHING called it, so the call sites hand-wrote their strings and
+    # three kinds ("no plan", "too fragmented", "declined") had nowhere
+    # to go.
+    check("vocabulary: every kind the bridge can record is listed",
+          all(k in native._FALLBACK_KINDS
+              for k in ("retired", "disabled", "unavailable", "empty input",
+                        "empty sni", "no sni", "no plan", "rejected",
+                        "invalid native answer", "call raised",
+                        "too fragmented", "declined", "other")), "")
+    check("vocabulary: a kind survives the round trip unchanged",
+          all(native._kind(k) == k for k in native._FALLBACK_KINDS), "")
+    check("vocabulary: a reason sentence still maps onto a kind",
+          native._kind("native rejected the record") == "rejected"
+          and native._kind("native plan is not lossless")
+          == "invalid native answer"
+          and native._kind("native helper retired: x") == "retired"
+          and native._kind("something nobody mapped") == "other", "")
+    native.reset_fallback_counters()
+    native._note_fallback("no plan")
+    native._note_fallback("a kind nobody listed")
+    _fb = native.fallback_report()
+    check("vocabulary: an unknown kind cannot invent a bucket",
+          _fb.get("no plan") == 1 and _fb.get("other") == 1, str(_fb))
+
+    # ---- 8. "parsed, no plan" is NOT a broken plan -------------------
+    # The combined planner answers 0 when it declines, but the older
+    # hookip_plan answers 1 for "parsed, nothing to plan". The bridge
+    # used to read that 1 as "the plan lost bytes", counted a HARD fault
+    # and retired the helper after three such answers - over a reply
+    # that was perfectly correct.
+    class _AnswersOne:
+        """A helper that answers 1 = 'parsed, no plan'."""
+
+        def hookip_plan_strategy(self, sid, buf, n, partial, chunk, infop,
+                                 offs, lens, cap):
+            info = infop._obj
+            info.total = len(buf)
+            info.sni_start = 0
+            info.sni_end = 0
+            info.has_sni = 0
+            return 1
+
+    _real_load = native._load
+    native.reset_fallback_counters()
+    native._load = lambda: _AnswersOne()
+    try:
+        got = native.plan_any_strategy(REC, 0, 2)
+    finally:
+        native._load = _real_load
+    check("no-plan: 'parsed, no plan' is answered, not counted as broken",
+          got is not None and got[1] is None, str(got))
+    check("no-plan: 'parsed, no plan' is NOT a fault",
+          native.faults() == 0, str(native.faults()))
+    check("no-plan: 'parsed, no plan' says why",
+          native.fallback_report().get("no plan") == 1
+          and "no plan" in native.last_reason(),
+          f"{native.fallback_report()} {native.last_reason()!r}")
+
+    # ---- 9. the under-load plan hides the hostname too ---------------
+    # The cost-first plan (used while the machine is busy) used to be
+    # checked for losslessness ONLY. A helper that answered a plan
+    # carrying the whole hostname would have put it on the wire exactly
+    # when nobody is watching the shape of the first flight.
+    if available:
+        # A TWO-BYTE hostname makes the cost-first cut DETERMINISTIC: the
+        # helper picks a random point INSIDE the hostname, and a 2-byte
+        # name has exactly one interior point. With a longer name the cut
+        # moves per call and the check below would race it.
+        rec2 = make_hello(host="ab")
+        native.set_load(2)
+        try:
+            _under = native.plan_under_load(rec2)
+        finally:
+            native.set_load(0)
+        check("load: the helper answers with a plan under load",
+              bool(_under), "")
+        if _under:
+            check("load: the cost-first plan is lossless",
+                  b"".join(_under) == rec2, f"{len(_under)} pieces")
+            # a hostname range that exactly covers the FIRST piece makes
+            # that piece carry the whole "hostname" -> must be refused
+            native.reset_fallback_counters()
+            native.set_load(2)          # the helper only plans when hot
+            try:
+                _bad = native.plan_under_load(rec2, (0, len(_under[0])))
+            finally:
+                native.reset_refusal()      # the fault must not retire it
+                native.set_load(0)
+            check("load: a cost-first plan carrying the whole hostname "
+                  "is refused", _bad is None, str(_bad))
+            check("load: the refusal is counted as an invalid answer",
+                  native.fallback_report().get("invalid native answer", 0) >= 1,
+                  str(native.fallback_report()))
+
+    # ---- 10. the helper is used only where it WINS -------------------
+    # The routing table is measured, and the measurement depends on the
+    # piece size: with a large configured fragment size the plan has a
+    # handful of pieces and the pure-Python planner is the cheaper side.
+    check("routing: a large fragment size stays in Python",
+          tlsfrag.native_plan_strategy(REC, "smart",
+                                       tlsfrag._NATIVE_MAX_CHUNK + 1) is None,
+          f"max={tlsfrag._NATIVE_MAX_CHUNK}")
+    if available:
+        check("routing: the default piece size still uses the helper",
+              tlsfrag.native_plan_strategy(REC, "smart", 2) is not None, "")
 
     passed = sum(1 for _n, ok in RESULTS if ok)
     print(f"\nSummary: {passed}/{len(RESULTS)} passed")

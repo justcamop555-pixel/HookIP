@@ -1983,8 +1983,12 @@ def test_recent_fail_cleared_on_success():
     src = inspect.getsource(proxymod.ProxyServer._handle)
     check("_handle clears _fails right after a successful tunnel",
           "_tunnel(csock, host, port, _tail)" in src
+          # THE POP MUST FOLLOW THE TUNNEL IN THE SAME BLOCK, not sit at
+          # a byte offset: the CONNECT branch grew a status-line fix
+          # between the two, and a 500-character window measured the
+          # distance between lines instead of the contract.
           and "_fails.pop(host, None)" in
-          src.split("_tunnel(csock, host, port, _tail)")[1][:500])
+          src.split("_tunnel(csock, host, port, _tail)")[1].split("elif ")[0])
 
 
 def test_bind_error_messages():
@@ -3191,8 +3195,13 @@ def test_antibot_fragmentation_verdict_uses_coarse():
     # the coarse one.
     _name = b"coarse.test"
     _entry = bytes([0]) + len(_name).to_bytes(2, "big") + _name
-    _ext = len(_entry).to_bytes(2, "big") + _entry
-    _sni = bytes([0, 0]) + len(_ext).to_bytes(2, "big") + _ext
+    # an EXTENSION is type(2) + length(2) + payload. Writing only the 2-byte
+    # payload length left this fixture malformed: the parser read
+    # extensions_length from the payload's first two bytes and found no SNI,
+    # so the check below passed because there was nothing to split, not
+    # because the coarse plan obeyed the bound.
+    _ext = (len(_entry).to_bytes(2, "big") + _entry)      # server_name list
+    _sni = (0).to_bytes(2, "big") + len(_ext).to_bytes(2, "big") + _ext
     _pad = bytes([0x00, 0x15]) + (2600).to_bytes(2, "big") + b"\x00" * 2600
     _body = (b"\x03\x03" + b"\x11" * 32 + b"\x00"
              + (2).to_bytes(2, "big") + b"\x13\x01"
@@ -4060,6 +4069,12 @@ def test_adaptive_backoff_sleeps():
         res = {}
         th = run_tunnel_async(ps, client, peer, "backoff.test", 443, res)
         th.join(10)
+        # THE ACK WATCHDOG TICKS EVERY 20 ms on the SAME patched _SLEEP
+        # (it holds the CONNECT's 200 until an upstream exists), and a
+        # DPI kill is NOT an upstream failure, so its ticks must never be
+        # mistaken for the adaptive layer's pauses. Only the escalating
+        # pauses are asserted here.
+        slept = [s for s in slept if s > 0.02]
         # sleeps BEFORE attempts 2..n AND before the raw last resort and
         # the adaptive second round: escalating 0.05/0.1/0.2/0.25 (capped)
         check("adaptive: escalating backoff between killed attempts",
@@ -4089,7 +4104,7 @@ def test_adaptive_backoff_sleeps():
         th2 = run_tunnel_async(ps, client2, peer2, "backoff2.test", 443, res2)
         th2.join(10)
         check("adaptive: no backoff for plain connect-dead",
-              slept == [], str(slept))
+              [s for s in slept if s > 0.02] == [], str(slept))
         client2.close(); peer2.close()
     finally:
         proxymod._SLEEP = real_sleep

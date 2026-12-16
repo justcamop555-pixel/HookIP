@@ -48,6 +48,25 @@ native\build\test_native.exe --plan <file> <strat> [n] :: combined plan
 shipping code — not only the opt-in chunk planner — has cross-language
 coverage against the Python splitter.
 
+## Scanning with Visual Studio (one command)
+
+The gate `tests/test_types.py` compiles both native sources at the release
+warning level `/W4 /WX` and then runs Visual Studio's STATIC ANALYZER
+(`/analyze`, the C2xxx rules the IDE shows, made errors by the same
+`/WX`). `tests/vs_scan.py` is the same scan on demand, for a direct read
+of every finding with its file, line and code:
+
+```bat
+python tests\vs_scan.py               :: /W4 /WX + /analyze on native/
+python tests\vs_scan.py --no-analyze  :: compiler warnings only (fast)
+```
+
+The toolchain is located through `vswhere` (every edition, Preview
+install, custom install location) and entered with `vcvarsall.bat x64`,
+so no hard-coded install path can make the scan silently disappear.
+Without Visual Studio the gate prints a visible SKIP and falls back to
+`clang++`/`g++`; it never passes silently.
+
 Python remains the fallback for every native path: parser rejection,
 malformed plans, a missing/AV-locked DLL, and non-x64 builds all fall
 through to the pure-Python implementation. `HOOKIP_NATIVE=0` forces that
@@ -56,22 +75,37 @@ fallback for troubleshooting.
 ## Cost discipline (measured, not assumed)
 
 The helper is an accelerator only where it actually beats Python, so the
-bridge and the planner are held to measured numbers:
+bridge and the planner are held to measured numbers.
 
-- **The bridge, not the C++, was the cost.** One `hookip_plan_strategy`
-  call takes 1.7-2.2 us; the old Python wrapper added 8-17 us on top
-  (per-element `int()` over the ctypes arrays, an offsets list, a second
-  validation pass, a needless `ctypes.cast`). Plans are now bulk-decoded
-  with `struct.unpack`, sliced inside the lock, and validated in one pass:
-  `random` went 1.50x -> 2.21x faster than Python, `chunk` 0.82x -> 1.01x.
-- **No per-call allocation.** The planner used to build a second
-  `std::vector` on every plan (heap block + copy in, copy out); the
-  hostname cut now happens in place. The OLD chunk planner kept its own
-  copy of the chunk plan - and its own second vector - so it still
-  allocated; it now calls the one shared chunk planner, and no planner
-  allocates. One `std::mt19937` per thread is seeded from clock+thread
-  id (splitmix64) instead of `std::random_device`, which is an OS CSPRNG
-  round trip per worker thread.
+**Re-measured 2026-12-15 on this machine (16 cores, 31.8 GB): the helper is
+currently at PARITY with the Python planner, not ahead of it.** Through the
+shipping entry point (`tlsfrag.fragment()`) the same ClientHello plan costs
+the same with the DLL and with `HOOKIP_NATIVE=0`:
+
+| strategy | native | Python | ratio |
+|----------|--------|--------|-------|
+| smart    | 6.4-6.6 us | 6.5-7.2 us | ~1.0x |
+| chunk    | 4.6-5.0 us | 4.9 us     | ~1.0x |
+| random   | 7.5-8.5 us | 7.1-7.8 us | ~0.9-1.0x |
+| coarse   | 4.3-4.7 us | 4.3 us     | ~1.0x |
+
+The single raw `hookip_plan_strategy` crossing is 5.4-6.8 us here, not the
+1.7-2.2 us an earlier revision recorded, and `random` did NOT reach
+"2.21x faster than Python". Both numbers were true on the machine they
+were taken on; nothing in the repo pins them, so **treat them as historic,
+not as a promise**. The DLL's real value is the parsed result and a plan in
+ONE crossing (one parse instead of two), not raw per-call speed.
+
+- **The bridge, not the C++, was the cost.** Plans are bulk-decoded with
+  `struct.unpack`, sliced inside the lock, and validated in one pass (the
+  older per-element `int()` over the ctypes arrays, an offsets list, a
+  second validation pass and a `ctypes.cast` each added cost).
+- **No per-call allocation.** Measured: 200 000 `plan_any_strategy` calls
+  and 100 000 `fragment()` calls grow the process working set by **0.0 MB**
+  (the Python-side bridge leaves ~4-6 B/call of traced transient churn,
+  which the GC reclaims). One `std::mt19937` per thread is seeded from
+  clock+thread id (splitmix64) instead of `std::random_device`, which is an
+  OS CSPRNG round trip per worker thread.
 - **The CPU/RAM verdict reaches the wire.** The app mirrors its own
   level (0 cold, 1 warm, 2 hot) into the DLL; at level 2 the planner
   returns a coarse cost-first plan, and `tlsfrag` now really asks for it.
@@ -83,4 +117,7 @@ bridge and the planner are held to measured numbers:
 - **"Cost-first" still splits the hostname.** `hookip_plan_load` used to
   emit the whole hello as ONE segment under load, which hands DPI the
   complete SNI exactly while the machine is busy. Both the C++ suite and
-  the Python suite assert the SNI rule for this planner now.
+  the Python suite assert the SNI rule for this planner now. Verified for
+  every strategy and every fragment size (1, 2, 16, 40, 255): no segment
+  ever carries the whole hostname, and every plan is lossless.
+

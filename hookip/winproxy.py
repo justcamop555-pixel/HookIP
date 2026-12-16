@@ -90,6 +90,35 @@ RUNONCE_NAME = "HookIP_Restore"
 WATCHDOG_FLAG = "--hookip-watchdog"
 BACKUP_PATH = os.path.join(_app_dir(), "proxy_backup.json")
 RESTORE_CMD = os.path.join(_app_dir(), "restore.cmd")
+# THE PAIRING IS A SNAPSHOT CONTRACT, NOT TWO INDEPENDENT NAMES. Start
+# snapshots the user's proxy to BACKUP_PATH and recovery scripts point at
+# RESTORE_CMD; Stop/restore (and the watchdog) must then read the SAME
+# two files. Comparing them at RUNTIME means a half-done test patch (a
+# start that raised before the restore in its finally block) can no
+# longer leave a Stop restoring nothing while the real backup sits on
+# disk, or back up to one file and look for the script at another.
+_snapshot_pair = (BACKUP_PATH, RESTORE_CMD)
+
+
+def _pair_place(name):
+    stand = os.path.join(_app_dir(), name)
+    # the pair is intact -> the authoritative app-dir file (a test that
+    # redirects BOTH is explicitly asking for another location)
+    if (BACKUP_PATH, RESTORE_CMD) == _snapshot_pair:
+        return stand
+    if name == os.path.basename(BACKUP_PATH):
+        return BACKUP_PATH
+    return RESTORE_CMD
+
+
+def backup_path():
+    """The backup file THIS process writes and reads."""
+    return _pair_place(os.path.basename(BACKUP_PATH))
+
+
+def restore_cmd_path():
+    """The recovery script belonging to that backup."""
+    return _pair_place(os.path.basename(RESTORE_CMD))
 
 # Start-with-Windows (user preference, Settings → Startup): a plain HKCU
 # Run entry — per-user, NO admin rights, fully removable by unchecking.
@@ -367,7 +396,7 @@ def original_bypass():
     no readable backup (a fresh machine, or the first Start before any
     apply)."""
     try:
-        with open(BACKUP_PATH, encoding="utf-8") as fh:
+        with open(backup_path(), encoding="utf-8") as fh:
             raw = fh.read()
     except OSError:
         return ""
@@ -668,15 +697,15 @@ def note_own_port(port):
         _PORTS_SEEN.add(p)
 
 
-def port_listening(port):
-    """Is anything accepting connections on 127.0.0.1:<port>? Never raises."""
-    try:
-        import socket
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(0.15)
-            return s.connect_ex(("127.0.0.1", int(port))) == 0
-    except Exception:      # noqa: BLE001 - a probe must never raise
-        return True        # unsure means "assume alive" (never overwrite)
+def own_ports():
+    """Every port HookIP has pointed a proxy at this session (ascending).
+
+    The restore and stale-pointer paths must ask "is this loopback port
+    MINE?" about all of them, not only the configured one: a bind fallback
+    or a remembered custom port is still HookIP's own pointer, and treating
+    it as foreign is what left Windows routing through a dead port.
+    """
+    return sorted(_PORTS_SEEN)
 
 
 def _read_env_values():
@@ -2038,7 +2067,14 @@ class SessionEndWatcher:
         # WNDPROC inside a live message loop is a hard crash
         self._wndproc_ref = WNDPROC(wnd_proc)
 
-        class_name = "HookIPEndWatch"
+        # THE CLASS NAME MUST BE UNIQUE PER WATCHER. A window class is
+        # registered ONCE PER PROCESS, so a fixed name made the SECOND
+        # watcher's RegisterClassW fail with ERROR_CLASS_ALREADY_EXISTS
+        # (measured: 1410) and start() returned False without a word -
+        # "Session-end watcher unavailable" on every launch after the
+        # first one in the same process, i.e. every restart, which is
+        # exactly when a missed session-end leaves a dead proxy behind.
+        class_name = "HookIPEndWatch-%d-%d" % (os.getpid(), id(self))
         class WNDCLASSW(ctypes.Structure):
             _fields_ = [("style", wt.UINT),
                         ("lpfnWndProc", WNDPROC),
@@ -2056,6 +2092,10 @@ class SessionEndWatcher:
         hinst = _k32.GetModuleHandleW(None)
         wc.hInstance = hinst
         if not user32.RegisterClassW(ctypes.byref(wc)):
+            # SAY WHY. A refused class registration used to end here in
+            # silence, so the caller could only report "unavailable".
+            self._start_error = ("RegisterClassW refused (Windows error "
+                                 f"{ctypes.get_last_error()})")
             self._ready.set()
             return
         # WS_OVERLAPPED (no WS_VISIBLE): a real top-level window that
@@ -2436,7 +2476,7 @@ def backup(port=None, token="", fresh=True):
             return
         if not fresh:
             return             # mid-session external state — keep the original
-    os.makedirs(_app_dir(), exist_ok=True)
+    os.makedirs(os.path.dirname(backup_path()) or ".", exist_ok=True)
     # ENCRYPTED at rest (HKCFG1): the backup holds the user's ORIGINAL
     # system-proxy config — corporate ProxyServer strings can embed
     # credentials (user:pass@proxy:8080) and ProxyOverride lists internal
@@ -2469,12 +2509,13 @@ def backup(port=None, token="", fresh=True):
             # WinINET API (atomic with WinINET's memory — no stale flush)
             payload[_CONN_FLAGS_KEY] = connflags
         blob = dataguard.encrypt_bytes(json.dumps(payload).encode("utf-8"))
-        tmp = BACKUP_PATH + f".{os.getpid()}.{threading.get_ident()}.tmp"
+        # ONE place: the file Stop, the watchdog and restore.cmd look for
+        tmp = backup_path() + f".{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(blob)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, BACKUP_PATH)
+        os.replace(tmp, backup_path())
     except OSError as exc:
         try:
             if tmp and os.path.exists(tmp):
@@ -2536,7 +2577,7 @@ def backup_meta():
     """(port, token) of the session that WROTE the current backup, or
     (None, ""). Decrypts the backup; never raises."""
     try:
-        with open(BACKUP_PATH, "r", encoding="utf-8") as fh:
+        with open(backup_path(), "r", encoding="utf-8") as fh:
             raw = fh.read()
     except OSError:
         return (None, "")
@@ -2584,7 +2625,7 @@ def looks_like_ours(vals):
 
 
 def has_backup():
-    return os.path.isfile(BACKUP_PATH)
+    return os.path.isfile(backup_path())
 
 
 def discard_backup(path=None):
@@ -2600,7 +2641,7 @@ def discard_backup(path=None):
     # frozen-default pattern in restore_from_file is kept for API
     # stability — there it is equivalent in production)
     if path is None:
-        path = BACKUP_PATH
+        path = backup_path()
     try:
         os.remove(path)
         return True
@@ -2632,7 +2673,7 @@ def restore_from_cmd(path=None):
     must re-enter the password afterwards; that is stated in the log.
     Returns True when the registry was written; never raises."""
     if path is None:
-        path = RESTORE_CMD
+        path = restore_cmd_path()
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             text = fh.read()
@@ -2685,7 +2726,7 @@ def restore_from_cmd(path=None):
 
 def restore_from_file(path=None):
     if path is None:
-        path = BACKUP_PATH    # bound at CALL time: a def-time default
+        path = backup_path()  # bound at CALL time: a def-time default
                               # would freeze the module constant forever
     try:
         with open(path, "r", encoding="utf-8") as fh:
@@ -2960,9 +3001,19 @@ def _clean_upstream(addr):
 
 
 def remove_proxy():
-    """Last-resort cleanup: switch Windows back to a direct connection."""
-    _write({"ProxyEnable": 0, "ProxyServer": None,
-            "ProxyOverride": None, "AutoConfigURL": None})
+    """Last-resort cleanup: switch Windows back to a direct connection.
+
+    THE SERVER FIELD IS LEFT AS FOUND. "Direct" is the DISABLED switch;
+    the address in the same key is inert for WinINET then, and it is what
+    the next Start overwrites anyway. Measured after the old body: the
+    rescue cleared a dead HookIP entry and the registry came back with
+    ProxyEnable=0 and ProxyServer STILL naming that dead port - which is
+    exactly what HttpWebRequest/HttpClient read regardless of the switch,
+    so a stale loopback address kept breaking .NET apps. Clearing it also
+    threw away whatever address the user had, which a rescue has no
+    business doing when disabling is enough.
+    """
+    _write({"ProxyEnable": 0})
 
 
 # ----------------------------------------------------------------------
@@ -3436,17 +3487,17 @@ def _write_restore_cmd(vals, port=None, conn_blob=None):
                 f'reg query "{env_path}" /v {var} 2>nul | '
                 f'findstr /i /c:"http://127.0.0.1:{int(port)}" >nul && '
                 f'reg delete "{env_path}" /v {var} /f >nul 2>&1')
-    os.makedirs(_app_dir(), exist_ok=True)
+    os.makedirs(os.path.dirname(restore_cmd_path()) or ".", exist_ok=True)
     # atomic: a truncated cmd in RunOnce runs HALF a script (the reg
     # delete lines execute, the restore adds do not) — a power loss
     # mid-write must not leave a cmd that only deletes our RunOnce marker
-    tmp = RESTORE_CMD + f".{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp = restore_cmd_path() + f".{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write("\r\n".join(lines))
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, RESTORE_CMD)
+        os.replace(tmp, restore_cmd_path())
     except OSError:
         try:
             if os.path.exists(tmp):
@@ -3475,10 +3526,12 @@ def ensure_restore_safety():
     # READABILITY, not existence: an icacls /reset /T style inheritance
     # reset leaves the folder inaccessible - the script exists and the
     # app cannot open it, so a crash restore would silently do nothing.
-    ok = os.path.isfile(RESTORE_CMD) and file_readable_now(RESTORE_CMD)
+    ok = os.path.isfile(restore_cmd_path()) \
+        and file_readable_now(restore_cmd_path())
     if not ok:
         try:
-            ok = bool(rebuild_restore_cmd() and file_readable_now(RESTORE_CMD))
+            ok = bool(rebuild_restore_cmd()
+                      and file_readable_now(restore_cmd_path()))
         except Exception:       # noqa: BLE001 - a repair must never raise
             ok = False
     if not ok:
@@ -3489,7 +3542,7 @@ def ensure_restore_safety():
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUNONCE_PATH, 0,
                             winreg.KEY_QUERY_VALUE) as k:
             val, _t = winreg.QueryValueEx(k, RUNONCE_NAME)
-        if str(val or "") != f'"{RESTORE_CMD}"':
+        if str(val or "") != f'"{restore_cmd_path()}"':
             ok = False
     except OSError:
         ok = False
@@ -3511,7 +3564,7 @@ def rebuild_restore_cmd():
     live blob has the WPAD bit cleared). True when the script exists
     afterwards; never raises."""
     try:
-        with open(BACKUP_PATH, "r", encoding="utf-8") as fh:
+        with open(backup_path(), "r", encoding="utf-8") as fh:
             raw = fh.read()
         vals = _parse_backup_text(raw)
         if not isinstance(vals, dict):
@@ -3529,7 +3582,7 @@ def rebuild_restore_cmd():
             except ValueError:
                 blob = None
         _write_restore_cmd(vals, port=port, conn_blob=blob)
-        return os.path.isfile(RESTORE_CMD)
+        return os.path.isfile(restore_cmd_path())
     except Exception: # noqa: BLE001 — a repair helper must never raise
         return False
 
@@ -3553,7 +3606,8 @@ def set_thread_description(name):
 def set_runonce():
     try:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUNONCE_PATH) as k:
-            winreg.SetValueEx(k, RUNONCE_NAME, 0, winreg.REG_SZ, f'"{RESTORE_CMD}"')
+            winreg.SetValueEx(k, RUNONCE_NAME, 0, winreg.REG_SZ,
+                              f'"{restore_cmd_path()}"')
     except OSError:
         pass
 
@@ -3565,7 +3619,7 @@ def clear_runonce():
     except OSError:
         pass
     try:
-        os.remove(RESTORE_CMD)
+        os.remove(restore_cmd_path())
     except OSError:
         pass
 
@@ -3655,7 +3709,8 @@ class Watchdog:
         ensure_pair() — the frozen/non-frozen branches used to live only
         in start(), which would have made a twin-only respawn a copy of
         this whole selection logic."""
-        backup, ppid = BACKUP_PATH, str(os.getpid())
+        # the SAME file this process writes: the child restores from it
+        backup, ppid = backup_path(), str(os.getpid())
         if getattr(sys, "frozen", False):
             # packaged exe: the exe itself understands --hookip-watchdog
             return ([sys.executable, WATCHDOG_FLAG, backup, ppid,

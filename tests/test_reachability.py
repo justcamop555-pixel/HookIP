@@ -62,6 +62,13 @@ def main():
     root = tk.Tk()
     root.geometry("1000x700+60+60")
     app = App(root)
+    # THIS SUITE DRIVES A REAL Start/Stop BELOW. A manually constructed
+    # App() (unlike an app the runner exported HOOKIP_TEST_SUITE to) would
+    # otherwise write the user's live Internet Settings; rule 6 forbids
+    # that, so the dry run is forced here too. The Start/Stop machinery
+    # this suite checks (stages, pinned names, the resolver) is untouched
+    # by it.
+    app._test_suite = True
     root.update()
 
     # ---- 1. the Start overlay's stage line is a real method -----------
@@ -193,9 +200,125 @@ def main():
           "")
 
     root.destroy()
+    test_dns_filtered_reach_uses_secure_resolution()
     passed = sum(1 for _n, ok in RESULTS if ok)
     print(f"\nSummary: {passed}/{len(RESULTS)} passed")
     return 0 if passed == len(RESULTS) else 1
+
+
+def test_dns_filtered_reach_uses_secure_resolution():
+    """A DNS-filtered network must not disable "Check for updates"/reports.
+
+    THE BUG: `reach.classify()` correctly named DNS filtering as the reason
+    GitHub/Supabase were unreachable and told the user to turn Secure DNS
+    on - while the update check and the report uploader never consulted
+    HookIP's own resolver at all. They handed the name to Windows, so on a
+    network that blocks or hijacks plain DNS both features were dead even
+    though the secure route existed. These checks fail against that code.
+    """
+    import socket as _sock
+    from unittest import mock
+
+    from hookip import diagupload, reach
+    from hookip.app import App
+
+    # ---- the classifier tells a reset apart from a timeout -------------
+    # It used to need the WinError number or the message wording; a bare
+    # Errno carried neither, so a cut stream read as "no answer in time".
+    _kind = reach.classify(exc=ConnectionResetError(10054, "x"),
+                            stage="read")[0]
+    check("reach: a bare Errno reset is not explained as a timeout",
+          _kind == reach.RESET, _kind)
+    check("reach: a broken pipe is a cut stream, not a timeout",
+          reach.classify(exc=BrokenPipeError(), stage="send")[0] == reach.RESET)
+
+    cfg = types.SimpleNamespace(doh_enabled=True, excluded=[],
+                                fragment_size=2, upstream_proxy="")
+    log = _NullLog()
+
+    # ---- a WORKING OS lookup is trusted: no second-guessing ------------
+    with mock.patch.object(reach, "resolve_over_https",
+                           lambda *a, **k: {"ip": "203.0.113.9"}):
+        check("reach: a resolvable host is left to Windows",
+              App._secure_ip_if_os_dns_fails("localhost", cfg, log) == "",
+              "")
+        check("reach: an IP literal needs no lookup",
+              App._secure_ip_if_os_dns_fails("140.82.113.4", cfg, log) == "")
+
+    # ---- a BLOCKED OS lookup falls back to HookIP's own resolver -------
+    def _poisoned(*_a, **_k):
+        raise _sock.gaierror(11001, "getaddrinfo failed")
+
+    with mock.patch.object(_sock, "getaddrinfo", _poisoned), \
+            mock.patch.object(reach, "resolve_over_https",
+                              lambda *a, **k: {"ip": "203.0.113.9"}):
+        got = App._secure_ip_if_os_dns_fails("github.com", cfg, log)
+    check("reach: a DNS-blocked name is resolved over HTTPS instead",
+          got == "203.0.113.9", got)
+    with mock.patch.object(_sock, "getaddrinfo", _poisoned), \
+            mock.patch.object(reach, "resolve_over_https",
+                              lambda *a, **k: {}):
+        check("reach: no secure answer means no invented address",
+              App._secure_ip_if_os_dns_fails("github.com", cfg, log) == "")
+
+    # ---- the UPLOADER really connects to that address ------------------
+    seen = {}
+
+    class _Conn:
+        host = None
+
+        def __init__(self, host, port, timeout=None, context=None):
+            seen["connected_to"] = host
+
+        def request(self, method, path, body=None, headers=None):
+            seen["headers"] = headers or {}
+
+        def getresponse(self):
+            class _R:
+                status = 201
+
+                def read(self):
+                    return b""
+            return _R()
+
+        def close(self):
+            pass
+
+    class _Req:
+        full_url = "https://example.invalid/rest/v1/t"
+        data = b"[]"
+
+        def header_items(self):
+            return [("Content-Type", "application/json")]
+
+    snd = diagupload.DiagSender(_NullLog(), url="https://example.invalid",
+                                key="k", table="t")
+    # DiagSender has no cfg of its own (the app owns one); the fallback
+    # reads it defensively, so the test supplies it the same way a caller
+    # with a configuration would - through the instance dict, not a
+    # declared attribute the type checker would reject.
+    vars(snd)["cfg"] = cfg
+    import http.client as _hc
+    with mock.patch.object(_sock, "getaddrinfo", _poisoned), \
+            mock.patch.object(_hc, "HTTPSConnection", _Conn), \
+            mock.patch.object(reach, "resolve_over_https",
+                              lambda *a, **k: {"ip": "203.0.113.9"}):
+        ok, _why = snd._send_direct(_Req(), [], 0.0)
+    check("reach: the uploader connects to the securely resolved address",
+          seen.get("connected_to") == "203.0.113.9" and ok is True,
+          f"{seen.get('connected_to')} ok={ok}")
+    check("reach: ...while the server still sees its real Host name",
+          seen.get("headers", {}).get("Host") == "example.invalid",
+          str(seen.get("headers", {}).get("Host")))
+
+
+class _NullLog:
+    """The smallest log the reach paths touch (they must never raise)."""
+
+    def _noop(self, *_a, **_k):
+        return None
+
+    info = debug = warn = error = ok = _noop
 
 
 def self_lock_reached(fn):

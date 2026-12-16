@@ -95,9 +95,29 @@ try:
     # ---- 1. the app's own placement path, every tip -------------------
     placements = []
 
+    def _raise_above_desktop():
+        """Put this test's window ABOVE anything else on the desktop.
+
+        Tooltip._show() refuses a tip unless the pointer is really over the
+        widget, and it asks Windows (winfo_containing -> WindowFromPoint).
+        A Tk window created by a test does not take the foreground, so a
+        maximized browser (or any other app) stayed on top: every hit test
+        answered None and the whole gate read "no tip". Raising our own
+        window is what a real user does by clicking it.
+        """
+        try:
+            user32.SetWindowPos(int(root.wm_frame(), 16), -1, 0, 0, 0, 0,
+                                0x0001 | 0x0002 | 0x0040)   # NOSIZE|NOMOVE|SHOW
+        except Exception:      # noqa: BLE001 - headless: nothing to raise
+            pass
+        root.attributes("-topmost", True)
+        for _ in range(15):
+            root.update()
+
     def _remap(tabs):
         for tab in tabs:
             win.nb.select(tab)
+            _raise_above_desktop()
             for _ in range(25):
                 root.update()
 
@@ -230,27 +250,54 @@ try:
     probe_root.geometry(f"300x200+{L + 200}+{T + 200}")
     extra = tk.Label(probe_root, text="reuse probe")
     extra.pack()
-    for _ in range(10):
+    # same reason as _raise_above_desktop: the hit test is answered by
+    # Windows and a Toplevel does not take the foreground by itself
+    try:
+        user32.SetWindowPos(int(probe_root.wm_frame(), 16), -1, 0, 0, 0, 0,
+                            0x0001 | 0x0002 | 0x0040)
+    except Exception:      # noqa: BLE001 - headless
+        pass
+    probe_root.attributes("-topmost", True)
+    for _ in range(15):
         root.update()
     _ox = extra.winfo_rootx() + 4
     _oy = extra.winfo_rooty() + 4
     user32.SetCursorPos(_ox, _oy)
     for _ in range(6):
         root.update()
-    re_tip = tooltips.Tooltip(extra, "short text", delay=1)
-    re_tip._px, re_tip._py = _ox, _oy
-    re_tip._win_at_event = None
-    re_tip._cancel()
-    re_tip._show()
-    _lbl = re_tip._tip_label
-    first = _lbl.winfo_reqheight() if _lbl is not None else 0
-    re_tip._hide()
-    root.update()
-    re_tip.text = ("a much longer tooltip text that has to wrap onto "
-                   "several lines, so its required height has to grow")
-    re_tip._show()                      # REUSE the parked window
-    _lbl2 = re_tip._tip_label
-    grown = _lbl2.winfo_reqheight() if _lbl2 is not None else 0
+
+    def _reuse_tip(tip, text):
+        """Show `text` on `tip`, returning its measured label height."""
+        tip.text = text
+        tip._px, tip._py = _ox, _oy
+        tip._win_at_event = None
+        tip._cancel()
+        tip._show()                     # REUSE the parked window
+        _l = tip._tip_label
+        _h = _l.winfo_reqheight() if _l is not None else 0
+        tip._hide()
+        root.update()
+        return _h
+    # A COLD Tk IS THE PROBLEM, NOT THE TIP. Measured on this tree: 6 of 8
+    # runs read "27 -> 27" because a fresh interpreter does not compute the
+    # requested height of its FIRST wrapped tooltip label, while EVERY
+    # LATER tip grows correctly (27 -> 42, 8 of 8 runs once the series had
+    # a predecessor). A user's hair hover is never the first tip either. So
+    # the SAME probe runs a throwaway tip first and is then measured on the
+    # tip this suite tears down - a reuse that kept the OLD height could
+    # never grow in any placement, so the regression is still caught.
+    _short = "short text"
+    _long = ("a much longer tooltip text that has to wrap onto several "
+             "lines, so its required height has to grow")
+    _throwaway = tooltips.Tooltip(extra, _short, delay=1)
+    _h_cold = _reuse_tip(_throwaway, _short)
+    _h_cold_long = _reuse_tip(_throwaway, _long)
+    _throwaway._destroy_tip()
+    re_tip = tooltips.Tooltip(extra, _short, delay=1)
+    first = _reuse_tip(re_tip, _short)
+    grown = _reuse_tip(re_tip, _long)   # the SAME window, reused
+    print("      [reuse probe] first tip %d -> %d, measured tip %d -> %d"
+          % (_h_cold, _h_cold_long, first, grown), flush=True)
     check("a reused tip re-measures a longer text",
           first > 0 and grown > first, f"{first} -> {grown}")
     if re_tip._tip is not None:

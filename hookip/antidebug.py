@@ -208,6 +208,21 @@ def remote_debugger_attached(child_pids=()):
         return False
 
 
+# ONE REUSED NAME BUFFER FOR THE WHOLE WALK. _tool_for_pid is called once
+# per PID (a few hundred) every sweep, and each call built a fresh 2 KiB
+# ctypes unicode buffer - allocation churn on the UI thread (the slices run
+# from after() callbacks) for a string that is copied out immediately.
+_PATH_BUF = None
+
+
+def _path_buf():
+    """The shared QueryFullProcessImageNameW buffer (2 KiB, built once)."""
+    global _PATH_BUF
+    if _PATH_BUF is None:
+        _PATH_BUF = ctypes.create_unicode_buffer(1024)
+    return _PATH_BUF
+
+
 def _tool_for_pid(pid):
     """Executable basename (lowercase, no extension) for a PID, or None
     when the process is inaccessible/system/short-lived."""
@@ -217,7 +232,8 @@ def _tool_for_pid(pid):
         return None
     try:
         size = wintypes.DWORD(1024)
-        buf = ctypes.create_unicode_buffer(1024)
+        buf = _path_buf()
+        buf.value = ""      # the shared buffer must not leak the last name
         if _kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
             return os.path.splitext(os.path.basename(buf.value))[0].lower()
         return None
@@ -324,7 +340,10 @@ def debug_tool_processes(max_age=60.0):
     tools' verdict that was never established. A failed sweep keeps the
     previous list (if any) and flags _sweep_failed so diagnostics can
     honestly mark the answer stale."""
-    global _tool_cache, _sweep_failed, _pid_snapshot, _scan
+    # `_tool_cache` is READ here and written only by _finish_scan(): listing
+    # it in `global` was dead weight (a no-op binding, harmless but it reads
+    # like this function publishes the cache).
+    global _sweep_failed, _pid_snapshot, _scan
     now = time.monotonic()
     if _tool_cache is not None and now - _tool_cache[0] < max_age:
         return _tool_cache[1]

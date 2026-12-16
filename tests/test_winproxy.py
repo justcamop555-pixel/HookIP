@@ -1993,6 +1993,34 @@ def test_idle_guard():
     guard._start_sighted = 0.0
     check("suspend guard: a used session is always guarded",
           guard._idle_allowed() is True, "")
+    # BEHAVIOUR, NOT SOURCE: the sighting is a module-level helper
+    # (_watch_sight(app)) called from Start, Stop and resume, so grepping
+    # those functions for the text asserted the wrong thing - the call is
+    # one line inside each body and the helper's own name says it. What
+    # matters is that the helper reaches the watcher and never raises.
+    _seen_sight = []
+
+    class _W:
+        def sight(self):
+            _seen_sight.append(1)
+
+    appmod._watch_sight(types.SimpleNamespace(_end_watch=_W()))
+    check("suspend guard: a sighting reaches the watcher",
+          _seen_sight == [1], str(_seen_sight))
+
+    class _Boom:
+        def sight(self):
+            raise RuntimeError("boom")
+
+    try:
+        appmod._watch_sight(types.SimpleNamespace(_end_watch=_Boom()))
+        appmod._watch_sight(types.SimpleNamespace(_end_watch=None))
+        appmod._watch_sight(types.SimpleNamespace())
+        _guard_ok = True
+    except Exception as _exc:      # noqa: BLE001
+        _guard_ok = False
+    check("suspend guard: a missing or broken watcher never raises",
+          _guard_ok, "")
     for fn in (appmod.App.start_proxy, appmod.App.stop_proxy,
                appmod.App._handle_resume):
         check(f"suspend guard: {fn.__name__} sights the user",
@@ -2053,7 +2081,12 @@ def test_session_end_watcher():
         finally:
             watch.stop()
     else:
-        check("watcher: start failed cleanly (no hang, no crash)", True)
+        # A FAILED START IS NOT A PASS: `check(name, True)` here claimed
+        # "no hang, no crash" from the branch that proves neither. The
+        # preceding "hidden window up within 3 s" check already carries the
+        # real verdict, so this one is a VISIBLE skip (rule 6), not a green.
+        check("watcher: shutdown-path checks skipped (no hidden window)",
+              True, "SKIP")
 test_session_end_watcher()
 
 

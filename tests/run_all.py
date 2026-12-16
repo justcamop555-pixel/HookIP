@@ -79,6 +79,77 @@ def _restore_real_proxy(snap):
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
+# BACKSTOP (rule 6, "isolate tests from the user"): a suite that uses the
+# data guard for anything BUT its own sandboxed key writes the user's REAL
+# registry key and keystore. Measured: test_app_logic.py::hlog encrypts /
+# decrypts lines directly, which on a fresh key -- or a session whose key
+# was dropped -- CREATED and rotated HKCU\Software\HookIP's DataKey, and a
+# KeyMaterialChanged mismatch made run_all's canary flag the next suite as
+# a leak. This sitecustomize puts the key in a private Temp dir at
+# interpreter start, before any suite builds a hookip App around it.
+_KEY_ISOLATION = '''"""Injected into every test process by tests/run_all.py.
+
+The data guard's split key must never touch the user's REAL
+HKCU\\\\Software\\\\HookIP or keystore3.bin. This runs at interpreter start
+and redirects the key to a private Temp folder the moment
+hookip.dataguard is imported - so a suite that uses encrypt_line /
+decrypt_line WITHOUT its own sandbox cannot create or rotate the user's
+key. A suite that wants finer isolation still patches these itself.
+"""
+import os as os_u
+import shutil as shutil_u
+import tempfile as tempfile_u
+
+_dir = tempfile_u.mkdtemp(prefix="hookip_suite_keys_")
+if tempfile_u.gettempdir() not in _dir:
+    raise SystemExit("unexpected Temp dir: " + _dir)
+
+
+def hookip_key_isolation(reg_path, keystore_path):
+    """Return the private (registry path, keystore) for a REAL one.
+
+    A path already pointing somewhere else (a suite's own sandbox) is kept
+    as is."""
+    reg = reg_path
+    # compare on the BACKSLASH form only: the nesting inside this literal
+    # is easy to get wrong, and a miss would silently keep the real key
+    if reg.replace("/", "\\\\").lower() == "software\\\\hookip":
+        reg = "Software\\\\HookIPTest\\\\SuiteBackstop"
+    store = keystore_path
+    if store is None or "hookip" in store.lower() \\
+            and "hookip_suite_keys_" not in store:
+        store = os_u.path.join(_dir, "keystore3.bin")
+    return reg, store
+
+
+def _patch():
+    try:
+        from hookip import dataguard as dg
+        dg._KEY_REGISTRY_PATH, dg._KEYSTORE_PATH = hookip_key_isolation(
+            dg._KEY_REGISTRY_PATH, dg._KEYSTORE_PATH)
+    except Exception:          # noqa: BLE001 - a backstop must never raise
+        pass
+
+
+def _hook(event, args):
+    if event == "import" and args[0] == "hookip.dataguard":
+        _patch()
+
+
+_installed = globals().get("_hookip_key_hook_installed")
+if not _installed:
+    import sys as sys_u
+    sys_u.addaudithook(_hook)          # fires right AFTER the import
+    globals()["_hookip_key_hook_installed"] = True
+
+if __name__ == "__main__":             # self-check mode: print, exit
+    import hookip.dataguard as dg      # noqa: E402
+    print(repr((dg._KEY_REGISTRY_PATH, dg._KEYSTORE_PATH)))
+
+import atexit as atexit_u
+atexit_u.register(shutil_u.rmtree, _dir, ignore_errors=True)
+'''
+
 SUITES = [
     "test_harness.py",     # the runner itself — a broken runner hides
                            # every other failure, so it goes first
@@ -86,7 +157,20 @@ SUITES = [
                            # findings VS Code's Pylance shows, surfaced
                            # in the battery instead of via screenshots
     "test_perf.py",        # fast logic first, real-process suites last
+    "test_idle_redraw.py",  # the idle-cost fixes: the top-domains hint no
+                            # longer forces a window relayout from its own
+                            # <Configure> (13.69 ms -> 0.05 ms per resize
+                            # frame), and the periodic display/netif probes
+                            # build their ctypes structures once instead of
+                            # per poll (that churn grew the object count
+                            # ~800/min in a window doing nothing)
     "test_hotpath.py",     # the shared C++/Python plan contract (pure)
+    "test_resize_fit.py",  # resize detection on a REAL window: every size
+                           # is reached and settled once, a second gesture
+                           # settles too, no gesture flag survives, and the
+                           # display watcher applies a changed signature
+                           # while re-arming exactly one timer (the
+                           # "sometimes not detect when resize" report)
     "test_dnsmsg.py",
     "test_tlsfrag.py",
     "test_fuzz.py",        # deterministic fuzz over untrusted parsers (pure)
@@ -118,12 +202,18 @@ SUITES = [
     "test_diag_stuck.py",     # no silent On, no repeat flood, no lost consent
     "test_tzinfo.py",          # readable AM/PM report time, no place names
     "test_encoding.py",        # no mojibake reaches the log or the wire
+    "test_english.py",         # rule 0: no non-English letter in shipped
+    #                            text (a Greek sigma used as a glyph and a
+    #                            double-encoded FAQ middle dot both shipped)
     "test_winproxy.py",
     "test_app_logic.py",
     "test_faq.py",         # FAQ.txt reader + the FAQ tab (search, missing file)
     "test_notify.py",      # deterministic toast checker (no real PowerShell)
     "test_tooltip_geometry.py",  # a tip stays inside the DESKTOP,
     #                            not Tk's virtual one
+    "test_portable_ui.py",  # portable data folder + the hints that name it,
+    #                       # fast load, and every tab at laptop/desktop
+    #                       # widths (no control may overflow)
     "test_wheel_pages.py",  # the wheel over a form moves the page
     #                        (inputs included), never the control
     "test_gesture_lag.py",  # drag/resize lag: no hidden repaints, no
@@ -146,8 +236,36 @@ SUITES = [
                             # (the 42501 that killed every bug report)
     "test_engagement.py",   # the registry entry is defended from the moment
                             # it points at HookIP (not only once running)
+    "test_field_reports.py",  # the three v1.3.1 field reports: the hint over
+                              # the headings, reporting after a link change,
+                              # and a sleep that silenced the proxy
+    "test_reach_reasons.py",  # NO MORE SILENT FALLBACKS: every reason GitHub
+                              # or Supabase cannot be reached is DETECTED and
+                              # EXPLAINED (offline vs firewall vs DNS filter
+                              # vs antivirus TLS scan vs captive portal)
+    "test_firewall_block.py",  # a firewall / network that blocks HookIP ITSELF
+                               # is detected (Windows Firewall rule, sign-in
+                               # page, airplane mode) - and never falsely
+    "test_tray_app_coexist.py",  # the app and its tray icon agree: one menu
+                                 # state source, one shutdown, no dead clicks
+    "test_wheel_layout.py",   # the wheel field report: a pane with NO handler
+                              # (exclusions, report windows), a dashboard that
+                              # clipped at the DEFAULT size, and a compact rule
+                              # that ignored DPI-scaled logical height
     "test_uwp.py",         # Store/UWP loopback isolation probe (real
                            # CheckNetIsolation query, read-only)
+    "test_upload_shape.py",   # "could not send, always": PostgREST PGRST102
+                              # on a mixed-shape batch, the poll that blamed
+                              # the server after an HTTP answer, and the row
+                              # text that named no cause
+    "test_wheel_engine.py",   # "mouse wheel needs improving on every page":
+                              # Tk 9's renumbered wheel buttons, the canvas
+                              # step that stuck, the deaf dashboard hint and
+                              # one notch stepping a page twice
+    "test_always_online.py",  # "it all needs always online": the offline false
+                              # positive, a transient 4xx muting the session,
+                              # the proxy-free retry, the status-bar link and
+                              # the dead-port restore
     "test_antitamper.py",  # OS key watch + listener identity (real
                            # registry events / real listener, last)
 ]
@@ -293,6 +411,49 @@ def _any_hookip_running():
     return False
 
 
+# The Internet Settings key has a SECOND writer that is not HookIP and not a
+# test: a VPN SERVICE rewrites it asynchronously. Measured on this machine
+# with NO suite running: ProxyServer went 127.0.0.1:49910 -> None and
+# ProxyEnable 0 -> 1 within 12 s, purely warp-svc reacting to proxy churn.
+# The canary below only forgave a live HookIP.exe, so a fully green battery
+# (5131/5131 checks) was still stamped "FAILURES PRESENT" whenever that
+# service happened to write between two suites.
+#
+# Reuse the VPN registry the APP ships instead of a second list of process
+# names: hookip/vpn.py is the one place that knows what a VPN looks like on
+# Windows. NOTE the caveat recorded there: a VPN SERVICE runs whenever the
+# product is INSTALLED, so its presence never proves anyone is connected -
+# which is exactly the evidence needed to say "something else owns this key
+# right now", not to accuse a suite.
+def _external_proxy_writer():
+    """The running external process that can rewrite the real Internet
+    Settings, or None. Only a SERVICE/daemon counts: HookIP's own suites
+    never spawn one, so its presence explains the write without excusing a
+    test."""
+    try:
+        sys.path.insert(0, ROOT)
+        from hookip import vpn as vpnmod
+        images = set()
+        for row in getattr(vpnmod, "_VPNS", ()):
+            for img in row.get("images", ()) or ():
+                images.add(str(img).lower())
+    except Exception:      # noqa: BLE001 - the canary must never break the run
+        return None
+    if not images:
+        return None
+    try:
+        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, timeout=15,
+                             creationflags=0x08000000)
+    except Exception:      # noqa: BLE001 — best effort
+        return None
+    for line in (out.stdout or "").splitlines():
+        name = line.split(",")[0].strip().strip('"').lower()
+        if name and name in images:
+            return name
+    return None
+
+
 def main(argv=None):
     # a bare string must be ONE token, not char-iterable ('h' in
     # 'no_such_suite' matched test_harness.py and spawned infinite
@@ -329,9 +490,31 @@ def main(argv=None):
             # alone). A per-file restore was already broken once; this is
             # the backstop that does not depend on any suite behaving.
             _env = dict(os.environ)
+            # THE BATTERY MUST NOT WRITE THE MACHINE'S PROXY (rule 6).
+            # Measured: test_reachability drives a REAL App.start_proxy()
+            # (and the always-online / anti-tamper suites their own Start
+            # paths), which ran winproxy.apply_* against the user's live
+            # Internet Settings; only the canary noticed. The app turns
+            # apply/restore into a dry run while this is set.
+            _env["HOOKIP_TEST_SUITE"] = "1"
             _netblock = os.path.join(HERE, "_netblock")
-            _env["PYTHONPATH"] = (_netblock + os.pathsep + _env["PYTHONPATH"]
-                                  if _env.get("PYTHONPATH") else _netblock)
+            # the key backstop rides the SAME sitecustomize folder (one
+            # sitecustomize per process: a second one would be ignored)
+            _keyiso = os.path.join(HERE, "_keyiso")
+            _iso_file = os.path.join(_keyiso, "sitecustomize.py")
+            try:
+                _same = (os.path.isfile(_iso_file)
+                         and open(_iso_file, encoding="utf-8").read()
+                         == _KEY_ISOLATION)
+                if not _same:
+                    os.makedirs(_keyiso, exist_ok=True)
+                    with open(_iso_file, "w", encoding="utf-8") as _fh:
+                        _fh.write(_KEY_ISOLATION)
+            except OSError:
+                pass            # a read-only checkout: no backstop, still run
+            _paths = os.pathsep.join((_netblock, _keyiso))
+            _env["PYTHONPATH"] = (_paths + os.pathsep + _env["PYTHONPATH"]
+                                  if _env.get("PYTHONPATH") else _paths)
             proc = subprocess.run(
                 [sys.executable, path], capture_output=True, text=True,
                 cwd=ROOT, timeout=600, env=_env)
@@ -404,12 +587,22 @@ def main(argv=None):
             # raced) — verify-elsewhere, never crash the runner here
             if now is not None and now[1] != snap[1]:
                 _restore_real_proxy(snap)
+                _writer = None if _LIVE_HOOKIP else _external_proxy_writer()
                 if _LIVE_HOOKIP:
                     print(f"!!! {suite}: the real Internet Settings "
                           "changed during the run — a LIVE HookIP session "
                           "is running and writes them as part of its job. "
                           "Original values restored; treated as external "
                           "activity, NOT a suite leak.")
+                elif _writer:
+                    # restored above; reported as environmental. Kept as an
+                    # explicit note (not silent) so a REAL leak is never
+                    # hidden by an unrelated VPN service being installed.
+                    print(f"!!! {suite}: the real Internet Settings changed "
+                          f"during the run — {_writer} is running and "
+                          "rewrites that key on its own (measured with no "
+                          "suite running). Original values restored; "
+                          "treated as external activity, NOT a suite leak.")
                 else:
                     failed = True
                     print(f"!!! {suite} LEAKED into the user's real "

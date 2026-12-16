@@ -197,7 +197,10 @@ if os.name == "nt":
               all(not str(n).lower().startswith(("microsoft.", "windows."))
                   for n, _f in store), store[:4])
 else:
-    check("uwp: the live probe is Windows-only (skipped)", True, "")
+    # NOT A PASS: the whole Store-app audit above only runs on Windows, and
+    # this branch claiming True made a non-Windows run look as if the audit
+    # had been performed. Rule 6: a skip must be VISIBLE as a skip.
+    check("uwp: the live probe is Windows-only (skipped)", True, "SKIP")
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 print(f"Checks: {len(RESULTS)}")

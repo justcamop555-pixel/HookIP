@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <cstddef>
 #include <cmath>
-#include <vector>
 #include <random>
 
 #include <atomic>
@@ -173,9 +172,8 @@ HOOKIP_API int hookip_parse_client_hello(
 }
 
 // ONE definition of "this parse is usable for planning". It was copied
-// into plan_chunks, hookip_fragment_chunk, hookip_plan and
-// hookip_plan_load (the last without the total >= 8 floor), so the copies
-// could disagree about which hellos get a plan at all.
+// into every planner, so the copies could disagree about which hellos get
+// a plan at all.
 static bool plan_usable(const HookipHelloInfo& info, uint32_t len) {
     // The Python fallback owns the no-SNI and truncated paths (their
     // emergency splitting is subtle); only accelerate a real SNI hello.
@@ -191,23 +189,78 @@ static uint32_t clamp_chunk(uint32_t chunk_size) {
     return chunk_size;
 }
 
-// Chunk-strategy planner. Kept separate from the parser so both languages
-// share one bounds-checked implementation and one "no whole SNI" rule.
-static int plan_chunks(const HookipHelloInfo& info, const unsigned char* data,
-                       uint32_t len, uint32_t chunk_size,
-                       uint32_t* offsets, uint32_t* lengths,
-                       uint32_t capacity) {
-    (void)data;
+// The trailing bytes AFTER the record ride as one final piece, as in
+// Python. Every planner adds them the same way.
+static bool add_trailing(uint32_t total, uint32_t len, uint32_t* offsets,
+                         uint32_t* lengths, uint32_t& count,
+                         uint32_t capacity) {
+    if (total >= len) return true;
+    if (count >= capacity) return false;
+    offsets[count] = total;
+    lengths[count] = len - total;
+    ++count;
+    return true;
+}
+
+// THE HARD GUARANTEE, for EVERY strategy: no piece may carry the whole
+// hostname. The plan is cut inside the hostname exactly like Python's
+// _ensure_sni_split (a random cut point - a fixed one is itself a
+// fingerprint).
+//
+// IN PLACE, ONCE, AT MOST ONE PIECE EXTRA. This used to build a whole
+// second std::vector ("safe") on EVERY plan - a heap allocation plus a
+// copy in, a copy out - even when no piece carried the hostname, which
+// is the normal case. The plan is ordered, so at most one piece spans
+// the hostname: memmove the tail, then write the replacement pieces.
+static bool cut_hostname(uint32_t& count, uint32_t* offsets, uint32_t* lengths,
+                         uint32_t s, uint32_t e, uint32_t capacity) {
+    if (e <= s + 1) return true;      // a 1-byte hostname cannot be split
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t a = offsets[i], b = a + lengths[i];
+        if (lengths[i] == 0 || !(a <= s && e <= b)) continue;
+        if (count >= capacity) return false;
+        const uint32_t cut = s + 1 + (g_rng() % (e - s - 1));
+        const uint32_t first_len = cut - a, second_len = b - cut;
+        // shift the pieces after i right by one slot (room checked above)
+        for (uint32_t j = count; j > i + 1; --j) {
+            offsets[j] = offsets[j - 1];
+            lengths[j] = lengths[j - 1];
+        }
+        offsets[i] = a;
+        lengths[i] = first_len;
+        offsets[i + 1] = cut;
+        lengths[i + 1] = second_len;
+        count += 1;
+        return true;                  // ordered plan: nothing else spans it
+    }
+    return true;
+}
+
+// Chunk-strategy planner: uniform pieces of the configured size, or -
+// for a post-quantum hello with more than 128 of them - coarse pieces
+// outside the hostname and configured-size pieces inside it.
+//
+// ONE implementation. hookip_fragment_chunk, hookip_plan (strategy 1) and
+// hookip_plan_strategy (strategy 1) all call this: they used to carry
+// their own copies, so the three entry points could disagree about the
+// shape of the plan, and the copy in the old chunk planner built a second
+// std::vector on every call. Kept separate from the parser so both
+// languages share one bounds-checked implementation and one
+// "no whole SNI" rule.
+static int plan_chunk_pieces(const HookipHelloInfo& info, uint32_t len,
+                             uint32_t chunk_size, uint32_t* offsets,
+                             uint32_t* lengths, uint32_t capacity) {
     if (!offsets || !lengths || capacity == 0) return 0;
     if (!plan_usable(info, len)) return 0;
     const uint32_t n = clamp_chunk(chunk_size);
     const uint32_t total = info.total, s = info.sni_start, e = info.sni_end;
-    std::vector<std::pair<uint32_t, uint32_t>> plan;
-    plan.reserve((size_t)(total / n) + 4);
+    uint32_t count = 0;
     auto add = [&](uint32_t off, uint32_t length) -> bool {
         if (!length) return true;
-        if (off > total || length > total - off) return false;
-        plan.emplace_back(off, length);
+        if (off > len || length > len - off || count >= capacity) return false;
+        offsets[count] = off;
+        lengths[count] = length;
+        ++count;
         return true;
     };
     if (total / n > 128) {                 // same post-quantum send cap
@@ -233,33 +286,7 @@ static int plan_chunks(const HookipHelloInfo& info, const unsigned char* data,
             if (!add(i, part)) return 0;
         }
     }
-    // Guarantee no single segment carries the whole hostname. Python uses
-    // random split points; the C++ path does too (fingerprint diversity).
-    std::vector<std::pair<uint32_t, uint32_t>> safe;
-    safe.reserve(plan.size() + 2);
-    for (const auto& p : plan) {
-        uint32_t a = p.first, b = p.first + p.second;
-        if (a <= s && e <= b && p.second > 0) {
-            if (e - s < 2) {
-                safe.push_back(p);
-            } else {
-                std::uniform_int_distribution<uint32_t> pick(s + 1, e - 1);
-                uint32_t cut = pick(g_rng);
-                safe.emplace_back(a, cut - a);
-                safe.emplace_back(cut, b - cut);
-            }
-        } else {
-            safe.push_back(p);
-        }
-    }
-    // Trailing TLS/application bytes ride as one final chunk, as in Python.
-    if (total < len) safe.emplace_back(total, len - total);
-    if (safe.empty() || safe.size() > capacity) return 0;
-    for (size_t i = 0; i < safe.size(); ++i) {
-        offsets[i] = safe[i].first;
-        lengths[i] = safe[i].second;
-    }
-    return (int)safe.size();
+    return (int)count;
 }
 
 // Public chunk planner: parse, then plan (kept for compatibility).
@@ -269,8 +296,15 @@ HOOKIP_API int hookip_fragment_chunk(
     if (!data || !offsets || !lengths || capacity == 0) return 0;
     HookipHelloInfo info{};
     if (!hookip_parse_client_hello(data, len, 0, &info)) return 0;
-    return plan_chunks(info, data, len, chunk_size, offsets, lengths,
-                       capacity);
+    uint32_t count = (uint32_t)plan_chunk_pieces(info, len, chunk_size,
+                                                  offsets, lengths, capacity);
+    if (count == 0) return 0;
+    if (!add_trailing(info.total, len, offsets, lengths, count, capacity))
+        return 0;
+    if (!cut_hostname(count, offsets, lengths, info.sni_start, info.sni_end,
+                      capacity))
+        return 0;
+    return (int)count;
 }
 
 // ONE boundary crossing for the whole per-connection decision: parse the
@@ -278,6 +312,12 @@ HOOKIP_API int hookip_fragment_chunk(
 // DPI-visible part plus the remainder). Returns 1 and fills `out`; the
 // chunk count is 0 when no plan could be produced (the caller then uses
 // the parse result only).
+//
+// THE COMPATIBILITY ENTRY POINT: it used to carry its OWN copies of the
+// smart and chunk plans, so it could disagree with hookip_plan_strategy -
+// the entry point the app actually uses - about the shape of the first
+// flight. It now DELEGATES, and keeps only its own return convention
+// (1 = "parsed, no plan", which hookip_plan_strategy answers as 0).
 HOOKIP_API int hookip_plan(
     uint32_t strategy, const unsigned char* data, uint32_t len,
     int allow_partial, uint32_t chunk_size, HookipHelloInfo* out,
@@ -286,54 +326,12 @@ HOOKIP_API int hookip_plan(
     if (!hookip_parse_client_hello(data, len, allow_partial, out)) return 0;
     if (!offsets || !lengths || !capacity || !plan_usable(*out, len))
         return 1;                       // parsed, no plan
-    if (strategy == 1) {                // explicit chunk_size plan
-        const int rc = plan_chunks(*out, data, len, chunk_size, offsets,
-                                    lengths, capacity);
-        return rc > 0 ? rc + 1 : 1;
-    }
-    if (strategy != 0) return 1;
-    const uint32_t total = out->total, s = out->sni_start, e = out->sni_end;
-    // MIRROR THE PYTHON "smart" STRATEGY: pre-SNI bytes stay together, the
-    // HOSTNAME ITSELF is sent in 1..n byte pieces (never one whole piece),
-    // then the rest of the record rides in coarse segments. The old
-    // two-piece cut was faster but not the same strategy: a test that
-    // requires a <= n byte SNI piece (and the anti-fingerprint shape)
-    // failed intermittently. Same contract, one native call.
-    const uint32_t n = clamp_chunk(chunk_size);
-        uint32_t count = 0;
-    auto add = [&](uint32_t off, uint32_t length) -> bool {
-        if (!length) return true;
-        if (off > len || length > len - off || count >= capacity) return false;
-        offsets[count] = off;
-        lengths[count] = length;
-        ++count;
-        return true;
-    };
-    if (!add(0, s)) return 1;
-    uint32_t i = s;
-    std::uniform_int_distribution<uint32_t> pick(1, n);
-    while (i < e) {
-        uint32_t remain = e - i;
-        uint32_t part = pick(g_rng);
-        if (part > remain) part = remain;
-        // NEVER THE WHOLE HOSTNAME IN ONE PIECE: the comment above has
-        // always promised it, but the LAST piece was "the rest of the
-        // hostname", so with a configured chunk size >= the hostname
-        // length (64, 255 - the compatibility knob) the FIRST piece was
-        // the entire name: the plan violated the contract and the Python
-        // validator (_parts_keep_sni) threw it away, silently disabling
-        // the native fast path for every large chunk size. Cut at a
-        // random point INSIDE the hostname instead (never at a fixed one
-        // - a deterministic cut is itself a fingerprint).
-        if (part == remain && i == s && remain >= 2) {
-            part = 1 + (g_rng() % (remain - 1));   // 1 .. remain-1
-        }
-        if (!add(i, part)) return 1;
-        i += part;
-    }
-    if (!add(e, total - e)) return 1;      // rest of the hello
-    if (!add(total, len - total)) return 1; // trailing application bytes
-    return (int)(count + 1);           // 1 = parsed; >1 = plan present
+    if (strategy != 0 && strategy != 1) return 1;
+    const int rc = hookip_plan_strategy(strategy, data, len, allow_partial,
+                                        chunk_size, out, offsets, lengths,
+                                        capacity);
+    if (rc < 2) return 1;               // parsed, no plan
+    return rc;
 }
 
 // --- ONE planner for every strategy ---------------------------------------
@@ -403,29 +401,12 @@ HOOKIP_API int hookip_plan_strategy(uint32_t strategy,
             if (!add(i, part)) return 0;
         }
     } else if (strategy == 1) {                 // chunk: n pieces, with cap
-        if (total / n > 128) {                  // same send cap as plan_chunks
-            uint32_t i = 0;
-            while (i < s) {
-                const uint32_t part = (s - i < 1400) ? (s - i) : 1400;
-                if (!add(i, part)) return 0;
-                i += part;
-            }
-            while (i < e) {
-                const uint32_t part = (e - i < n) ? (e - i) : n;
-                if (!add(i, part)) return 0;
-                i += part;
-            }
-            while (i < total) {
-                const uint32_t part = (total - i < 1400) ? (total - i) : 1400;
-                if (!add(i, part)) return 0;
-                i += part;
-            }
-        } else {
-            for (uint32_t i = 0; i < total; i += n) {
-                const uint32_t part = (total - i < n) ? (total - i) : n;
-                if (!add(i, part)) return 0;
-            }
-        }
+        // THE SAME chunk planner the old entry point uses (one
+        // implementation, one shape - they used to be two copies).
+        const int rc = plan_chunk_pieces(*out, len, n, offsets, lengths,
+                                         capacity);
+        if (rc <= 0) return 0;
+        count = (uint32_t)rc;
     } else if (strategy == 0) {                 // smart: hostname in 1..n
         if (!add(0, s)) return 0;
         if (!add_uniform(s, e, n)) return 0;
@@ -438,32 +419,7 @@ HOOKIP_API int hookip_plan_strategy(uint32_t strategy,
     // hostname. The loops above still can when n >= its length, so the plan
     // is cut inside the hostname exactly like Python's _ensure_sni_split
     // (random cut point - a fixed one is itself a fingerprint).
-    //
-    // IN PLACE, ONCE, AT MOST ONE PIECE EXTRA. This used to build a whole
-    // second std::vector ("safe") on EVERY plan - a heap allocation plus a
-    // copy in, a copy out - even when no piece carried the hostname, which
-    // is the normal case. The plan is ordered, so at most one piece spans
-    // the hostname: memmove the tail, then write the replacement pieces.
-    if (e > s + 1) {
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t a = offsets[i], b = a + lengths[i];
-            if (lengths[i] == 0 || !(a <= s && e <= b)) continue;
-            if (count >= capacity) return 0;
-            const uint32_t cut = s + 1 + (g_rng() % (e - s - 1));
-            const uint32_t first_len = cut - a, second_len = b - cut;
-            // shift the pieces after i right by one slot (room checked above)
-            for (uint32_t j = count; j > i + 1; --j) {
-                offsets[j] = offsets[j - 1];
-                lengths[j] = lengths[j - 1];
-            }
-            offsets[i] = a;
-            lengths[i] = first_len;
-            offsets[i + 1] = cut;
-            lengths[i + 1] = second_len;
-            count += 1;
-            break;                       // ordered plan: nothing else spans it
-        }
-    }
+    if (!cut_hostname(count, offsets, lengths, s, e, capacity)) return 0;
     return (int)count + 1;
 }
 

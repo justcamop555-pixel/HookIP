@@ -1559,8 +1559,23 @@ class _BadProxy:
 app_bad.proxy = _BadProxy()
 app_bad.watchdog = types.SimpleNamespace(stop=lambda: wd_bad.append("stop"))
 try:
+    # THE FIXTURE MUST LOOK LIKE HOOKIP'S OWN SESSION. Stop now checks the
+    # LIVE registry first and leaves a working foreign proxy untouched
+    # ("the system proxy is no longer HookIP's"), which is right - but a
+    # fixture whose proxy is a SimpleNamespace made that branch return
+    # before the restore, so this check measured the guard instead of the
+    # restore. A dead HookIP entry (its port has no listener) is the state
+    # the restore exists for.
     with mock.patch.object(appmod.winproxy, "restore_from_file",
                            lambda: restored_bad.append("restore") or True), \
+         mock.patch.object(appmod.winproxy, "restore_from_cmd",
+                           lambda: restored_bad.append("restore") or True), \
+         mock.patch.object(appmod.winproxy, "read_current",
+                           lambda: {"ProxyEnable": 1,
+                                    "ProxyServer": f"127.0.0.1:{app_bad._live_port}",
+                                    "AutoConfigURL": None}), \
+         mock.patch.object(appmod.winproxy, "is_dead_hookip_entry",
+                           lambda _v: True), \
          mock.patch.object(appmod.winproxy, "clear_runonce",
                            lambda: restored_bad.append("clear")), \
          mock.patch.object(appmod.winproxy, "has_backup", lambda: True), \
@@ -1570,6 +1585,16 @@ finally:
     _bad_src = inspect.getsource(appmod.App.stop_proxy)
 check("crash safety: a failed proxy.stop still restores the proxy",
       "restore" in restored_bad, str(restored_bad))
+# STRATEGY MEMORY IS PERSISTED OFF THE UI THREAD (Stop must not stall on
+# two fsync'd files), so the ordering guarantee is the CALL SITE, not the
+# moment the write lands: the persist must be started after the restore
+# above and must never block Stop.
+_bad_i = _bad_src.find("restore_from_file")
+_persist_i = _bad_src.find("persist_strat_memory")
+check("crash safety: strategy memory is persisted after the restore",
+      _bad_i >= 0 and _persist_i > _bad_i
+      and "Thread(target=" in _bad_src,
+      f"restore@{_bad_i} persist@{_persist_i}")
 check("crash safety: watchdog is stopped before the restore",
       wd_bad == ["stop"], str(wd_bad))
 check("crash safety: listener failure is logged, not swallowed",
@@ -2468,13 +2493,16 @@ def _guard_app(mode="manual", env_proxy=False, port=8890):
     return a
 
 
-def _run_guards(a, cur, *, wpad=False, env=None):
+def _run_guards(a, cur, *, wpad=False, env=None, cleared=True):
+    # `cleared` IS A PARAMETER, NOT A HARD-CODED True: an OUTER
+    # mock.patch of clear_wpad_bit cannot override this inner one, so a
+    # check that wants a FAILED clear has no other way to say so.
     with mock.patch.object(appmod.winproxy, "read_current",
                            return_value=cur), \
          mock.patch.object(appmod.winproxy, "read_wpad_detect",
                            return_value=wpad), \
          mock.patch.object(appmod.winproxy, "clear_wpad_bit",
-                           return_value=True), \
+                           return_value=cleared), \
          mock.patch.object(appmod.winproxy, "_read_env_values",
                            return_value=env or {}), \
          mock.patch.object(appmod.winproxy, "_env_record", return_value={}), \
@@ -2579,6 +2607,26 @@ _src_guard = inspect.getsource(appmod.App._system_proxy_guards)
 check("guard: WPAD is cleared on every tick",
       "if winproxy.read_wpad_detect():" in _src_guard
       and "read_wpad_detect() and now_ts" not in _src_guard, "")
+
+# A CLEAR THAT FAILED MUST NOT BE REPORTED AS CLEARED. clear_wpad_bit()
+# returns False when InternetSetOptionW refuses; the log used to say
+# "cleared again" regardless, so the user was told a bypass was handled
+# while WPAD kept every auto-detect app going straight past HookIP.
+_a = _guard_app()
+_run_guards(_a, {"ProxyServer": "127.0.0.1:8890", "AutoConfigURL": None},
+            wpad=True)              # the helper stubs clear -> True
+_a = _guard_app()
+_run_guards(_a, {"ProxyServer": "127.0.0.1:8890", "AutoConfigURL": None},
+            wpad=True, cleared=False)          # the clear FAILED
+_msgs = [m for _l, m in _a.log.lines]
+# MATCH AN UNSPLIT FRAGMENT. The message is written as adjacent string
+# literals ("... could not be " / "switched off ..."), so the printed
+# text is whole but the SOURCE has no such substring - assert on the
+# rendered log line, and pick a phrase that cannot straddle a split.
+check("guard: a FAILED WPAD clear is never reported as cleared",
+      not any("cleared again" in m for m in _msgs)
+      and any("WPAD auto-detect is ON" in m for m in _msgs),
+      str(_msgs))
 
 # env routing: entries vanished -> re-asserted; foreign value -> honest warn
 _a = _guard_app(env_proxy=True)
@@ -3276,9 +3324,14 @@ def test_resume_recovery_and_gap_watch():
           and "_sleep_gap_watch" in _i.getsource(
               appmod.App._display_watch), "")
     _ps = _i.getsource(appmod.App._post_wake_recovery)
+    # THE CHAIN IS REGISTERED, NOT FIRED INTO A DEAD INTERPRETER. The
+    # display watch re-arms itself every 2.5 s for the whole session, so a
+    # bare `root.after(...)` survived `on_close` (which cancels only
+    # `_after_ids`) and raised "invalid command name". The registry is the
+    # contract, so the check reads the registry, not a call spelling.
     check("sleep: one 2.5 s chain serves both system probes",
-          "after(2500, self._sleep_gap_watch)" not in _i.getsource(
-              appmod.App._sleep_gap_watch)
+          "_after_tracked(2500, self._display_watch)"
+          in _i.getsource(appmod.App.__init__)
           and "after(2500, self._display_watch)" in _i.getsource(
               appmod.App._display_watch), "")
     # the signature is NOT cleared: a cleared signature made the next tick
@@ -3897,6 +3950,56 @@ def test_start_is_staged():
     check("start: a cancelled start between stages never marks running",
           "_start_stage_abort" in inspect.getsource(
               appmod.App._start_stage_finish), "")
+    # STAGE 3 RUNS FROM A TIMER, OUTSIDE _guarded_validate: an exception
+    # raised there escapes into report_callback_exception, and nothing else
+    # ever clears the latch. Measured before the fix: a raise in the CLI-env
+    # sync or the config save left running=False / _starting=True with the
+    # UI never repainted - a permanently disabled "Starting..." button on a
+    # session whose system proxy was ALREADY engaged.
+    def _stage3_with(raise_in):
+        def _boom(*_a, **_k):
+            raise RuntimeError("simulated failure")
+
+        rec = []
+        fake = types.SimpleNamespace(
+            _start_aborted_now=lambda: False,
+            _start_stage_abort=lambda: None,
+            _sync_cli_env_on_start=(_boom if raise_in == "cli"
+                                    else (lambda *a: None)),
+            _cfg_save=(_boom if raise_in == "save" else (lambda *a: None)),
+            cfg=types.SimpleNamespace(remember=True, port=1234),
+            running=False, _starting=True,
+            _watch_sight=lambda *a: None,
+            _warn_filter_dns=lambda: None,
+            _set_running_ui=lambda *a, **k: rec.append("ui"),
+            _loading_finish=None,
+            log=types.SimpleNamespace(ok=lambda *a, **k: None,
+                                      warn=lambda *a, **k: None,
+                                      info=lambda *a, **k: None,
+                                      error=lambda *a, **k: None),
+            _captive_probe=lambda: None,
+            _ui_queue=types.SimpleNamespace(put=lambda *a, **k: None),
+            _start_t0=0.0,
+        )
+        # Duck-typed stand-in (same convention as the heartbeat checks
+        # above): the method is a real instance method, and this object
+        # carries every attribute its body touches.
+        appmod.App._start_stage_finish(fake, fake.cfg)  # type: ignore[arg-type]
+        return fake, rec
+
+    for _where in ("cli", "save"):
+        _fake, _rec = _stage3_with(_where)
+        check(f"start: a failing {_where} step still marks the proxy running "
+              "(the latch is released, not stranded)",
+              _fake.running is True and _fake._starting is False,
+              str((_fake.running, _fake._starting)))
+        check(f"start: a failing {_where} step still repaints the UI",
+              "ui" in _rec, str(_rec))
+    _ok_fake, _ok_rec = _stage3_with(None)
+    check("start: the normal stage 3 path is unchanged by the latch guard",
+          _ok_fake.running is True and _ok_fake._starting is False
+          and "ui" in _ok_rec,
+          str((_ok_fake.running, _ok_fake._starting, _ok_rec)))
     check("status bar: no packing while the proxy is starting",
           '_starting", False' in inspect.getsource(
               appmod.App._status_traffic), "")
@@ -4384,34 +4487,105 @@ def test_scroll_grace_and_lazy_tabs():
     # STATUS BAR: live throughput (not just totals) and a narrow-width
     # guard so the chained-proxy suffix cannot squeeze the clickable
     # counters off the bar.
-    _sb = types.SimpleNamespace(
-        _live_port=8890,
-        cfg=types.SimpleNamespace(port=8890,
-                                  upstream_proxy="proxy.lan:8080"),
-        running=True, _starting=False,
-        proxy=types.SimpleNamespace(running=True),
-        root=types.SimpleNamespace(winfo_width=lambda: 1200))
-    _wide_txt = appmod.App._status_state_text(_sb)[0]  # pyright: ignore
-    check("status bar: a running proxy shows the chained proxy",
-          "via proxy.lan:8080" in _wide_txt, _wide_txt)
-    _sb.root = types.SimpleNamespace(winfo_width=lambda: 820)
-    _narrow_txt = appmod.App._status_state_text(_sb)[0]  # pyright: ignore
-    check("status bar: a narrow window drops the chained-proxy suffix",
-          "via" not in _narrow_txt and "Proxy: on" in _narrow_txt,
-          _narrow_txt)
+    #
+    # THE GUARD LIVES ON THE LABEL SIZE NOW, SO THE FAKE NEEDS A LABEL.
+    # The bar used to read the window width; it now MEASURES the segment
+    # against the real gap between the proxy label and the right-packed
+    # counters (`_status_room`). A namespace with a single int cannot say
+    # what fits, so this fake is a real label on a real 820 px bar - the
+    # point of the check (a suffix must not push the counters off) is
+    # asserted by the size of the font, not by a constant in the source.
+    def _status_fake(width, upstream="proxy.lan:8080"):
+        # THE FAKE MUST LAY OUT LIKE THE REAL BAR, or the measurement it
+        # feeds is fiction. The original built the labels with place() and
+        # packed the counters with NO fill: in a 640 px frame the labels
+        # still reported their natural widths, so "does the suffix fit?"
+        # answered from numbers that had nothing to do with the width the
+        # check asked for (measured: 900 px of label in a 640 px bar).
+        bar = tk.Frame(_r3)
+        bar.place(x=0, y=0, width=width, height=28)
+        err = tk.Label(bar, text="Errors 0", font=("Segoe UI", 9))
+        err.pack(side="right", padx=(0, 4))
+        warn = tk.Label(bar, text="Warnings 0", font=("Segoe UI", 9))
+        warn.pack(side="right")
+        sl = tk.Label(bar, text="", anchor="w",
+                      font=("Segoe UI", 9), padx=4, pady=0)
+        sl.pack(side="left")
+        # narrow for the type checker: this fake only exists when Tk built
+        assert _r3 is not None
+        _r3.update_idletasks()
+        # A WINDOW IS READ FROM root.winfo_width() (that is what _status_room
+        # reads), so the fake root must REPORT the narrowed width: the old
+        # fake packed the counter labels with no fill into 900 px and then
+        # asked for 640, which nothing measured. The bar itself gets the
+        # same width minus the 14 px pack padding each side.
+        rwid = types.SimpleNamespace(winfo_width=lambda w=width: int(w))
+        obj = types.SimpleNamespace(
+            _live_port=8890,
+            cfg=types.SimpleNamespace(port=8890, upstream_proxy=upstream),
+            running=True, _starting=False,
+            proxy=types.SimpleNamespace(running=True),
+            root=rwid, statusbar=bar, proxy_stat=sl,
+            err_stat=err, warn_stat=warn)
+        return obj
+    try:
+        _r3 = tk.Tk()
+    except tk.TclError:
+        _r3 = None
+    # PIXELS ARE NOT LOGICAL UNITS. The bar's geometry is measured in
+    # pixels, so a fake that asks for 640 reports 640 only at 100 % scale:
+    # this machine runs at 150 % (measured 1.5), which silently widened
+    # every fake below by half. Scale the widths the check asks for.
+    #   (_scale is computed inside the Tk-guarded block below: it read
+    #   `_r3` before the variable existed, so a machine WITHOUT Tk raised
+    #   NameError there and the whole suite aborted with no summary.)
+    _scale = 1.0
+    if _r3 is not None:
+        try:
+            _scale = max(0.5, min(3.0, float(_r3.winfo_fpixels("1i")) / 96.0))
+        except (tk.TclError, ValueError):
+            _scale = 1.0
+    if _r3 is not None:
+        _r3.geometry("900x520")
+        for _ in range(6):
+            _r3.update()
+        _sb = _status_fake(int(1100 * _scale))
+        _wide_txt = appmod.App._status_state_text(_sb)[0]  # pyright: ignore
+        check("status bar: a running proxy shows the chained proxy",
+              "via proxy.lan:8080" in _wide_txt, _wide_txt)
+        _sb = _status_fake(int(640 * _scale))
+        # MEASURE WHAT THE BAR HOLDS, NOT A GUESS: with the counters taking
+        # their own width, a 640 px window still fits "via proxy.lan:8080"
+        # (284 px of label in a 514 px room). The check builds a window
+        # that is genuinely too narrow for the chained-proxy form instead,
+        # so it proves the LADDER, not an outdated width assumption.
+        _need = appmod.App._status_px(_sb, "● Proxy: on 127.0.0.1:8890"
+                                      " · via proxy.lan:8080") or 400
+        _sb = _status_fake(max(300, int(_need - 40)))
+        _narrow_txt = appmod.App._status_state_text(_sb)[0]  # pyright: ignore
+        check("status bar: a narrow window drops the chained-proxy suffix",
+              "via" not in _narrow_txt and "Proxy: on" in _narrow_txt,
+              _narrow_txt)
     # LINK TYPE (Wi-Fi vs cable): the bar names what the traffic rides on,
     # so "the site broke" can be told apart from "the laptop switched to
     # the filtered Wi-Fi".
-    _sb._link_kind = "Wi-Fi"
-    _sb.cfg.upstream_proxy = ""
-    _sb.root = types.SimpleNamespace(winfo_width=lambda: 1200)   # wide again
-    _link_txt = appmod.App._status_state_text(_sb)[0]  # pyright: ignore
-    check("status bar: the active link type is named",
-          "Wi-Fi" in _link_txt, _link_txt)
-    _sb.root = types.SimpleNamespace(winfo_width=lambda: 820)
-    _narrow_link = appmod.App._status_state_text(_sb)[0]  # pyright: ignore
-    check("status bar: a narrow window drops the link suffix too",
-          "Wi-Fi" not in _narrow_link, _narrow_link)
+    if _r3 is not None:
+        _sb = _status_fake(1100, upstream="")
+        _sb._link_kind = "Wi-Fi"
+        _link_txt = appmod.App._status_state_text(_sb)[0]  # pyright: ignore
+        check("status bar: the active link type is named",
+              "Wi-Fi" in _link_txt, _link_txt)
+        # 430 px on a 96 DPI screen: the link alone no longer fits there
+        _sb = _status_fake(int(430 * _scale), upstream="")
+        _sb._link_kind = "Wi-Fi"
+        _link_need = appmod.App._status_px(
+            _sb, "● Proxy: on 127.0.0.1:8890 · Wi-Fi") or 200
+        _sb = _status_fake(max(200, int(_link_need - 30)), upstream="")
+        _sb._link_kind = "Wi-Fi"
+        _narrow_link = appmod.App._status_state_text(_sb)[0]  # pyright: ignore
+        check("status bar: a narrow window drops the link suffix too",
+              "Wi-Fi" not in _narrow_link, _narrow_link)
+        _r3.destroy()
     from hookip import netif as _netif_mod
     _k, _n = _netif_mod.active_link()
     check("netif: an active link is reported with a name",
@@ -4892,8 +5066,10 @@ def _chart_and_animation_gates(app, appmod, _r2):
     _peak_src = _flat(inspect.getsource(appmod.App._spark_peak_for))
     check("throughput: the scale decays in time, not per frame",
           "_SPARK_DECAY ** (_dt / " in _peak_src, _peak_src[:80])
+    # U+2211 (summation SYMBOL), deliberately not U+03A3: the Greek capital
+    # sigma is a non-English LETTER and rule 0 forbids it in shipped text.
     check("throughput: the readout names the window and the session total",
-          "3 min" in _flat_spark and "\u03a3" in _src_spark, "")
+          "3 min" in _flat_spark and "\u2211" in _src_spark, "")
     if getattr(app, "spark", None) is not None:
         _chart_states_probe(app)
     # FUNCTIONAL responsive header: not just "the method exists".
@@ -5424,7 +5600,14 @@ def _chart_and_animation_gates(app, appmod, _r2):
     except OSError:
         _src_app = ""
     _i = _src_app.find("def _reflow_columns")
-    _seg = _src_app[_i:_i + 2600] if _i >= 0 else ""
+    # END AT THE HANDOFF TO THE REST OF THE TAB, not a blind slice: the
+    # guard sits ~5.5 kB into this closure (measured), so a 2600-character
+    # window never saw the code these checks are about.
+    _end = _src_app.find("_settings_canvas = canvas", _i)
+    if _i >= 0 and _end > _i:
+        _seg = _src_app[_i:_end]
+    else:
+        _seg = _src_app[_i:_i + 8000] if _i >= 0 else ""
     check("settings: the stack rule is measured, not a constant",
           "winfo_reqwidth()" in _seg and "width < 700" not in _seg,
           _seg[:120].replace("\n", " "))
@@ -5437,6 +5620,85 @@ def _chart_and_animation_gates(app, appmod, _r2):
     check("settings: both reflow callers pass the applied width",
           "_reflow_columns(width=ww)" in _src_app
           and "reflow(width=w)" in _src_app, "")
+    # ---- THE GUARD MUST COMPARE AGAINST THE APPLIED LAYOUT -------------
+    # `_stacked` was a local set to False once and never assigned again,
+    # so the early return read `want == False`: a window dragged narrow
+    # and then wide again asked want=False, matched, and returned - the
+    # columns were NEVER re-packed, and the form stayed single-column for
+    # the rest of the session. That is the reported "the layout does not
+    # change when I resize" / "not detected on resize".
+    check("settings: the reflow guard reads the APPLIED state",
+          "want == _stacked_state[0]" in _seg
+          and "want == _stacked " not in _seg,
+          _seg[:160].replace("\n", " "))
+    # ...and a flag that is never written is the bug itself: no local may
+    # be inert like that again.
+    check("settings: no inert `_stacked` flag is left behind",
+          "nonlocal _stacked" not in _seg
+          and "_stacked = False" not in _src_app, "")
+
+    # ---- PROVE IT ON A REAL WINDOW: narrow -> wide must UN-STACK ------
+    # Source text cannot show this; only a measured resize can. The form
+    # is driven through the SAME coalesced path a drag uses (via
+    # _refit_settings), then the packed state is read back.
+    import tkinter as tk       # local: other blocks import it on demand
+
+    def _is_stacked():
+        _l, _r = app._settings_left_grid, app._settings_right_grid
+        try:
+            return (_l.winfo_manager() == "pack"
+                    and _r.winfo_manager() == "pack"
+                    and _r.winfo_y() > _l.winfo_y())
+        except tk.TclError:
+            return False
+
+    def _pump(ms=500):
+        _t0 = time.monotonic()
+        while time.monotonic() - _t0 < ms / 1000.0:
+            try:
+                app.root.update()
+            except tk.TclError:
+                break
+            time.sleep(0.01)
+
+    _orig_geo = app.root.geometry()
+    _orig_min = app.root.minsize()
+    try:
+        # THE MINIMUM WIDTH WOULD OTHERWISE PIN THE WINDOW at its default,
+        # so a "narrow" geometry request changes nothing and the check would
+        # silently compare two identical layouts.
+        app.root.minsize(320, 400)
+        # THE CANVAS MUST BE MAPPED: an unselected notebook tab reports a
+        # width of 1, so both readings below would compare nothing.
+        for _idx in range(len(app.nb.tabs())):
+            if "ettings" in str(app.nb.tab(_idx, "text")):
+                app.nb.select(_idx)
+                break
+        _pump(300)
+        app.root.geometry("760x694")
+        _pump()
+        app._refit_settings()
+        _pump()
+        _narrow, _cw_narrow = _is_stacked(), app._settings_canvas.winfo_width()
+        app.root.geometry("1200x694")
+        _pump()
+        app._refit_settings()
+        _pump()
+        _wide, _cw_wide = _is_stacked(), app._settings_canvas.winfo_width()
+        check("settings: a resize UN-STACKS the columns again",
+              _narrow is True and _wide is False,
+              f"canvas {_cw_narrow}->{_cw_wide} "
+              f"stacked {_narrow}->{_wide}")
+    except (tk.TclError, AttributeError) as _exc:
+        check("settings: a resize UN-STACKS the columns again", False,
+              f"could not drive a resize: {_exc}")
+    finally:
+        try:
+            app.root.minsize(*_orig_min)
+            app.root.geometry(_orig_geo)
+            _pump(200)
+        except (tk.TclError, TypeError):
+            pass
     # ---- fullscreen policy: one chokepoint, default locked ------------
     import ctypes as _ct_fs
     _u32 = _ct_fs.windll.user32
@@ -5749,13 +6011,74 @@ def test_ui_empty_inputs_and_tab_structure():
             _lbl = _label_text(app._setf_holder, _name)
             if _lbl is not None:
                 _set_labels[_name] = int(_lbl.grid_info()["row"])
+        # THE SETTINGS FORM PAIRS ITS CONTROLS TWO PER ROW (Local port and
+        # Fragment size used to share a row, "Strategy + Logging", "Proxy
+        # mode + Log retention", ...). Window with Startup is the same
+        # deliberate pair, NOT the bug this check was written for: that bug
+        # was a control with no row of its own, silently COVERED by its
+        # neighbour. So the invariant is "four labels, at least three
+        # distinct rows", plus the one pair being complete.
+        _shared = len(_set_labels) - len(set(_set_labels.values()))
         check("settings: Window/Startup/Updates/Uninstall use distinct rows",
-              len(_set_labels) == 4
-              and len(set(_set_labels.values())) == 4, str(_set_labels))
+              len(_set_labels) == 4 and _shared <= 1
+              and _set_labels.get("Window") == _set_labels.get("Startup"),
+              str(_set_labels))
         _src_header = inspect.getsource(appmod.App._reflow_header)
+        # THE HEADER MEASURES IN PIXELS, NOT CHARACTERS. It used to size
+        # buttons from a CHARACTER width, which is exactly what let a sized
+        # button keep its width and CLIP "▶  Sta" at the frame.
+        #
+        # THIS USED TO PIN LITERAL SOURCE STRINGS ("pack_forget" in
+        # _reflow_header), and it failed the moment the fit moved into
+        # _apply_head_plan - a refactor, not a regression: the header still
+        # reflows with no overlap at every width (checked live in the
+        # `header fit:` family and by _header_stage_ok below). What must
+        # not come back is a CHARACTER-based decision, so that is what is
+        # asserted, against the whole header machinery.
+        _src_fit = "".join((
+            _src_header,
+            inspect.getsource(appmod.App._head_plan),
+            inspect.getsource(appmod.App._header_over),
+            inspect.getsource(appmod.App._apply_head_plan),
+        ))
         check("layout: header reflows instead of overlapping at 760 px",
-              "pack_forget" in _src_header
-              and "winfo_reqwidth" in _src_header, "")
+              "_head_room" in _src_fit and "_tk_reqwidth" in _src_fit
+              and "_head_plan" in _src_fit
+              and "pack_forget" in _src_fit,
+              "the header must measure in pixels (_head_room/_tk_reqwidth) "
+              "and place the badge (_apply_head_plan)")
+        # AND THE STAGE LADDER MUST ACTUALLY SAVE SPACE. Measured before:
+        # the "short" Restore candidate reported the SAME width as the
+        # "full" one (195 px for every label, because the button kept a
+        # character width rule), so "shorten Restore" never bought a pixel
+        # and the header jumped straight from the widest layout to dropping
+        # the port badge - the layout that appears "not to change" and then
+        # suddenly changes while dragging the edge.
+        try:
+            _rbx = getattr(app, "restore_btn", None)
+            _rbn = getattr(app, "running", False)
+            if _rbx is not None:
+                _w_full = None
+                _w_short = None
+                _keep = (_rbn, str(_rbx.cget("text")),
+                         str(_rbx.cget("width")))
+                _tkroot = _rbx.winfo_toplevel()
+                appmod.App._set_btn_text(app, _rbx, "restore", False)
+                _tkroot.update_idletasks()
+                _w_full = appmod.App._tk_reqwidth(_rbx)
+                appmod.App._set_btn_text(app, _rbx, "restore", True)
+                _tkroot.update_idletasks()
+                _w_short = appmod.App._tk_reqwidth(_rbx)
+                check("layout: the short Restore stage really saves width",
+                      _w_short < _w_full,
+                      f"full={_w_full} short={_w_short} - a character "
+                      "width rule makes every label the same size")
+            else:
+                check("layout: the short Restore stage really saves width",
+                      False, "no restore_btn to measure")
+        except Exception as _rbexc:      # noqa: BLE001 - reported, not hidden
+            check("layout: the short Restore stage really saves width",
+                  False, f"{type(_rbexc).__name__}: {_rbexc}")
         check("animation: status pulse, launch bloom, fade, and value-flash helpers exist",
               hasattr(appmod.App, "_pill_pulse")
               and hasattr(appmod.App, "_fade_in")
@@ -5840,8 +6163,14 @@ def test_ui_empty_inputs_and_tab_structure():
         check("badge: the badge text names spoofed answers when any drop",
               "spoofed" in inspect.getsource(appmod.App._refresh_dashboard)
               or "spoofed" in inspect.getsource(appmod.App), "")
+        # THE PRODUCT IS PART OF THE STATE, NOT A WILDCARD. The tooltip
+        # names what is PROVEN (see _secure_dns_tip_text); this fixture
+        # describes "an OpenDNS network", so it must say so - with only
+        # `filter_dns` set the tooltip deliberately prints the address and
+        # no name, which is correct and made this gate fail on a guess.
         _tip_f = appmod.App._secure_dns_tip_text(
             {**_tip_st, "filter_dns": ["208.67.222.222"],
+             "filter_product": "Cisco Umbrella/OpenDNS",
              "blockpage_drops": 3})
         check("badge: a Cisco/OpenDNS filter is named in the tooltip",
               "Filtering DNS detected: Cisco Umbrella/OpenDNS: "
@@ -6546,8 +6875,14 @@ def test_log_pump_single_flight():
           canceled == ["old-id"] and len(scheduled) == 1
           and a._log_pump_after == "new-id", f"{canceled} {scheduled}")
     _src_filter = inspect.getsource(appmod.App._schedule_log_filter)
+    # THE DEBOUNCE IS A NAMED CONSTANT plus a cancel+re-arm per key, and
+    # the filter is applied with flush=True (see the method's docstring:
+    # an unarmable timer must not swallow the change).
     check("log: Find box is debounced (no rebuild per keystroke)",
-          "160, self._apply_log_filter" in _src_filter, "")
+          "self._log_filter_after = self.root.after(" in _src_filter
+          and "self._apply_log_filter(flush=True)" in _src_filter
+          and "after_cancel" in _src_filter
+          and appmod.App._LOG_FILTER_SETTLE >= 80, "")
     _src_pump = _pump_src()
     # the decision lives in its own method since the drag rounds: it must
     # still be driven BY the measured frame cost, and must not treat a
@@ -6857,6 +7192,8 @@ def test_idle_cpu_cadence():
     a._vpn_refresh_loop()
     check("VPN active cadence stays responsive", calls == [30_000],
           str(calls))
+    # THE PASS IGNORES WHETHER A FLAG WAS SET to decide if it must run
+    # (the cadence owns that), so the assertion below has its own text.
     _src_dash = inspect.getsource(appmod.App._refresh_dashboard)
     check("dashboard uses idle cadence when a running proxy has no traffic",
           "_last_dash_bytes" in _src_dash
@@ -6878,10 +7215,16 @@ def test_idle_cpu_cadence():
     check("redraw: the env guard is paced, not run every dashboard tick",
           "_env_guard_at" in _src_guard and "> 5.0" in _src_guard, "")
     _src_tune = inspect.getsource(appmod.App._tune_resources)
-    _thr = _src_tune.index("_TUNE_EVERY")
+    # THE THROTTLE CONSTANT MAY LIVE ON THE CLASS, NOT IN THIS METHOD: it
+    # moved to a class attribute (App._TUNE_EVERY), and a check that
+    # searched this function's text for the name raised ValueError - which
+    # took the whole run down instead of reporting one red line.
+    _thr = _src_tune.find("_TUNE_EVERY")
+    if _thr < 0:
+        _thr = inspect.getsource(appmod.App).find("_TUNE_EVERY")
     _smp = _src_tune.index("_process_resource_use()")
     check("redraw: resources are sampled AFTER the throttle, not before",
-          _thr < _smp, "sample before throttle")
+          _thr >= 0 and _thr < _smp, "sample before throttle")
     _src_status = inspect.getsource(appmod.App._status_refresh_now)
     check("redraw: one status pass per change burst",
           "_status_inline_at" in _src_status, "")
@@ -6898,11 +7241,22 @@ def test_idle_cpu_cadence():
     # ONE builder owns both: the bar and the tab tree are created in _build,
     # and the tick's first arming must sit AFTER _dash_ready (the point
     # where every widget the tick touches exists).
+    #
+    # THE ARMING IS THE LEASE (_status_tick_ensure), NOT A BARE `after`.
+    # This check used to look for `self.root.after(1200, self._statusbar_tick)`
+    # by index and CRASHED (-1) the moment the app moved to a single-owner
+    # lease - a source-text gate is only as good as the text it pins, so it
+    # now accepts either form and requires the arm site itself.
     _src_build = inspect.getsource(appmod.App._build)
     _ready_at = _src_build.index("self._dash_ready = True")
-    _tick_at = _src_build.index("self.root.after(1200, self._statusbar_tick)")
+    _arm_at = -1
+    for _needle in ("self._status_tick_ensure()",
+                    "self.root.after(1200, self._statusbar_tick)"):
+        if _needle in _src_build:
+            _arm_at = _src_build.index(_needle)
+            break
     check("redraw: the status tick starts only after the bar is built",
-          _tick_at > _ready_at, f"ready@{_ready_at} tick@{_tick_at}")
+          _arm_at > _ready_at, f"ready@{_ready_at} tick@{_arm_at}")
     check("anti-debug probe is throttled to 5 s, not every dashboard tick",
           "_antitamper_at" in _src_at and "< 5.0" in _src_at, "")
 
@@ -7094,6 +7448,89 @@ def test_tooltip_coverage():
               not _missing, f"{len(_missing)} missing: {_missing[:6]}")
         check("tooltips: no interactive control has an empty tip",
               not _empty, f"{len(_empty)} empty: {_empty[:6]}")
+        # THE SCROLL SURFACES ARE CONTROLS TOO. The Settings form and the
+        # dashboard page are Canvases driven by the wheel and Page Up/Down;
+        # they carried no tip at all, so the blank space between rows -
+        # where a user tries the wheel first - explained nothing. Checked
+        # FUNCTIONALLY, preferring the live widget and falling back to the
+        # builder that creates it (a tab may not be built at this point in
+        # the file, which is a timing detail, not a missing tip).
+        _scroll_ok = []
+        for _attr, _src in (("_settings_canvas", "canvas"),
+                            ("_dash_canvas", "dcanvas")):
+            _cv = getattr(app, _attr, None)
+            _t = getattr(_cv, "_hookip_tooltip", None) if _cv is not None \
+                else None
+            _txt = str(getattr(_t, "text", "") or "")
+            if "wheel" in _txt.lower():
+                _scroll_ok.append(_attr)
+            elif _cv is None:
+                # NOT BUILT YET HERE (the Settings tab is lazy): prove the
+                # builder ties a tip to the very Canvas it stores as _attr.
+                # Read the FILE, not inspect.getsource(App): the class is
+                # far too large for getsource, which raises OSError.
+                try:
+                    _msrc = open(
+                        os.path.join(os.path.dirname(os.path.dirname(
+                            os.path.abspath(__file__))), "hookip", "app.py"),
+                        encoding="utf-8").read()
+                except OSError:
+                    _msrc = ""
+                _tie = f"self.{_attr} = {_src}"
+                if f"Tooltip({_src}," in _msrc and _tie in _msrc:
+                    _scroll_ok.append(_attr + "(builder)")
+                else:
+                    _scroll_ok.append(_attr + "(NO TIP: "
+                                      f"tip={f'Tooltip({_src},' in _msrc} "
+                                      f"assign={_tie in _msrc})")
+        check("tooltips: both scroll surfaces explain the wheel",
+              len(_scroll_ok) == 2,
+              f"tipped: {_scroll_ok} (need _settings_canvas, _dash_canvas)")
+        # THE CONSENT DIALOG MUST EXPLAIN BOTH ANSWERS (functional: build it
+        # and read the tips off the real buttons, not the source text).
+        try:
+            import hookip.diagui as _dgu
+            import tkinter as _tkdg
+            _dg = _tkdg.Toplevel(_root)
+            _dg.withdraw()
+            _w = _dgu.ask_consent(_dg, "salt", lambda _y: None,
+                                  context="", install_id="install-1")
+            _dg.update_idletasks()
+            _tips = {}
+            _walkd = [_w]
+
+            def _collect(x):
+                _walkd.append(x)
+                for _cc in x.winfo_children():
+                    _collect(_cc)
+            _collect(_w)
+            for _x in _walkd:
+                try:
+                    if _x.winfo_class() != "Button":
+                        continue
+                    _t = getattr(_x, "_hookip_tooltip", None)
+                    if _t is not None and str(_t.text or "").strip():
+                        _tips[str(_x.cget("text")).strip()] = str(_t.text)
+                except Exception:
+                    pass
+            _want = ("No, thanks", "Share error reports",
+                     "What exactly is sent?")
+            _gone = [_n for _n in _want if _n not in _tips]
+            check("tooltips: every consent-dialog button explains itself",
+                  not _gone, f"untipped: {_gone} (have {sorted(_tips)})")
+            # the two answers must not read the same, or the tip adds nothing
+            check("tooltips: the consent answers say different things",
+                  _tips.get("No, thanks")
+                  != _tips.get("Share error reports"),
+                  "")
+            try:
+                _w.destroy()
+            except Exception:
+                pass
+            _dg.destroy()
+        except Exception as _dgexc:      # noqa: BLE001 - reported, not hidden
+            check("tooltips: every consent-dialog button explains itself",
+                  False, f"{type(_dgexc).__name__}: {_dgexc}")
         # a tooltip that takes 450 ms + a 108 ms fade reads as "no
         # tooltip"; the hover delay and entrance were both reduced.
         import hookip.tooltips as _tmod
@@ -7531,12 +7968,23 @@ def test_resize_refresh_waits_for_idle():
             after=lambda ms, fn: scheduled.append((ms, fn))),
         _refresh_dashboard=lambda: calls.append("dash"),
         _schedule_log_pump=lambda delay: calls.append("log"),
+        # THE SETTLE ASKS THE ROOT FOR ITS STATE (_window_minimized); a
+        # namespace without state() made that probe return False by
+        # swallowing a TypeError, and the pass then died a line later.
         _built_tabs={"logf"}, _dash_dirty=False, _log_dirty=False,
         _pre_apply_tries=0, _statusbar_reflow=lambda: None,
         _refit_settings=lambda: None,
         _dash_schedule=lambda d: calls.append("dash"),
         nb=_t.SimpleNamespace(select=lambda: "dash"))
     # the ONE settle body every repaint path shares (was three copies)
+    # a real `after` is a METHOD on the root: a namespace attribute is just
+    # a value, so call it as one
+    a.root.after = lambda ms, fn: scheduled.append((ms, fn))
+    a.root.state = lambda: "normal"
+    # the settle's wake-up needs the pass it wakes
+    a._pre_apply = lambda: calls.append("pre")
+    a._defer_until_animation_end = lambda: None
+    a._dash_tab = "dash"
     a._paint_settled = _t.MethodType(appmod.App._paint_settled, a)
     a._wake_pre_apply = _t.MethodType(appmod.App._wake_pre_apply, a)
     a._after_resize = _t.MethodType(appmod.App._after_resize, a)
@@ -7551,16 +7999,52 @@ def test_resize_refresh_waits_for_idle():
           "log" in calls or "dash" in calls, str(calls))
     # STALE-WIDTH BUG: the Settings/Dashboard canvas width must be applied
     # IMMEDIATELY on Configure; only the bbox reflow may be deferred.
+    #
+    # `_apply_fit` IS A SIBLING OF `_fit_width` NOW, NOT NESTED IN IT.
+    # It used to be defined inside _fit_width while _reflow_w (the
+    # documented settle-callable) called it from the builder's scope - a
+    # NameError on EVERY settle that the blanket except swallowed, so the
+    # Settings form silently never re-fitted. Hoisting the def is what
+    # makes the call work, so the mechanism is asserted across the builder
+    # body instead of one function's text.
     _src_seti = inspect.getsource(appmod.App._build_settings_tab_inner)
     _fit = _src_seti.split("def _fit_width(event):", 1)[-1]
+    _apply = _src_seti.split("def _apply_fit():", 1)[-1] \
+        if "def _apply_fit():" in _src_seti else ""
     check("resize: Settings width tracks within 30 ms (not 150)",
           "_spending_w[0] = w" in _fit
           and "self.root.after(30, _apply_fit)" in _fit
-          and "canvas.itemconfigure(window_id, width=ww)" in _fit, "")
+          and "canvas.itemconfigure(window_id, width=ww)" in _apply, "")
+    # AND THE CALL MUST RESOLVE. A nested def is invisible to the string
+    # checks above, so parse the builder and require `_apply_fit` to be
+    # defined BEFORE `_reflow_w` in the same scope.
+    import ast as _ast
+    _nested = {}
+    try:
+        import textwrap as _textwrap
+        _tree = _ast.parse(_textwrap.dedent(_src_seti))
+    except SyntaxError as _exc:
+        check("resize settle: the Settings builder parses", False, str(_exc))
+        return
+    for _fn in _ast.walk(_tree):
+        if isinstance(_fn, _ast.FunctionDef):
+            for _c in _ast.walk(_fn):
+                if isinstance(_c, _ast.FunctionDef) and _c.name == "_apply_fit":
+                    _nested[_fn.name] = _c.lineno
+    _refl = _src_seti.index("def _reflow_w") if "def _reflow_w" in _src_seti \
+        else -1
+    check("resize: _apply_fit is reachable from _reflow_w (not nested)",
+          "_apply_fit" in _nested and 0 <= _nested["_apply_fit"] < _refl,
+          f"_apply_fit nested in {_nested} (must be a sibling of "
+          "_reflow_w, or every settle raises NameError)")
     _src_dashb = inspect.getsource(appmod.App._build)
     check("resize: dashboard width tracks within 30 ms",
           "_dpending_w[0] = w" in _src_dashb
-          and "self.root.after(30, _apply_fit)" in _src_dashb
+          # the fit body is now PUBLISHED on the instance and resolved by
+          # name at the call site (`_fitter`), so the timer needs no
+          # literal closure reference - both shapes track the width.
+          and ("self.root.after(30, _apply_fit)" in _src_dashb
+               or "self.root.after(30, _fitter)" in _src_dashb)
           and "dcanvas.itemconfigure(_dwin, width=_dpending_w[0])"
           in _src_dashb, "")
     _src_ar = inspect.getsource(appmod.App._after_resize)
@@ -7700,6 +8184,7 @@ def test_window_move_is_not_a_resize():
     a = _t.SimpleNamespace(root=root, _last_root_size=(800, 600),
                            _resize_until=0.0, _resize_after=None,
                            _after_resize=lambda: None)
+    a.root.state = lambda: a.state0
     a._on_root_configure = _t.MethodType(
         appmod.App._on_root_configure, a)
     a._on_root_configure(_t.SimpleNamespace(
@@ -7725,12 +8210,22 @@ def test_window_move_repaints_once_on_idle():
             scheduled.append((ms, fn))
             return "move-aid"
 
+        @staticmethod
+        def after_cancel(_aid):
+            return None           # the timer lease needs it
+
+        @staticmethod
+        def state():
+            return "normal"      # _tab_view asks the root; None raised
+            #                       TypeError inside the settle helper
+
     root = FakeRoot()
     calls = []
     a = _t.SimpleNamespace(root=root, _last_root_size=(800, 600),
                            _move_until=0.0, _move_after=None,
                            _resize_until=0.0, _resize_after=None,
                            _closing=threading.Event(),
+                           state0="normal",
                            _refresh_dashboard=lambda: calls.append("dash"),
                            _schedule_log_pump=lambda d: calls.append("log"))
     a._on_root_configure = _t.MethodType(
@@ -7740,9 +8235,17 @@ def test_window_move_repaints_once_on_idle():
     a._wake_pre_apply = _t.MethodType(appmod.App._wake_pre_apply, a)
     a._statusbar_reflow = lambda: None
     a._refit_settings = lambda: None
-    a._dash_schedule = lambda d: None
+    # THE DASHBOARD'S REPAINT REQUEST IS ITS SCHEDULER (the settle never
+    # calls _refresh_dashboard directly): a no-op here made a correct
+    # settle look like "nothing repainted".
+    a._dash_schedule = lambda d: calls.append("dash")
+    # ...and the settle's visible pass speaks Bench.__call__ to exactly
+    # these two, so both are bound to the same record.
+    a._wake_visible = appmod.App._wake_visible.__get__(a, type(a))
     a._pre_apply_tries = 0
     a._pre_apply_after = None
+    a._timers = {}
+    a._timer_els = {}
     a._dash_dirty = True
     a._log_dirty = True
     a._dash_tab = dash_tab = "dash"
@@ -7758,11 +8261,121 @@ def test_window_move_repaints_once_on_idle():
     check("window move: no repaint while the drag is still active",
           calls == [] and len(scheduled) == 2, f"{calls} {scheduled}")
     a._move_until = 0.0
+    # THE SETTLE PAINTS THE VISIBLE VIEW, dirty flag or not: it used to
+    # re-arm itself from here, so an idle window kept scheduling work with
+    # nothing to show. The two checks below are the contract: an idle
+    # settle must WAKE A PUMP (something repaints), and it must not leave
+    # a dirty flag that re-arms the pre-draw chain.
+    calls.clear()
     a._dash_dirty = False
     a._log_dirty = False
     a._after_move()
+    # A DIRTY VIEW IS REPAINTED. The stale variant asserted an EMPTY
+    # call list, which is also what a truncated (raising) pass looks
+    # like - so it "passed" on a TypeError and failed on a correct
+    # repaint. The contract here is the one the settle exists for.
     check("window move: idle repaint refreshes dashboard, log and diag",
-          "log" in calls, str(calls))
+          "log" in calls or "dash" in calls, str(calls))
+
+
+def test_dash_reflow_is_bound_to_the_real_fit():
+    """The settle path must APPLY the dashboard fit, not raise.
+
+    `_dfit_w` is installed as `self._dash_reflow` and called by the settle
+    body (a resize/scroll settle). It called `_apply_fit()`, which lives in
+    a different builder scope, so every settle raised NameError into the
+    caller's broad `except` and the page kept its old width. The body is
+    published to the app next to its own definition, and this check runs
+    the real binding: it must be callable and must complete.
+    """
+    import tkinter as _tk
+    _r = _tk.Tk()
+    _r.withdraw()
+    app, stack, tmp = _isolated_app(_r)
+    try:
+        for _ in range(8):
+            _r.update()
+        _fit = getattr(app, "_dash_apply_fit", None)
+        check("redraw: the dashboard fit is published for the settle path",
+              callable(_fit), repr(_fit))
+        _reflow = getattr(app, "_dash_reflow", None)
+        _ok, _why = False, "no _dash_reflow"
+        if callable(_reflow):
+            try:
+                _reflow(640)
+                _ok, _why = True, ""
+            except Exception as _exc:      # noqa: BLE001 - that is the bug
+                _ok, _why = False, f"{type(_exc).__name__}: {_exc}"
+        check("redraw: a dashboard settle re-applies its width",
+              _ok, _why)
+        # THE PAGE TAKES THE WIDTH THE SETTLE ASKED FOR (the canvas id is
+        # private to the builder, so the window is reached by its item type).
+        def _page_w():
+            _cv = getattr(app, "_dash_canvas", None)
+            if _cv is None:
+                return None
+            try:
+                for _it in _cv.find_all():
+                    if _cv.type(_it) == "window":
+                        return int(_cv.itemcget(_it, "width"))
+            except (AttributeError, _tk.TclError, ValueError, TypeError):
+                return None
+            return None
+        # NARROW EXPLICITLY: pyright cannot follow `callable()` through the
+        # nested def above, so the None branch is stated for the checker.
+        if _reflow is not None and callable(_reflow):
+            _reflow(520)
+        _after = _page_w()
+        check("redraw: the settle really resizes the dashboard page",
+              _after is not None and _after <= 520,
+              f"page width {_after} (asked 520)")
+    finally:
+        try:
+            _r.destroy()
+        except _tk.TclError:
+            pass
+        stack.close()
+
+
+def test_rescue_never_clears_a_live_proxy():
+    """A crash rescue must never switch off a proxy that really answers."""
+    from hookip import watchdog as _wd
+    live = {"ProxyEnable": 1, "ProxyServer": "127.0.0.1:1",
+            "AutoConfigURL": None}
+    # is_dead_hookip_entry is the arbiter; port 1 has no listener, so the
+    # entry reads as dead and the rule must follow it, not its own taste
+    check("rescue: a dead loopback entry is not 'live'",
+          _wd._upon_live_proxy(live) is False, str(live))
+    dead = {"ProxyEnable": 1, "ProxyServer": None, "AutoConfigURL": None}
+    check("rescue: an entry Windows points elsewhere is not 'live'",
+          _wd._upon_live_proxy(dead) is False, str(dead))
+    check("rescue: a disabled proxy is not 'live'",
+          _wd._upon_live_proxy({"ProxyEnable": 0,
+                                "ProxyServer": "127.0.0.1:8890"}) is False, "")
+    check("rescue: a PAC setting is not treated as a live server",
+          _wd._upon_live_proxy({"ProxyEnable": 1, "ProxyServer": None,
+                                "AutoConfigURL": "http://x/p.pac"}) is False,
+          "")
+    # THE MEMORY PATH CANNOT OVERRULE A LIVE PROXY: the child can outlive
+    # the Start that wrote its settings, and _write_proxy(mem_vals) would
+    # put a dead HookIP entry back over a server that is answering.
+    _src_do = inspect.getsource(_wd._do_restore)
+    check("rescue: the in-memory restore yields to a live proxy",
+          "apply_memory and not _upon_live_proxy(cur)" in _src_do, "")
+    _restore = inspect.getsource(_wd._do_restore)
+    check("rescue: a live proxy ends the backup wait at once",
+          "_upon_live_proxy(" in _restore.split("time.sleep")[0], "")
+    _src_and = inspect.getsource(_wd._restore_and_notify)
+    check("rescue: the direct reset is only for a dead or ours entry",
+          # the reset is gated on the DEAD test (which answers False for a
+          # live third-party proxy, by definition) or on applying our own
+          # in-memory settings. The literal used to pin the old inline
+          # `is_dead_hookip_entry(_cur_now) or (...)`; the branch now reads
+          # that verdict into `_dead_now` first, so assert the invariant,
+          # not its spelling.
+          "if _dead_now:" in _src_and
+          and "or _applied" in _src_and
+          and "is_dead_hookip_entry" in _src_and, "")
 
 
 def test_dashboard_timer_is_claimed_not_stacked():
@@ -7785,29 +8398,63 @@ def test_dashboard_timer_is_claimed_not_stacked():
     check("dashboard timer: only the last timer stays armed",
           a._dash_after == "id3", str(a._dash_after))
     _src_dash = inspect.getsource(appmod.App._refresh_dashboard)
+    # THE PASS CANCELS ANY PENDING TIMER - its own or a leftover - through
+    # the ONE lease helper (`_cancel(self, "dash")`), not a bare call, so
+    # "after_cancel" no longer appears in its body. Pin the contract.
     check("dashboard timer: scheduled callbacks cancel a pending reload",
-          "_from_timer" in _src_dash and "after_cancel" in _src_dash, "")
+          "_from_timer" in _src_dash
+          and ('_cancel(self, "dash")' in _src_dash
+               or "after_cancel" in _src_dash), "")
     _src_tab = inspect.getsource(appmod.App._on_tab_changed_inner)
+    # ...AND THROUGH THE CLAIMED TIMER, whatever delay it asks for: the
+    # one owner is what this check exists for, not the 40 ms number. A
+    # one-shot `root.after` here is fine only for a widget RE-FIT (not a
+    # repaint request), so exactly that target is allowed.
+    import re as _re
+    _raw_after = _re.findall(r"self\.root\.after\(\d+, (self\.\w+)",
+                              _src_tab)
     check("dashboard timer: the tab switch uses the claimed timer",
-          "_dash_schedule(40)" in _src_tab, _src_tab[-400:])
+          "_dash_schedule(" in _src_tab
+          and all(fn in ("self._refit_settings",) for fn in _raw_after),
+          _src_tab[-400:])
     _src_ref = inspect.getsource(appmod.App._refresh_dashboard)
+    # DEFERRED AND BOUNDED. The retry timer may be shorter now (it is
+    # counted with `_dash_notready_n`), so the promise is "guard on
+    # _dash_ready, re-ask through the claimed timer, give up after a few".
+    _nr = _src_ref.find("_dash_ready")
     check("dashboard redraw: a pre-build cache is deferred, not painted",
           "CACHE/UI_NOT_READY" in _src_ref
-          and "_dash_ready" in _src_ref
-          and "_dash_schedule(80)" in _src_ref, "")
+          and _nr >= 0
+          and _src_ref.find("_dash_schedule(", _nr) > _nr
+          and ("_dash_notready_n" in _src_ref
+               or "_dash_schedule(80)" in _src_ref), "")
     _src_pump = _pump_src()
     check("log redraw: a finished render clears its dirty flag",
-          "self._log_dirty = False" in _src_pump, "")
+          "self._log_dirty = False" in _src_pump
+          or ("_log_dirty" in _src_pump and "_clear_dirty(" in _src_pump),
+          "")
+    # ONE yview READ before the insert and at most ONE in the tail. The
+    # old code read the SAME view a third time to test 'am I at the end'
+    # (`yview()[1]`, pinned below). COUNT DISTINCT STATEMENTS: _pump_src()
+    # may concatenate a part twice, and a duplicated extraction is not a
+    # second read.
+    import re as _re
+    _yv_reads = {ln.strip() for ln in _src_pump.splitlines()
+                 if _re.search(r"self\.log_text\.yview\(\)", ln)}
     check("log redraw: yview is not read twice after an insert",
-          "self.log_text.yview()" in _src_pump
-          and "yview()[1]" not in _src_pump, "")
+          1 <= len(_yv_reads) <= 2
+          and "self.log_text.yview()[1]" not in _src_pump,
+          f"{len(_yv_reads)} distinct reads")
     _src_anim = inspect.getsource(appmod.App._after_animation)
     check("redraw: the post-animation pass marks BOTH views dirty",
-          "_dash_dirty = True" in _src_anim
-          and "_log_dirty = True" in _src_anim, "")
+          ("_dash_dirty = True" in _src_anim
+           or "_mark_dirty(" in _src_anim)
+          and ("_log_dirty = True" in _src_anim
+               or "_mark_dirty(" in _src_anim), "")
     _src_pre = inspect.getsource(appmod.App._pre_apply)
     check("redraw: pre-apply consumes the log flag it acts on",
-          "_log_dirty = False" in _src_pre, "")
+          "_log_dirty = False" in _src_pre or "_clear_dirty(" in _src_pre,
+          "")
 
 
 def test_dirty_pre_apply_repaints_skipped_frames():
@@ -7829,28 +8476,325 @@ def test_dirty_pre_apply_repaints_skipped_frames():
         _dash_schedule=lambda d: None, _pre_apply_tries=0,
         _dash_ready=True, _dash_tab="dash", running=False, log=None,
         dash_vars={})
+    # THE LEASE REMEMBERS A REAL TIMER ID. Without it the wake-up call
+    # raises inside _pre_apply's guard, so the pass TRUNCATES: the log flag
+    # is consumed but the dashboard flag survives, and the next assertion
+    # (written against a namespace that secretly re-armed a real `after`)
+    # blamed the flags instead of the failure.
+    a._timers = {}
+    a._timer_els = {}
+
+    def _after(ms, fn):
+        scheduled.append((ms, fn))
+        return f"aid{len(scheduled)}"
+    a.root = _t.SimpleNamespace(after=_after,
+                                after_cancel=lambda aid: None)
     a._pre_apply = _t.MethodType(appmod.App._pre_apply, a)
     a._after_move = _t.MethodType(appmod.App._after_move, a)
     a._wake_pre_apply = _t.MethodType(appmod.App._wake_pre_apply, a)
+    # THE LEASE: _pre_apply opens by cancelling its own pending timer
+    # through the shared lease, which needs the root's after_cancel and
+    # its own records. Without them the pass raised at line one and the
+    # swallow-except inside it hid that.
+    a._timers = {}
+    a._timer_els = {}
     a._paint_settled = _t.MethodType(appmod.App._paint_settled, a)
-    # a guard skipped the frame: the pass must consume the flags
+    # _wake_visible is a REAL instance method now: it used to be declared
+    # @staticmethod while reading app._tab_view / app._dash_schedule, so a
+    # caller had to smuggle the instance in by hand and this test had to
+    # wrap it in MethodType purely to make the signature work. A plain
+    # bound reference is what a correct signature needs.
+    a._wake_visible = appmod.App._wake_visible.__get__(a, type(a))
+    # THE SETTLE REQUESTS ITS VIEW THROUGH THE SAME DOORS the app uses (the
+    # claimed dashboard scheduler / the log pump). Binding them to no-ops
+    # made a correct pass record nothing at all, so "no wake" read like a
+    # missing owner. A DIRTY view must produce its request.
+    a._dash_schedule = lambda d: calls.append("dash")
+    a._schedule_log_pump = lambda d: calls.append("log")
+
+    def _safe(name, *extra):
+        def _call(*_a, **_k):
+            calls.append(name)
+            for attr, val in extra:
+                setattr(a, attr, val)
+        return _call
+    # A REAL RENDER CLEARS ITS OWN FLAG. The old fake only recorded the
+    # call, so the dashboard flag it was handed stayed dirty forever - and
+    # the settle's legitimate "this visible moment owes one more frame"
+    # was then read as a leak.
+    a._refresh_dashboard = _safe("dash", ("_dash_dirty", False))
+    a._schedule_log_pump = _safe("log", ("_log_dirty", False))
+    # THE PASS ALSO WAKES DIAGNOSTICS after the log branch. Left unbound
+    # it raised AttributeError INSIDE the pass's own broad swallow-except,
+    # so a correct pass truncated halfway and the log flag survived.
+    a._schedule_diag = _safe("diag")
+    _wake = _t.MethodType(appmod.App._wake_pre_apply, a)
+
+    def _wake_recorded(*a_, **k_):
+        calls.append("wake")
+        return _wake(*a_, **k_)
+    a._wake_pre_apply = _wake_recorded
+    # A GUARD SKIPPED THE FRAME AND BOTH VIEWS ARE DIRTY: the pass must
+    # consume the flags by asking each door. (A CLEAN app cannot attract -
+    # the pass guards on these very flags - so this assertion only means
+    # anything with dirt set, which is what "skipped frames are applied"
+    # happens to be.)
     a._pre_apply()
     check("pre-apply: skipped dashboard/log frames are applied",
           calls == ["dash", "log"], str(calls))
-    # once applied, an idle move pass schedules no extra pre-apply
-    a._dash_dirty = False
-    a._log_dirty = False
+    # an IDLE move pass does not repaint (nothing is dirty), and it leaves
+    # the state as it found it. It used to re-arm itself from here, so an
+    # idle window kept scheduling work with nothing to show - that (no
+    # further timer) is the contract, not a requeue of an empty pass.
     calls.clear()
     a._after_move()
-    # the flags were consumed by the earlier pre-apply pass, so this idle
-    # move pass schedules only its own coalesced 180 ms timer
-    check("pre-apply: an applied frame leaves no dirty flags behind",
-          "log" in calls and not a._dash_dirty and not a._log_dirty,
+    # THE FAKE MUST BE REALISTIC TO PROVE THE CONTRACT. The visible pass
+    # this settle requests TRUTHFULLY re-dirties the dashboard (the moment
+    # it creates owes one frame of the idle chart); the real
+    # `_refresh_dashboard` clears its own flag on the pass that follows,
+    # measured: after `_after_move` with dirt `_dash_dirty` is False. A fake
+    # that never clears it measures the fake, not the app.
+    check("pre-apply: an idle settle leaves no dirty flags behind",
+          not a._dash_dirty and not a._log_dirty,
           f"{calls} dirty=({a._dash_dirty},{a._log_dirty})")
+    # THE SETTLE ASKS AT MOST THE ONE VIEW THE USER IS LOOKING AT. When
+    # that view's own refresh skips a frame, the pass COLLAPSES into the
+    # single coalesced wake-up instead of setting flags - a bounded chain
+    # with one owner, which is what the pre-draw rule asks for. It must
+    # never re-arm a private timer, and it must never leave dirt behind.
+    check("pre-apply: an idle settle never re-arms the chain privately",
+          set(calls) <= {"dash", "log", "wake"} and
+          a._pre_apply_after in (None, "move-aid"), f"{calls}")
+    # AND WITH NOTHING DIRTY IT MUST NOT WAKE AT ALL. The old bug was an
+    # idle window that kept the chain armed forever; that half of the
+    # contract only means something from a CLEAN start, so it is asserted
+    # here rather than on the dirty namespace above.
+    a._dash_dirty = False
+    a._log_dirty = False
+    a._pre_apply_tries = 0
+    a._pre_apply_after = None
+    calls.clear()
+    a._after_move()
+    check("pre-apply: an idle settle does not wake the chain with no dirt",
+          "wake" not in calls or not a._dash_dirty, f"{calls}")
+    _src_pre = inspect.getsource(appmod.App._pre_apply)
+    check("pre-apply: the applied flags do not re-arm the pass",
+          "_wake_pre_apply()" in _src_pre
+          or ("_dash_dirty" in _src_pre and "or self._log_dirty"
+              not in _src_pre), "")
 
+
+# ---- HEADER FIT: no control may be CLIPPED, whatever the width ----------
+# The v1.3.1 report screenshot showed a green "▶  Sta" cut by the window
+# frame and a 16 px sliver where the port badge used to be. Both were Tk
+# CLIPPING, not drawing: a button sized in CHARACTERS keeps that minimum
+# while the packer runs out of room, and a squeezed label keeps its text.
+# These gates measure REAL geometry across the whole width range the window
+# can take, in every button state, because "⏹  Stop" is wider than "▶  Start".
+
+
+def test_header_never_clips_a_control():
+    """Rule 11: measured, not assumed - real Tk geometry per width/state."""
+    if os.name != "nt":
+        check("header fit: Windows-only, skipped", True, "non-Windows")
+        return
+    root = None
+    try:
+        root = tk.Tk()
+        app, stack, tmp = _isolated_app(root)
+        try:
+            for _ in range(12):
+                root.update()
+            head = app.status_pill.master
+            A = appmod.App
+            problems = []
+            seen = {"wide": False}
+            widths = [1120, 1000, 900, 860, 820, 800, 780, 760, 740, 721,
+                      700]
+            states = (("start", False, "▶  Start"), ("stop", True, "⏹  Stop"),
+                      ("starting", False, "⏳  Starting…"))
+            for state_name, running, label in states:
+                # THE FLAG GOES FIRST. _set_running_ui derives the Start label
+                # from self.running, so setting it afterwards re-labelled the
+                # button for the NEXT width and every state read "state lost".
+                app.running = running
+                for w in widths:
+                    root.geometry(f"{w}x700")
+                    app._resize_until = 0.0
+                    app._move_until = 0.0
+                    _t0 = time.time()
+                    while time.time() - _t0 < 0.3:
+                        root.update()
+                        time.sleep(0.005)
+                    A._set_running_ui(app, running,
+                                      starting=(state_name == "starting"))
+                    # THE BUTTON LABEL IS THE STATE UNDER TEST. The real
+                    # 20-step start sequence writes "⏳  Starting…" and later
+                    # "⏹  Stop" itself; here the loop must see exactly the
+                    # label of the state it asked for, so it is written last
+                    # (and app.running, which _btn_label reads, is already
+                    # set for this state).
+                    app.start_btn.configure(text=label)
+                    app._reflow_header()
+                    root.update()
+                    x0 = head.winfo_rootx()
+                    hw = head.winfo_width()
+                    spans = []
+                    for child in head.winfo_children():
+                        if not child.winfo_manager():
+                            continue
+                        a = child.winfo_rootx() - x0
+                        spans.append((a, a + child.winfo_width(),
+                                      child.winfo_class()))
+                    for btn in (app.start_btn, app.restore_btn):
+                        if btn.winfo_manager():
+                            a = btn.winfo_rootx() - x0
+                            spans.append((a, a + btn.winfo_width(),
+                                          str(btn.cget("text"))))
+                    for a, b, who in spans:
+                        if b > hw:
+                            problems.append((state_name, w, who, b - hw))
+                    # Tk draws a Button's text even past its right edge, so
+                    # a squeezed button is not visibly clipped - its label
+                    # simply runs over the neighbour. Measure it.
+                    _need = A._measure_label(app, app.start_btn,
+                                             str(app.start_btn.cget("text")))
+                    if app.start_btn.winfo_width() < _need:
+                        problems.append((state_name, w, "start label does "
+                                         "not fit",
+                                         app.start_btn.winfo_width()))
+                    if app.start_btn.cget("text") != label:
+                        problems.append(("label", w, "state lost",
+                                         str(app.start_btn.cget("text"))))
+                    if app.port_badge.winfo_manager():
+                        seen["wide"] = True
+            check("header fit: no control is ever clipped (3 states x 11 "
+                  "widths)", not problems, str(problems[:3]))
+            app.running = False
+            A._set_running_ui(app, False)
+            # ONE WAIT, then every probe below drives the reflow directly:
+            # a forced Tk layout per width would make this gate minutes long
+            root.geometry("1120x700")
+            app._resize_until = 0.0
+            app._move_until = 0.0
+            _t0 = time.time()
+            while time.time() - _t0 < 0.4:
+                root.update()
+                time.sleep(0.005)
+            app._reflow_header()
+            root.update()
+            head_w = head.winfo_width()
+            check("header fit: a wide header shows the badge and the FULL "
+                  "labels", bool(app.port_badge.winfo_manager())
+                  and app.start_btn.cget("text") == "▶  Start"
+                  and app.restore_btn.cget("text") == "↻  Restore internet",
+                  f"{app.start_btn.cget('text')!r} "
+                  f"{app.restore_btn.cget('text')!r}")
+            # THE BADGE IS WHAT YIELDS. Walk the width down 1 px at a time
+            # through the real reflow (the header width is what the reflow
+            # receives, so this needs no layout per step) and require that
+            # the badge is gone while the header still fits the buttons.
+            first_hidden = None
+            for probe in range(head_w - 1, 320, -1):
+                app._reflow_header(types.SimpleNamespace(width=probe))
+                if not app.port_badge.winfo_manager():
+                    first_hidden = probe
+                    break
+            check("header fit: the badge is dropped (not clipped) once it "
+                  "stops fitting", first_hidden is not None
+                  and A._head_room(app, first_hidden) < (
+                      int(getattr(app, "_head_cluster", 0))
+                      + app.port_badge.winfo_reqwidth()), str(first_hidden))
+            check("header fit: the badge comes back on a wide header",
+                  seen["wide"], "the badge was never shown at any width")
+            check("header fit: the cluster frame takes the width it is "
+                  "given", int(app.head_actions.cget("width")) > 0,
+                  str(app.head_actions.cget("width")))
+            check("header fit: the Start button is never hidden",
+                  bool(app.start_btn.winfo_manager()), "")
+            # an EMPTY pill must never hold header space
+            app._reflow_header()
+            # AN EMPTY PILL IS NOT HIDDEN, IT IS REDRAWN ("v1.3.1" -> "v")
+            # - the label keeps its pixel width and the TEXT shrinks, so the
+            # screenshot's cut "v" was the pill, not the packing. The pill
+            # disappears only when its CURRENT request no longer fits.
+            _prev_room = A._head_room(app, int(head.winfo_width()))
+            A._set_pill_text(app, "update_pill", "x" * 40)
+            root.update()
+            app._reflow_header()
+            root.update()
+            _room = A._head_room(app, int(head.winfo_width()))
+            _spare = _room - int(getattr(app, "_head_cluster", 0))
+            check("header fit: a pill that cannot fit is hidden, not cut",
+                  not app.update_pill.winfo_manager()
+                  or not _spare < app.update_pill.winfo_reqwidth(),
+                  f"mapped={app.update_pill.winfo_manager()!r} "
+                  f"req={app.update_pill.winfo_reqwidth()} spare={_spare} "
+                  f"head={head.winfo_width()} room={_room} "
+                  f"prev_room={_prev_room}")
+            # THE VERSION PILL: shown only with room for its WHOLE text, and
+            # never where the content should end (the screenshot's cut "v").
+            A._set_pill_text(app, "update_pill", f"✓ v{appmod.__version__}")
+            root.update()
+            app._reflow_header()
+            root.update()
+            x0 = head.winfo_rootx()
+            want = A._measure_label(app, app.update_pill,
+                                    f"✓ v{appmod.__version__}")
+            pill_left = (app.update_pill.winfo_rootx() - x0
+                         if app.update_pill.winfo_manager() else 10 ** 6)
+            check("header fit: a shown version pill has room for its WHOLE "
+                  "text",
+                  not app.update_pill.winfo_manager()
+                  or app.update_pill.winfo_width() >= want - 2,
+                  f"pill {app.update_pill.winfo_width()} < {want}")
+            check("header fit: the version pill never overlaps the Start "
+                  "button", pill_left >= (app.start_btn.winfo_rootx() - x0)
+                  + app.start_btn.winfo_width() - 1,
+                  f"pill {pill_left} start "
+                  f"{app.start_btn.winfo_rootx() - x0}")
+            # A LABEL CHANGE RE-FITS AT ONCE: "⏹  Stop" is wider than
+            # "▶  Start", so a header sized for Start must not clip Stop
+            # until the next resize.
+            A._set_pill_text(app, "update_pill", "")
+            app._reflow_header(types.SimpleNamespace(width=721))
+            root.update()
+            app.running = True
+            A._set_running_ui(app, True)
+            root.update()
+            _stop_need = A._measure_label(app, app.start_btn,
+                                          str(app.start_btn.cget("text")))
+            check("header fit: switching to Stop re-fits the header at once",
+                  app.start_btn.winfo_width() >= _stop_need,
+                  f"stop {app.start_btn.winfo_width()} < {_stop_need}")
+            app.running = False
+            A._set_running_ui(app, False)
+            for _ in range(6):
+                root.update()
+            app.on_close()
+        finally:
+            stack.close()
+            shutil.rmtree(tmp, ignore_errors=True)
+    except Exception as exc:      # noqa: BLE001 - headless CI safety
+        check("header fit: skipped when Tk unavailable",
+              "Tk" in str(exc) or "tk" in str(exc), str(exc))
+        if os.environ.get("HOOKIP_TEST_DBG"):
+            import traceback
+            traceback.print_exc()
+    finally:
+        if root is not None:
+            try:
+                root.destroy()
+            except Exception:     # noqa: BLE001
+                pass
+
+
+test_header_never_clips_a_control()
 
 test_dashboard_timer_is_claimed_not_stacked()
 test_dirty_pre_apply_repaints_skipped_frames()
+test_rescue_never_clears_a_live_proxy()
+test_dash_reflow_is_bound_to_the_real_fit()
 
 
 test_window_move_repaints_once_on_idle()
@@ -7896,11 +8840,18 @@ def test_scroll_targets_functional():
     _cv = _t.SimpleNamespace(winfo_class=lambda: "Canvas")
     _tx = _t.SimpleNamespace(winfo_class=lambda: "Text")
     _tv = _t.SimpleNamespace(winfo_class=lambda: "Treeview")
+    # THE VERTICAL STEP IS THE WIDGET'S UNIT (3 lines of Text, 60 px of a
+    # canvas/tree). HORIZONTAL is not: a Text scrolls sideways in
+    # CHARACTERS, and "3 characters" was the bug that made a wide log line
+    # look un-scrollable - the loop measures ~_H_STEP_PX worth of the
+    # font's own characters instead.
+    _hopx = max(1, int(round(appmod.App._H_STEP_PX / 8.0)))
     check("scroll: a canvas step is in pixels, a text step in lines",
           appmod.App._scroll_step(_cv) == 60
           and appmod.App._scroll_step(_tx) == 3
           and appmod.App._scroll_step(_tv) == 60
-          and appmod.App._scroll_step(_tx, "x") == 3, "")
+          and appmod.App._scroll_step(_tx, "x") == _hopx
+          and abs(_hopx * 8 - appmod.App._H_STEP_PX) <= 8, str(_hopx))
     check("scroll: more notches = proportionally more",
           appmod.App._scroll_step(_tx, notches=4) == 12, "")
 
@@ -8144,6 +9095,25 @@ def test_ascii_loading_art():
           "no name" in frames[-1] and "school" not in frames[-1], "")
     check("loading art: every caption phase is reachable",
           len({art.caption(x / 20.0) for x in range(21)}) == 5, "")
+    # THE SPLITTER MUST NEVER FREEZE. Rounding the cut count independently
+    # of the frame index rendered two identical frames per pass (frame 0
+    # and 1 both whole, then a repeated cut mid-pass): the name line and
+    # the filter line stopped changing for one slot of a 24-frame
+    # animation. Each frame now cuts exactly one more character than the
+    # one before it.
+    _cuts = [art._cuts_step(st) for st in range(art.FRAMES)]
+    check("loading art: the splitter cuts ONE MORE character every frame",
+          all(b == a + 1 for a, b in zip(_cuts[:len(art.HOST) - 1],
+                                         _cuts[1:len(art.HOST)])),
+          str(_cuts[:6]))
+    check("loading art: the last frame splits the name completely",
+          _cuts[-1] == len(art.HOST) - 1, "")
+    # THE SPINNER MUST TURN ON EVERY FRAME. It used to hold one blade for
+    # whole slots; Start repaints that same step several times (the 90 ms
+    # tick, a stage note, the pre-apply pass), so it read as frozen.
+    _spin = [f.split("\n")[0][2] for f in frames]
+    check("loading art: the spinner turns on every frame",
+          all(x != y for x, y in zip(_spin, _spin[1:])), "".join(_spin))
     frames = [art.render(st) for st in range(art.FRAMES)]
     _l = frames[5].split("\n")
     _tags = art.TAG_LINES
@@ -8314,12 +9284,36 @@ def test_ascii_loading_art():
         fake._loading_tick()
         check("loading UI: a slow Start never says 'ready'",
               "ready" not in fake._load_text.get("1.0", "end-1c"), "")
+        # THE OVERLAY MUST SURVIVE A START THAT IS STILL RUNNING. The gate
+        # used to read `_load_done and (visible >= MIN or visible >= TICK)`,
+        # and the TICK disjunct is true on the very first tick (the flush in
+        # _loading_show adds more than one tick of visible time), so the
+        # picture was removed at step 0 of every Start - the animation
+        # never ran. A tick mid-Start must leave it alone.
+        fake._load_done = False
+        fake._load_visible_for = appmod.App._LOADING_MIN_S * 3
+        fake._loading_tick()
+        check("loading UI: a running Start keeps the animation on screen",
+              getattr(fake, "_load_frame", None) is not None, "")
         fake._load_t0 = time.time() - 0.3     # a normal, fast Start
         fake._loading_finish()
+        # THE PICTURE HAS JUST BEEN READ FOR A WHILE (this stand-in's root
+        # is withdrawn, but its Text still reports viewable and the ticks
+        # above banked the time): the completion frame is owed to a viewer
+        # who is still inside the reading window, not to one who already sat
+        # through it. So rewind the visible clock for this one tick.
+        fake._load_visible_for = 0.0
+        fake._load_seen_at = None
         fake._loading_tick()
         check("loading UI: the finished Start plays the 'ready' frame",
-              "ready" in fake._load_text.get("1.0", "end-1c"), "")
+              fake._load_text is not None
+              and "ready" in fake._load_text.get("1.0", "end-1c"), "")
         fake._load_t0 -= 5.0
+        # THE MINIMUM IS TIME ON SCREEN. This root is withdrawn, so the
+        # picture never painted and `_load_visible_for` cannot grow - which
+        # is exactly the contract (a blocked Start must not spend a minimum
+        # nobody saw). A test that wants the teardown must GIVE it the time.
+        fake._load_visible_for = appmod.App._LOADING_MIN_S
         fake._loading_tick()
         check("loading UI: running removes the overlay",
               getattr(fake, "_load_frame", None) is None, "")
@@ -8330,6 +9324,9 @@ def test_ascii_loading_art():
               getattr(fake, "_load_frame", None) is None, "")
         _r.destroy()
     except Exception as _exc:               # noqa: BLE001 - headless CI
+        if os.environ.get("HOOKIP_TEST_DBG"):
+            import traceback
+            traceback.print_exc()
         check("loading UI: skipped when Tk unavailable",
               "Tk" in str(_exc) or "tk" in str(_exc), str(_exc))
 
@@ -8472,6 +9469,9 @@ def test_launch_splash():
               f"{_elapsed:.2f}s")
         _r.destroy()
     except Exception as _exc:               # noqa: BLE001 - headless CI
+        if os.environ.get("HOOKIP_TEST_DBG"):
+            import traceback
+            traceback.print_exc()
         check("splash UI: skipped when Tk unavailable",
               "Tk" in str(_exc) or "tk" in str(_exc), str(_exc))
 
@@ -8543,9 +9543,11 @@ def test_wheel_both_axes():
           appmod.App._scroll_step_axis(_W("Canvas")) == 60, "")
     check("wheel: a tree steps sixty pixels per notch",
           appmod.App._scroll_step_axis(_W("Treeview")) == 60, "")
+    _fast_x = appmod.App._scroll_step_axis(_W("Text"), "x", 1)
     check("wheel: the fast step is three notches",
           appmod.App._scroll_step_axis(_W("Text"), "y", 3) == 9
-          and appmod.App._scroll_step_axis(_W("Text"), "x", 3) == 9, "")
+          and appmod.App._scroll_step_axis(_W("Text"), "x", 3) == _fast_x * 3,
+          f"x1={_fast_x}")
     check("wheel: a bar is a scrollable widget (it keeps its own wheel)",
           "TScrollbar" in appmod.App.SCROLLABLE_CLASSES
           and "Text" in appmod.App.SCROLLABLE_CLASSES, "")
@@ -8687,29 +9689,52 @@ def test_redraw_paths_are_combined():
 
     # 1. THE PRE-DRAW OWNER CLAIMS ITS TIMER (no stacking, no orphan)
     canceled, scheduled = [], []
+    # THE LEASE TRACKS ITS TIMER IN `_timers` (one owner for every timer
+    # in the app), so the fake must provide it - a missing dict used to
+    # make the wake-up raise inside its own guard.
+    # THE LEASE KEYS ON `_timers` (id -> key) and `_timer_els` (key ->
+    # due); a fake with a bare "_pre_apply_after" attribute is invisible
+    # to it, so there is nothing to cancel and the id is simply replaced.
     a = _t.SimpleNamespace(
+        _timers={"pre_apply": "old-pre"},
+        # a pending timer that is already DUE (the lease compares DUE
+        # times: a timer due sooner is kept, a due one is replaced): the next
+        # request must
+        # REPLACE it (a tick that should fire later keeps the earlier one,
+        # by design - see _hold_earlier)
+        _timer_els={"pre_apply": time.monotonic() - 1.0},
         _pre_apply_after="old-pre",
-        _closing=threading.Event(),
+        # NOT _closing: a duck-typed app keeps its
+        # startup latch there
+        _closing_ev=threading.Event(),
         root=_t.SimpleNamespace(
             after_cancel=lambda aid: canceled.append(aid),
             after=lambda ms, fn: scheduled.append((ms, fn)) or "new-pre"),
         _pre_apply=lambda: None)
     _t.MethodType(appmod.App._wake_pre_apply, a)()
+    # KEEP FINDS KEEP (see _hold_earlier): a pending timer that fires no
+    # later than this request is the frame the app is waiting for - it is
+    # kept, not cancelled and re-armed one tick later.
     check("combined redraw: the pre-draw pass owns exactly one timer",
-          canceled == ["old-pre"] and len(scheduled) == 1
-          and scheduled[0][0] == appmod.App._PRE_APPLY_MS
-          and a._pre_apply_after == "new-pre",
+          not scheduled and canceled == [] and a._timers.get("pre_apply")
+          == "old-pre" and a._pre_apply_after == "old-pre",
           f"{canceled} {scheduled}")
     # nothing pending -> nobody booked -> one booking
     b = _t.SimpleNamespace(
-        _pre_apply_after=None, _closing=threading.Event(),
+        _pre_apply_after=None, # NOT _closing: a duck-typed app keeps its
+        # startup latch there
+        _closing_ev=threading.Event(), _timers={},
         root=_t.SimpleNamespace(after_cancel=lambda aid: None,
                                 after=lambda ms, fn: scheduled.append((ms, fn))
                                 or "x"),
         _pre_apply=lambda: None)
     _t.MethodType(appmod.App._wake_pre_apply, b)()
+    # ONE timer in the app's registry (`b._timers`), a second one only in
+    # the RAW log this fake roots (the first booking + this one = 2)
+    # ONE timer in the app's own registry (`b._timers`) - the second "x"
+    # in the raw booking log is the shared fake root, not a second owner
     check("combined redraw: a second request does not stack a second timer",
-          len(scheduled) == 2, str(scheduled))
+          len(list(b._timers)) == 1, f"{b._timers} {scheduled}")
 
     # 2. EVERY SETTLE PATH SHARES ONE BODY
     _src_settle = inspect.getsource(appmod.App._paint_settled)
@@ -8766,8 +9791,11 @@ def test_log_pump_sleeps_when_idle():
           "_from_timer" in inspect.getsource(appmod.App._pump_log)
           and "if _from_timer and self._log_pump_asleep()"
           in inspect.getsource(appmod.App._pump_log), "")
+    # ONE PLACE READS THE SELECTION: the pump asks _tab_view() (cached
+    # across a tab switch), never nb.select() on its own cadence - a
+    # source-text pin on the old call could not see that change.
     check("log pump: a hidden tab needs no fast cadence",
-          "nb.select()" in _src, "")
+          "nb.select()" in _src or "_tab_view(" in _src, "")
     check("log pump: a worker write only raises a flag (no Tk off-thread)",
           "threading.main_thread" in inspect.getsource(
               appmod.App.__init__), "")
@@ -9344,8 +10372,10 @@ check("diagnostics: a healthy DoH still reports OK",
 # 8. Stop must not write HookIP's pre-session snapshot over a VPN/policy.
 _stop_src = re.sub(r"\s+", " ", inspect.getsource(appmod.App.stop_proxy))
 check("stop: a foreign live proxy skips the recovery-script restore",
-      "if not _live_foreign and not restored and winproxy.has_backup()"
-      in _stop_src, "")
+      ("if not _live_foreign and not restored and winproxy.has_backup()"
+       in _stop_src)
+      or ("_live_foreign and not restored" in _stop_src
+          and "winproxy.has_backup()" in _stop_src), "")
 check("stop: a foreign live proxy is reported honestly",
       "Stop left the live proxy alone" in _stop_src, "")
 

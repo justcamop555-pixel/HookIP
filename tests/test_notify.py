@@ -312,6 +312,132 @@ finally:
 check("reaper: reap_live is bounded and never raises",
       nm.reap_live(timeout_s=0.1) >= 0, "")
 
+
+# ---- the toast APP IDENTITY (the "some PCs never show a toast" report) ----
+# Windows addresses a toast by an AppUserModelID and only displays it when
+# the id is KNOWN to the shell. A Show() against an id that was never
+# registered returns happily and the toast is discarded, so an app that
+# trusted it showed nothing on a fresh profile and said nothing about it.
+# These are the invariants that keep the transport honest - they never
+# register a real AUMID or spawn PowerShell, except where marked.
+import inspect as _ins
+_src_notify = _ins.getsource(nm)
+
+# the id may only appear ONCE in notify.py: as the AUMID constant. A
+# second literal is how the two spellings drifted apart in the first place.
+check("toast identity: the notifier names the SAME id app.run sets",
+      _src_notify.count('"HookIP.Desktop"') == 1
+      and "'HookIP.Desktop'" not in _src_notify
+      and nm.AUMID == "HookIP.Desktop",
+      f"literals={_src_notify.count('HookIP.Desktop')} aumid={nm.AUMID}")
+_app_src = open(os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "hookip", "app.py"), encoding="utf-8").read()
+check("toast identity: app.run takes the id from notify.AUMID (no literal)",
+      "_ct.windll.shell32.SetCurrentProcessExplicitAppUserModelID(_AUMID)"
+      in _app_src, "")
+# CODE, not prose: the explanatory comment above the call names both
+# spellings on purpose, so only non-comment lines are inspected.
+_run_code = [ln for ln in _app_src.split("def run(")[-1].splitlines()
+             if not ln.lstrip().startswith("#")]
+check("toast identity: no hand-written id survives in app.run",
+      not [ln for ln in _run_code
+           if "HookIP.desktop" in ln or "HookIP.Desktop" in ln],
+      str([ln.strip() for ln in _run_code if "HookIP.D" in ln])[:80])
+check("toast identity: the PowerShell body interpolates AUMID",
+      "CreateToastNotifier('{AUMID}')" in _src_notify, "")
+
+# notify() must register the id BEFORE it asks Windows to show anything:
+# "spawn a child and hope" is exactly the pattern that failed silently.
+_body = _ins.getsource(nm.notify)
+check("toast identity: notify() registers the AUMID first",
+      _body.index("_ensure_aumid()") < _body.index("subprocess.Popen"), "")
+check("toast identity: the registration is memoized (one write per process)",
+      "_AUMID_DONE" in _ins.getsource(nm._ensure_aumid), "")
+
+# register_aumid writes ONLY per-user keys (rule 7: zero admin) and is
+# idempotent. Patched winreg: no real registry key is touched here.
+_written = {}
+
+
+class _FakeKey:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class _FakeWinreg:
+    HKEY_CURRENT_USER = "HKCU"
+    HKEY_LOCAL_MACHINE = "HKLM"
+    REG_SZ = 1
+    REG_DWORD = 4
+
+    @staticmethod
+    def CreateKey(root, path):
+        _written.setdefault(path, {})
+        _written[path].setdefault("_root", root)
+        return _FakeKey()
+
+    @staticmethod
+    def SetValueEx(k, name, _r, _t, value):
+        return None
+
+
+_real_winreg = sys.modules.get("winreg")
+sys.modules["winreg"] = _FakeWinreg          # type: ignore[assignment]
+try:
+    _r1 = nm.register_aumid("C:/nonexistent/HookIP.exe")
+    _r2 = nm.register_aumid("C:/nonexistent/HookIP.exe")
+finally:
+    if _real_winreg is not None:
+        sys.modules["winreg"] = _real_winreg
+    else:
+        sys.modules.pop("winreg", None)
+check("aumid: register_aumid is idempotent and never raises",
+      _r1 is True and _r2 is True, f"{_r1} {_r2}")
+check("aumid: the key lives under HKCU (zero admin, rule 7)",
+      all(v.get("_root") == "HKCU" for v in _written.values()) and _written,
+      str(list(_written)))
+
+# notifications_allowed() must be able to say NO, or the honesty wrapper
+# is decoration. Drive it through a fake winreg that reports the three
+# real switch-off paths.
+class _MutedWinreg(_FakeWinreg):
+    @staticmethod
+    def OpenKey(root, path):
+        class _K:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        if "PushNotifications" in path:
+            class _K2(_K):
+                pass
+            return _K2()
+        raise OSError("absent")
+
+    @staticmethod
+    def QueryValueEx(k, name):
+        return (0, nm.AUMID and 4)
+
+
+sys.modules["winreg"] = _MutedWinreg           # type: ignore[assignment]
+try:
+    _glob = nm.notifications_allowed()
+finally:
+    if _real_winreg is not None:
+        sys.modules["winreg"] = _real_winreg
+    else:
+        sys.modules.pop("winreg", None)
+check("aumid: a switched-off global toast setting is REPORTED",
+      _glob[0] is False and "Windows Settings" in _glob[1], str(_glob))
+check("aumid: notify_checked returns the reason, not just a bool",
+      "notifications_allowed()" in _ins.getsource(nm.notify_checked)
+      and "return ok" in _ins.getsource(nm.notify_checked), "")
+
 print()
 print("Summary: %d/%d passed" % (sum(1 for _, c in RESULTS if c),
                                  len(RESULTS)))

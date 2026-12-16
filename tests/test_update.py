@@ -79,6 +79,15 @@ class _FakeBtn:
     def pack(self, **kw):
         self.packed = True
 
+    def winfo_manager(self):
+        # _set_dl_btn_visible asks for the REAL placement: a stub without
+        # this method raised AttributeError, which _update_result's
+        # TclError/RuntimeError/AttributeError guard swallowed - so the
+        # recheck (armed AFTER that call) never ran in any test here, and
+        # three checks failed for a reason that had nothing to do with
+        # the code under test.
+        return "pack" if self.packed else ""
+
 
 class _Queue(list):
     """list that answers .put like a queue.Queue (threads push dicts/tuples)."""
@@ -110,16 +119,35 @@ def make_fake_app(frozen=False) -> Any:
     q = _Queue()
     return types.SimpleNamespace(
         root=types.SimpleNamespace(after=lambda *a, **k: None),
+        # THE REAL VERSION PARSER, on every fake: `_update_result` compares
+        # the tag with `self._ver_tuple` to reach its verdict (per call),
+        # and a fake without it raised inside the method's broad guard -
+        # the release was announced on the label and never bound.
+        _ver_tuple=appmod.App._ver_tuple,
         on_close=lambda *a, **k: None,
+        # it. A stub missing the two branch helpers below made the FIRST
+        # statement of the "update available" branch raise AttributeError
+        # (self._set_pill), which _update_result's TclError/RuntimeError/
+        # AttributeError guard swallowed - so the asset URL was never bound
+        # and six checks failed against a fake that could not reach the
+        # code they test (1c reported "None != new release", and the stale
+        # binding was never cleared on any branch).
+        _set_dl_btn_visible=lambda vis: None,
+        _set_pill=lambda *a, **k: None,
         _dl_btn=_FakeBtn(), update_label=_FakeBtn(), update_pill=_FakeBtn(),
         _dl_btn_packed=False, _downloading=False, _installing=False,
         _pending_ver="v1.2.1", _update_manual=False,
         _update_running=True, _update_url=None, _update_body="",
+        # THE ATTRIBUTE EVERY UPDATE RESULT BINDS. _update_result sets
+        # _update_asset_url on every adopting path, and a fake without
+        # it made the suite die with AttributeError (no summary at all)
+        # instead of reading "None != new release".
+        _update_asset_url=None, _update_sha_url=None,
         _downloaded_path=None,
         _download_update=lambda *a, **k: None,
         _update_worker=lambda *a, **k: None,
         _download_worker=lambda *a, **k: None,
-        _ui_queue=q, _schedule_update_recheck=lambda ms: q.append(("recheck", ms)),
+        _ui_queue=q, _schedule_update_recheck=lambda ms=None: q.append(("recheck", ms)),
         log=types.SimpleNamespace(
             debug=lambda *a, **k: None, ok=lambda *a, **k: None,
             warn=lambda *a, **k: None, error=lambda *a, **k: None,
@@ -147,7 +175,11 @@ app1b._update_body = "old notes"
 app1b._update_asset_url = "https://github.com/old/HookIP.exe"
 app1b._ver_tuple = appmod.App._ver_tuple   # the REAL version parser
 with _mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
-    appmod.App._update_result(app1b, "v1.2.99", "u", asset="https://github.com/new/HookIP.exe",
+    # a tag that really IS newer (a hardcoded "v1.2.99" fixture went stale
+    # at v1.3: the rule classifies an older tag as "ahead", so the check
+    # asserted a download binding its own branch never produces)
+    appmod.App._update_result(app1b, _newer_than_local(), "u",
+                              asset="https://github.com/new/HookIP.exe",
                               sha_asset="https://github.com/new/HookIP.exe.sha256",
                               sha_pre="b" * 64, body="new notes")
 check("check-during-download does NOT rebind checksum sources",
@@ -162,9 +194,9 @@ app1c = make_fake_app()
 app1c._ver_tuple = appmod.App._ver_tuple
 with _mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
     _newer = _newer_than_local()
-appmod.App._update_result(app1c, _newer, "u", asset="https://github.com/new/HookIP.exe",
-                          sha_asset="https://github.com/new/HookIP.exe.sha256",
-                          sha_pre="b" * 64, body="new notes")
+    appmod.App._update_result(app1c, _newer, "u", asset="https://github.com/new/HookIP.exe",
+                              sha_asset="https://github.com/new/HookIP.exe.sha256",
+                              sha_pre="b" * 64, body="new notes")
 check("without a download the new release state is adopted",
       app1c._update_asset_url == "https://github.com/new/HookIP.exe"
       and app1c._pending_ver == _newer, str(app1c._pending_ver))
@@ -420,8 +452,13 @@ def test_worker_redirect_populates_checksum_sources():
         appmod.App._update_worker(app)
     kinds = [k for k, _a in captured]
     check("worker emitted one update result", kinds == ["update"], str(kinds))
+    if len(captured[0][1]) != 11:
+        check("worker result carries the reach diagnosis (11 fields)", False,
+              f"{len(captured[0][1])} fields: the UI queue outside "
+              "_update_result must carry net_note too")
+        return
     (_latest, _url, _off, _asset, _sha_asset, _pre, _body,
-     _herr, sha_pre) = captured[0][1]
+     _herr, sha_pre, _tls, _note) = captured[0][1]
     check("rate-limited check still resolves the tag",
           _latest == "v9.9.9" and _off is False, f"{_latest} off={_off}")
     check("tag .sha256 probed via github.com (not API)",
@@ -430,6 +467,12 @@ def test_worker_redirect_populates_checksum_sources():
           f"pre={str(sha_pre)[:12]}… asset={_sha_asset}")
     check("exe asset derived from the .sha256 asset name",
           _asset and _asset.endswith("v9.9.9/HookIP.exe"), str(_asset))
+    # THE REASON MUST SURVIVE THE HOP. api.github.com raised OSError here
+    # and the fallback still found the tag, so there is NO reason to report
+    # (nothing is blocking the user) - but a check that silently dropped the
+    # slot would make the UI unable to name a cause ever again.
+    check("worker result still carries the diagnosis SLOT (net_note)",
+          _note is None or isinstance(_note, dict), repr(_note))
 
 
 def test_worker_redirect_no_releases_not_a_bogus_tag():
@@ -460,7 +503,8 @@ def test_worker_redirect_no_releases_not_a_bogus_tag():
          _mock.patch.object(_urlreq, "build_opener",
                             lambda *a, **k: (_ for _ in ()).throw(OSError("direct blocked"))):
         appmod.App._update_worker(app)
-    (_latest, _url, _off, _a, _s, _p, _b, _herr, _pre) = captured[0][1]
+    (_latest, _url, _off, _a, _s, _p, _b, _herr, _pre,
+     _tls) = captured[0][1]
     check("no-releases redirect is NOT mistaken for a tag",
           _latest is None and _off is True, f"latest={_latest!r} off={_off}")
 
@@ -649,22 +693,23 @@ def test_worker_asset_sha_pairing():
         with _mock.patch.object(_urlreq, "urlopen", fake_urlopen),              _mock.patch.object(_urlreq, "build_opener",
                                 lambda *a, **k: (_ for _ in ()).throw(OSError("x"))):
             appmod.App._update_worker(app)
-        return captured[0][1]   # (latest, url, off, asset, sha_asset, pre, body, err, sha_pre)
+        # (latest, url, off, asset, sha_asset, pre, body, err, sha_pre, tls)
+        return captured[0][1]
 
     # mixed set with a matching exe present: re-paired to the matching exe
-    (l, u, off, a, sa, pre, b, e, sp) = run_with(
+    (l, u, off, a, sa, pre, b, e, sp, _tls, _nn) = run_with(
         ["HookIP.exe", "HookIP_x64.exe", "HookIP_x64.exe.sha256"])
     check("mixed assets re-paired exe with ITS checksum",
           a and a.endswith("v2.0.0/HookIP_x64.exe") and
           sa.endswith("v2.0.0/HookIP_x64.exe.sha256"),
           f"asset={a}")
     # mixed set with NO matching exe: fail closed (no one-click download)
-    (l, u, off, a, sa, pre, b, e, sp) = run_with(
+    (l, u, off, a, sa, pre, b, e, sp, _tls, _nn) = run_with(
         ["HookIP.exe", "HookIP_x64.exe.sha256"])
     check("no exe matching the published checksum -> no download button",
           a is None and sa.endswith("HookIP_x64.exe.sha256"), f"asset={a}")
     # consistent set untouched
-    (l, u, off, a, sa, pre, b, e, sp) = run_with(
+    (l, u, off, a, sa, pre, b, e, sp, _tls, _nn) = run_with(
         ["HookIP_x64.exe", "HookIP_x64.exe.sha256"])
     check("consistent asset set passes through unchanged",
           a.endswith("HookIP_x64.exe") and sa.endswith("HookIP_x64.exe.sha256"))
@@ -713,7 +758,7 @@ def test_worker_caches_sha_at_check_time():
     with _mock.patch.object(_urlreq, "urlopen", fake_urlopen),          _mock.patch.object(_urlreq, "build_opener",
                             lambda *a, **k: (_ for _ in ()).throw(OSError("x"))):
         appmod.App._update_worker(app)
-    (l, u, off, a, sa, pre, b, e, sp) = captured[0][1]
+    (l, u, off, a, sa, pre, b, e, sp, _tls, _nn) = captured[0][1]
     check("normal API path caches the checksum at CHECK time",
           sp == "ef" * 32 and a and sa, f"pre={str(sp)[:12]}…")
 
@@ -774,34 +819,50 @@ test_worker_caches_sha_at_check_time()
 test_download_time_reprobe()
 
 
-# ---- MANUAL-ONLY UPDATES (user: 'i never ask for update') ---------------
-# HookIP must never touch the update machinery uninvited: no startup
-# check timer, no 12 h / 30 min auto re-checks. Update activity happens
-# ONLY when the user clicks 'Check for updates' (Settings or tray).
+# ---- BACKGROUND UPDATE CHECKS: one at launch, then only on FAILURE ------
+# The old contract was "never check unless the user asks". The label text
+# nonetheless promised "will retry" / "will re-check later", and no timer
+# ever existed, so a user whose first check failed on a flaky dual-NIC
+# network sat on a stale failure forever - the reported "many users cant
+# get new update while they having good wifi and ethernet". The corrected
+# contract: ONE check at launch (so a user who never opens Settings still
+# learns about a release), and a 30-minute retry armed ONLY after a
+# failure. A successful check arms nothing - no polling, no storms.
 _src = open(os.path.join(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))), "hookip", "app.py"), encoding="utf-8").read()
-check("no startup auto-check timer (after 15000 gone)",
-      "after(15000, self.check_updates)" not in _src)
-check("no automatic re-check scheduler remains",
-      "_schedule_update_recheck" not in _src and
-      "check_updates)" not in _src.split("def check_updates")[0].split("after(")[-1])
+check("launch arms exactly one automatic check",
+      _src.count("self.root.after(6000, self._update_recheck_tick)") == 1, "")
+check("the recheck interval is 30 min, not a poll",
+      "_UPDATE_RECHECK_MS = 30 * 60 * 1000" in _src, "")
 
 _q2 = []
 _app2 = make_fake_app()
-_app2._schedule_update_recheck = lambda ms: _q2.append(ms)
+_app2.log = types.SimpleNamespace(   # hookip's own log, not App's
+    debug=lambda *a, **k: None, ok=lambda *a, **k: None,
+    warn=lambda *a, **k: None, error=lambda *a, **k: None,
+    info=lambda *a, **k: None)
+_app2._schedule_update_recheck = lambda ms=None: _q2.append(("default" if ms is None else ms, appmod.App._UPDATE_RECHECK_MS))
 appmod.App._update_result(_app2, None, None, offline=True, http_error=429)
-check("failed/offline check results schedule NO auto re-check",
-      _q2 == [], str(_q2))
+check("a FAILED check arms the retry (the text finally tells the truth)",
+      _q2 == [("default", appmod.App._UPDATE_RECHECK_MS)],
+      str(_q2))
+_q2.clear()
+appmod.App._update_result(_app2, None, None, offline=True, http_error=None)
+check("an OFFLINE check arms the retry too",
+      _q2 == [("default", appmod.App._UPDATE_RECHECK_MS)],
+      str(_q2))
+_q2.clear()
 _app2b = make_fake_app()
 _app2b._schedule_update_recheck = lambda ms: _q2.append(ms)
 _app2b._ver_tuple = lambda s: appmod.App._ver_tuple(s)
 _app2b._update_toasted = set()
+_app2b._cancel_update_recheck = lambda: _q2.append("cancel")
 appmod.App._update_result(
     _app2b, "v1.2.1", "https://github.com/r/HookIP/releases/tag/v1.2.1",
     offline=False, http_error=None,
     asset=None, sha_asset=None, prerelease=False, body="notes")
-check("successful check result schedules NO auto re-check",
-      _q2 == [], str(_q2))
+check("a SUCCESSFUL check arms no retry and cancels any pending one",
+      _q2 == ["cancel"], str(_q2))
 
 
 # ---- STALE ASSET BINDING: a re-check that finds NO usable asset pair ----
@@ -855,6 +916,75 @@ appmod.App._update_result(app_sa2, appmod.__version__, "u", offline=False)
 check("up-to-date check clears the stale binding too",
       app_sa2._update_asset_url is None and app_sa2._pending_ver is None,
       str(app_sa2._update_asset_url))
+# ...but NOT while a download is in flight: the download owns its checksum
+# sources and version, exactly as the newer-release branch already guards
+app_dl = make_fake_app()
+app_dl._ver_tuple = appmod.App._ver_tuple
+app_dl._downloading = True
+app_dl._update_asset_url = "https://github.com/r/releases/download/x/HookIP.exe"
+app_dl._update_sha_url = "https://github.com/r/releases/download/x/HookIP.exe.sha256"
+app_dl._pending_ver = "v9.9.9"
+appmod.App._update_result(app_dl, appmod.__version__, "u", offline=False)
+check("up-to-date result DURING a download leaves its sources alone",
+      app_dl._update_sha_url is not None
+      and app_dl._update_asset_url is not None
+      and app_dl._pending_ver == "v9.9.9",
+      str((app_dl._update_sha_url, app_dl._pending_ver)))
+
+
+def _mid_download(ver, prerelease):
+    """A fake app with a transfer genuinely in flight, plus the result of a
+    concurrent re-check that reached the given verdict."""
+    a = make_fake_app()
+    a._ver_tuple = appmod.App._ver_tuple
+    a._downloading = True
+    a._update_asset_url = "https://github.com/r/releases/download/x/HookIP.exe"
+    a._update_sha_url = "https://github.com/r/releases/download/x/HookIP.exe.sha256"
+    a._update_body = "notes"
+    a._pending_ver = "v9.9.9"
+    a._update_manual = False
+    appmod.App._update_result(a, ver, "u", offline=False,
+                              prerelease=prerelease, asset=None)
+    return a
+
+
+# The 'ahead' and 'prerelease' branches go through _drop_binding() rather than
+# the explicit `if not dl_locked` blocks. Unguarded, they wiped a live
+# download's checksum source to None, so _download_update verified the
+# in-flight file against nothing and deleted a GOOD download as a mismatch.
+_af = _mid_download("v0.0.1", False)
+check("build-ahead result DURING a download leaves its sources alone",
+      _af._update_asset_url is not None and _af._update_sha_url is not None
+      and _af._pending_ver == "v9.9.9" and _af._update_body == "notes",
+      str((_af._update_asset_url, _af._update_sha_url, _af._pending_ver)))
+_pf = _mid_download("v999.0.0-beta", True)
+check("pre-release result DURING a download leaves its sources alone",
+      _pf._update_asset_url is not None and _pf._update_sha_url is not None
+      and _pf._pending_ver == "v9.9.9" and _pf._update_body == "notes",
+      str((_pf._update_asset_url, _pf._update_sha_url, _pf._pending_ver)))
+# ...and the clearing contract still holds when NO transfer owns the state:
+# the guard must not be a blanket "never clear".
+_af_idle = make_fake_app()
+_af_idle._ver_tuple = appmod.App._ver_tuple
+_af_idle._update_asset_url = "https://github.com/r/releases/download/x/HookIP.exe"
+_af_idle._update_sha_url = "https://x.sha256"
+_af_idle._pending_ver = "v9.9.9"
+appmod.App._update_result(_af_idle, "v0.0.1", "u", offline=False)
+check("build-ahead with NO download still drops the stale binding",
+      _af_idle._update_asset_url is None and _af_idle._update_sha_url is None
+      and _af_idle._pending_ver is None,
+      str((_af_idle._update_asset_url, _af_idle._pending_ver)))
+_pf_idle = make_fake_app()
+_pf_idle._ver_tuple = appmod.App._ver_tuple
+_pf_idle._update_asset_url = "https://github.com/r/releases/download/x/HookIP.exe"
+_pf_idle._update_sha_url = "https://x.sha256"
+_pf_idle._pending_ver = "v9.9.9"
+appmod.App._update_result(_pf_idle, "v999.0.0-beta", "u", offline=False,
+                          prerelease=True)
+check("pre-release with NO download still drops the stale binding",
+      _pf_idle._update_asset_url is None and _pf_idle._update_sha_url is None
+      and _pf_idle._pending_ver is None,
+      str((_pf_idle._update_asset_url, _pf_idle._pending_ver)))
 
 
 # ---- SELF-HEALING UPDATE LAUNCH (the wild 'Failed to load Python DLL') --
@@ -1076,7 +1206,7 @@ def test_update_check_performance_and_stale_state():
             _mock2.patch.object(_urlreq, "build_opener",
                                lambda *a, **k: (_ for _ in ()).throw(OSError("x"))):
         appmod.App._update_worker(app)
-    (l, u, off, a, sa, pre, b, e, sp) = captured[0][1]
+    (l, u, off, a, sa, pre, b, e, sp, _tls, _nn) = captured[0][1]
     check("up-to-date check skips the checksum round-trip",
           not sha_calls and sp is None, f"sha_calls={sha_calls} sp={sp}")
     check("up-to-date check still makes exactly one API request",

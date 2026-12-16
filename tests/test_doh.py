@@ -20,7 +20,12 @@ from hookip.doh import Resolver, ResolveError, VerifiedNegative  # noqa: E402
 RESULTS = []
 
 
-def check(name, cond, extra=""):
+def check(name, cond, extra: object = ""):
+    # `extra` is the EVIDENCE printed for a finding (a dict, a list, an
+    # offset pair). It used to be typed `str`, so the drift test the suite
+    # prints on purpose was also five Pyright errors in the editor
+    # (tests/test_types.py fails on them) - an intended diagnostic must not
+    # make the type gate red.
     RESULTS.append((name, cond))
     print(("PASS" if cond else "FAIL"), name, extra, flush=True)
 
@@ -4957,6 +4962,227 @@ test_dns_miss_is_not_a_stall()
 test_tcp_chain_survives_two_filtered_nxdomain()
 test_plaintext_label_and_consensus_guards()
 test_doh_health_only_on_proof()
+
+
+def test_filter_position_is_named_where_it_sits():
+    """A detected filter must say WHERE it sits (doh.filter_position).
+
+    The one-line "Filtering DNS detected: <product>" text named a product
+    but never the place, so a device told "OpenDNS" could not tell whether
+    its own resolver, a Windows policy rule or the router in between was
+    the owner - the three cases have different fixes (and only the last one
+    HookIP can route around)."""
+    pos = dohmod.filter_position
+    p, why = pos(["208.67.222.222", "192.168.1.1"])
+    check("position: a configured filter resolver is the device's own",
+          p == dohmod.POS_DEVICE and "the device:" in why
+          and "forwards to it" in why, f"{p}: {why}")
+    p, why = pos(["208.67.222.222"])
+    check("position: a filter resolver that IS the only resolver says so",
+          p == dohmod.POS_DEVICE and "ARE your DNS servers" in why,
+          f"{p}: {why}")
+    p, why = pos(["192.168.1.1"], ["*.school.edu -> 10.0.0.9"], "")
+    check("position: a Windows policy rule reads as 'Windows itself'",
+          p == dohmod.POS_POLICY and "Windows itself:" in why, f"{p}: {why}")
+    p, why = pos(["192.168.1.1"], [], "DohPolicy")
+    check("position: the DoH policy is the Windows policy, not the network",
+          p == dohmod.POS_POLICY and "DohPolicy" in why, f"{p}: {why}")
+    p, why = pos(["192.168.1.1"], intercepted=True,
+                  block_ips=["146.112.59.12"])
+    check("position: a rewritten answer puts the filter behind the resolver",
+          p == dohmod.POS_UPSTREAM and "BEHIND" in why
+          and "146.112.59.12" in why, f"{p}: {why}")
+    # THE HONEST GAP: an ordinary router/DHCP resolver with nothing proven
+    # is NOT "no filter" and NOT "a filter" - it says it cannot tell yet.
+    p, why = pos(["172.20.10.1", "192.168.1.1"], probe=None)
+    check("position: an unconfirmed local resolver says 'cannot be told'",
+          p == dohmod.POS_UNKNOWN and "cannot be told yet" in why, f"{p}: {why}")
+    p, why = pos(["1.0.0.1"], probe=None)
+    check("position: a public resolver with no product name is not a filter",
+          p == dohmod.POS_UNKNOWN and "public resolver" in why
+          and "filter product" not in why, f"{p}: {why}")
+    p, why = pos(["1.1.1.1,1.0.0.1"])
+    check("position: an unreadable value is marked, never called clean",
+          p == dohmod.POS_UNKNOWN and why.startswith("!empty:"), f"{p}: {why}")
+    p, why = pos([])
+    check("position: nothing configured has no position", p == dohmod.POS_NONE,
+          f"{p}: {why}")
+    p, why = pos(["1.0.0.1"], probe={"1.0.0.1": ("blockpage",
+                                                ["blocked.opendns.com"])})
+    check("position: a resolver answering a block page is ON THE PATH",
+          p == dohmod.POS_ONPATH and "ON THE PATH" in why, f"{p}: {why}")
+    p, why = pos(["1.0.0.1"], probe={"1.0.0.1": ("self", ["one.one.one.one"])})
+    check("position: a resolver that names itself proves nothing",
+          p == dohmod.POS_UNKNOWN, f"{p}: {why}")
+    p, why = pos(["172.20.10.1"], probe=lambda s: ("blockpage", ["x"]))
+    check("position: a router's PTR is its owner's choice, never proof",
+          p == dohmod.POS_UNKNOWN, f"{p}: {why}")
+    p, why = pos(["1.0.0.1"], probe=lambda s: 1 / 0)
+    check("position: a failing probe is skipped, never a verdict",
+          p == dohmod.POS_UNKNOWN, f"{p}: {why}")
+
+
+def test_self_name_probe_asks_the_resolver_about_itself():
+    """The probe must READ a PTR answer (dnsmsg parses type 12 now).
+
+    Without PTR parsing the probe saw an empty answer for every resolver, so
+    the classic OpenDNS hit-nxdomain endpoint ("208.67.222.222 resolves to
+    blocked.opendns.com") could never be detected - a silently useless
+    network probe."""
+    import ssl as _ssl_  # noqa: F401  (import order parity with the suite)
+    from hookip import dnsmsg as _dm
+    name = dohmod._reverse_name("208.67.222.222")
+    check("probe: an IPv4 reverse name is the real PTR name",
+          name == "222.222.67.208.in-addr.arpa", name)
+    check("probe: an IPv6 reverse name is legal too",
+          dohmod._reverse_name("2001:db8::1").endswith(".ip6.arpa"),
+          dohmod._reverse_name("2001:db8::1"))
+
+    def _reply(target):
+        q = bytearray(_dm.encode_query(name, _dm.TYPE_PTR))
+        q[2], q[3], q[6:8] = 0x81, 0x80, (1).to_bytes(2, "big")
+        enc = b"".join(bytes([len(p)]) + p.encode()
+                        for p in target.split(".")) + b"\x00"
+        ptr = (b"\xc0\x0c" + _dm.TYPE_PTR.to_bytes(2, "big")
+               + (1).to_bytes(2, "big") + (60).to_bytes(4, "big")
+               + len(enc).to_bytes(2, "big") + enc)
+        return len(q + ptr).to_bytes(2, "big") + bytes(q) + ptr
+
+    class _Wire:
+        def __init__(self, payload):
+            self.buf, self.timeout = bytearray(payload), None
+
+        def settimeout(self, t):
+            self.timeout = t
+
+        def sendall(self, _d):
+            pass
+
+        def recv(self, n):
+            out = bytes(self.buf[:n])
+            del self.buf[:n]
+            return out
+
+        def close(self):
+            pass
+
+    for target, want in (("blocked.opendns.com", "blockpage"),
+                         ("one.one.one.one", "self")):
+        with mock.patch("socket.create_connection",
+                        lambda *a, **k: _Wire(_reply(target))):
+            got = dohmod.self_name_probe("208.67.222.222", timeout=1)
+        check(f"probe: a PTR answer saying {target} reads as {want}",
+              got is not None and got[0] == want, repr(got))
+    with mock.patch("socket.create_connection", side_effect=OSError("refused")):
+        check("probe: a closed port is no answer, not a filter",
+              dohmod.self_name_probe("208.67.222.222", timeout=1) is None)
+
+
+def test_badge_state_carries_the_filter_position():
+    """The dashboard badge must say WHERE, and never wait on DNS.
+
+    The self-name probe is a network call; the badge is asked on every
+    tick. The memo is therefore filled by a background worker, and the tick
+    only reads it."""
+    import time as _t
+    r = make_resolver(pool_max=2)
+    r._pos_probe, r._pos_probe_busy = {}, False
+    with mock.patch.object(dohmod, "machine_dns_servers",
+                           lambda: ["192.168.1.1", "208.67.222.222"]), \
+            mock.patch.object(Resolver, "_windows_dns_env",
+                              classmethod(lambda cls: ([], ""))), \
+            mock.patch.object(Resolver, "_machine_filter_state",
+                              classmethod(lambda cls: (
+                                  ["208.67.222.222"],
+                                  "Cisco Umbrella/OpenDNS"))):
+        st = r.secure_dns_status()
+    check("badge: the snapshot names the filter position",
+          st.get("filter_position") == dohmod.POS_DEVICE
+          and "forwards to it" in st.get("filter_position_reason", ""),
+          repr(st.get("filter_position")))
+    r._pos_probe = None
+    calls = []
+    with mock.patch.object(dohmod, "machine_dns_servers",
+                           lambda: ["1.0.0.1"]), \
+            mock.patch.object(Resolver, "_windows_dns_env",
+                              classmethod(lambda cls: ([], ""))), \
+            mock.patch.object(Resolver, "_machine_filter_state",
+                              classmethod(lambda cls: ([], ""))), \
+            mock.patch.object(dohmod, "self_name_probe",
+                              lambda s: calls.append(s) or (
+                                  "self", ["one.one.one.one"])):
+        # SNAPSHOT BEFORE the tick: `calls` is the background worker's target
+        # too, so a list read AFTER it started collects the worker's own
+        # (correct, expected) call and blames the tick for it - that race,
+        # not a product bug, is why this check flapped
+        _inline = list(calls)
+        r.secure_dns_status()
+        check("badge: the tick never pays the network probe itself",
+              _inline == [], repr(_inline))
+        for _ in range(80):
+            if r._pos_probe is not None:
+                break
+            _t.sleep(0.05)
+        check("badge: the background probe fills the memo",
+              r._pos_probe == {"1.0.0.1": ("self", ["one.one.one.one"])},
+              repr(r._pos_probe))
+        # a memo measured on ANOTHER network must not be reused. A FRESH
+        # resolver keeps this out of the running worker's way: an active
+        # worker may legitimately finish and overwrite the memo within its
+        # budget, and that is not a stale read.
+        r2 = make_resolver(pool_max=2)
+        r2._pos_probe = {"203.0.113.9": ("blockpage", ["old.network"])}
+        check("badge: a probe memo from another network is dropped",
+              r2._pos_probe_get(["1.0.0.1"]) is None,
+              repr(r2._pos_probe_get(["1.0.0.1"])))
+        # ...AND the scope it was measured for is what decides that, not the
+        # memo's own content: a memo with a recorded scope for a resolver
+        # this machine no longer uses answers nothing about this network.
+        r2._pos_probe_for = frozenset({"203.0.113.9"})
+        check("badge: a memo whose recorded scope misses this network is "
+              "dropped too",
+              r2._pos_probe_get(["1.0.0.1"]) is None,
+              repr(r2._pos_probe_get(["1.0.0.1"])))
+
+        # AN EMPTY MEMO ON A LAN-ONLY NETWORK IS STILL A MEASUREMENT, and a
+        # second one is needed the moment a PUBLIC resolver shows up. The
+        # guard used to treat "a memo exists" as "already measured", so the
+        # badge said "cannot be told yet" for the whole session after the
+        # user moved from a router to 1.1.1.1.
+        r3 = make_resolver(pool_max=2)
+        r3._pos_probe, r3._pos_probe_busy = None, False
+        with mock.patch.object(dohmod, "self_name_probe",
+                               lambda s: ("self", ["one.one.one.one"])):
+            r3._pos_probe_async(["192.168.1.1"])
+            check("badge: a LAN-only network is measured, cheaply, as nothing",
+                  r3._pos_probe == {}, repr(r3._pos_probe))
+            # ...and that empty memo IS this network's measurement: a public
+            # resolver is in the caller's set but was not measurable here,
+            # so the answer is "cannot be told yet", never a probe.
+            check("badge: ...and it decides the position without a probe",
+                  r3._pos_probe_get(["1.0.0.1"]) == {},
+                  repr(r3._pos_probe_get(["1.0.0.1"])))
+            r3._pos_probe_async(["1.0.0.1"])
+            for _ in range(80):
+                if r3._pos_probe and "1.0.0.1" in r3._pos_probe:
+                    break
+                _t.sleep(0.05)
+            check("badge: a resolver that appears later IS measured",
+                  r3._pos_probe_get(["1.0.0.1"]) == {
+                      "1.0.0.1": ("self", ["one.one.one.one"])},
+                  repr(r3._pos_probe))
+            # ...and the same network again costs no second worker
+            before = dict(r3._pos_probe or {})
+            r3._pos_probe_async(["1.0.0.1"])
+            check("badge: the same measured set is not probed again",
+                  not r3._pos_probe_busy and r3._pos_probe == before,
+                  repr(r3._pos_probe))
+
+
+test_doh_health_only_on_proof()
+test_filter_position_is_named_where_it_sits()
+test_self_name_probe_asks_the_resolver_about_itself()
+test_badge_state_carries_the_filter_position()
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

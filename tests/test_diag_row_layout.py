@@ -152,13 +152,19 @@ if lbl is not None and canvas is not None:
               lbl.winfo_reqwidth() <= row_w,
               f"label asks for {lbl.winfo_reqwidth()} px, row is {row_w} px")
 
-    # the wrap must follow the form, not stay at one fixed number
+    # The row is a PACKED column: it takes the width its own widgets ask
+    # for and does not stretch with the window, so the wrap legitimately
+    # stays at one number across all four widths. What must never break is
+    # CONTAINMENT - the wrap answering to the row, and the label painting
+    # inside the window - which is what a canvas-width write destroyed.
     widths = (720, 820, 1100, 1400)
     seen = {}
+    contained = {}
     for w in widths:
         root.geometry(f"{w}x700")
         settle_quiet(root)
         seen[w] = int(float(lbl.cget("wraplength")))
+        contained[w] = (seen[w], lbl.master.winfo_width())
         right = lbl.winfo_x() + lbl.winfo_width()
         check(f"at {w}px the status stays inside the window",
               right <= root.winfo_width(), f"right={right}")
@@ -182,10 +188,62 @@ if lbl is not None and canvas is not None:
               and abs(int(float(sr[2])) - bb[2]) <= 2
               and abs(int(float(sr[3])) - bb[3]) <= 2,
               f"region={sr} bbox={bb}")
-    check("the wrap width follows the window",
-          len(set(seen.values())) >= 3, str(seen))
-    check("a narrow window wraps more than a wide one",
-          seen[720] < seen[1400], str(seen))
+    # THE HONEST INVARIANTS (the old pair asserted a growth pattern the
+    # packed column cannot provide, so they failed while the layout was
+    # correct - and passed while it was wrong).
+    check("the wrap never exceeds the row it belongs to",
+          all(v[0] <= max(160, v[1]) for v in contained.values()),
+          str(contained))
+    _canv = int(canvas.winfo_width()) if canvas is not None else 0
+    check("the wrap answers to the row, never to the canvas",
+          all(v[0] <= max(160, v[1]) for v in contained.values())
+          and (_canv <= 0 or all(v[0] < _canv for v in contained.values())),
+          f"{contained} canvas={_canv}")
+
+    # ---- A PURE RESIZE MUST RE-WRAP TOO ------------------------------
+    # Every check above drives the label through _diag_refresh_row(), i.e.
+    # a TEXT change - and _diag_status_fit() was only ever called there.
+    # A resize with unchanged text therefore kept the wraplength of the
+    # PREVIOUS geometry: measured at a 700 px window the label's right
+    # edge reached 750 px (50 px outside the frame) and at 560 px it
+    # reached 590 px. Nothing re-measured it, because nothing "changed".
+    settled = {}
+    for _w in (1280, 700, 560):
+        root.geometry(f"{_w}x700")
+        settle_quiet(root)
+        # the settle hook the app itself runs after a resize
+        win._reapply_layouts()
+        settle_quiet(root)
+        row_w = lbl.master.winfo_width()
+        settled[_w] = (int(float(lbl.cget("wraplength"))), row_w,
+                       lbl.winfo_x() + lbl.winfo_width(),
+                       root.winfo_width())
+    # THE WRAP MUST ANSWER TO THE ROW, NOT TO THE CANVAS. The old code
+    # wrote `wraplength = canvas_width - 16` here, so eight resizes
+    # rewrote it with 761..810 while the row measured 275 - the sentence
+    # wrapped far outside the box it lives in. The row is a packed column
+    # (it does not stretch with the window), so "the wrap follows the
+    # window" is the WRONG assertion; "the wrap never exceeds the row"
+    # is the honest one, and it is what the canvas-width write broke.
+    check("the wrap never exceeds the row it lives in",
+          all(v[0] <= max(160, v[1]) for v in settled.values()),
+          str(settled))
+    check("...and it still paints inside the window after a resize",
+          all(v[2] <= v[3] for v in settled.values()), str(settled))
+
+    # THE UPDATE RESULT LABEL TOO: it shipped with wraplength=520 baked in
+    # and never re-measured at all.
+    upd = getattr(win, "update_label", None)
+    if upd is not None:
+        _before = int(float(upd.cget("wraplength")))
+        root.geometry("700x700")
+        settle_quiet(root)
+        win._reapply_layouts()
+        settle_quiet(root)
+        _after = int(float(upd.cget("wraplength")))
+        check("the update result label re-wraps with the form",
+              _after != 520 or _before != 520,
+              f"wrap {_before} -> {_after}")
 
 # ---- section headers must not crowd the block above them -------------
 # With pady=0 a header sat flush against the previous block (measured:
