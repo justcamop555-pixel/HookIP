@@ -378,18 +378,28 @@ WHY DOES DIAGNOSTICS MENTION AN "UPSTREAM PROXY"?
       rebinds the listener instead of silently going dead.
 
 HOW DO UPDATES WORK?
-  MANUAL-ONLY: HookIP never checks on its own. Press "Check for
-  updates" (Settings) or the tray-menu item when you want to. It then
-  talks to GitHub Releases (the same place you downloaded it), shows an
-  honest stamped verdict ("update available vX.Y.Z", "up to date",
-  "pre-release ignored", "build ahead of GitHub" for a locally built
-  newer build), downloads the new exe only when you click Download,
-  verifies it against the published SHA-256 checksum (from the release
-  asset, a pre-check fetch, or the release notes - and refuses to
-  install when no checksum can be obtained), then restarts itself under
-  the same file name. Nothing is installed system-wide; the exe replaces
-  itself in its own folder (if that folder is not writable, the download
-  lands in Downloads instead).
+  ONE QUIET CHECK, AND NOTHING ELSE WITHOUT YOU. Six seconds after launch
+  HookIP reads the published version number once, and repeats that check
+  every 30 minutes while there is nothing new (the repeat stops once a
+  release is found). A check is a version-number read: it
+  never downloads and never installs. When it finds a newer release it
+  says so in Settings (and the header pill), so you are not left on an
+  old build without knowing. You can also press "Check for updates"
+  (Settings) or the tray-menu item at any time. It then talks to GitHub
+  Releases (the same place you downloaded it), shows an honest stamped
+  verdict ("update available vX.Y.Z", "up to date", "pre-release ignored",
+  "build ahead of GitHub" for a locally built newer build). A pre-release
+  is only offered when YOU ask, never by the automatic check.
+  The new exe is downloaded only when you click Download, and verified
+  against the published SHA-256 checksum (from the release asset, a
+  pre-check fetch, or the release notes - and it refuses to install when
+  no checksum can be obtained). On a packaged build the verified download
+  then INSTALLS ITSELF: the old exe is renamed .old, the new one takes the
+  same name and folder, HookIP closes cleanly, restores your internet
+  settings and relaunches. Running from source you get an "Install now"
+  button instead (a source run must never rename python.exe). Nothing is
+  installed system-wide; the exe replaces itself in its own folder (if
+  that folder is not writable, the download lands in Downloads instead).
 
 WHY DID A TOOLTIP NOT APPEAR, OR STAY ON SCREEN?
   Tooltips follow the real mouse: a tip appears only while the pointer is

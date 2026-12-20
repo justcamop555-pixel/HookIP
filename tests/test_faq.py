@@ -127,6 +127,8 @@ check("faq blocks: blocks are contiguous",
 try:
     import tkinter as _tk
     sys.path.insert(0, os.path.join(ROOT, "tests"))
+    from _sandbox import stub_update_check as _stub_update_check
+    _stub_update_check()   # no real GitHub call from the 6 s quiet check
         # NEVER IMPORT THE OTHER SUITE: tests/test_app_logic.py runs its 1000+
     # checks in LINE ORDER at import - that is its design - so importing it
     # for _isolated_app re-executed the whole battery inside THIS suite

@@ -107,7 +107,17 @@ check("the zone label alone survives the scrubber",
       n_tag == 0 and clean_tag == str(row.get("occurred_at", "")).rsplit(
           " ", 1)[-1], f"{clean_tag!r} ({n_tag} redactions)")
 check("the stored stamp is exactly what the app built",
-      str(row.get("occurred_at")) == stamp, str(row.get("occurred_at")))
+      # the row is stamped a moment AFTER `stamp` was captured above, so
+      # comparing the two literals raced the clock: when the wall second
+      # ticked between the capture and the push, the check failed for the
+      # right reason and the wrong cause (reproduced by waiting across a
+      # boundary). Compare the SHAPE and the zone label to the captured
+      # stamp instead, and prove the row's own time is the recent one.
+      bool(diagupload._WHEN_RE.match(str(row.get("occurred_at", ""))))
+      and str(row.get("occurred_at")).rsplit(" ", 1)[-1]
+      == stamp.rsplit(" ", 1)[-1]
+      and str(row.get("occurred_at")).split(", ")[0]
+      == stamp.split(", ")[0], str(row.get("occurred_at")))
 
 print(f"\nSummary: {TOTAL - len(FAILED)}/{TOTAL} passed")
 if FAILED:

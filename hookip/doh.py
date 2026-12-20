@@ -686,8 +686,8 @@ _FILTER_LABEL = "filtering DNS"
 
 # Why a resolver's answer cannot be used (one sentence each, user-facing).
 _REASON_TEXT = {
-    "blockpage": "answers every blocked name with its filter's block page",
-    "sinkhole": "answers blocked names with 0.0.0.0 (the network's sinkhole)",
+    "blockpage": "answered a blocked name with its filter's block page",
+    "sinkhole": "answered a blocked name with 0.0.0.0 (the network's sinkhole)",
     "nxdomain": "says a working name does not exist (NXDOMAIN over port 53)",
     "none": "gives no answer at all over that method",
     "nocert": "the certificate store here cannot verify its chain",
@@ -902,6 +902,9 @@ class DnsMethodTrust:
         self._device_state = UNCHECKED
         self._device_why = ""
         self._rtt: dict = {}
+        # the addresses an answer carried (so Diagnostics can name the
+        # block-page / sinkhole / disagreeing address, not just the verdict)
+        self._answer_ips: dict = {}
 
     # ------------------------------------------------------------ evidence
     def _bad(self, method, reason, name=""):
@@ -936,6 +939,14 @@ class DnsMethodTrust:
         """One observation: status is a _plain_query()-style outcome."""
         if rtt is not None:
             self._rtt[method] = rtt
+        if ips:
+            # only real, non-empty addresses: str(None) would print as an
+            # "address" in the Diagnostics row ("answered a blocked name
+            # with its filter's block page: None")
+            got = [str(ip) for ip in ips if ip is not None and str(ip)]
+            if got:
+                self._answer_ips[f"{method}:{name}" if name else method] = \
+                    got[:4]
         if reason:
             self._bad(method, reason, name)
             return
@@ -1009,13 +1020,35 @@ class DnsMethodTrust:
                           ("blockpage", "sinkhole", "refuted")]
                 dead = [n for n in names
                         if self._evidence.get(f"doh:{n}")]
+                # SOME ENDPOINT ANSWERING HONESTLY IS THE VERDICT.
+                #
+                # This used to be `elif dead: UNCHECKED`, so ONE blocked
+                # endpoint among five turned the METHOD verdict into
+                # "DNS-over-HTTPS did not answer (blocked or down)" - a
+                # sentence the Diagnostics table then printed while FOUR
+                # endpoints had just answered honestly (measured: 4 ok + 1
+                # 403 -> method 'unchecked'/'blocked'). The per-endpoint
+                # rows already carry which one failed; the METHOD is usable.
+                #
+                # UNTRUSTED still needs EVERY endpoint caught (unchanged):
+                # one filter block page does not condemn the method, and
+                # the existing gate "one blocked endpoint does not condemn
+                # the method" still holds.
+                # an endpoint that ANSWERED is in _answered; an endpoint
+                # that was never asked has neither evidence nor an answer
+                # and reads UNCHECKED, never "trusted" (a probe that never
+                # ran must not look like a probe that passed)
+                honest = [n for n in names
+                          if f"doh:{n}" in self._answered]
                 if names and len(caught) == len(names):
                     out[m] = (UNTRUSTED, self._evidence[
                         f"doh:{caught[0]}"])
+                elif honest:
+                    out[m] = (TRUSTED, "")
                 elif dead:
                     out[m] = (UNCHECKED, self._evidence[f"doh:{dead[0]}"])
                 else:
-                    out[m] = (TRUSTED, "")
+                    out[m] = (UNCHECKED, "skipped")
                 continue
             got = [k for k in self._evidence if k == m]
             if not got:
@@ -1082,8 +1115,11 @@ class DnsMethodTrust:
                 out.append(("doh", n, UNTRUSTED, r))
             elif r:
                 out.append(("doh", n, UNCHECKED, r))
-            else:
+            elif f"doh:{n}" in self._answered:
                 out.append(("doh", n, TRUSTED, ""))
+            else:
+                # never asked: no probe behind this row, so not "trusted"
+                out.append(("doh", n, UNCHECKED, "skipped"))
         for m, label in (("system", "system DNS (Windows)"),
                          ("plain", "public plaintext DNS")):
             v, w = self._verdicts.get(m, (UNCHECKED, "skipped"))
@@ -1101,13 +1137,30 @@ class DnsMethodTrust:
         r = self._evidence.get(f"doh:{name}")
         if r in ("blockpage", "sinkhole", "refuted"):
             return UNTRUSTED
-        return UNCHECKED if r else TRUSTED
+        if r:
+            return UNCHECKED
+        return TRUSTED if f"doh:{name}" in self._answered else UNCHECKED
 
     def _name_why(self, method, name):
         if method != "doh":
             return self._verdicts.get(method, (UNCHECKED, "skipped"))[1]
         r = self._evidence.get(f"doh:{name}")
-        return r if r in _REASON_TEXT else ("" if r is None else "none")
+        if r is not None:
+            return r if r in _REASON_TEXT else "none"
+        return "" if f"doh:{name}" in self._answered else "skipped"
+
+    def answer_addresses(self, method, name=None) -> str:
+        """The addresses an answer carried, joined for a Diagnostics row.
+
+        A block-page verdict is actionable only when the user can see WHICH
+        address the filter handed out (146.112.x.x is Cisco Umbrella /
+        OpenDNS; 0.0.0.0 is a sinkhole). Without the address the row said
+        "the filter's block page" and left the user to guess which filter.
+
+        `name` is a DoH endpoint label; None means the method-level key.
+        """
+        skey = f"{method}:{name}" if name else method
+        return ", ".join(self._answer_ips.get(skey, [])[:2])
 
 
 # LEARNED BLOCK-PAGE ADDRESSES: a network-level filter that INTERCEPTS the

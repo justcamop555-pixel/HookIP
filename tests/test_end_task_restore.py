@@ -31,6 +31,7 @@ import gc
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -39,6 +40,7 @@ import winreg                                                  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from hookip import portfree                                   # noqa: E402
 from hookip import watchdog as wd                             # noqa: E402
 from hookip import winproxy                                   # noqa: E402
 
@@ -52,11 +54,42 @@ def check(name, cond, extra=""):
 
 
 def _dead_port():
-    """A loopback port with nothing listening (what a dead HookIP leaves)."""
-    for p in range(49910, 49990):
-        if not winproxy.proxy_port_listening(p):
+    """A loopback port that is genuinely FREE: nothing listening AND
+    bindable.
+
+    The old body scanned 49910..49990 and took the first port with no
+    listener. On this machine Windows has RESERVED that whole band
+    (`netsh int ipv4 show excludedportrange protocol=tcp`: 49795-49894 and
+    49895-49994 - measured 80 of 80 reserved), so `bind()` raises
+    [WinError 10013] there. A reserved port is not free, it is unusable -
+    and "not listening" says nothing about that. The suite then failed
+    intermittently, depending on which suite had just touched a port (the
+    classifier reported the entry as live), which is the "restore to
+    internet" failure the user reported.
+
+    This now mirrors the app itself (App._find_free_port): ask Windows for
+    its exclusion ranges, skip them, and prove the choice by binding. The
+    band moved to 41000-, which is outside every exclusion range here.
+    """
+    try:
+        reserved = portfree.reserved_ranges()
+    except Exception:      # noqa: BLE001 - fall back to the bind proof
+        reserved = None
+    for p in range(41000, 41080):
+        if reserved and portfree.in_reserved(p, reserved):
+            continue
+        if winproxy.proxy_port_listening(p):
+            continue
+        # PROVE it is bindable: a reserved/held port is not a free port
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", p))
             return p
-    raise RuntimeError("no free port for the test")
+        except OSError:
+            continue
+        finally:
+            s.close()
+    raise RuntimeError("no free bindable port for the test")
 
 
 def _real_registry():
@@ -286,6 +319,8 @@ def _run_body(before, port, tmp, at_start=()):
     _saved_suite_env = os.environ.pop("HOOKIP_TEST_SUITE", None)
     _watch_stop = threading.Event()      # bound before the try: it is set
     try:                                 # from the finally as well
+        from _sandbox import isolate_app_dir as _isolate_app_dir
+        _isolate_app_dir("end_task")   # App() must never read the REAL settings
         from hookip.app import App                         # noqa: E402
         # THE SHELL MUST LEAVE THE DEAD ENTRY HOLDING ITS PORT. App()
         # CONSTRUCTS a real proxy object, and the object being replaced is
@@ -334,11 +369,20 @@ def _run_body(before, port, tmp, at_start=()):
         # being resolved as PASS or FAIL.
         _others = _PEER_PIDS["pids"]
         if _others:
-            RESULTS.append(("end task: a fresh launch cleans the dead proxy "
-                            "AUTOMATICALLY [SKIP: another HookIP started "
-                            "mid-run]", True))
-            RESULTS.append(("end task: ...and the user is told what happened"
-                            " [SKIP: another HookIP started mid-run]", True))
+            # PRINT AS WELL AS APPEND. These two used to be appended to
+            # RESULTS with no output line, so the summary said 13/13 while
+            # the run printed only 11 PASS lines - and run_all's FALSE-PASS
+            # GUARD then rejected the suite:
+            #   "summary says 12/12 but the output printed 11 PASS / 0 FAIL"
+            # A skipped check must still be VISIBLE (rule 6: "skipped checks
+            # must be visible"). The existing "[SKIP: ...]" text stays in the
+            # name - it is the marker a reader greps for.
+            check("end task: a fresh launch cleans the dead proxy "
+                  "AUTOMATICALLY [SKIP: another HookIP started mid-run]",
+                  True, "a peer HookIP started during this run")
+            check("end task: ...and the user is told what happened"
+                  " [SKIP: another HookIP started mid-run]",
+                  True, "a peer HookIP started during this run")
         else:
             check("end task: a fresh launch cleans the dead proxy "
                   "AUTOMATICALLY",
@@ -408,14 +452,48 @@ def _run_body(before, port, tmp, at_start=()):
     check("watchdog: section 3 really starts with no backup",
           not os.path.exists(backup), "a leftover backup would be applied")
     _saved_notify2 = _notify.notify
-    _notify.notify = lambda *a, **k: notes.append(a)
-    try:
+
+    def _measure_rescue():
+        """Plant the dead entry and take the rescue's verdict.
+
+        A THIRD PARTY CAN ERASE THE ENTRY BETWEEN THE WRITE AND THE READ.
+        _restore_and_notify() reads "was the proxy ours?" BEFORE it retries
+        (~10 s), and this machine runs WARP, which disables the proxy on its
+        own schedule. When it wins that race the rescue correctly reports
+        "nothing of ours to restore" - the file's own comment measured this
+        host returning ok=True once and ok=False twice for identical input -
+        so the check was really testing the race, not the rescue. Section 3
+        failed 1 run in 5 this way.
+        """
+        notes.clear()
         winproxy._write({"ProxyEnable": 1,
                          "ProxyServer": f"127.0.0.1:{port}",
                          "ProxyOverride": "<local>", "AutoConfigURL": None})
-        ok = wd._restore_and_notify(backup, None, parent_pid=0)
-    finally:
-        _notify.notify = _saved_notify2
+        planted = winproxy.read_current()
+        _notify.notify = lambda *a, **k: notes.append(a)
+        try:
+            res = wd._restore_and_notify(backup, None, parent_pid=0)
+        finally:
+            _notify.notify = _saved_notify2
+        return res, planted
+
+    ok, _planted = _measure_rescue()
+    if not ok:
+        # CHECK WHAT WE ACTUALLY MEASURED, and take the verdict once more
+        # after PROVING the entry is still planted. Only an entry that is
+        # still there is a real "rescue gave up"; a vanished one means
+        # somebody else wrote the registry and this run proved nothing.
+        _still = winproxy.is_dead_hookip_entry(winproxy.read_current())
+        if not _still:
+            _killed3 = _end_live_sessions()
+            time.sleep(1.2)
+            ok, _planted = _measure_rescue()
+            if not ok:
+                _still = winproxy.is_dead_hookip_entry(
+                    winproxy.read_current())
+            print(f"      [note] the planted entry vanished mid-run "
+                  f"({'ended a live session' if _killed3 else 'no session'}); "
+                  f"measured again -> ok={ok} still_planted={_still}")
     _trapped_now = _trapped(port)
     if ok is True and _trapped_now:
         # MEASURE AGAIN INSTEAD OF GUESSING. A live HookIP session (a peer
@@ -492,9 +570,13 @@ def _run_body(before, port, tmp, at_start=()):
             print("      [skip] a live HookIP session is running (pid "
                   f"{', '.join(str(p) for p in _live)}): the live rescue "
                   "check needs to be the only writer")
-            RESULTS.append(("watchdog: a LIVE local proxy is never cleared "
-                            "by the rescue [SKIP: a live HookIP is running]",
-                            True))
+            # SKIP MUST STILL PRINT ITS LINE: the harness counts the PASS
+            # lines and compares them with the summary, so a result appended
+            # without a printed line made the suite report "12/12 passed"
+            # over 11 PASS lines - flagged as a suite bug on every run where
+            # another HookIP happened to be live.
+            check("watchdog: a LIVE local proxy is never cleared "
+                  "by the rescue [SKIP: a live HookIP is running]", True)
         else:
             _live_checks(backup, tmp)
     finally:
@@ -653,6 +735,8 @@ def _hookip_processes():
     _notify.notify = lambda *a, **k: toasts.append(a)
     root = None
     try:
+        from _sandbox import isolate_app_dir as _isolate_app_dir
+        _isolate_app_dir("end_task")   # App() must never read the REAL settings
         from hookip.app import App                         # noqa: E402
         root = tk.Tk()
         root.withdraw()

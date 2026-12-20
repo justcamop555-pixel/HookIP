@@ -42,12 +42,19 @@ import types
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 TMP = tempfile.mkdtemp(prefix="hookip_reach_")
+# THESE ENV VARS ARE NOT A DATA-FOLDER OVERRIDE (rule 6): hookip/config.py
+# never reads HOOKIP_CONFIG_DIR / HOOKIP_LOG_DIR, so App(root) below still
+# loaded the user's settings and wrote session logs into the real data
+# folder. main() patches the module attributes App actually reads.
 os.environ["HOOKIP_CONFIG_DIR"] = TMP
 os.environ["HOOKIP_LOG_DIR"] = TMP
 
 import tkinter as tk                                          # noqa: E402
 from hookip import doh, native                                # noqa: E402
 from hookip.app import App                                    # noqa: E402
+
+from _sandbox import stub_update_check as _stub_update_check  # noqa: E402
+_stub_update_check()   # no real GitHub call from the 6 s quiet check
 
 RESULTS = []
 
@@ -61,6 +68,23 @@ def check(name, cond, extra=""):
 def main():
     root = tk.Tk()
     root.geometry("1000x700+60+60")
+    # REAL ISOLATION: App() reads its data folder through hookip.config's
+    # APP_DIR/SETTINGS_PATH, which the HOOKIP_* env vars above do not touch.
+    import contextlib
+    from unittest import mock
+    from hookip import config as _cfgmod
+    from hookip import app as _appmod
+    _stack = contextlib.ExitStack()
+    _cfg = _cfgmod.Config()
+    _cfg.remember = False
+    _stack.enter_context(mock.patch.object(_appmod.Config, "load",
+                                           return_value=_cfg))
+    _stack.enter_context(mock.patch.object(_appmod, "_APP_DIR", TMP))
+    _stack.enter_context(mock.patch.object(
+        _appmod, "SETTINGS_PATH", os.path.join(TMP, "settings.json")))
+    _stack.enter_context(mock.patch.object(_cfgmod, "APP_DIR", TMP))
+    _stack.enter_context(mock.patch.object(
+        _cfgmod, "SETTINGS_PATH", os.path.join(TMP, "settings.json")))
     app = App(root)
     # THIS SUITE DRIVES A REAL Start/Stop BELOW. A manually constructed
     # App() (unlike an app the runner exported HOOKIP_TEST_SUITE to) would
@@ -200,6 +224,10 @@ def main():
           "")
 
     root.destroy()
+    try:
+        _stack.close()
+    except Exception:      # noqa: BLE001 - teardown only
+        pass
     test_dns_filtered_reach_uses_secure_resolution()
     passed = sum(1 for _n, ok in RESULTS if ok)
     print(f"\nSummary: {passed}/{len(RESULTS)} passed")

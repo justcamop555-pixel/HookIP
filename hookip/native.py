@@ -1,12 +1,16 @@
-"""Optional C++ accelerator for the TLS ClientHello parser.
+"""Optional native accelerator for the TLS ClientHello parser.
 
-The DLL is built by packaging/build_native.bat and shipped next to the
-Python code (or in PyInstaller's _MEIPASS/assets). When it is missing or
-rejects a record, tlsfrag falls back to the pure-Python parser, so source
-runs and unsupported machines keep working.
+The helper is built by packaging/build_native.bat (a Rust cdylib after the
+port) and shipped next to the Python code (or in PyInstaller's _MEIPASS /
+assets). It may be either of two implementations - the C++ helper or the
+Rust one - which share one ABI; `nativeinfo` names the one that loaded and
+describes the two handlers (native, Python) that serve a request. When the
+helper is missing or rejects a record, tlsfrag falls back to the pure-Python
+parser, so source runs and unsupported machines keep working.
 """
 from __future__ import annotations
 
+import array
 import ctypes
 import re
 import os
@@ -20,8 +24,16 @@ import threading
 # import cannot cycle - and it means the rule is written down ONCE
 # instead of once per native entry point.
 from . import hotpath
+# WHICH HELPER IS LOADED, and the two handlers that serve a request. The
+# identity lives in its own module so a report (or a test) can name the
+# helper without importing this bridge or touching the DLL.
+from . import nativeinfo
 
 _UINT32_MAX = 0xFFFFFFFF
+# THE LARGEST PANE/COLUMN DIMENSION hookip_layout_cols accepts (mirror of
+# HOOKIP_LAYOUT_MAX_DIM in native/hookip_native.h): far beyond any screen, so
+# a real call always passes and an overflowed/negative one is refused.
+_LAYOUT_MAX_DIM = 1 << 20
 # The cost-first planner's own baseline capacity (see plan_under_load): the
 # cheap plan is coarse ~1400-byte pieces, so a record this size is served.
 _LOAD_PLAN_CAP = 8
@@ -93,7 +105,16 @@ def _load():
     # available() left a self-test failure still answering real lookups.
     if _REFUSED:
         return None
-    if _loaded:
+    # "LOADED" MUST MEAN "THE ANSWER IS READY", NOT "SOMEONE STARTED".
+    # `_loaded` is set at the top of the loader (inside the lock) but `_dll`
+    # is only assigned at the very end of it, so this unlocked fast path
+    # returned None to every thread that arrived mid-load: measured with a
+    # slowed loader, 6 of 6 concurrent callers got None and their
+    # connections silently used the Python planner while the DLL was
+    # perfect. Requiring a verdict (`_dll` or a recorded error) makes the
+    # mid-load caller fall through to the lock and WAIT, which is what it
+    # wanted all along.
+    if _loaded and (_dll is not None or _load_error):
         return _dll
     # Escape hatch for a field parser problem: HOOKIP_NATIVE=0 forces the
     # proven pure-Python path without editing settings or removing the DLL.
@@ -124,6 +145,13 @@ def _load():
                                ctypes.c_uint32, ctypes.c_int,
                                ctypes.POINTER(_Info)]
                 fn.restype = ctypes.c_int
+                # WHICH IMPLEMENTATION THIS IS (Rust or C++), an optional
+                # export an older helper does not have: read it when it is
+                # there and leave it to GetProcAddress to say "absent".
+                impl_fn = getattr(dll, "hookip_native_impl", None)
+                if impl_fn is not None:
+                    impl_fn.argtypes = []
+                    impl_fn.restype = ctypes.c_int
                 frag = getattr(dll, "hookip_fragment_chunk", None)
                 if frag is not None:
                     frag.argtypes = [ctypes.c_char_p,
@@ -150,6 +178,13 @@ def _load():
                 getload = getattr(dll, "hookip_load_level", None)
                 if getload is not None:
                     getload.restype = ctypes.c_int
+                settier = getattr(dll, "hookip_set_tier", None)
+                if settier is not None:
+                    settier.argtypes = [ctypes.c_int]
+                    settier.restype = ctypes.c_int
+                gettier = getattr(dll, "hookip_tier", None)
+                if gettier is not None:
+                    gettier.restype = ctypes.c_int
                 split_copy = getattr(dll, "hookip_split_copy", None)
                 if split_copy is not None:
                     split_copy.argtypes = [
@@ -178,6 +213,67 @@ def _load():
                         ctypes.POINTER(ctypes.c_uint32),
                         ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32]
                     plan_strategy.restype = ctypes.c_int
+                shades_fill = getattr(dll, "hookip_shades_fill", None)
+                if shades_fill is not None:
+                    shades_fill.argtypes = [ctypes.c_uint32, ctypes.c_uint32,
+                                            ctypes.c_uint32,
+                                            ctypes.POINTER(ctypes.c_uint32)]
+                    shades_fill.restype = ctypes.c_int
+                shade_at = getattr(dll, "hookip_shade_at", None)
+                if shade_at is not None:
+                    shade_at.argtypes = [ctypes.c_uint32, ctypes.c_uint32,
+                                         ctypes.c_double]
+                    shade_at.restype = ctypes.c_uint32
+                shade_warm = getattr(dll, "hookip_shade_warm", None)
+                if shade_warm is not None:
+                    shade_warm.argtypes = [ctypes.c_uint32, ctypes.c_uint32,
+                                           ctypes.c_uint32]
+                    shade_warm.restype = ctypes.c_int
+                shade_lookup = getattr(dll, "hookip_shade_lookup", None)
+                if shade_lookup is not None:
+                    shade_lookup.argtypes = [ctypes.c_uint32, ctypes.c_uint32,
+                                             ctypes.c_uint32, ctypes.c_int,
+                                             ctypes.c_uint32]
+                    shade_lookup.restype = ctypes.c_uint32
+                shade_steps_tier = getattr(dll, "hookip_shade_steps_tier",
+                                           None)
+                if shade_steps_tier is not None:
+                    shade_steps_tier.argtypes = [ctypes.c_int, ctypes.c_uint32]
+                    shade_steps_tier.restype = ctypes.c_int
+                shade_clear = getattr(dll, "hookip_shade_clear", None)
+                if shade_clear is not None:
+                    shade_clear.argtypes = []
+                    shade_clear.restype = None
+                shades_pack = getattr(dll, "hookip_shades_pack", None)
+                if shades_pack is not None:
+                    shades_pack.argtypes = [ctypes.c_uint32, ctypes.c_uint32,
+                                            ctypes.c_uint32,
+                                            ctypes.POINTER(ctypes.c_ubyte),
+                                            ctypes.c_uint32]
+                    shades_pack.restype = ctypes.c_int
+                spark_frame = getattr(dll, "hookip_spark_frame", None)
+                if spark_frame is not None:
+                    spark_frame.argtypes = [
+                        ctypes.POINTER(ctypes.c_float), ctypes.c_uint32,
+                        ctypes.c_uint32, ctypes.c_float, ctypes.c_float,
+                        ctypes.c_float,
+                        ctypes.POINTER(ctypes.c_double),
+                        ctypes.POINTER(ctypes.c_double), ctypes.c_uint32]
+                    spark_frame.restype = ctypes.c_int
+                spark_peak = getattr(dll, "hookip_spark_peak", None)
+                if spark_peak is not None:
+                    spark_peak.argtypes = [ctypes.POINTER(ctypes.c_float),
+                                           ctypes.c_uint32]
+                    spark_peak.restype = ctypes.c_float
+                layout_cols = getattr(dll, "hookip_layout_cols", None)
+                if layout_cols is not None:
+                    layout_cols.argtypes = [
+                        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+                        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+                        ctypes.c_uint32,
+                        ctypes.POINTER(ctypes.c_uint32),
+                        ctypes.POINTER(ctypes.c_int32)]
+                    layout_cols.restype = ctypes.c_int
                 spring = getattr(dll, "hookip_spring01", None)
                 if spring is not None:
                     spring.argtypes = [ctypes.c_double]
@@ -191,6 +287,11 @@ def _load():
                 return _dll
             except Exception as exc:  # noqa: BLE001 - optional native path
                 _load_error = f"{type(exc).__name__}: {exc}"
+        if not _load_error:
+            # NO CANDIDATE FOUND AT ALL. Record a verdict so the fast path
+            # above has one to answer with, instead of taking the lock on
+            # every connection of a broken install.
+            _load_error = "HookIPNative.dll not found"
     return None
 
 
@@ -286,17 +387,20 @@ def reset_fallback_counters():
 
 
 def available():
+    """True when the helper may be used: not retired, and it loaded."""
     if _REFUSED:
         return False
     return _load() is not None
 
 
 def path():
+    """Filesystem path the helper was loaded from ('' when none loaded)."""
     _load()
     return _path
 
 
 def load_error():
+    """Why the helper could not be loaded, in the user's words ('' = fine)."""
     _load()
     return _load_error
 
@@ -304,6 +408,81 @@ def load_error():
 def last_reason():
     """Why the most recent native helper call fell back (for diagnostics)."""
     return _last_reason
+
+
+# ---- WHICH HELPER IS LOADED, AND THE TWO HANDLERS -------------------------
+# Two implementations satisfy this ABI (the C++ helper and the Rust one), and
+# until now nothing could tell them apart: same exports, same answers, same
+# ABI number. `nativeinfo` asks the helper for its own identity and describes
+# the two handlers that serve a request. These wrappers pass the LOADED
+# helper through so a report never triggers a load of its own.
+
+def helper_info():
+    """Identity + capabilities of the LOADED helper (see nativeinfo.describe).
+
+    Never loads the DLL: a helper that was not loaded answers an empty
+    report (``impl_name == "unknown"``, ``abi == 0``). That is deliberate -
+    asking "what is loaded?" must not cause something to be loaded.
+
+    ``impl_name`` is ``"rust"`` or ``"cpp"`` for a current helper, and
+    ``"unknown"`` for one that predates the identity export. Never raises."""
+    try:
+        dll = None if _REFUSED else _dll
+        return nativeinfo.describe(dll)
+    except Exception:      # noqa: BLE001 - a report must never raise
+        return nativeinfo.describe(None)
+
+
+def helper_kind():
+    """``"rust"``, ``"cpp"``, ``"unknown"`` or ``""`` (no helper loaded).
+
+    The one-word answer a log line or a diagnostics row can print without
+    reaching for a nested dict."""
+    info = helper_info()
+    if not info.get("abi"):
+        return ""
+    return str(info.get("impl_name") or "unknown")
+
+
+def handlers(chunk_size=None):
+    """The two handlers that serve a request: native and Python.
+
+    See nativeinfo.handlers: ``{"native": {...}, "python": {...}, "route":
+    {...}}``. Reflects the CURRENT state - a helper that was refused (self-
+    test failure, fault breaker) is described as unavailable, and every
+    strategy then routes to the Python handler. Pass ``chunk_size`` to narrow
+    the route the way the router does. Never raises."""
+    try:
+        dll = None if _REFUSED else _dll
+        return nativeinfo.handlers(dll, usable=bool(dll is not None),
+                                   refused=_REFUSED, chunk_size=chunk_size)
+    except Exception:      # noqa: BLE001
+        return nativeinfo.handlers(None, usable=False, refused=_REFUSED,
+                                   chunk_size=chunk_size)
+
+
+def strategy_handler(strategy, chunk_size=None):
+    """Which handler plans ``strategy`` right now: ``"native"`` or ``"python"``.
+
+    THE ROUTER'S QUESTION, so it uses the router's own availability rule
+    (``available()``, which loads the helper): a report that asked "what is
+    loaded?" must not load, but a ROUTER that answers "which handler?" must
+    not say "python" merely because the first connection has not arrived
+    yet - that would route every early request to the slow handler and the
+    helper would never be used at all.
+
+    ``chunk_size`` applies the router's piece-size rule (see
+    nativeinfo.NATIVE_MAX_CHUNK).
+
+    Never raises: an unknown strategy or a missing/retired helper answers
+    ``"python"``, the handler that can always plan."""
+    try:
+        if not available():
+            return "python"
+        return nativeinfo.route_for(strategy, _dll, usable=True,
+                                    refused=_REFUSED, chunk_size=chunk_size)
+    except Exception:      # noqa: BLE001
+        return "python"
 
 
 # ---- STARTUP VERIFICATION -------------------------------------------
@@ -317,15 +496,17 @@ def last_reason():
 # the loader kept handing the broken DLL to every connection.
 _REFUSED = ""          # reason the helper must not be used ("" = fine)
 _LOAD_LEVEL = 0           # last CPU/RAM verdict mirrored into the DLL
+_HW_TIER = -1             # machine tier mirrored by set_tier (-1 = never set)
 
 
 def refuse(reason):
     """Stop using the native helper for the rest of this session."""
-    global _REFUSED, _LOAD_LEVEL
+    global _REFUSED, _LOAD_LEVEL, _HW_TIER
     if _REFUSED:
         return              # keep the FIRST cause, never a cascade
     _REFUSED = str(reason or "refused")
-    _LOAD_LEVEL = 0         # the mirror must not outlive the helper
+    _LOAD_LEVEL = 0         # the mirrors must not outlive the helper
+    _HW_TIER = -1
 
 
 def refused_reason():
@@ -334,11 +515,12 @@ def refused_reason():
 
 def reset_refusal():
     """Test hook: forget a refusal (the app never calls this)."""
-    global _REFUSED, _FAULTS, _LOAD_LEVEL
+    global _REFUSED, _FAULTS, _LOAD_LEVEL, _HW_TIER
     _REFUSED = ""
     _FAULTS = 0
-    # the mirror must not outlive the helper it described
+    # the mirrors must not outlive the helper they described
     _LOAD_LEVEL = 0
+    _HW_TIER = -1
 
 
 # RUNTIME FALLBACK BREAKER: a DLL that loads and passes its self-test can
@@ -413,7 +595,14 @@ def _fault(reason):
 _DLL_REQUIRED = ("hookip_native_abi", "hookip_parse_client_hello")
 _DLL_OPTIONAL = ("hookip_fragment_chunk", "hookip_plan", "hookip_split_copy",
                  "hookip_plan_load", "hookip_set_load", "hookip_load_level",
-                 "hookip_spring01", "hookip_plan_strategy")
+                 "hookip_set_tier", "hookip_tier",
+                 "hookip_spring01", "hookip_plan_strategy",
+                 "hookip_shades_fill", "hookip_shade_at",
+                 "hookip_shades_pack", "hookip_shade_warm",
+                 "hookip_shade_lookup", "hookip_shade_steps_tier",
+                 "hookip_shade_clear", "hookip_spark_frame",
+                 "hookip_spark_peak", "hookip_layout_cols",
+                 "hookip_native_impl")
 _DLL_MIN_BYTES = 8 * 1024
 
 # THE C++/PYTHON CONTRACT, in one table: every exported helper the DLL
@@ -423,6 +612,7 @@ _DLL_MIN_BYTES = 8 * 1024
 # longer exports is a broken build.
 _API_MAP = {
     "hookip_native_abi": "selfcheck",
+    "hookip_native_impl": "helper_info",
     "hookip_parse_client_hello": "parse_client_hello",
     "hookip_plan": "plan_smart",
     "hookip_plan_strategy": "plan_any_strategy",
@@ -430,8 +620,20 @@ _API_MAP = {
     "hookip_split_copy": "split_copy",
     "hookip_set_load": "set_load",
     "hookip_load_level": "load_level",
+    "hookip_set_tier": "set_tier",
+    "hookip_tier": "hw_tier",
     "hookip_plan_load": "plan_under_load",
     "hookip_spring01": "spring01",
+    "hookip_shades_fill": "shades",
+    "hookip_shade_at": "band_at",
+    "hookip_shades_pack": "spark_band",
+    "hookip_shade_warm": "shade_warm",
+    "hookip_shade_lookup": "shade_lookup",
+    "hookip_shade_steps_tier": "shade_steps_tier",
+    "hookip_shade_clear": "_shade_clear",
+    "hookip_spark_frame": "spark_frame",
+    "hookip_spark_peak": "spark_peak",
+    "hookip_layout_cols": "layout_cols",
     "hookip_selftest": "selfcheck",
 }
 
@@ -444,9 +646,27 @@ _API_MAP = {
 # table above exists for the native self-test and the C++ test binary.
 # test_native_fallback.py proves the live set matches the call graph, so a
 # wrapper that loses its caller is reported instead of silently rotting.
+# spring01 KEEPS ITS EXPORT (the C++ self-test and the standalone suite
+# still call it, and an older bridge may ask for it) but THE APP NO LONGER
+# USES IT: the bloom table now comes from shades(), whose table curve is an
+# ease-out - the spring saturated before the last steps and wasted frames.
+# Leaving it in the live set made api_report() claim a caller it does not
+# have; test_native_fallback proves both directions.
+# WHAT THE RUNNING APP REACHES. The launch bloom builds its table with ONE
+# `shades()` call (measured: 4.9 us vs 14 us for six warm lookups across the
+# FFI), and `shade_steps_tier()` picks the size from the CPU/RAM tier.
+#
+# The helper's WARM RING (shade_warm / shade_lookup / _shade_clear) and the
+# one-shot shade_at / spark_band keep their exports and are exercised by
+# tests/test_native_shader.py and the C++ suite, but the app has no per-frame
+# gradient to read from them - so they are listed as UNREACHED rather than
+# pretending a caller exists. A wrapper only counts as live when a real
+# call site in hookip/ uses it.
 _LIVE_WRAPPERS = frozenset({"selfcheck", "plan_any_strategy",
                             "plan_under_load", "load_level", "set_load",
-                            "spring01"})
+                            "set_tier", "hw_tier",
+                            "shades", "shade_steps_tier", "spark_frame",
+                            "layout_cols"})
 
 
 def api_report():
@@ -499,7 +719,9 @@ def api_report():
         _last_reason = _last_reason or "native helper could not be loaded"
         return {"present": [], "missing": sorted(_API_MAP),
                 "unwrapped": [], "unreached": [], "heuristic": False,
-                "dll": ""}
+                "dll": "",
+                "impl": nativeinfo.IMPL_UNKNOWN,
+                "impl_name": "unknown", "language": ""}
     if not found and dll is not None and path and os.path.isfile(path):
         # the DLL loaded but refused to name its exports: fall back to the
         # byte scan, and SAY that the verdict is only a heuristic.
@@ -517,10 +739,18 @@ def api_report():
     unwrapped = sorted(s for s in found if s not in _API_MAP)
     unreached = sorted({w for w in _API_MAP.values()
                         if w not in _LIVE_WRAPPERS})
+    # WHICH HELPER THIS IS (rust / cpp / unknown). A parity report that names
+    # only a path cannot say which of the two implementations the numbers
+    # came from - and "the Rust helper passed" vs "the C++ helper passed"
+    # are different facts when BOTH satisfy the same ABI.
+    _ident = nativeinfo.probe(dll)
     return {"present": present, "missing": missing,
             "unwrapped": unwrapped, "unreached": unreached,
             "heuristic": heuristic,
-            "dll": path if dll is not None else ""}
+            "dll": path if dll is not None else "",
+            "impl": _ident.get("impl", nativeinfo.IMPL_UNKNOWN),
+            "impl_name": _ident.get("impl_name", "unknown"),
+            "language": _ident.get("language", "")}
 
 
 def _exported_symbols(dll):
@@ -601,7 +831,9 @@ def _selfcheck_with(loader, error=None):
     if error is not None:
         _load_error = error
     report = {"ok": False, "state": "missing", "detail": "", "found": "",
-              "missing_symbols": [], "message": ""}
+              "missing_symbols": [], "message": "",
+              "impl": nativeinfo.IMPL_UNKNOWN, "impl_name": "unknown",
+              "language": ""}
     if str(os.environ.get("HOOKIP_NATIVE", "")).strip().lower() in (
             "0", "off", "false", "no", "disabled"):
         report["state"] = "disabled"
@@ -613,11 +845,19 @@ def _selfcheck_with(loader, error=None):
         report["state"] = "refused"
         report["detail"] = _REFUSED
         report["found"] = _path
+        # NAME THE HELPER: this used to say "the C++ helper" whatever was
+        # loaded - and the shipping helper is the Rust one now. A retired
+        # helper keeps its identity from the module that was retired.
+        _id = nativeinfo.probe(_dll)
+        report["impl"] = _id.get("impl", nativeinfo.IMPL_UNKNOWN)
+        report["impl_name"] = _id.get("impl_name", "unknown")
+        report["language"] = _id.get("language", "")
+        _what = str(report["language"] or "native")
         report["message"] = (
             "HookIPNative.dll was retired this session ("
             + _REFUSED + "). HookIP keeps working on the pure-Python "
-            "path; restart HookIP (or reinstall it) to try the C++ "
-            "helper again.")
+            "path; restart HookIP (or reinstall it) to try the " + _what
+            + " helper again.")
         return report
     present = [p for p in _candidates() if p and os.path.isfile(p)]
     if not present:
@@ -639,6 +879,13 @@ def _selfcheck_with(loader, error=None):
         required_missing = [n for n in missing if n in _DLL_REQUIRED]
         report["found"] = _path
         report["missing_symbols"] = sorted(missing)
+        # WHICH IMPLEMENTATION THIS IS (rust / cpp / unknown) - reported so
+        # a diagnostics row names the helper that actually loaded, not a
+        # guess from the DLL's filename.
+        _id = nativeinfo.probe(dll)
+        report["impl"] = _id.get("impl", nativeinfo.IMPL_UNKNOWN)
+        report["impl_name"] = _id.get("impl_name", "unknown")
+        report["language"] = _id.get("language", "")
         if required_missing:
             refuse("missing entry point(s): " + ", ".join(required_missing))
             report["state"] = "abi"
@@ -1012,6 +1259,68 @@ def load_level():
     return int(_LOAD_LEVEL)
 
 
+# ---- THE MACHINE'S HARDWARE TIER ------------------------------------------
+# 0 weak, 1 mid, 2 strong - the perf profile's low/mid/high, mirrored into
+# the helper ONCE at startup. NOT the runtime load level above: the two are
+# opposite ideas that share the numbers 0..2. The helper uses the tier to
+# pick a cheaper shape on a weak machine (see hookip_native.h) and to answer
+# hookip_shade_steps_tier(-1, base) without the caller passing a tier.
+# The name <-> number mapping lives in nativeinfo (one source).
+_TIER_NAMES = nativeinfo.TIER_NAMES
+
+
+def set_tier(tier):
+    """Mirror the machine's CPU/RAM HARDWARE tier into the helper.
+
+    0 weak, 1 mid, 2 strong. Called once at startup from perf.Profile.
+    Returns the stored tier, or -1 when the helper is unavailable or older
+    than this export (the caller then keeps its own rule, exactly as it did
+    before the tier existed)."""
+    if _REFUSED:
+        return -1
+    dll = _load()
+    if dll is None:
+        return -1
+    fn = getattr(dll, "hookip_set_tier", None)
+    if fn is None:
+        return -1
+    try:
+        got = int(fn(int(tier)))
+    except Exception:      # noqa: BLE001 - optional accelerator
+        _fault("native set_tier raised")
+        return -1
+    global _HW_TIER
+    _HW_TIER = got
+    return got
+
+
+def hw_tier():
+    """The hardware tier the helper currently holds.
+
+    Answered from the Python mirror set_tier() keeps (a ctypes crossing for
+    a one-word read is more than the answer is worth), falling back to the
+    live call when the mirror was never set. -1 means unknown / unavailable."""
+    if _REFUSED:
+        return -1
+    if _HW_TIER >= 0:
+        return int(_HW_TIER)
+    dll = _dll
+    if dll is None:
+        return -1
+    fn = getattr(dll, "hookip_tier", None)
+    if fn is None:
+        return -1
+    try:
+        return int(fn())
+    except Exception:      # noqa: BLE001
+        return -1
+
+
+def hw_tier_name():
+    """``"low"``, ``"mid"``, ``"high"`` or ``"unknown"`` - a label for a log."""
+    return nativeinfo.tier_name(hw_tier())
+
+
 def plan_under_load(data, sni=None):
     """Cost-first split while the app is loaded: parts or None.
 
@@ -1099,6 +1408,28 @@ _ANY_SAFE = 65543           # 5 + 3 + up to 65535: the structural ceiling
 _ANY_LOCK = threading.Lock()       # the scratch buffers are per-process
 _ANY_BUF = {"offs": None, "lens": None, "info": None, "cap": 0}
 
+# WHERE THE CHEAP ARRAY COPY STOPS BEING CHEAP. `bytes(arr)` copies the
+# whole capacity, so its cost grows with the LARGEST record this process
+# ever planned (the scratch buffers never shrink). Measured crossover on
+# this build: below ~4096 entries the full copy wins by 0.2-0.4 us, above
+# it string_at wins and by 8000 entries the copy is already slower. The
+# two produce IDENTICAL tuples (asserted in test_native.py), so the
+# choice is purely cost.
+_ARRAY_COPY_MAX = 4096
+
+
+def _array_bytes(arr, count, cap):
+    """The first ``count`` entries of a ctypes array, as raw bytes.
+
+    Two ways to read it, and the size decides which is cheaper:
+    ``bytes(arr)`` copies the WHOLE array then slices, ``ctypes.string_at``
+    copies only what is asked for. On a small array the first is faster;
+    on one grown by a big record it is catastrophically slower (32.5 us
+    against 1.2 us at the 64 KB ceiling, on EVERY later connection)."""
+    if cap <= _ARRAY_COPY_MAX:
+        return bytes(arr)[:count * 4]
+    return ctypes.string_at(arr, count * 4)
+
 
 def _strategy_buffers(cap):
     """Reusable ctypes scratch buffers for plan_any_strategy.
@@ -1147,6 +1478,13 @@ def plan_any_strategy(data, strategy, chunk_size=2, allow_partial=True):
         _note_fallback("unavailable")
         return None
     if not data:
+        # AN EMPTY RECORD IS A REAL INPUT, not a caller bug: the proxy
+        # asks fragment() about a zero-length first flight and gets [b'']
+        # back. Returning None silently left the Diagnostics row saying
+        # "Python path used: (nothing)" while the helper had declined,
+        # which is indistinguishable from "the helper is missing".
+        _last_reason = "empty input"
+        _note_fallback("empty input")
         return None
     try:
         raw = bytes(data)
@@ -1160,6 +1498,20 @@ def plan_any_strategy(data, strategy, chunk_size=2, allow_partial=True):
     nraw = len(raw)
     with _ANY_LOCK:
         offs, lens, info = _strategy_buffers(cap)
+        # THE STRUCT IS REUSED, SO CLEAR IT FIRST. The buffers above are
+        # per-process scratch; `info` still holds whatever the PREVIOUS
+        # record parsed to. The decline check below reads `total` to tell
+        # "parsed but not plannable" from "not a ClientHello", and a
+        # helper that returned 0 without writing the struct at all (an
+        # early return on a null/zero-capacity argument, or a different
+        # build) would otherwise leave the PREVIOUS record's offsets in
+        # place - reporting the wrong reason, or worse, attributing a
+        # decline to a record that never parsed. Zeroing costs four
+        # stores and makes the test independent of what the helper wrote.
+        info.total = 0
+        info.sni_start = 0
+        info.sni_end = 0
+        info.has_sni = 0
         buf = raw      # c_char_p takes the bytes buffer directly
         try:
             rc = int(fn(sid, buf, nraw, 1 if allow_partial else 0, n,
@@ -1169,8 +1521,40 @@ def plan_any_strategy(data, strategy, chunk_size=2, allow_partial=True):
             _note_fallback("call raised")
             return None
         if rc < 1:
-            _last_reason = "native rejected the record"
-            _note_fallback("rejected")
+            # A DECLINE IS NOT A REJECTION. `hookip_plan_strategy` answers
+            # 0 both for "this is not a ClientHello" and for "I parsed it
+            # but will not plan it" (no SNI, a zero-length host_name, a
+            # record shorter than the planner's own minimum). The two are
+            # told apart by the struct the parse left behind - the parser
+            # zeroes it on entry and fills it on success, so a parse
+            # failure leaves total == 0 and a decline leaves a VALID
+            # parse. This holds for BOTH implementations of the helper
+            # (the C++ source and the Rust crate); the fix lives here, in
+            # the one bridge they share, so they cannot drift apart.
+            #
+            # The bridge used to call both "rejected the record", so an
+            # ordinary IP-literal host or ECH-only client reported a
+            # BROKEN RECORD on every connection and the Diagnostics row
+            # pointed at a fault that was never there. The vocabulary
+            # already has a "no sni" bucket for exactly this case.
+            if int(info.total) > 0:
+                if int(info.has_sni) == 0:
+                    _last_reason = "native planner declined a no-SNI record"
+                    _note_fallback("no sni")
+                else:
+                    # parsed WITH a hostname but still unplannable: the
+                    # hostname is empty or the record is too short for a
+                    # plan. Keep the specific kind so the Diagnostics row
+                    # names it.
+                    if int(info.sni_end) <= int(info.sni_start):
+                        _last_reason = "native planner declined an empty SNI"
+                        _note_fallback("empty sni")
+                    else:
+                        _last_reason = "native produced no plan"
+                        _note_fallback("no plan")
+            else:
+                _last_reason = "native rejected the record"
+                _note_fallback("rejected")
             return None
         total = int(info.total)
         is_sni = int(info.has_sni)
@@ -1197,16 +1581,53 @@ def plan_any_strategy(data, strategy, chunk_size=2, allow_partial=True):
             # plan, 9.3 us inside the loop once slicing is included.
             # struct.unpack over the array's bytes is the same values in
             # 0.6 us.
-            off_list = struct.unpack(f"<{count}I", bytes(offs)[:count * 4])
-            len_list = struct.unpack(f"<{count}I", bytes(lens)[:count * 4])
-            for ln, off in zip(len_list, off_list):
-                if ln <= 0 or off != pos or pos + ln > nraw:
-                    _fault("native strategy plan is not lossless")
-                    return None
-                parts.append(raw[pos:pos + ln])
-                pos += ln
+            #
+            # HOW THE ARRAY'S BYTES ARE READ DEPENDS ON ITS SIZE, and that
+            # is not a micro-optimisation. `bytes(offs)` materialises the
+            # WHOLE array - whose capacity grew to the LARGEST record this
+            # process ever planned and never shrinks - then slices the
+            # first count*4 bytes. After one 64 KB record every later
+            # connection paid that copy for nothing: measured 32.5 us
+            # against 1.2 us for ctypes.string_at, i.e. 27x slower on the
+            # hot path, forever. string_at is slower on a SMALL array
+            # (0.9 us vs 0.5), so the cheap copy is kept exactly where it
+            # wins and swapped out where it does not.
+            off_list = struct.unpack(f"<{count}I",
+                                     _array_bytes(offs, count, cap))
+            len_list = struct.unpack(f"<{count}I",
+                                     _array_bytes(lens, count, cap))
+            # THE CONTIGUOUS CASE IS THE COMMON ONE. Every native plan
+            # walks the record from 0 with no gaps, so the second offset
+            # is the only "is it contiguous" test needed: if the first
+            # piece starts at 0 and the second starts where the first
+            # ends, the remaining boundaries are checked by the slicing
+            # loop below (which reconstructs the same prefix). Anything
+            # else takes the strict per-piece path - a shortcut, never a
+            # relaxation: both paths enforce "no gaps, no overlap, every
+            # piece positive, the pieces rebuild the record exactly".
+            contiguous = (count == 1 and off_list[0] == 0) or (
+                count > 1 and off_list[0] == 0
+                and off_list[1] == len_list[0])
+            if contiguous:
+                pos = 0
+                for ln in len_list:
+                    if ln <= 0:
+                        _fault("native strategy plan is not lossless")
+                        _note_fallback("invalid native answer")
+                        return None
+                    parts.append(raw[pos:pos + ln])
+                    pos += ln
+            else:
+                for ln, off in zip(len_list, off_list):
+                    if ln <= 0 or off != pos or pos + ln > nraw:
+                        _fault("native strategy plan is not lossless")
+                        _note_fallback("invalid native answer")
+                        return None
+                    parts.append(raw[pos:pos + ln])
+                    pos += ln
     if total < 0 or total > nraw:
         _fault("native strategy planner returned an invalid total")
+        _note_fallback("invalid native answer")
         return None
     hs = v = None
     if is_sni:
@@ -1229,6 +1650,7 @@ def plan_any_strategy(data, strategy, chunk_size=2, allow_partial=True):
     else:
         if pos != nraw:
             _fault("native strategy plan is not lossless")
+            _note_fallback("invalid native answer")
             return None
         # THE ONE no-whole-hostname rule (hotpath), applied to the
         # piece lengths this call already decoded - no len() call per
@@ -1237,6 +1659,7 @@ def plan_any_strategy(data, strategy, chunk_size=2, allow_partial=True):
         if (is_sni and s is not None and e is not None
                 and hotpath.pieces_carry_hostname(len_list, s, e)):
             _fault("native strategy plan carries the whole hostname")
+            _note_fallback("invalid native answer")
             return None
         _last_reason = ""
     _ok()
@@ -1245,13 +1668,33 @@ def plan_any_strategy(data, strategy, chunk_size=2, allow_partial=True):
 
 
 def _spring_py(t):
-    """Python fallback for the C++ critically damped spring curve."""
+    """Python fallback for the native critically damped spring curve.
+
+    BIT-IDENTICAL TO hookip_spring01 in BOTH native builds: t <= 0 and NaN
+    are 0.0, t >= 1 is 1.0 EXACTLY, and the formula only runs between.
+    The old fallback clamped the INPUT to 1.0 and then ran the formula
+    there, which is 1 - 9*e^-8 = 0.9969808363488774 - NOT 1.0. So a source
+    run (no DLL yet -> this function) and a packaged run (the DLL) disagreed
+    about the last frame of the launch animation, and the curve's documented
+    endpoint "1 at t=1" was false in the fallback. The two native builds
+    already return 1.0 here; this was the only copy that did not.
+    """
     try:
-        x = 8.0 * min(1.0, max(0.0, float(t)))
-        import math
-        return min(1.0, max(0.0, 1.0 - (1.0 + x) * math.exp(-x)))
+        v = float(t)
     except (TypeError, ValueError, OverflowError):
         return 0.0
+    if not (v > 0.0):            # <= 0, and NaN (every compare is false)
+        return 0.0
+    if v >= 1.0:
+        return 1.0
+    import math
+    x = 8.0 * v
+    r = 1.0 - (1.0 + x) * math.exp(-x)
+    if not (r > 0.0):
+        r = 0.0
+    if r > 1.0:
+        r = 1.0
+    return r
 
 
 def spring01(t):
@@ -1276,6 +1719,285 @@ def spring01(t):
             except (TypeError, ValueError, OverflowError):
                 _fault("native spring curve raised")
     return _spring_py(t)
+
+
+# The warm ring's sentinel: a lookup that answers this is not in the cache.
+_SHADE_LOOKUP_COLD = 0xFFFFFFFF
+
+
+def shade_warm(from_rgb, to_rgb, steps):
+    """PRE-REDRAW ONCE: build and keep the gradient table in the helper.
+
+    Returns the number of steps (== the clamped steps) or None when the
+    helper is unavailable / the ring was busy. After this returns, every
+    frame of the gradient is `shade_lookup` - one array read in C++, no
+    formula and no per-frame table.
+
+    NOTE: the app has no per-frame gradient and does not call this. Its one
+    gradient (the launch bloom) is built once with `shades()`; six lookups
+    across the FFI measured slower than that one call. This is a native API
+    the suite exercises for any caller that really redraws a gradient.
+    """
+    a = _shade_rgb_arg(from_rgb, "from_rgb")
+    b = _shade_rgb_arg(to_rgb, "to_rgb")
+    n = _shade_steps(steps)
+    dll = None if _REFUSED else _load()
+    fn = getattr(dll, "hookip_shade_warm", None) if dll is not None else None
+    if fn is None:
+        return None
+    try:
+        got = int(fn(a, b, n))
+    except (TypeError, ValueError, OverflowError):
+        _fault("native warm shade raised")
+        return None
+    if got != n:
+        return None
+    return got
+
+
+def shade_lookup(from_rgb, to_rgb, steps, index, fraction=False):
+    """REDRAW from the warm table: one array read, or a fraction shade.
+
+    `fraction=False`: `index` is a step index (clamped to the table).
+    `fraction=True`:  `index` is a 0..65535 weight - the curve's fill wants
+    a colour at an arbitrary height, not at a step; the answer is the same
+    ease-out at that t.
+
+    Returns 0xRRGGBB, or None when the helper is missing / the table is
+    cold / a bad argument was passed (the caller then uses _shade_py).
+    """
+    a = _shade_rgb_arg(from_rgb, "from_rgb")
+    b = _shade_rgb_arg(to_rgb, "to_rgb")
+    n = _shade_steps(steps)
+    try:
+        idx = int(index)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if fraction:
+        idx = 0 if idx < 0 else (65535 if idx > 65535 else idx)
+    elif idx < 0:
+        idx = 0
+    dll = None if _REFUSED else _load()
+    fn = (getattr(dll, "hookip_shade_lookup", None)
+          if dll is not None else None)
+    if fn is None:
+        return None
+    try:
+        got = int(fn(a, b, n, 1 if fraction else 0, idx))
+    except (TypeError, ValueError, OverflowError):
+        _fault("native warm shade lookup raised")
+        return None
+    if got == _SHADE_LOOKUP_COLD:
+        return None
+    return got & 0xFFFFFF
+
+
+def shade_steps_tier(level, base_steps):
+    """The table resolution this CPU/RAM HARDWARE tier can afford.
+
+    `level` is the perf profile's tier: 0 = weak, 1 = mid, 2 = strong - NOT
+    the runtime LOAD level set_load mirrors (0 idle .. 2 struggling). The
+    two share the numbers 0..2 and mean opposite things; keep them apart.
+
+    The ladder is measured, not guessed (see the Rust table): the launch
+    gradient shows 3 distinct shades at 3 steps with NO wasted repaint, and
+    5 distinct at 6 steps (the design size) with one. Past 6 every extra
+    step costs a repaint per card for one colour level at most, so strong
+    does NOT buy a finer table - weak gets the lean 3-step table, mid and
+    strong keep the design size. Falls back to the identical Python rule
+    when the helper is unavailable.
+
+    A NEGATIVE `level` MEANS "THIS MACHINE": the answer comes from the
+    hardware tier set with set_tier(), NOT from the argument (the helper
+    does the same, and the fallback resolves it through hw_tier() so both
+    sides agree).
+    """
+    try:
+        n = _shade_steps(base_steps)
+        lvl = int(level)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if lvl < 0:
+        lvl = hw_tier()
+        if lvl < 0:
+            lvl = 1             # unknown machine: the mid rung's rule
+    dll = None if _REFUSED else _load()
+    fn = (getattr(dll, "hookip_shade_steps_tier", None)
+          if dll is not None else None)
+    if fn is not None:
+        try:
+            return int(fn(lvl, n))
+        except (TypeError, ValueError, OverflowError):
+            _fault("native shade tier raised")
+    out = 3 if (lvl == 0 and n >= 4) else n
+    return 2 if out < 2 else (_SHADE_MAX_STEPS if out > _SHADE_MAX_STEPS
+                              else out)
+
+
+def _shade_clear():
+    """Drop every warm table (the test/proof seam for a cold lookup)."""
+    dll = None if _REFUSED else _load()
+    fn = getattr(dll, "hookip_shade_clear", None) if dll is not None else None
+    if fn is None:
+        return False
+    try:
+        fn()
+    except (TypeError, ValueError, OverflowError):
+        _fault("native shade clear raised")
+        return False
+    return True
+
+
+def spark_band(a_rgb, b_rgb):
+    """A 3-step R,G,B band for a gradient fill (`#rrggbb` strings, or None).
+
+    The packed-table reader: all nine bytes in ONE crossing, then slice and
+    format. The app's graph does NOT use this - its baseline is the plain
+    colour #1f2633 it always had, and an earlier 3-shade band silently
+    changed the picture. Kept as the packed-table export the suite tests.
+    Falls back to the identical Python arithmetic when the helper is
+    unavailable."""
+    table = None
+    if not _REFUSED:
+        try:
+            table = shades_packed(a_rgb, b_rgb, 3)
+        except ValueError:
+            table = None
+    if table is None:
+        try:
+            rgb3 = [_shade_py(a_rgb, b_rgb, k / 2.0) for k in range(3)]
+        except (TypeError, ValueError):
+            return None
+        return tuple("#%06x" % c for c in rgb3)
+    return tuple("#%06x" % ((table[k * 3] << 16) | (table[k * 3 + 1] << 8)
+                            | table[k * 3 + 2]) for k in range(3))
+
+
+def _ease_out01(t):
+    """Python fallback for the native table curve: 1 - (1-t)^3."""
+    try:
+        x = min(1.0, max(0.0, float(t)))
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    u = 1.0 - x
+    return 1.0 - u * u * u
+
+
+def _shade_py(from_rgb, to_rgb, t):
+    """One blended 0xRRGGBB shade - the EXACT arithmetic the DLL uses.
+
+    Round-half-up per channel on a 0..255 mix, with the curve clamped to
+    0..1 first. Kept byte-identical to _mix_channel() in the C++ so a source
+    run and a packaged run cannot animate different colours.
+    """
+    k = _ease_out01(t)
+    out = 0
+    for shift in (16, 8, 0):
+        a = (int(from_rgb) >> shift) & 0xFF
+        b = (int(to_rgb) >> shift) & 0xFF
+        v = a + (b - a) * k
+        ch = 0 if not v > 0.0 else (255 if v >= 255.0 else int(v + 0.5))
+        out |= ch << shift
+    return out
+
+
+def _shade_rgb_arg(value, name):
+    """Validate a 0xRRGGBB colour, or raise ValueError."""
+    try:
+        rgb = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{name} must be a 0xRRGGBB integer") from None
+    if not 0 <= rgb <= 0xFFFFFF:
+        raise ValueError(f"{name} must be a 0xRRGGBB integer")
+    return rgb
+
+
+# The DLL's documented clamp (HOOKIP_SHADE_MAX_STEPS); the Python path
+# applies the SAME rule so a table never has a different length by path.
+_SHADE_MAX_STEPS = 64
+
+
+def _shade_steps(steps):
+    try:
+        n = int(steps)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("steps must be an integer") from None
+    return 2 if n < 2 else (_SHADE_MAX_STEPS if n > _SHADE_MAX_STEPS else n)
+
+
+def shades(from_rgb, to_rgb, steps):
+    """PRE-REDRAW: the whole shade table in ONE call.
+
+    Returns a list of `steps` 0xRRGGBB ints, or None when the helper is not
+    available (the caller then builds the identical table with _shade_py).
+    Every colour is validated here, so a bad argument is the CALLER's
+    ValueError whichever path runs - never a silent zero table.
+    """
+    a = _shade_rgb_arg(from_rgb, "from_rgb")
+    b = _shade_rgb_arg(to_rgb, "to_rgb")
+    n = _shade_steps(steps)
+    # _load() (not the bare global): the first shade after startup must not
+    # report "native unavailable" just because nothing loaded the helper
+    # yet - the cold-start bug this file already fixed once for split_copy.
+    dll = None if _REFUSED else _load()
+    fn = getattr(dll, "hookip_shades_fill", None) if dll is not None else None
+    if fn is None:
+        return None
+    buf = (ctypes.c_uint32 * n)()
+    try:
+        got = int(fn(a, b, n, buf))
+    except (TypeError, ValueError, OverflowError):
+        _fault("native shade table raised")
+        return None
+    if got != n:
+        # a short/odd answer is a broken helper, not something to index past
+        _fault("native shade table returned the wrong length")
+        return None
+    return [int(buf[i]) for i in range(n)]
+
+
+def shade_at(from_rgb, to_rgb, t):
+    """REDRAW: the shade for ONE frame, or None when the helper is absent."""
+    a = _shade_rgb_arg(from_rgb, "from_rgb")
+    b = _shade_rgb_arg(to_rgb, "to_rgb")
+    dll = None if _REFUSED else _load()
+    fn = getattr(dll, "hookip_shade_at", None) if dll is not None else None
+    if fn is None:
+        return None
+    try:
+        f = float(t)
+    except (TypeError, ValueError, OverflowError):
+        return None                 # a bad t is the caller's, not the DLL's
+    try:
+        return int(fn(a, b, f)) & 0xFFFFFF
+    except (TypeError, ValueError, OverflowError):
+        _fault("native frame shade raised")
+        return None
+
+
+def shades_packed(from_rgb, to_rgb, steps):
+    """PRE-REDRAW for a pixel consumer: one bytes() of R,G,B per step.
+
+    The layout PhotoImage.put()/a canvas fill list wants, produced in C++
+    with no per-entry Python object. None when the helper is unavailable.
+    """
+    a = _shade_rgb_arg(from_rgb, "from_rgb")
+    b = _shade_rgb_arg(to_rgb, "to_rgb")
+    n = _shade_steps(steps)
+    dll = None if _REFUSED else _load()
+    fn = getattr(dll, "hookip_shades_pack", None) if dll is not None else None
+    if fn is None:
+        return None
+    buf = (ctypes.c_ubyte * (n * 3))()
+    try:
+        got = int(fn(a, b, n, buf, n * 3))
+    except (TypeError, ValueError, OverflowError):
+        _fault("native packed shade table raised")
+        return None
+    if got != n:
+        _fault("native packed shade table returned the wrong length")
+        return None
+    return bytes(buf)
 
 
 def fragment_chunk(data, chunk_size=2):
@@ -1361,3 +2083,215 @@ def fragment_chunk(data, chunk_size=2):
     _last_reason = ""
     _ok()
     return parts
+
+
+# THE SPARKLINE FRAME: the plot box cannot carry more points than this
+# (mirrors HOOKIP_SPARK_MAX_POINTS in native/hookip_native.h).
+_SPARK_MAX_POINTS = 512
+
+
+def _spark_flat(samples):
+    """The ring as one flat `array('f')` of (up, down, up, down, ...).
+
+    Measured: `array('f', [flattened list])` is 35 us for 720 samples, the
+    cheapest conversion this side can do - the tuple-of-tuples ring has to
+    become C floats once per frame for the native path to win (the Python
+    frame it replaces costs ~160 us). None on a bad/unconvertible ring so
+    the caller keeps the Python frame.
+    """
+    try:
+        flat = array.array("f", [v for pair in samples for v in pair])
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return flat if len(flat) >= 4 else None
+
+
+def spark_frame(samples, max_points, w, h, peak):
+    """PRE-REDRAW + REDRAW for the throughput graph: ONE call per frame.
+
+    `samples` is the stats ring (a sequence of (up, down) pairs), `w`/`h`
+    are the plot box in pixels (already minus the 8 px padding, exactly as
+    `_draw_spark` measures them) and `peak` is the caller's hysteresis
+    scale (>= 1).
+
+    Returns `(coords_up, coords_down)` - two flat `x, y, x, y, ...` float
+    lists ready for Tk's `create_line` - or None when the helper is
+    unavailable or refused (the caller then keeps its Python frame).
+    Never raises: a bad ring is the caller's fallback, not an app crash.
+    """
+    try:
+        n = len(samples)
+        target = int(max_points)
+        wf = float(w)
+        hf = float(h)
+        pk = float(peak)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if n < 2 or target <= 0 or n > _UINT32_MAX:
+        return None
+    dll = None if _REFUSED else _load()
+    fn = getattr(dll, "hookip_spark_frame", None) if dll is not None else None
+    if fn is None:
+        return None
+    flat = _spark_flat(samples)
+    if flat is None:
+        return None
+    cap = min(target, _SPARK_MAX_POINTS, n)
+    if cap <= 0:
+        return None
+    # `cast` to the array's own buffer: the array stays alive for the call,
+    # and the pointer costs ~1 us (a c_float array copy would cost 60+ us).
+    src = ctypes.cast(flat.buffer_info()[0], ctypes.POINTER(ctypes.c_float))
+    ou = (ctypes.c_double * (cap * 2))()
+    od = (ctypes.c_double * (cap * 2))()
+    try:
+        got = int(fn(src, n, target, wf, hf, pk, ou, od, cap))
+    except (TypeError, ValueError, OverflowError):
+        _fault("native spark frame raised")
+        return None
+    # ONE point is a VALID answer (a ring shorter than the target with a
+    # tiny target): the helper only refuses with 0. Treating 1 as a fault
+    # would blame the DLL for a caller's argument and - after repeated
+    # faults - retire a healthy helper. The caller's `len(coords) >= 4`
+    # check already skips drawing a one-point line.
+    if got < 1 or got > cap:
+        _fault("native spark frame returned a bad point count")
+        return None
+    # array('d').frombytes is the fast decode: ~5 us for 360 doubles vs
+    # ~26 us for list(ctypes_array).
+    stride = got * 2 * 8
+    cu = array.array("d")
+    cu.frombytes(ctypes.string_at(ou, stride))
+    cd = array.array("d")
+    cd.frombytes(ctypes.string_at(od, stride))
+    return list(cu), list(cd)
+
+
+def spark_peak(samples):
+    """The graph's scale: max(up, down) over the ring (contract parity).
+
+    NOT ROUTED BY THE APP: measured, the native scan is SLOWER than the
+    Python `max()` (54 us vs 38 us for 720 samples) because the ring has
+    to be flattened into a float buffer first - the flatten alone costs
+    more than the generator it would replace. The export stays for ABI
+    parity and the native tests, and is listed as unreached by api_report.
+
+    Returns a float (>= 0, always finite) or None when the helper is
+    unavailable or refused.
+    """
+    try:
+        n = len(samples)
+    except TypeError:
+        return None
+    if n <= 0 or n > _UINT32_MAX:
+        return None
+    dll = None if _REFUSED else _load()
+    fn = getattr(dll, "hookip_spark_peak", None) if dll is not None else None
+    if fn is None:
+        return None
+    flat = _spark_flat(samples)
+    if flat is None:
+        return None
+    src = ctypes.cast(flat.buffer_info()[0], ctypes.POINTER(ctypes.c_float))
+    try:
+        got = float(fn(src, n))
+    except (TypeError, ValueError, OverflowError):
+        _fault("native spark peak raised")
+        return None
+    return got if got >= 0.0 else 0.0
+
+
+# --- TAB LAYOUT: the Diagnostics column widths + sideways-bar verdict -------
+
+def _layout_cols_py(avail, check, result, details_min, details_want,
+                    details_cap, slack):
+    """THE PYTHON FALLBACK for hookip_layout_cols - the same formula.
+
+    app._fit_diag_cols' original inline math, kept here so a missing or
+    refusing helper produces the identical widths and verdict:
+      want  = max(details_min, min(details_want, details_cap))
+      share = max(details_min, avail - check - result - slack)
+      width = max(want, share)
+      fits  = (check + result + width) <= avail
+    Returns (check, result, width, fits) or None for an impossible ask.
+    """
+    try:
+        avail_i = int(avail)
+        check_i = int(check)
+        result_i = int(result)
+        dmin_i = int(details_min)
+        dwant_i = int(details_want)
+        dcap_i = int(details_cap)
+        slack_i = int(slack)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if (avail_i <= 0 or avail_i > _LAYOUT_MAX_DIM
+            or check_i < 0 or check_i > _LAYOUT_MAX_DIM
+            or result_i < 0 or result_i > _LAYOUT_MAX_DIM
+            or dmin_i < 0 or dmin_i > _LAYOUT_MAX_DIM
+            or dcap_i < 0 or dcap_i > _LAYOUT_MAX_DIM
+            or slack_i < 0 or slack_i > _LAYOUT_MAX_DIM):
+        return None
+    want = max(dmin_i, min(dwant_i, dcap_i))
+    share = max(dmin_i, avail_i - check_i - result_i - slack_i)
+    width = max(want, share)
+    return (check_i, result_i, width, (check_i + result_i + width) <= avail_i)
+
+
+def _layout_cols_native(avail, check, result, details_min, details_want,
+                        details_cap, slack):
+    """ONLY the helper: `(check, result, details, fits)` or None.
+
+    None means "the helper is unavailable, refused the ask, or raised" -
+    the caller then runs the Python fallback. Kept separate from
+    `layout_cols` so the parity tests can compare BOTH paths.
+    """
+    try:
+        avail_i = int(avail)
+        check_i = int(check)
+        result_i = int(result)
+        dmin_i = int(details_min)
+        dwant_i = int(details_want)
+        dcap_i = int(details_cap)
+        slack_i = int(slack)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if avail_i <= 0 or avail_i > _LAYOUT_MAX_DIM:
+        return None
+    dll = None if _REFUSED else _load()
+    fn = getattr(dll, "hookip_layout_cols", None) if dll is not None else None
+    if fn is None:
+        return None
+    widths = (ctypes.c_uint32 * 3)()
+    fits = ctypes.c_int32(0)
+    try:
+        ok = int(fn(avail_i, check_i, result_i, dmin_i, dwant_i, dcap_i,
+                    slack_i, widths, ctypes.byref(fits)))
+    except (TypeError, ValueError, OverflowError, ctypes.ArgumentError):
+        _fault("native layout fit raised")
+        return None
+    if ok == 1:
+        return (int(widths[0]), int(widths[1]), int(widths[2]),
+                bool(fits.value))
+    if ok != 0:
+        _fault("native layout fit returned a bad verdict")
+    return None
+
+
+def layout_cols(avail, check, result, details_min, details_want, details_cap,
+                slack):
+    """THE DIAGNOSTICS COLUMN FIT, computed natively with a Python fallback.
+
+    The table re-fits on every <Configure> and every streamed batch. The
+    native helper (`hookip_layout_cols`, Rust + C++ reference) returns
+    `(check, result, details, fits)`; when the DLL is missing, older or
+    refuses the ask (a null/zero/absurd dimension), the SAME formula runs
+    here (`_layout_cols_py`), so the layout can never change with the
+    helper's presence. Never raises: an impossible ask returns None.
+    """
+    got = _layout_cols_native(avail, check, result, details_min,
+                              details_want, details_cap, slack)
+    if got is not None:
+        return got
+    return _layout_cols_py(avail, check, result, details_min, details_want,
+                           details_cap, slack)

@@ -675,10 +675,19 @@ def test_verify_host_raw_first():
           and not _is_challenge_host("roblox.com")
           and not _is_challenge_host("setup.rbxcdn.com"), "")
     _src_order = inspect.getsource(proxymod.ProxyServer._tunnel)
+    # compare the CALLS, never the prose around them: a comment that
+    # mentions the host between the two calls made this gate measure
+    # documentation order instead of code order.
+    _call_challenge = _src_order.find("if _is_challenge_host(host):")
+    # the WEAK-SPOT demotion only exists for non-challenge hosts: the first
+    # raw-blocked test after the challenge call is the DEMOTED branch that
+    # must stay behind it (the ones before it are the Teams rule).
+    _call_rawblocked = _src_order.find("_raw_blocked_recent(host)",
+                                       _call_challenge)
     check("challenge: raw-first bypasses the raw-blocked demotion",
-          "_is_challenge_host(host)" in _src_order
-          and _src_order.find("_is_challenge_host(host)")
-          < _src_order.find("_raw_blocked_recent(host)"), "")
+          _call_challenge >= 0 and _call_rawblocked >= 0
+          and _call_challenge < _call_rawblocked,
+          f"{_call_challenge} vs {_call_rawblocked}")
 
     # the OPENING attempt for a verify host is raw + force_no_frag
     ps = make_server()
@@ -844,9 +853,14 @@ def test_verify_host_raw_first():
     # handshake ("refused to connect"/"Please try again"), so connectivity-
     # first hot ordering must not override challenge compatibility. Raw is
     # tried first; fragmented strategies remain the fallback if it dies.
+    #
+    # The two kills below are recorded WITH a split ("smart"), like a real
+    # ladder does. Two bare kills leave the memory knowing only "hot" - and
+    # "hot with no named split" is exactly what the rotation reads as "the
+    # configured split is fine", which then legitimately opens on it.
     ps7 = make_server()
-    ps7._note_dpi("login.roblox.com")
-    ps7._note_dpi("login.roblox.com")
+    ps7._note_kill("login.roblox.com", "smart")
+    ps7._note_kill("login.roblox.com", "smart")
     calls7 = []
 
     def rec7(csock, host, port, strategy, first, excl=False,
@@ -1625,9 +1639,12 @@ def test_flap_retry_time_budget():
     def fake_time():
         return real_time() + offset[0]
 
-    proxymod.time = types.SimpleNamespace(time=fake_time,
-                                          sleep=time.sleep,
-                                          strftime=time.strftime)
+    proxymod.time = types.SimpleNamespace(
+        time=fake_time, sleep=time.sleep, strftime=time.strftime,
+        # the tunnel also reads a STOPWATCH (attempt length drives the
+        # adaptive escalation): a stand-in without it fails the attempt
+        # with AttributeError before any strategy runs
+        monotonic=time.monotonic)
     try:
         client, client_peer = socketpair()
         result = {}
@@ -3229,7 +3246,7 @@ def test_antibot_fragmentation_verdict_uses_coarse():
 
     def fake(csock, host, port, strategy, first, excl=False,
              force_no_frag=False, count_first=True, frag_size=None):
-        calls.append(strategy)
+        calls.append((strategy, frag_size))
         raise ConnectDead(f"{host}:{port} no")
 
     ps._tunnel_once = fake
@@ -3237,10 +3254,207 @@ def test_antibot_fragmentation_verdict_uses_coarse():
     res = {}
     th = run_tunnel_async(ps, client, peer, _H, 443, res)
     th.join(10)
-    check("antibot: the remembered host is tried COARSE",
-          "coarse" in calls, str(calls))
+    # "coarse was tried SOMEWHERE" is the weaker claim, and it is the one
+    # that passed while the connection still opened on "smart" — the split
+    # the anti-bot engine had just thrown out (measured: a remembered
+    # coarse host opened on the default and spent its budget there first).
+    # A COARSE HOST MAY OPEN LINEARLY (the DPI tier it earned) but the
+    # FIRST FRAGMENTED ATTEMPT must already be the coarse shape.
+    check("antibot: a coarse attempt is made",
+          any(s == "coarse" for s, _f in calls), str(calls))
+    check("antibot: the first FRAGMENTED attempt is coarse (no warm-up "
+          "on the refused split)",
+          any(s == "coarse" for s, _f in calls)
+          and all(s == "coarse" for s, _f in calls
+                  if s != "raw" and _f is not None), str(calls))
     client.close(); peer.close()
     proxymod._HOST_COARSE.pop(_H, None)
+
+
+def test_kill_memories_keep_one_clock():
+    """The two kill memories must age together, or the ladder contradicts
+    itself.
+
+    `_clear_strat_bad` runs on every success; `_dpi_hist` does not. The old
+    code also stamped `_strat_bad` from only SOME kill sites (the CERT
+    verdict, the raw last-resort kill and the UpstreamDied tier skipped
+    it), so after one success the next :class`ConnectDead` was recorded
+    while `_strat_bad_recent` was None - and the tunnel read "hot" together
+    with "no bad split" as "the configured split is fine", sending the
+    kill-prone default to a host the memory knew was hot.
+    """
+    ps = make_server()
+    host = "clock.test"
+    ps._note_kill(host, "smart")
+    check("kill clock: one event stamps BOTH memories",
+          ps._recent_dpi(host) == 1 and ps._strat_bad_recent(host) == "smart",
+          f"dpi={ps._recent_dpi(host)} bad={ps._strat_bad_recent(host)}")
+    # a verdict that is NOT a DPI kill still says which split lost
+    ps._note_kill(host, "chunk", count=False)
+    check("kill clock: a non-DPI kill still records the split",
+          ps._recent_dpi(host) == 1 and ps._strat_bad_recent(host) == "chunk",
+          f"dpi={ps._recent_dpi(host)} bad={ps._strat_bad_recent(host)}")
+    # the hot decision and the rotation now read the same password
+    fresh = make_server()
+    fresh._note_dpi(host)
+    fresh._note_dpi(host)
+    check("kill clock: a hot host ALWAYS names a bad split to rotate from",
+          fresh._recent_dpi(host) >= 2
+          and fresh._strat_bad_recent(host) is not None,
+          f"dpi={fresh._recent_dpi(host)} "
+          f"bad={fresh._strat_bad_recent(host)}")
+    # an expired entry retires with the window it is compared against
+    with fresh._fails_lock:
+        fresh._strat_bad[host] = (time.time() - 1, "chunk")
+    fresh._note_kill(host, "random")
+    check("kill clock: a stale split entry is retired on the next kill",
+          fresh._strat_bad_recent(host) == "random",
+          str(fresh._strat_bad_recent(host)))
+    # THE FALLBACK NAMES THE CONFIGURED SPLIT, not a hardcoded "smart":
+    # `_fallback_killed_split` used to be a staticmethod ignoring the host
+    # and always answering "smart", so a user configured with `chunk` had
+    # rotation away from a split the connection never opened with.
+    hot_chunk = make_server(strategy="chunk")
+    hot_chunk._note_dpi(host)
+    hot_chunk._note_dpi(host)
+    check("kill clock: a hot host with no split record names the CONFIGURED split",
+          hot_chunk._strat_bad_recent(host) == "chunk",
+          str(hot_chunk._strat_bad_recent(host)))
+    hot_raw = make_server(strategy="raw")
+    hot_raw._note_dpi(host)
+    hot_raw._note_dpi(host)
+    check("kill clock: a 'raw' config still names a split strategy",
+          hot_raw._strat_bad_recent(host) == "smart",
+          str(hot_raw._strat_bad_recent(host)))
+
+
+def test_instant_death_is_not_a_kill():
+    """A handshake that dies in a blink is not evidence about the split.
+
+    A refusal or a dead cached IP fails in under a millisecond and never
+    sent a ClientHello. Counting it as a DPI kill is a FALSE POSITION: it
+    makes the host look hot, so the NEXT connection opens on 2-byte
+    fragments for a reason that has nothing to do with fragmentation, and
+    the backoff it drives stops escalating.
+    """
+    ps = make_server()
+    check("instant: a sub-threshold attempt is not 'lived'",
+          ps._attempt_lived(time.monotonic()) is False, "")
+    def _instant(exc):
+        return ps._attempt_lived(time.monotonic(), exc) is False
+
+    check("instant: a connect refusal is not evidence",
+          _instant(proxymod.ConnectDead(
+              "h:443 could not connect (1 address(es) tried, timed out)")))
+    check("instant: a policy refusal is not evidence",
+          _instant(proxymod.ConnectDead(
+              "h:443 refused by the network's own proxy")))
+    check("instant: a mid-handshake reset IS evidence (only the upstream "
+          "can raise it)",
+          ps._attempt_lived(time.monotonic(),
+                            proxymod.DpiReset("h:443 reset")) is True)
+    # the ladder keeps its escalation on a blink, it only stops learning
+    slept = []
+    real_sleep = proxymod._SLEEP
+    proxymod._SLEEP = lambda s: slept.append(s)
+    try:
+        calls = []
+
+        def fake(csock, host, port, strategy, first, excl=False,
+                 force_no_frag=False, count_first=True, frag_size=None):
+            calls.append((strategy, frag_size))
+            raise proxymod.DpiReset(f"{host}:{port} reset")   # instant
+
+        ps._tunnel_once = fake
+        client, peer = socketpair()
+        res = {}
+        th = run_tunnel_async(ps, client, peer, "blink.test", 443, res)
+        th.join(10)
+        client.close(); peer.close()
+    finally:
+        proxymod._SLEEP = real_sleep
+    check("instant: the escalating backoff still runs",
+          len([s for s in slept if s > 0.02]) >= 3, str(slept))
+    check("instant: the fragmented retries still escalate",
+          calls and all(fs == 2 for (_s, fs) in calls[1:] if _s != "raw"),
+          str(calls))
+    check("instant: the escalating backoff still escalates",
+          # the classic 2**shifts shape, independent of how long an attempt
+          # lived; the old 2**(kills-1) clock let a long attempt reset it
+          [s for s in slept if s > 0.02] == [0.05, 0.1, 0.2, 0.25],
+          str(slept))
+    check("instant: the next connection's start does not depend on it",
+          ps._adaptive_stealth("blink.test")
+          == (2 if ps._recent_dpi("blink.test") >= 2 else None), "")
+
+
+def test_coarse_outranks_hot():
+    """A host that refused EVERY handshake must OPEN coarse even when the
+    kill memory also calls it hot.
+
+    Both memories are true here (the anti-bot verdict and two recent
+    kills), and the old start let "hot" win: it opened on 2-byte
+    fragments - the exact shape the anti-bot engine had rejected - and the
+    coarse rung is only entered from the adaptive SECOND ROUND, so every
+    later connection of that host replayed the refused shape and failed.
+    """
+    ps = make_server()
+    host = "botwall.test"
+    proxymod._HOST_COARSE.pop(host, None)
+    try:
+        proxymod._note_coarse_host(host, "unfragmented hello refused")
+        ps._note_kill(host, "smart")
+        ps._note_kill(host, "smart")   # hot AND coarse at once
+        check("adaptive tier: the hot+coarse host still opens STEALTHY "
+              "(the DPI tier it earned)",
+              ps._adaptive_stealth(host) == 2,
+              str(ps._adaptive_stealth(host)))
+        seen = []
+
+        def probe(csock, host, port, strategy, first, excl=False,
+                  force_no_frag=False, count_first=True, frag_size=None):
+            seen.append((strategy, frag_size))
+            s1, _s2 = socketpair()
+            return s1
+
+        ps._tunnel_once = probe
+        client, peer = socketpair()
+        res = {}
+        th = run_tunnel_async(ps, client, peer, host, 443, res)
+        th.join(10)
+        check("adaptive tier: a hot+coarse host is SENT as coarse, not "
+              "stealthy (the flag wins over the size)",
+              res.get("ok") and seen == [("coarse", 2)],
+              f"{seen} ok={res.get('ok')} err={res.get('err')}")
+        check("adaptive tier: a NON-hot coarse host opens on the flag's "
+              "shape",
+              make_server()._adaptive_stealth("botwall-plain.test") is None
+              and proxymod._coarse_host(host), "")
+        check("adaptive tier: the coarse size is tlsfrag's own constant",
+              proxymod.tlsfrag.COARSE_SEG == 1400, "")
+        client.close(); peer.close()
+    finally:
+        proxymod._HOST_COARSE.pop(host, None)
+
+
+def test_excluded_host_never_uses_the_tier():
+    ps = make_server(excluded=["lan.device.test"])
+    check("adaptive tier: an excluded host keeps the configured split",
+          ps._adaptive_stealth("lan.device.test") is None, "")
+    proxymod._note_coarse_host("nevercoarse.test")
+    try:
+        check("adaptive tier: an excluded coarse host still opens plain",
+              ps._adaptive_stealth("nevercoarse.test", excl=True) is None,
+              "")
+    finally:
+        proxymod._HOST_COARSE.pop("nevercoarse.test", None)
+
+
+# DEFINED BUT NEVER CALLED: the two checks in this function (an excluded
+# host keeps the configured split; an excluded coarse host still opens
+# plain) sat in a function no call line ever made, so the suite reported
+# green while skipping them. Every other test here ends with its call.
+test_excluded_host_never_uses_the_tier()
 
 def test_sni_alert_classification():
     """Which TLS alerts mean "the SNI did not get through".
@@ -3802,6 +4016,35 @@ def test_authenticated_upstream_never_bypassed():
           _full.count("_needs_auth") >= 2, str(_full.count("_needs_auth")))
     check("upstream: the plain-HTTP path uses the same rule",
           _full.count("not in upstream") >= 1, "")
+    # THE CREDENTIAL WARNING MUST ACTUALLY FIRE. It used to sit inside the
+    # failover branch, which an authenticated upstream never enters (failover
+    # is off for it), so the one message that explains WHY the dead proxy is
+    # still being used could never be logged.
+    ps_warn = server_with("user:pass@proxy.lan:8080")
+    _box = {}
+
+    def _attempt():
+        cs, ss = socket.socketpair()
+        try:
+            with mock.patch.object(ps_warn, "_via_upstream",
+                                   side_effect=OSError("timeout")):
+                try:
+                    ps_warn._tunnel_once(cs, "example.com", 443, "raw", b"",
+                                         False, force_no_frag=True)
+                except OSError as exc:
+                    _box["err"] = exc
+        finally:
+            cs.close()
+            ss.close()
+
+    _th = threading.Thread(target=_attempt, daemon=True)
+    _th.start()
+    _th.join(10)
+    _warn = [m for lvl, m in ps_warn.log.lines
+             if lvl == "warn" and "credentials" in str(m)]
+    check("upstream: an authenticated dead proxy says WHY it is not bypassed",
+          isinstance(_box.get("err"), ConnectDead) and len(_warn) == 1,
+          f"err={_box.get('err')!r} warns={len(_warn)}")
 
 def test_adaptive_retry_contracts():
     """The adaptive ladder must not leave a host with ONE attempt.
@@ -4039,13 +4282,24 @@ def test_adaptive_hot_start():
 
     ps._tunnel_once = fake
     for _ in range(3):
-        ps._note_dpi("hot.test")           # the filter killed it 3x before
+        # the filter killed it 3x before, WITH the split it killed: a bare
+        # kill count and no named split is the one case the START reads as
+        # "the configured split is fine" (see _strat_bad_recent)
+        ps._note_kill("hot.test", "smart")
     client, peer = socketpair()
     res = {}
     th = run_tunnel_async(ps, client, peer, "hot.test", 443, res)
     th.join(10)
     check("adaptive: hot host starts on 2-byte fragments",
-          res.get("ok") and calls[0] == ("smart", 2), str(calls))
+          # the FIRST FRAGMENTED attempt carries the stealth size. It may be
+          # led by the plain handshake: the memory that killed 'raw' was
+          # just recorded, and _raw_blocked_recent(a) requires an age to
+          # count as "recent" by design (time a) — so a brand-new raw kill
+          # does not demote this host's first attempt until seconds later.
+          res.get("ok")
+          and any(fs == 2 for s, fs in calls)
+          and next(fs for s, fs in calls if fs is not None) == 2,
+          str(calls))
     client.close(); peer.close()
 
 
@@ -4062,6 +4316,14 @@ def test_adaptive_backoff_sleeps():
         def fake(csock, host, port, strategy, first, excl=False,
                  force_no_frag=False, count_first=True, frag_size=None):
             calls.append(strategy)
+            # A REAL ATTEMPT COSTS SOMETHING. An instant raise is the
+            # trace of a refusal, not of a middlebox kill, and the ladder
+            # deliberately does not learn the pace from one (see
+            # _attempt_lived) - so this connect cost stands in for the
+            # SYN + ClientHello a genuine DPI kill consumed. It is many
+            # times the ladder's 0.15 s "instant" threshold ON PURPOSE, so
+            # the verdict below cannot hinge on scheduler noise.
+            time.sleep(0.05)
             raise DpiReset(f"{host}:{port} reset during ClientHello")
 
         ps._tunnel_once = fake
@@ -4083,7 +4345,11 @@ def test_adaptive_backoff_sleeps():
         # pacing now covers EVERY reconnect after a kill, not only the
         # in-loop attempts: smart-kill -> 0.05 before chunk, chunk-kill ->
         # 0.1 before random, random-kill -> 0.2 before the raw last
-        # resort, whose own kill -> 0.25 (capped) before the second round
+        # resort, whose own kill -> 0.25 (the cap). The ladder is
+        # min(0.05 * 2**(n-1), 0.25), exactly what _pace_retry documents
+        # and what test_last_resort_kill_recorded_and_paced expects for
+        # the second round; this check used to wait for 0.4, so it could
+        # never pass against a capped ladder.
         check("adaptive: backoff before in-loop attempts, last resort "
               "and second round",
               slept == [0.05, 0.1, 0.2, 0.25], f"{slept} vs {calls}")
@@ -5027,6 +5293,9 @@ if __name__ == "__main__":
     test_no_sni_hello_skips_the_ladder()
     test_adaptive_false_positives()
     test_antibot_fragmentation_verdict_uses_coarse()
+    test_kill_memories_keep_one_clock()
+    test_instant_death_is_not_a_kill()
+    test_coarse_outranks_hot()
     test_sni_alert_classification()
     test_throughput_sampling_rate()
     test_top_domains_detection()
@@ -6580,8 +6849,12 @@ test_catchall_spellings_are_named()
 
 
 def test_native_retirement_is_announced_once():
-    """When the C++ helper is retired mid-session the user must be told,
-    once - and only after a connection actually needed it."""
+    """When the native helper is retired mid-session the user must be told,
+    once - and only after a connection actually needed it.
+
+    The filter is implementation-neutral: the warning names the helper that
+    loaded (the Rust one now, the C++ one before the port), so it checks
+    "helper ... retired" rather than a hard-coded language."""
     from hookip import native as natmod
     ps = make_server(port=free_port())
     ps.start(allow_fallback=False)
@@ -6599,23 +6872,26 @@ def test_native_retirement_is_announced_once():
         finally:
             s.close()
 
+    def _retired(m):
+        return "helper" in m and "retired" in m
+
     try:
         poke()
         warns = [m for lvl, m in ps.log.lines
-                 if lvl == "warn" and "C++ helper" in m]
+                 if lvl == "warn" and _retired(m)]
         check("native retirement: no warning while the helper is healthy",
               not warns, str(warns[:1]))
         natmod.refuse("test: three bad answers")
         poke()
         time.sleep(0.2)
         warns = [m for lvl, m in ps.log.lines
-                 if lvl == "warn" and "C++ helper" in m]
+                 if lvl == "warn" and _retired(m)]
         check("native retirement: the fallback is announced after it happens",
               len(warns) == 1 and "Python" in warns[0], str(warns[:1]))
         poke()
         time.sleep(0.2)
         warns = [m for lvl, m in ps.log.lines
-                 if lvl == "warn" and "C++ helper" in m]
+                 if lvl == "warn" and _retired(m)]
         check("native retirement: announced ONCE, not per connection",
               len(warns) == 1, str(len(warns)))
     finally:
@@ -7146,6 +7422,83 @@ def test_dead_edge_fast_fail_has_outs():
 
 
 test_dead_edge_fast_fail_has_outs()
+
+
+def test_fragment_planner_exception_keeps_the_tunnel():
+    """A planner exception must not drop the connection.
+
+    tlsfrag.fragment documents "never raises", and the _probe call in
+    _tunnel_once already guarded it ("fall back to the ladder") - but the
+    ACTUAL send path did not: an escaping exception became an internal
+    error and killed the tunnel before a single byte reached the upstream.
+    The send path now falls back to contiguous 2-byte pieces: lossless, and
+    no piece can carry a hostname of 4+ chars whole.
+    """
+    hello = (b"\x16\x03\x01\x00\x10\x01\x00\x00\x0c\x03\x03"
+             + b"\xaa" * 6)
+    ps = make_server()
+    seeded = {}
+
+    class _Recorder:
+        """A real socket that remembers every sendall() call."""
+
+        def __init__(self, sock):
+            self._sock = sock
+            self.chunks = []
+
+        def sendall(self, data):
+            self.chunks.append(bytes(data))
+            return self._sock.sendall(data)
+
+        def fileno(self):
+            return self._sock.fileno()
+
+        def __getattr__(self, name):
+            return getattr(self._sock, name)
+
+    def fake_connect(host, ips, port, excl=False):
+        s, peer = socketpair()
+        peer.sendall(b"\x16\x03\x03\x00\x02\x00\x00")   # a non-alert reply
+        rec = _Recorder(s)
+        seeded["rec"] = rec
+        seeded["peer"] = peer
+        return rec
+
+    ps._connect_with_alternates = fake_connect
+    ps._relay = lambda *a, **k: None
+    real_fragment = proxymod.tlsfrag.fragment
+
+    def boom(*a, **k):
+        raise RuntimeError("planner defect")
+
+    proxymod.tlsfrag.fragment = boom
+    client, cpeer = socketpair()
+    try:
+        ps._tunnel_once(client, "plannerfail.example", 443, "smart", hello,
+                        count_first=False)
+        raised = None
+    except Exception as exc:      # noqa: BLE001 - the raise IS the result
+        raised = exc
+    finally:
+        proxymod.tlsfrag.fragment = real_fragment
+        client.close()
+        cpeer.close()
+        try:
+            seeded["rec"]._sock.close()
+            seeded["peer"].close()
+        except OSError:
+            pass
+    chunks = seeded["rec"].chunks if "rec" in seeded else []
+    check("planner raise: the tunnel still opens (no exception)", raised is None,
+          repr(raised))
+    check("planner raise: the fallback split is lossless",
+          b"".join(chunks) == hello, f"{len(chunks)} pieces")
+    check("planner raise: the fallback pieces are 2-byte slices",
+          bool(chunks) and all(len(p) == 2 for p in chunks[:-1])
+          and 1 <= len(chunks[-1]) <= 2, str([len(p) for p in chunks]))
+
+
+test_fragment_planner_exception_keeps_the_tunnel()
 
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")

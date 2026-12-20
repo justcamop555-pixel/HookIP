@@ -24,7 +24,7 @@ import sys
 import tempfile
 import time
 
-REPO = r"C:\Users\justc\OneDrive\Desktop\SNIper\HookIP"
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 getattr(sys.stdout, "reconfigure", lambda **k: None)(
     encoding="utf-8", errors="replace")
@@ -33,6 +33,9 @@ import tkinter as tk                                      # noqa: E402
 from typing import Any                                     # noqa: E402
 
 from hookip import app as appmod, config                  # noqa: E402
+
+from _sandbox import stub_update_check as _stub_update_check  # noqa: E402
+_stub_update_check()   # no real GitHub call from the 6 s quiet check
 
 # The battery's idempotence guard destroys Tk objects it
 # decides a suite created; a live-window suite must keep
@@ -198,6 +201,20 @@ def test_layout_every_tab_at_laptop_and_desktop_widths():
                         # their own Toplevel positioned beside the pointer
                         # (often past the window edge on purpose), so it is
                         # walked past, not measured against this window.
+                        #
+                        # AND NO OTHER TOP-LEVEL IS THIS WINDOW'S LAYOUT.
+                        # A peer suite leaves a real Toplevel behind (a
+                        # toast, a preview, a picker); it is a CHILD of
+                        # `root`, so `prefix` matched it and its position
+                        # was measured against THIS window's right edge.
+                        # Measured: one stray window at x=900 made all five
+                        # tabs report
+                        # "Toplevel+226px ... Button+202px", and the suite
+                        # passed 26/26 when run alone - a pure ORDER
+                        # dependency. A Toplevel is never an in-window
+                        # control, whatever its class name.
+                        if "toplevel" in str(k).lower():
+                            continue
                         if str(k).startswith(f"{prefix}.!toplevel"):
                             continue
                         stack.append(k)

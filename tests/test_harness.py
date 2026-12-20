@@ -326,8 +326,46 @@ if shutil.which("npx") or shutil.which("npx.cmd"):
 else:
     print("SKIP test_types evidence guard: no npx/node on PATH")
 
+def test_no_absolute_checkout_paths():
+    """A suite must find the repo from its OWN __file__, not a machine path.
+
+    Measured: 17 suites hard-coded `C:\\Users\\<maintainer>\\...\\HookIP`
+    in `sys.path.insert` / `REPO` / `ROOT`. `run_all.py` starts each suite
+    with cwd=ROOT but sys.path[0] is the SCRIPT's folder (tests/), and its
+    PYTHONPATH carries only _netblock/_keyiso - so on any clone at another
+    path (CONTRIBUTING: "git clone ... anywhere") those imports failed and
+    the battery's own suites could not run. The gate: no `tests/*.py` may
+    name a checkout path under a user-profile folder."""
+    import re
+    pat = re.compile(
+        r"[A-Za-z]:\\?Users\\?[^\"'\s]+.*?HookIP"            # C:\Users\x\...\HookIP
+        r"|(?:/Users/|/home/)[^\"'\s]+/[^\"'\s]*HookIP")     # POSIX clones
+    bad = []
+    for name in sorted(os.listdir(HERE)):
+        if not name.endswith(".py") or name == os.path.basename(__file__):
+            continue
+        p = os.path.join(HERE, name)
+        try:
+            txt = open(p, encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        for i, line in enumerate(txt.splitlines(), 1):
+            s = line.strip()
+            if s.startswith("#") or "sys.path" in s or "REPO" in s \
+                    or "ROOT" in s or "Popen" in s or "run(" in s:
+                if pat.search(line):
+                    bad.append(f"{name}:{i}")
+    check("no tests/*.py hard-codes a checkout path under a user profile",
+          not bad, ", ".join(bad[:5]))
+    # the check itself sees a planted path: the pattern is not vacuous
+    check("the checkout-path pattern matches a planted path",
+          bool(pat.search('sys.path.insert(0, r"C:\\Users\\x\\Desktop\\HookIP")'))
+          and bool(pat.search('REPO = "/home/ci/HookIP"')), "")
+
+
 for fn in (test_summary_parsing, test_summary_integrity, test_timeout_path,
-           test_no_match, test_suites_exist, test_wpad_restore_uses_wininet):
+           test_no_match, test_suites_exist, test_wpad_restore_uses_wininet,
+           test_no_absolute_checkout_paths):
     fn()
 
 print()

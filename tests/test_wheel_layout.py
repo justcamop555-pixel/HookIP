@@ -41,6 +41,9 @@ import tkinter as tk
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from _sandbox import isolate_app_dir as _isolate_app_dir      # noqa: E402
+
+_isolate_app_dir("wheel_layout")   # App() must never read the REAL settings
 from hookip import app as appmod                              # noqa: E402
 from hookip import diagui                                      # noqa: E402
 
@@ -349,8 +352,14 @@ def main():
 
     # ---- BUG 4: compact is decided in Tk's own (logical) units --------
     src_prof = inspect.getsource(appmod._display_profile)
-    check("bug4: the compact rule divides by the DPI scale",
-          "logical_h" in src_prof and "work_h / scale" in src_prof, "")
+    # The compact rule is expressed as "will the window this plan launches
+    # fit the dashboard" (measured need: 674 px), which reaches the same
+    # answers the older logical-space rule was reaching for, but without
+    # dividing the work area by the scale.
+    _src_prof = src_prof
+    check("bug4: the compact rule is decided by the launched height",
+          "_full_launch_h" in _src_prof
+          and "_DASH_FULL_LAYOUT_H" in _src_prof, "")
 
     # the reported laptop class: physical size that FITS, logical space
     # that does not. At the default 125%/150% Windows scaling these must
@@ -369,19 +378,24 @@ def main():
           not plan["compact"], f"compact={plan['compact']}")
 
     # ---- no desktop loses the scroll layout it used to have -----------
-    # A dashboard that is NOT in compact mode needs ~640 logical px. Any
-    # combination that leaves less must therefore be compact - otherwise
-    # the fixed stack clips with nothing to scroll it.
+    # The requirement is measured, not a logical round number: the dashboard
+    # needs a 674 px window (507 px canvas + 167 px of header/tabs/status
+    # bar). Whatever work area or scale produces a launch height under that
+    # MUST get the scroll layout. The old logical-620 test was both too
+    # strict (it flagged a 680 px launch that fits) and too loose (it let a
+    # 1366x768 laptop launch a 668 px window with the full stack).
     clipped = []
     tested = 0
     for scale in (1.0, 1.25, 1.5, 1.75, 2.0):
         for ph in (600, 720, 768, 900, 1080, 1440, 2160):
-            tested += 1
-            plan = appmod._display_profile(work_w=int(1920 / scale),
-                                           work_h=ph - 40, scale=scale)
-            logical = (ph - 40) / scale
-            if (not plan["compact"]) and logical < 620:
-                clipped.append(f"{ph}px@{scale:.2f} (logical {logical:.0f})")
+            for pw in (1920, 1366, 3840):
+                tested += 1
+                plan = appmod._display_profile(int(pw / scale),
+                                               ph - 40, scale)
+                if (not plan["compact"]) and plan["default_h"] < 674:
+                    clipped.append(
+                        f"{pw}x{ph}@{scale:.2f} "
+                        f"(launch {plan['default_h']})")
     check(f"bug4: no screen/scaling clips the dashboard ({tested} combos)",
           not clipped, ", ".join(clipped[:4]))
 

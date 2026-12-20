@@ -11,7 +11,7 @@ import os
 import sys
 import tempfile
 
-REPO = r"C:\Users\justc\OneDrive\Desktop\SNIper\HookIP"
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 getattr(sys.stdout, "reconfigure", lambda **k: None)(
     encoding="utf-8", errors="replace")

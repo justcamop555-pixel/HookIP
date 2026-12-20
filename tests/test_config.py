@@ -41,6 +41,34 @@ def redirect():
             mock.patch.object(cfgmod, "APP_DIR", d))
 
 
+# A SUITE MAY NEVER RESOLVE THE USER'S REAL PATH. If a check forgets to
+# wrap itself in redirect(), `Config.load()` silently reads and
+# QUARANTINES the live %LOCALAPPDATA%\HookIP\settings.json - measured: a
+# diagnostic run against the real path moved that file aside and a later
+# `os.replace` overwrote the copy. The check has to happen AT LOAD TIME
+# (redirect() is called before its patches are active, so testing there
+# only reported false positives). Fail loudly instead: a load outside the
+# sandbox is a bug in the check, not a harness detail.
+_REAL_LOAD = Config.load.__func__
+# the app folder this process really runs from, captured before any patch
+_REAL_DIR = os.path.dirname(os.path.abspath(str(cfgmod.SETTINGS_PATH)))
+_TEMP_ROOT = os.path.abspath(tempfile.gettempdir()).lower()
+
+
+def _sandboxed_load(cls, *a, **k):
+    _path = os.path.abspath(str(cfgmod.SETTINGS_PATH))
+    _dir = os.path.dirname(_path)
+    # any temp directory is a sandbox; the app's own folder never is
+    if _dir.lower() == _REAL_DIR.lower() or \
+            not _dir.lower().startswith(_TEMP_ROOT):
+        check(f"config sandbox: a load ran outside it ({_path})", False)
+    return _REAL_LOAD(cls, *a, **k)
+
+
+# the assignment is deliberate (a test-only wrapper), hence the ignore
+Config.load = classmethod(_sandboxed_load)  # type: ignore[misc]
+
+
 def cleanup():
     try:
         _sh.rmtree(d, ignore_errors=True)
@@ -90,6 +118,49 @@ with p1, p2:
               and (c3.quarantine_path == _base
                    or c3.quarantine_path == _stem + ".1"),
               str(c3.quarantine_path))
+
+        # THE RACE THE OLD CODE LOST. It scanned for a free name with
+        # os.path.exists and then os.replace'd onto it - so anything that
+        # appeared at the chosen name in that gap was DESTROYED, including
+        # the earlier .bad the method promises never to overwrite. Here a
+        # rival claims every candidate the instant it is picked, and the
+        # method must still land on a name of its own.
+        import threading as _th
+        _racer_dir = tempfile.mkdtemp()
+        try:
+            _rs = os.path.join(_racer_dir, "settings.json")
+            with open(_rs, "w", encoding="utf-8") as fh:
+                fh.write("HKCFG1:raced-blob!!!")
+            _real_open = os.open
+            _raced = []
+
+            def _hostile_open(path, flags, *a, **k):
+                # squatter grabs the name just BEFORE it is created
+                if not _raced and "settings.json.bad" in str(path) \
+                        and (flags & os.O_EXCL):
+                    _raced.append(path)
+                    with open(path, "w", encoding="utf-8") as fh:
+                        fh.write("SQUATTER")
+                return _real_open(path, flags, *a, **k)
+
+            with mock.patch.object(cfgmod, "SETTINGS_PATH", _rs), \
+                    mock.patch.object(cfgmod, "APP_DIR", _racer_dir), \
+                    mock.patch.object(cfgmod.os, "open", _hostile_open):
+                cr = Config.load()
+            check("quarantine: a name taken mid-scan is skipped, not clobbered",
+                  cr.quarantined and bool(cr.quarantine_path)
+                  and os.path.basename(cr.quarantine_path) != "settings.json.bad",
+                  str(cr.quarantine_path))
+            _squat = os.path.join(_racer_dir, "settings.json.bad")
+            check("quarantine: the squatter's file survives untouched",
+                  os.path.isfile(_squat)
+                  and open(_squat, encoding="utf-8").read() == "SQUATTER", "")
+            check("quarantine: the broken settings really moved aside",
+                  cr.quarantine_path is not None
+                  and open(cr.quarantine_path, encoding="utf-8").read()
+                  .startswith("HKCFG1:raced-blob"), "")
+        finally:
+            _sh.rmtree(_racer_dir, ignore_errors=True)
     else:
         print("SKIP quarantine-of-encrypted checks (non-Windows)")
 

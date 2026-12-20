@@ -6,7 +6,8 @@ over-greedy rule destroyed TimeoutError). They must never regress.
 """
 import sys
 
-sys.path.insert(0, r"C:\Users\justc\OneDrive\Desktop\SNIper\HookIP")
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from hookip import diagscrub as D  # noqa: E402
 

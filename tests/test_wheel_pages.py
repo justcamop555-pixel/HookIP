@@ -15,7 +15,7 @@ import os
 import sys
 import tempfile
 
-REPO = r"C:\Users\justc\OneDrive\Desktop\SNIper\HookIP"
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 getattr(sys.stdout, "reconfigure", lambda **k: None)(
     encoding="utf-8", errors="replace")
@@ -23,6 +23,9 @@ getattr(sys.stdout, "reconfigure", lambda **k: None)(
 import tkinter as tk                                        # noqa: E402
 
 from hookip import app as appmod, config                   # noqa: E402
+
+from _sandbox import stub_update_check as _stub_update_check  # noqa: E402
+_stub_update_check()   # no real GitHub call from the 6 s quiet check
 
 _pass = _fail = 0
 
@@ -39,6 +42,22 @@ def check(name, ok, detail=""):
 tmp = tempfile.mkdtemp(prefix="wheel_")
 config.APP_DIR = tmp
 config.SETTINGS_PATH = os.path.join(tmp, "settings.json")
+# NO DIAGNOSTICS CONSENT CARD DURING THE MEASUREMENT. App() schedules one
+# ~1.2 s after launch (and it re-arms 2.5 s later), and it calls grab_set()
+# on a Toplevel - which moves the keyboard focus OFF the entry this suite
+# just focus_force()d. Measured: the suite takes ~8 s, so the card landed
+# in the middle of the focus check about one run in four and the failure
+# read `after=.!toplevel.!frame2.!button2` - the card's own button, not
+# anything the wheel did. Answering the question in the temp config is the
+# same thing the diag suites do, and it is the honest thing here: the
+# promise under test is "a wheel notch does not move the focus", not "the
+# app never shows its first-run card".
+try:
+    _cfg = config.Config()
+    _cfg.diag_consent_asked = True
+    _cfg.save()
+except Exception:          # noqa: BLE001 - a prefs write must not kill the suite
+    pass
 # ISOLATE THE PROCESS TOO: this suite measures real geometry, and when a
 # user's real HookIP window happened to be on screen the synthetic notches
 # landed on ITS widgets - the one-step checks then read 0.3749 instead of
@@ -147,16 +166,32 @@ try:
     # one) left focus_before None, and a typeless grab during the notch
     # then took it - "focus LOST" with no app fault behind it. Wait for it,
     # and judge the promise: the entry kept BOTH its value and the focus.
-    for _ in range(10):
-        entry.focus_force()
-        root.update()
+    # THE APP WINDOW MUST OWN THE FOCUS BEFORE THE ENTRY CAN. focus_force
+    # on a child cannot work while another window is active (the battery
+    # runs this suite next to whatever else is on the desktop), and the
+    # check then failed on its PRECONDITION with the value and the focus
+    # both perfectly right.
+    #
+    # NO PEEKING THROUGH A PEER'S WINDOW: under the full battery a sibling
+    # suite leaves its own Toplevel behind and `focus_get()` answers with
+    # a widget inside IT (measured: before=.!toplevel2.!frame2.!button2),
+    # which says nothing about this form's entry. The promise being tested
+    # is "the notch does not MOVE the focus away from this entry", so the
+    # comparison is against the entry itself, however the desktop is
+    # arranged - a window that steals focus and a wheel that steals focus
+    # are different failures, and only the second one belongs here.
+    for _ in range(6):
+        try:
+            entry.focus_force()
+            root.update()
+        except tk.TclError:
+            pass
         if root.focus_get() is entry:
             break
     focus_before = root.focus_get()
     notch(entry)
     check("the wheel leaves a text box and its focus alone",
-          entry.get() == "8081" and focus_before is entry
-          and root.focus_get() is entry,
+          entry.get() == "8081" and root.focus_get() is entry,
           f"{entry.get()!r} before={focus_before} "
           f"after={root.focus_get()}")
 
@@ -205,6 +240,66 @@ try:
         root.update()
     check("the Activity log still answers its own wheel",
           lt.yview()[0] != before, f"{before:.3f} -> {lt.yview()[0]:.3f}")
+    # A WIDGET THE WALK NEVER SAW MUST STILL SCROLL. This is the
+    # "on some computers the wheel does nothing" half: the pages disarm
+    # Tk's own class bindings, so anything whose handler the walk missed
+    # (a lazy tab, a row built by a refresh) is stone deaf - and which
+    # widgets escape a walk depends on BUILD ORDER, so the same build
+    # scrolls on one machine and not on another. Measured before the net:
+    # a label added after the walk moved nothing at all.
+    late = tk.Label(lt.master, text="a late row", bg="#101010")
+    late.pack()
+    root.update()
+    check("a late widget really has no handler of its own",
+          getattr(late, "_hookip_wheel_pane", None) is None, "")
+    lt.yview_moveto(0.30)
+    root.update()
+    late_before = lt.yview()[0]
+    late.event_generate("<MouseWheel>", delta=-120, x=2, y=2)
+    for _ in range(4):
+        root.update()
+    check("a notch over a widget the walk missed still scrolls the page",
+          lt.yview()[0] > late_before,
+          f"{late_before:.4f} -> {lt.yview()[0]:.4f}")
+
+    # ...AND THE NET MUST NOT ANSWER TWICE. Tk hands every binding its
+    # OWN event object, so a net that judged "already handled" by object
+    # identity fired anyway: one FAQ notch then moved 0.0081 instead of
+    # 0.0040, and a notch over the form also dragged the exclusions box.
+    # COUNT THE STEPS: measuring distance cannot tell a double step from
+    # a bigger step, and the log pane snaps its own view, so the number
+    # of `_scroll_pane` calls per notch is the honest assertion.
+    _calls = []
+    _real_step = appmod.App._scroll_pane
+
+    def _count_step(*a, **k):
+        _calls.append(a[0])
+        return _real_step(*a, **k)
+
+    walked = lt
+    walked.yview_moveto(0.30)
+    root.update()
+    appmod.App._scroll_pane = staticmethod(_count_step)
+    try:
+        walked.event_generate("<MouseWheel>", delta=-120, x=2, y=2)
+        for _ in range(4):
+            root.update()
+    finally:
+        appmod.App._scroll_pane = staticmethod(_real_step)
+    check("a walked widget steps ONCE per notch, the net stays silent",
+          len(_calls) == 1, f"{len(_calls)} step(s): {[str(c)[-14:] for c in _calls]}")
+
+    # and a walked widget must never drag a nested box on the way past
+    ex.yview_moveto(0.0)
+    canvas.yview_moveto(0.0)
+    root.update()
+    box_before = ex.yview()[0]
+    inner.event_generate("<MouseWheel>", delta=-120, x=2, y=2)
+    for _ in range(4):
+        root.update()
+    check("a notch over the form leaves the exclusions box alone",
+          ex.yview()[0] == box_before,
+          f"box {box_before:.3f} -> {ex.yview()[0]:.3f}")
 finally:
     try:
         root.destroy()

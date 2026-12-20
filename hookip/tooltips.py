@@ -53,6 +53,27 @@ _PARKED = []
 # tipped and verifies each one exists in the real, built tree.
 _ALL_TIPS = []
 
+# THE VISIBLE-TIP REGISTRY: at most ONE tooltip may be on screen at a time.
+#
+# The user's report: "two conflict for tooltips at same time", with a
+# screenshot showing the Settings-form box beside the Verbose-log one. Each
+# tipper hid only ITS OWN window, so a tip could stay up while a different
+# control showed its own - and nothing in the app could even tell, because
+# no list of visible tips existed. Two causes were measured here:
+#
+#  1. A tip on a CONTAINER (a Frame/Canvas that holds many controls) is
+#     never hidden when the pointer moves onto a control inside it:
+#     _pointer_inside() walks the master chain, so every descendant point
+#     answers "still inside" and _hide() returns early. Measured: the
+#     container tip stayed up next to the child's tip.
+#  2. A tip withdrawn for another reason (a tab switch, a Stop, a rebuilt
+#     pane) can be re-shown while a neighbour's tip is already up.
+#
+# The registry makes the rule global instead of per-instance: showing a tip
+# first takes down whoever was up, whichever system owns it (Tooltip,
+# TreeviewTips, NotebookTips).
+_VISIBLE_TIP = []          # [owner] - the single tip allowed on screen
+
 # a tip must be readable: it may be dismissed by a real pointer exit or a
 # click, never by a 1-pixel drift half a second after it appeared
 _TIP_MIN_VISIBLE_S = 0.6
@@ -234,6 +255,195 @@ def _tip_follow(tip, px, py, flipped):
         pass
 
 
+def _claim_tip(owner):
+    """Announce that `owner` is about to show a tip; take the old one down.
+
+    THE ONE-TIP RULE (see _VISIBLE_TIP). Showing a tip must first remove
+    whatever else is on screen, whichever system owns it, because the user
+    reported two boxes at once and nothing in the app knew. Best effort and
+    never raises: a tip is never worth an exception.
+    """
+    old = None
+    try:
+        old = _VISIBLE_TIP[0] if _VISIBLE_TIP else None
+        if old is owner:
+            old = None
+        _VISIBLE_TIP[:] = [owner]
+    except Exception:      # noqa: BLE001 - bookkeeping only
+        old = None
+    if old is not None:
+        try:
+            old._hide_foreign()
+        except Exception:      # noqa: BLE001 - a dying tip must not break us
+            pass
+
+
+def _release_tip(owner):
+    """`owner` no longer owns the screen (it hid, or it was replaced)."""
+    try:
+        if _VISIBLE_TIP and _VISIBLE_TIP[0] is owner:
+            _VISIBLE_TIP.clear()
+    except Exception:      # noqa: BLE001
+        pass
+
+
+def visible_tip_owners():
+    """The tip owner currently allowed on screen ([] when none).
+
+    Used by the regression tests and Diagnostics: before this existed
+    there was no way to even ASK whether two tips were up.
+    """
+    return list(_VISIBLE_TIP)
+
+
+def _visible_reset():
+    """Forget the current owner (teardown and tests). Never raises."""
+    try:
+        _VISIBLE_TIP.clear()
+    except Exception:      # noqa: BLE001
+        pass
+
+
+def _tip_pointer_target(widget, x, y):
+    """The DEEPEST widget under (x, y) that carries a tip of its own.
+
+    A tip on a CONTAINER must step aside when the pointer reaches a control
+    inside it THAT HAS ITS OWN TIP; otherwise the container's tip stays up
+    while the control's appears beside it (the reported two-tip picture).
+    Returns None when the deepest tipper IS `widget` or there is no tipper
+    inside: an ordinary internal crossing (the number label packed inside a
+    stat card) must still keep the card's tip alive.
+
+    ALSO returns None when the hit test cannot answer (an unmapped/fully
+    transparent window, a display race): "I cannot tell" must never be read
+    as "a different tip is here", or a tip would vanish for no reason.
+    """
+    try:
+        under = widget.winfo_containing(int(x), int(y))
+    except Exception:      # noqa: BLE001 - no pointer, keep the tip
+        return None
+    if under is None:
+        return None        # cannot tell - never treat that as a tipped child
+    w = under
+    while w is not None and w is not widget:
+        if getattr(w, "_hookip_tooltip", None) is not None:
+            return w
+        w = getattr(w, "master", None)
+    return None
+
+
+# A "SCROLL SURFACE" TIP answers for the PAGE, not for a control: it exists so
+# the blank field between rows explains how the form moves. Unlike a normal
+# container tip (a stat card explaining itself while the number inside stays
+# inside), a scroll-surface tip must ALSO step aside when the pointer is over
+# any OTHER layout container - a column frame, a row frame, a section - even
+# one that carries no tip of its own. Otherwise the page hint fired while the
+# user was reading the right-hand settings column: measured on the reported
+# picture, the circled spot sat on `.frame2` (the right column, which holds
+# "Log retention" and friends but is itself untipped), so the ONLY tip that
+# could answer was the Settings-form one - a box about wheel scrolling,
+# floating over empty space beside a setting the user was hovering.
+_SCROLL_SURFACE_ATTR = "_hookip_tip_scroll_surface"
+
+
+def mark_scroll_surface(widget):
+    """Declare `widget`'s tip as the page-scroll hint (see above)."""
+    try:
+        setattr(widget, _SCROLL_SURFACE_ATTR, True)
+    except Exception:      # noqa: BLE001 - a marker is never worth raising
+        pass
+    return widget
+
+
+def _is_scroll_surface(widget):
+    """Is this widget's tip the page-level scroll hint?"""
+    return bool(getattr(widget, _SCROLL_SURFACE_ATTR, False))
+
+
+def _tip_claim_container(widget, x, y, surface=None):
+    """For a SCROLL-SURFACE tip: is the pointer inside a SIBLING COLUMN?
+
+    THE RULE, and why it is this narrow. The page hint exists to explain how
+    the page scrolls; it must therefore remain REACHABLE. In the Settings
+    form the scrolling content (`.frame`) covers the canvas COMPLETELY -
+    measured: 777x594 of inner content in a 777x537 viewport, 0 px2 of bare
+    canvas - so "step aside for any container" would delete the hint
+    outright, which is worse than the bug it fixes.
+
+    What the report actually circled is different: the RIGHT-HAND COLUMN
+    (`.frame2`), a SIBLING of the left column inside the two-column layout.
+    That frame holds real settings but carries no tip of its own, so the only
+    box that could answer was the page hint - floating over a setting the
+    user was reading.
+
+    So a scroll-surface tip steps aside exactly when the pointer is inside a
+    container that is a COLUMN: a sibling of another container, i.e. one of
+    several side-by-side panels. Inside such a column the hint is noise. On
+    the scrolling surface itself (and over the ordinary full-width rows that
+    tile it) the hint still answers, so it stays reachable.
+
+    Returns the column, or None. None also when the hit test cannot answer:
+    "I cannot tell" must never hide the hint.
+    """
+    try:
+        under = widget.winfo_containing(int(x), int(y))
+    except Exception:      # noqa: BLE001 - no pointer, keep the tip
+        return None
+    if under is None:
+        return None        # cannot tell - keep the hint
+    stop = surface if surface is not None else widget
+    w = under
+    while w is not None and w is not stop:
+        if getattr(w, "_hookip_tooltip", None) is not None:
+            return None                # a tipped child owns the hover already
+        if _is_column(w):
+            return w
+        w = getattr(w, "master", None)
+    return None
+
+
+def _is_column(w):
+    """Is `w` one column of a side-by-side layout?
+
+    True when `w`'s master packs/places/grids at least one SIBLING of the
+    same kind beside it - the two-column Settings form and any future
+    multi-panel page. A frame that is alone in its master (every ordinary
+    row, the single scrolling content frame) is NOT a column: the page hint
+    must keep answering there or it becomes unreachable.
+    """
+    try:
+        if not isinstance(w, (tk.Frame, tk.Canvas)):
+            return False
+        master = getattr(w, "master", None)
+        if master is None:
+            return False
+        if not w.winfo_ismapped():
+            return False
+        siblings = [c for c in master.winfo_children()
+                    if c is not w and type(c) is type(w)
+                    and c.winfo_ismapped()]
+        if not siblings:
+            return False
+        # SIDE BY SIDE, not stacked: a sibling that shares vertical extent
+        # horizontally offset makes this a column, a sibling below it does
+        # not (that is just a stacked row).
+        try:
+            my_x, my_w = w.winfo_x(), w.winfo_width()
+        except Exception:      # noqa: BLE001
+            return False
+        for s in siblings:
+            try:
+                if s.winfo_width() > 1 and (
+                        s.winfo_x() + s.winfo_width() <= my_x + 1
+                        or my_x + my_w <= s.winfo_x() + 1):
+                    return True
+            except Exception:      # noqa: BLE001
+                continue
+        return False
+    except Exception:      # noqa: BLE001 - a dead widget owns nothing
+        return False
+
+
 def _park(owner):
     """Keep the owner's tip window for reuse, evicting the oldest ones.
 
@@ -403,6 +613,7 @@ class Tooltip:
         self._fake_exit = False
         self._tip_px = None
         self._tip_py = None
+        self._coast_after = None      # pending deferred re-hide (see _hide)
         widget.bind("<Enter>", self._schedule, add="+")
         widget.bind("<Motion>", self._motion, add="+")
         widget.bind("<Leave>", self._hide, add="+")
@@ -477,6 +688,35 @@ class Tooltip:
                 pass
             self._after = None
 
+    def _coast_cancel(self):
+        """Drop a pending deferred re-hide (see _hide's hover coast)."""
+        aid = getattr(self, "_coast_after", None)
+        if aid is not None:
+            try:
+                self.widget.after_cancel(aid)
+            except Exception:
+                pass
+        self._coast_after = None
+
+    def _hide_foreign(self):
+        """Take this tip down because ANOTHER owner is showing one.
+
+        Called from _claim_tip(). Deliberately ignores the hover coast: the
+        minimum-visible-time rule exists so a resting pointer does not make
+        a tip flicker, not so two tips can share the screen. A withdraw is
+        cheap and re-shows on the next hover.
+        """
+        self._cancel()
+        self._coast_cancel()
+        self._tip_shown = False
+        if self._tip is not None:
+            self._hide_anim()
+            try:
+                self._tip.withdraw()
+                _park(self)
+            except Exception:      # noqa: BLE001 - a dying tip is not an error
+                self._destroy_tip()
+
     @staticmethod
     def _is_fake_leave(event):
         """Tk's "??" replacement marker: a Leave whose x_root/y_root are
@@ -535,7 +775,30 @@ class Tooltip:
         if event is not None and getattr(event, "type", "") == "Leave" \
                 and not self._is_fake_leave(event) \
                 and self._pointer_inside(event):
-            return                 # internal crossing — the hover continues
+            # INTERNAL CROSSING - unless the pointer reached a control
+            # INSIDE this widget that has a tip of its own: then this
+            # widget's tip must go, or the user sees two boxes at once (the
+            # reported picture: the Settings-form tip beside the Verbose-log
+            # one). Measured before this check: the container tip stayed up.
+            _x = getattr(event, "x_root", 0)
+            _y = getattr(event, "y_root", 0)
+            _child = _tip_pointer_target(self.widget, _x, _y)
+            if _child is None and _is_scroll_surface(self.widget):
+                # THE PAGE HINT ALSO STEPS ASIDE FOR AN UNTIPPED CONTAINER
+                # (see _tip_claim_container): the pointer being over a
+                # column/row/section means the user is reading a setting,
+                # not asking how the page scrolls.
+                _child = _tip_claim_container(self.widget, _x, _y)
+            if _child is None:
+                return             # internal crossing — the hover continues
+            # THE HOVER COAST MUST NOT APPLY HERE. The pointer really did
+            # move onto a different tip, so this tip has to go NOW: coasting
+            # kept it on screen next to the child's tip, which is the
+            # reported bug (measured: shown=True, coast=after#1, i.e. it
+            # would have stayed up for another 0.6 s).
+            self._coast_cancel()
+            self._hide_now()
+            return
         if event is not None and getattr(event, "type", "") == "Leave":
             # HOVER COAST: leaving the CONTROL is the only thing that ends
             # a tip early - and even then only after the minimum time.
@@ -546,20 +809,38 @@ class Tooltip:
             left = time.monotonic() - self._shown_at
             if self._tip_shown and left < _TIP_MIN_VISIBLE_S \
                     and not self._is_fake_leave(event):
+                # STORE THE ID. It used to be thrown away, so a tip that
+                # went "onto the coast" could never be taken down early and
+                # a second _hide() could not cancel the pending one.
+                self._coast_cancel()
                 try:
-                    self.widget.after(
+                    self._coast_after = self.widget.after(
                         int((_TIP_MIN_VISIBLE_S - left) * 1000) + 10,
                         self._rehide_if_outside)
                 except Exception:
-                    pass
+                    self._coast_after = None
                 return
         self._cancel()
+        self._coast_cancel()
         self._tip_shown = False
+        _release_tip(self)
         # THE WIDGET IS GOING AWAY: tear its tip down for real (a reused
         # window parked on a destroyed master leaks).
         if event is not None and getattr(event, "type", "") == "Destroy":
             self._destroy_tip()
             return
+        self._withdraw_tip()
+
+    def _hide_now(self):
+        """Take the tip down at once, ignoring the hover coast."""
+        self._cancel()
+        self._coast_cancel()
+        self._tip_shown = False
+        _release_tip(self)
+        self._withdraw_tip()
+
+    def _withdraw_tip(self):
+        """Withdraw (park) the tip window, or destroy it if that fails."""
         if self._tip:
             # PARK, DO NOT DESTROY: creating and destroying a Toplevel costs
             # ~7.8 ms + ~5.0 ms (measured) - 83% of a hover cycle - so rapid
@@ -586,11 +867,20 @@ class Tooltip:
             loc = _Loc()
             loc.x_root, loc.y_root = self.widget.winfo_pointerxy()
         except Exception:
-            self._hide()
+            self._hide_now()
             return
-        if self._pointer_inside(loc):
+        if self._pointer_inside(loc) \
+                and _tip_pointer_target(self.widget, loc.x_root,
+                                        loc.y_root) is None \
+                and not (_is_scroll_surface(self.widget)
+                         and _tip_claim_container(self.widget, loc.x_root,
+                                                  loc.y_root) is not None):
             return
-        self._hide()
+        # HIDE FOR REAL, NOT THROUGH THE COAST. This IS the coast's verdict,
+        # so calling _hide() again would schedule another deferred check
+        # (and in an unmapped window, where the hit test cannot answer, the
+        # coast re-armed itself forever and the tip never went away).
+        self._hide_now()
 
     def _destroy_tip(self):
         self._hide_anim()
@@ -737,6 +1027,11 @@ class Tooltip:
                 _click_through(tip)       # the mouse never belongs to a tip
             self._tip = tip           # committed: _hide() can park it
             self._tip_label = lbl
+            # ONE TIP ON SCREEN: take down whoever was up before animating
+            # this one in (see _VISIBLE_TIP). Done here, not at the top of
+            # _show(), so an early return above cannot hide a neighbour and
+            # then show nothing at all.
+            _claim_tip(self)
             # ALWAYS re-measure: a reused window whose idletasks were
             # skipped reported a STALE reqheight, so the flip-above-the-
             # pointer placement used the previous size and landed hundreds
@@ -881,12 +1176,17 @@ class TreeviewTips:
     def _hide(self, _event=None):
         self._cancel()
         self._iid = None
+        _release_tip(self)
         if self._tip:
             try:
                 self._tip.destroy()
             except Exception:
                 pass
             self._tip = None
+
+    def _hide_foreign(self):
+        """Another owner is showing a tip (see _claim_tip)."""
+        self._hide()
 
     def _motion(self, event):
         # pointer first: a row tip is placed NEXT TO the cursor, and a
@@ -953,6 +1253,7 @@ class TreeviewTips:
             lbl.pack()
             _click_through(tip)
             self._tip = tip
+            _claim_tip(self)          # one tip at a time (see _VISIBLE_TIP)
             self._tip_flipped = bool(_animate_in(
                 tip, x, y, anchor_widget=self.tree, anchor_y=anchor_y))
             self._tip_px, self._tip_py = self._px, self._py
@@ -997,12 +1298,17 @@ class NotebookTips:
     def _hide(self, _event=None):
         self._cancel()
         self._index = -1
+        _release_tip(self)
         if self._tip:
             try:
                 self._tip.destroy()
             except Exception:
                 pass
             self._tip = None
+
+    def _hide_foreign(self):
+        """Another owner is showing a tip (see _claim_tip)."""
+        self._hide()
 
     def _motion(self, event):
         self._px, self._py = event.x_root, event.y_root
@@ -1055,6 +1361,7 @@ class NotebookTips:
             lbl.pack()
             _click_through(tip)
             self._tip = tip           # committed: _hide() can tear it down
+            _claim_tip(self)          # one tip at a time (see _VISIBLE_TIP)
             # the tab tip had no bottom clamp (only an x-clamp) — a long
             # tab description on a short screen used to slide off-screen
             self._tip_flipped = bool(_animate_in(

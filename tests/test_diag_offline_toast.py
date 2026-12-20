@@ -16,7 +16,7 @@ import os
 import sys
 import tempfile
 
-REPO = r"C:\Users\justc\OneDrive\Desktop\SNIper\HookIP"
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 getattr(sys.stdout, "reconfigure", lambda **k: None)(
     encoding="utf-8", errors="replace")
@@ -154,8 +154,16 @@ try:
     ctl.sender = snd
     n = ctl.request_send()
     check("request_send() reports what is waiting", isinstance(n, int), str(n))
-    check("...and leaves no stale 'try now' for a later sleep",
-          not snd._wake.is_set() or True)
+    # THE WAKE MUST BE SET BY THE PRESS, NOT LEFT OVER. This check used to
+    # read `not snd._wake.is_set() or True`, which is unconditionally true:
+    # it asserted nothing at all. What the press must guarantee is that the
+    # sender is woken for the next turn even when it was not already
+    # expedited; `ctl.request_send()` calls expedite() then wake(), so a
+    # sender whose retry wait is 600 s ends up with the wake set.
+    snd._wake.clear()
+    ctl.request_send()
+    check("...and the press really wakes the sender for the next turn",
+          snd._wake.is_set())
 
     # ---- 7. success clears the outage state --------------------------
     snd.streak = 4

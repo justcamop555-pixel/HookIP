@@ -152,6 +152,16 @@ def _report_text(log, cfg, username, hostname, extra_logs=None):
             "ram_gb": round(_p.ram_gb) if _p.ram_gb else 0,
             "max_connections": _p.max_connections,
         }
+        # THE TIER THE HELPER WAS GIVEN: the diagnostic report can say what
+        # the machine is AND what the native helper was told about it.
+        try:
+            from . import native as _nat_tier
+            _hw = _nat_tier.hw_tier()
+            if _hw >= 0:
+                meta["machine"]["native_tier"] = _hw
+                meta["machine"]["native_tier_name"] = _nat_tier.hw_tier_name()
+        except Exception:      # noqa: BLE001 - a report field, never fatal
+            pass
     except Exception:      # noqa: BLE001
         pass
     try:
@@ -159,11 +169,27 @@ def _report_text(log, cfg, username, hostname, extra_logs=None):
         _nat = _native.selfcheck()
         meta["native"] = {"usable": bool(_nat.get("ok")),
                           "state": _nat.get("state")}
+        # WHICH HELPER LOADED: the Rust one and the C++ one satisfy the same
+        # ABI, so a report that names only the file cannot say which
+        # implementation produced the numbers. Reported, never guessed.
+        if _nat.get("impl_name"):
+            meta["native"]["impl"] = _nat.get("impl_name")
+        if _nat.get("language"):
+            meta["native"]["language"] = _nat.get("language")
         _unwrapped = _native.api_report().get("unwrapped") or []
         if _unwrapped:
-            # a C++ export nothing wraps is a BUILD problem the report
+            # a helper export nothing wraps is a BUILD problem the report
             # should carry, not something to rediscover by hand
             meta["native"]["unwrapped"] = list(_unwrapped)
+        # THE TWO HANDLERS: which handler serves each strategy right now and
+        # which helper implements the native side (nativehandlers.both_agree).
+        # A report that says only "usable: true" cannot tell a reader whether
+        # the helper really took 'smart' or the Python fallback did.
+        try:
+            from . import nativehandlers as _nh
+            meta["native"]["handlers"] = _nh.both_agree()
+        except Exception:      # noqa: BLE001 - a report field, never fatal
+            pass
     except Exception:      # noqa: BLE001
         pass
     try:

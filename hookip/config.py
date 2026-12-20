@@ -4,6 +4,7 @@ Default: %LOCALAPPDATA%\\HookIP\\settings.json; opt-in portable mode
 (HookIP.portable beside the exe) keeps settings/logs in that folder."""
 import json
 import os
+import stat
 import threading
 import sys
 import time
@@ -302,19 +303,62 @@ class Config:
 
         The quarantine NEVER overwrites an earlier .bad: the second bad
         file gets a timestamped name (plus a counter when even that name
-        is taken). The final path is exposed as cfg.quarantine_path."""
+        is taken). The final path is exposed as cfg.quarantine_path.
+
+        THE NAME IS RESERVED, NOT GUESSED. The loop below used to test
+        `os.path.exists` and then `os.replace` - two separate reads of the
+        filesystem with a whole scan in between. A one-second wall-clock
+        rollover inside that gap (or any file appearing at the chosen name)
+        meant the replace DESTROYED the quarantine it was told never to
+        overwrite. Now the candidate is created atomically with O_EXCL, so
+        the name is ours or we move on to the next one; FileExistsError
+        IS the collision test."""
         base = SETTINGS_PATH + ".bad"
-        target = base
-        if os.path.exists(target):
-            # timestamped stem; the old loop appended the counter to the
-            # PREVIOUS target on every collision, so the third quarantine
-            # became ".bad.<stamp>.1.2" instead of ".bad.<stamp>.2"
-            stem = base + "." + time.strftime("%Y%m%d-%H%M%S")
-            target = stem
-            n = 1
-            while os.path.exists(target):
-                target = f"{stem}.{n}"
-                n += 1
+        if not os.path.isfile(SETTINGS_PATH):
+            # NOTHING TO QUARANTINE. The old code still ran `os.replace`
+            # on a path that may not exist, and move-on-missing is a no-op
+            # there - but the RESERVED placeholder created below would then
+            # be left behind, and a diagnostic run against the real folder
+            # once did exactly that. A missing file short-circuits instead.
+            self.quarantine_path = None
+            return
+        stem = base + "." + time.strftime("%Y%m%d-%H%M%S")
+        # the plain name first (it is never taken by this session once the
+        # first quarantine has happened), then the timestamped stem, then
+        # the deterministic counter chain: .1, .2, .3 ...
+        #
+        # FileExistsError IS the collision test, so a plain name that was
+        # already there produces exactly the old outcome (stem, then .1,
+        # then .2) - the counter chain is preserved, not replaced.
+        names = [base] + [stem if n == 0 else f"{stem}.{n}"
+                          for n in range(0, 1000)]
+        # THE MODE IS COPIED FROM THE FILE BEING MOVED, never a constant:
+        # os.open's third argument becomes the new file's Windows DACL, and
+        # a 0o444 literal builds a read-only DACL that the OPEN ITSELF
+        # cannot satisfy - measured: "WinError 5 Access is denied" on every
+        # candidate, so the move silently never happened. Reading the real
+        # file's mode is the answer the process demonstrably holds the right
+        # to, and a read-only settings.json quarantines like any other.
+        try:
+            mode = stat.S_IMODE(os.stat(SETTINGS_PATH).st_mode) | stat.S_IWUSR
+            mode &= 0o666
+        except OSError:
+            mode = 0o600
+        target = None
+        for cand in names:
+            try:
+                fd = os.open(cand, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+            except FileExistsError:
+                continue
+            except OSError:
+                break               # cannot reserve any name -> give up
+            os.close(fd)
+            target = cand
+            break
+        if target is None:
+            self.quarantine_path = None
+            self.save_blocked = True
+            return
         try:
             os.replace(SETTINGS_PATH, target)
             self.quarantine_path = target
@@ -326,6 +370,10 @@ class Config:
             # save would overwrite that original (the exact "all settings
             # went fresh" data-loss report). Block saving for this session.
             self.save_blocked = True
+            try:                # never leave the empty placeholder behind
+                os.unlink(target)
+            except OSError:
+                pass
 
     @staticmethod
     def _backup_path():

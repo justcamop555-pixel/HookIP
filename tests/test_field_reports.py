@@ -137,9 +137,52 @@ def main():
           "_sleep_stopped_at = None" in stop_src, "")
 
     # ---- BUG 2: reporting survives a link change -----------------------
-    dasrc = inspect.getsource(appmod.App._display_watch)
-    check("bug2: a link change EXPEDITES the uploader",
-          ".expedite()" in dasrc, "nothing retried when the network settled")
+    # BEHAVIOUR, NOT SOURCE TEXT. This used to grep _display_watch for the
+    # string ".expedite()". The call was then MOVED into _on_link_probe
+    # (the link probe is the place that learns the network is back), so the
+    # check went red for a correct refactor - the third time in this repo a
+    # `"..." in getsource(...)` assertion described where code sat instead of
+    # what it did. Drive the real method and watch the call.
+    _exp_called = []
+
+    class _ExpSender:
+        def __init__(self, queued):
+            self.q = [1] * queued
+
+        def expedite(self):
+            _exp_called.append("expedite")
+
+    class _ExpCtl:
+        def __init__(self, q):
+            self.sender = _ExpSender(q)
+
+    def _exp_app(q):
+        return types.SimpleNamespace(
+            diag=_ExpCtl(q), _status_refresh_now=lambda: None,
+            log=_log())
+
+    try:
+        # getattr(...) is this file's established way to call an App method
+        # on a duck-typed stand-in: calling it as App._on_link_probe(stub)
+        # makes pyright reject the stub as `self` ("Argument of type
+        # SimpleNamespace cannot be assigned to parameter self of type App").
+        getattr(appmod.App, "_on_link_probe")(_exp_app(3), "up", "eth0")
+        _ok_exp = bool(_exp_called)
+        _why_exp = f"expedite called: {_exp_called}"
+    except Exception as _exc:      # noqa: BLE001 - a missing method is a fail
+        _ok_exp = False
+        _why_exp = f"{type(_exc).__name__}: {_exc}"
+    check("bug2: a link change EXPEDITES the uploader", _ok_exp, _why_exp)
+
+    # ...and an EMPTY queue must NOT be poked (nothing to retry)
+    _exp_called.clear()
+    try:
+        getattr(appmod.App, "_on_link_probe")(_exp_app(0), "up", "eth0")
+        _ok_empty = not _exp_called
+    except Exception:      # noqa: BLE001
+        _ok_empty = False
+    check("bug2: an EMPTY queue is not expedited", _ok_empty,
+          str(_exp_called))
     ups = inspect.getsource(__import__("hookip.diagupload",
                                        fromlist=["x"]))
     check("bug2: the retry backoff is capped at 5 minutes, not an hour",

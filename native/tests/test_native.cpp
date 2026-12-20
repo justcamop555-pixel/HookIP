@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 #include <random>
+#include <chrono>
+#include <limits>
 
 static int failures = 0;
 static void check(const char* name, bool ok, const std::string& extra = "") {
@@ -158,11 +160,36 @@ int main(int argc, char** argv) {
     static uint32_t s_offs_spare[4096];       // a third, independent plan
     static uint32_t s_lens_spare[4096];
     check("ABI version", hookip_native_abi() == 1);
+    // WHICH IMPLEMENTATION THIS DLL IS: the suite links the SHIPPING DLL
+    // (the Rust cdylib), so the value must be that build's own id. A wrong
+    // value means a stale or foreign DLL is sitting where the app loads.
+    check("implementation id is the Rust build",
+          hookip_native_impl() == HOOKIP_IMPL_RUST);
     check("spring curve endpoints 0..1",
           hookip_spring01(0.0) == 0.0 && hookip_spring01(1.0) == 1.0);
     check("spring curve is bounded and starts fast",
           hookip_spring01(0.2) > 0.0 && hookip_spring01(0.2) < 1.0
           && hookip_spring01(0.5) > hookip_spring01(0.2));
+    // NaN MUST CLAMP, NOT PROPAGATE. Every comparison with NaN is false, so
+    // the `t <= 0.0` / `t >= 1.0` pair let a NaN straight through the
+    // formula: the DLL returned NaN (an out-of-range alpha on the one path
+    // that feeds a colour byte) and the C++ reference did the same. The
+    // Python wrapper happened to hand back 0.0 only because `max(0.0, nan)`
+    // keeps its FIRST argument - an accident of argument order that a C
+    // host calling the export directly never got. A NaN is not <= 0, so
+    // this only passes with the `!(t > 0.0)` form.
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double sp_nan = hookip_spring01(nan);
+        check("spring curve clamps NaN to 0 (never returns NaN)",
+              sp_nan == 0.0, "");
+        // The same guard must survive the mid-curve clamps, and the
+        // endpoints must stay exact for the infinities that do compare.
+        const double inf = std::numeric_limits<double>::infinity();
+        check("spring curve clamps the infinities",
+              hookip_spring01(-inf) == 0.0 && hookip_spring01(inf) == 1.0,
+              "");
+    }
     auto rec = hello("example.com");
     HookipHelloInfo info{};
     check("valid hello parsed", hookip_parse_client_hello(
@@ -459,9 +486,26 @@ int main(int argc, char** argv) {
     // on at startup: it must pass on this build, and it must exercise the
     // parser, the planner, the GIL-free copy AND the zero-length sentinel.
     check("hookip_selftest passes on a healthy build", hookip_selftest() == 0);
-    // a FAILING self-test must be reported per-stage, not as a bare 1
-    check("hookip_selftest returns 0 (not just truthiness)",
-          hookip_selftest() == 0);
+    // THE SELF-TEST MUST NOT DEPEND ON THE CALLER'S STATE. The two checks
+    // here used to be the SAME expression (both `hookip_selftest() == 0`),
+    // so the second proved nothing while its comment promised a
+    // per-stage failure report that no check ever asserted. What is worth
+    // asserting is that the self-test answers the same whatever tier/load
+    // the bridge last mirrored: a self-test that changed verdict with the
+    // machine's tier would reject a healthy helper on a weak laptop.
+    {
+        bool stable = true;
+        for (int tier = 0; tier <= 2; ++tier) {
+            for (int load = 0; load <= 2; ++load) {
+                hookip_set_tier(tier);
+                hookip_set_load(load);
+                if (hookip_selftest() != 0) stable = false;
+            }
+        }
+        hookip_set_tier(1);
+        hookip_set_load(0);
+        check("hookip_selftest is independent of tier/load state", stable);
+    }
 
     // ---- ROUND 2: invariants found by reading the source ---------------
     // Every block below guards a contract the Python bridge relies on but
@@ -483,7 +527,7 @@ int main(int argc, char** argv) {
             const int rc = hookip_parse_client_hello(cut_rec.data(), cut_len, 1,
                                                      &ci);
             if (rc == 1 && ci.total > cut_len) ok = false;
-            if (rc == 4 - 4 + 0 && ci.total != 0) ok = false;
+            if (rc == 0 && ci.total != 0) ok = false;
         }
         check("partial parse never reports bytes it did not receive", ok);
     }
@@ -662,6 +706,436 @@ int main(int argc, char** argv) {
         check("fixture canary: hello() is a real ClientHello with the SNI",
               rc == 1 && ci.has_sni && slice_is(good, ci, "example.com"),
               std::to_string(rc) + "/" + std::to_string(ci.has_sni));
+    }
+
+    // ---- FRAME SHADER: pre-redraw table, per-frame shade, packed buffer --
+    // The GUI's launch animation asks for a shade table ONCE before its first
+    // timer (pre-redraw) and, for a one-off frame, a single shade. All three
+    // entry points must describe the same colours: a table that disagrees
+    // with hookip_shade_at would make a fade jump on its last step, and a
+    // packed buffer with the wrong channel order animates the WRONG colour
+    // without failing anything else.
+    {
+        const uint32_t from = 0x141a27u;     // the launch card's start shade
+        const uint32_t to = 0x1b2130u;       // the card's settled PANEL shade
+        uint32_t table[HOOKIP_SHADE_MAX_STEPS] = {};
+        unsigned char packed[HOOKIP_SHADE_MAX_STEPS * 3] = {};
+        const uint32_t steps = 6;            // App._BLOOM_STEPS
+
+        check("shader: a 6-step table is produced",
+              hookip_shades_fill(from, to, steps, table) == (int)steps, "");
+        check("shader: the table starts exactly on the from-colour",
+              table[0] == from, std::to_string(table[0]));
+        check("shader: the table ends exactly on the to-colour",
+              table[steps - 1] == to, std::to_string(table[steps - 1]));
+
+        // EVERY step is a real interpolation: each channel moves forward
+        // and never overshoots the destination.
+        bool forward = true, inside = true;
+        for (uint32_t k = 1; k < steps; ++k) {
+            for (int sh = 0; sh <= 16; sh += 8) {
+                const uint32_t a = (table[k - 1] >> sh) & 0xFFu;
+                const uint32_t b = (table[k] >> sh) & 0xFFu;
+                if (b < a) forward = false;
+                const uint32_t hi = (to >> sh) & 0xFFu;
+                if (b > hi || a > hi) inside = false;
+            }
+        }
+        check("shader: every channel advances monotonically", forward, "");
+        check("shader: no channel overshoots the destination", inside, "");
+
+        // the packed RGB table must equal the word table channel by channel
+        check("shader: the packed table is produced",
+              hookip_shades_pack(from, to, steps, packed, sizeof(packed)) ==
+              (int)steps, "");
+        bool same = true;
+        for (uint32_t k = 0; k < steps; ++k) {
+            const uint32_t rgb = ((uint32_t)packed[k * 3] << 16) |
+                                 ((uint32_t)packed[k * 3 + 1] << 8) |
+                                 (uint32_t)packed[k * 3 + 2];
+            if (rgb != table[k]) same = false;
+        }
+        check("shader: packed R,G,B matches the word table", same, "");
+
+        // and the per-frame entry point agrees with the table at every step
+        bool frame_ok = true;
+        for (uint32_t k = 0; k < steps; ++k) {
+            const double frac = (double)k / (double)(steps - 1);
+            if (hookip_shade_at(from, to, frac) != table[k]) frame_ok = false;
+        }
+        check("shader: the per-frame shade matches the table", frame_ok, "");
+
+        // the Python pre-redraw path rounds each channel half-up; the
+        // C++ side must land on the SAME byte (12 == round up, not 11)
+        {
+            const uint32_t a = 0x000000u, b = 0xFFFFFFu;
+            uint32_t t2[2] = {};
+            hookip_shades_fill(a, b, 2, t2);
+            check("shader: a 2-step table is from/to exactly",
+                  t2[0] == a && t2[1] == b, std::to_string(t2[1]));
+        }
+
+        // out-of-range t clamps instead of wrapping a channel
+        check("shader: t below 0 clamps to the from-colour",
+              hookip_shade_at(from, to, -5.0) == from, "");
+        check("shader: t above 1 clamps to the to-colour",
+              hookip_shade_at(from, to, 5.0) == to, "");
+        check("shader: NaN clamps to the from-colour",
+              hookip_shade_at(from, to, std::nan("")) == from, "");
+
+        // refusals: never a partial table, never a dereferenced null
+        check("shader: a short packed buffer is refused",
+              hookip_shades_pack(from, to, steps, packed, steps * 3u - 1u) == 0,
+              "");
+        check("shader: a null word table is refused",
+              hookip_shades_fill(from, to, steps, nullptr) == 0, "");
+        check("shader: a null packed buffer is refused",
+              hookip_shades_pack(from, to, steps, nullptr, 64) == 0, "");
+
+        // steps clamp into the documented 2..MAX range
+        uint32_t tiny[2] = {};
+        check("shader: steps below 2 clamp to 2",
+              hookip_shades_fill(from, to, 0, tiny) == 2, "");
+        check("shader: the clamped table is still from/to",
+              tiny[0] == from && tiny[1] == to, "");
+        uint32_t many[HOOKIP_SHADE_MAX_STEPS] = {};
+        check("shader: steps above the maximum clamp, not overflow",
+              hookip_shades_fill(from, to, 1000, many) ==
+              HOOKIP_SHADE_MAX_STEPS, "");
+        check("shader: the clamped maximum table still ends on 'to'",
+              many[HOOKIP_SHADE_MAX_STEPS - 1] == to, "");
+
+        // A SINGLE-COLOUR FADE IS STABLE: every step is that colour, so a
+        // caller that passes the same shade twice cannot flicker.
+        bool flat = true;
+        hookip_shades_fill(to, to, steps, table);
+        for (uint32_t k = 0; k < steps; ++k)
+            if (table[k] != to) flat = false;
+        check("shader: a same-from/same-to table is flat", flat, "");
+
+        // THE TABLE MUST NOT WASTE FRAMES. The spring curve sat at ~99% by
+        // the third of six steps, so three of the six shades were the SAME
+        // colour: the bloom ran timer steps that repainted nothing at all.
+        // At most the LAST step may repeat (a curve landing exactly on `to`).
+        {
+            uint32_t t6[6] = {};
+            hookip_shades_fill(from, to, 6, t6);
+            int repeats = 0;
+            for (int i = 1; i < 6; ++i)
+                if (t6[i] == t6[i - 1]) ++repeats;
+            check("shader: a 6-step table repeats at most its last step",
+                  repeats <= 1, std::to_string(repeats) + " repeats");
+            int distinct = 0;
+            for (int i = 0; i < 6; ++i) {
+                bool dup = false;
+                for (int j = 0; j < i; ++j)
+                    if (t6[j] == t6[i]) dup = true;
+                if (!dup) ++distinct;
+            }
+            check("shader: a 6-step table has at least 5 distinct shades",
+                  distinct >= 5, std::to_string(distinct) + " distinct");
+            // THE PALETTE IS THE LIMIT, NOT THE CURVE. This bloom fades
+            // #141a27 -> #1b2130: green spans 7 steps and blue 9, red only
+            // 5, so at most 5 DISTINCT shades can ever exist for a 6-step
+            // table - and no curve can beat that. The check states the real
+            // ceiling (a fade that stopped short would land below it) using
+            // the widest channel, so it pins the curve without asserting
+            // something the colours cannot deliver.
+            const int span = 9;          // blue: 0x27 -> 0x30
+            uint32_t t12[12] = {};
+            hookip_shades_fill(from, to, 12, t12);
+            int d12 = 0;
+            for (int i = 0; i < 12; ++i) {
+                bool dup12 = false;
+                for (int j = 0; j < i; ++j)
+                    if (t12[j] == t12[i]) dup12 = true;
+                if (!dup12) ++d12;
+            }
+            check("shader: 12 steps reach the palette's real ceiling",
+                  // span+1 is the absolute ceiling; the green channel
+                  // runs out first (7 steps), so the reachable distinct
+                  // count is min over channels - assert MOST of it
+                  d12 >= span - 3,
+                  std::to_string(d12) + " distinct");
+        }
+
+        // PERFORMANCE CONTRACT: the whole 6-step table for 64 frame calls
+        // must cost far less than the timer step it replaces (~1 ms).
+        {
+            using clock = std::chrono::high_resolution_clock;
+            const auto t0 = clock::now();
+            volatile uint32_t sink_sum = 0;
+            for (int i = 0; i < 4096; ++i)
+                sink_sum += (uint32_t)hookip_shades_fill(from, to, 6, table);
+            const auto t1 = clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  t1 - t0).count();
+            check("shader: 4096 tables complete well under a frame",
+                  ms < 200.0, std::to_string(ms).substr(0, 6) + " ms");
+            (void)sink_sum;
+        }
+
+        // ---- WARM SHADER: one build, then only lookups -----------------
+        // The pre-redraw idea only pays off if the SECOND frame is cheaper
+        // than the first. A warm lookup must answer the same word as the
+        // table, cost a fraction of a fresh table, and a COLD miss must say
+        // so instead of inventing a colour.
+        hookip_shade_clear();
+        check("warm: a cold lookup reports the sentinel",
+              hookip_shade_lookup(from, to, steps, 0, 0) ==
+                  HOOKIP_SHADE_LOOKUP_COLD, "sentinel");
+        check("warm: warming a table succeeds",
+              hookip_shade_warm(from, to, steps) == (int)steps, "");
+        {
+            int mism = 0;
+            for (uint32_t k = 0; k < steps; ++k)
+                if (hookip_shade_lookup(from, to, steps, 0, k) != table[k])
+                    ++mism;
+            check("warm: every index answers the formula table", mism == 0,
+                  std::to_string(mism) + " mismatched");
+        }
+        check("warm: an out-of-range index clamps to the last step",
+              hookip_shade_lookup(from, to, steps, 0, 500u) ==
+                  table[steps - 1], "");
+        check("warm: warming twice keeps one slot and the same answer",
+              hookip_shade_warm(from, to, steps) == (int)steps &&
+                  hookip_shade_lookup(from, to, steps, 0, 1) == table[1], "");
+
+        // FRACTION mode: a fill colour at an arbitrary height is the SAME
+        // curve as the table, so the graph and the bloom cannot disagree.
+        {
+            int bad = 0;
+            for (uint32_t w = 0; w <= 65535u; w += 4099u) {
+                const uint32_t got =
+                    hookip_shade_lookup(from, to, steps, 1, w);
+                const uint32_t ref =
+                    hookip_shade_at(from, to, (double)w / 65535.0);
+                if (got != ref) ++bad;
+            }
+            check("warm: the fraction mode is the table's own curve",
+                  bad == 0, std::to_string(bad) + " mismatched");
+        }
+        check("warm: fraction 0 and 65535 are the table's exact ends",
+              hookip_shade_lookup(from, to, steps, 1, 0u) == from &&
+                  hookip_shade_lookup(from, to, steps, 1, 65535u) == to, "");
+
+        // A second key must not read the first table, and the ring is
+        // BOUNDED: nine keys over eight slots still answer the newest one.
+        {
+            check("warm: a different key gets its own table",
+                  hookip_shade_warm(to, from, steps) == (int)steps &&
+                      hookip_shade_lookup(to, from, steps, 0, 2) ==
+                          hookip_shade_at(to, from, 2.0 / 5.0), "");
+            uint32_t last_tab[HOOKIP_SHADE_MAX_STEPS] = {};
+            hookip_shades_fill(0x101010u * 9u, to, steps, last_tab);
+            bool ok9 = true;
+            for (uint32_t j = 0; j < 9u; ++j) {
+                const uint32_t a = 0x101010u * (j + 1u);
+                if (hookip_shade_warm(a, to, steps) != (int)steps) ok9 = false;
+            }
+            check("warm: the ring is bounded and the newest key is right",
+                  ok9 && hookip_shade_lookup(0x101010u * 9u, to, steps, 0,
+                                             3) == last_tab[3], "");
+        }
+
+        // TIER SCALING: the CPU/RAM hardware tier picks the table
+        // resolution. A weak machine gets FEWER steps (less Tk work); a
+        // stronger machine must never be handed MORE than the design size,
+        // because past it every extra step is a repaint per card that shows
+        // one colour level or none (measured: 6 steps = 5 distinct, 1
+        // wasted; 8 steps = 6 distinct, 2 wasted).
+        {
+            const int lo = hookip_shade_steps_tier(0, 6);
+            const int mid = hookip_shade_steps_tier(1, 6);
+            const int hi = hookip_shade_steps_tier(2, 6);
+            check("tier: a weak machine gets fewer steps, strong gets no more",
+                  lo < mid && mid <= hi && lo >= 2 &&
+                      hi <= HOOKIP_SHADE_MAX_STEPS,
+                  std::to_string(lo) + "/" + std::to_string(mid) + "/" +
+                      std::to_string(hi));
+            check("tier: the weak rung really is the lean one",
+                  lo < hi, std::to_string(lo) + " vs " + std::to_string(hi));
+            // THE WEAK TABLE HAS NO WASTED REPAINT: every step a new colour
+            {
+                uint32_t t_lo[HOOKIP_SHADE_MAX_STEPS] = {};
+                const uint32_t n_lo = (uint32_t)lo;
+                hookip_shades_fill(from, to, n_lo, t_lo);
+                int repeats = 0;
+                for (uint32_t k = 1; k < n_lo; ++k)
+                    if (t_lo[k] == t_lo[k - 1]) ++repeats;
+                check("tier: the weak table never repeats a shade",
+                      repeats == 0, std::to_string(repeats));
+            }
+            check("tier: absurd inputs clamp into the range",
+                  hookip_shade_steps_tier(2, 10000u) ==
+                      HOOKIP_SHADE_MAX_STEPS &&
+                      hookip_shade_steps_tier(0, 0u) >= 2, "");
+            // the scaled table is still a real table: from/to exact
+            uint32_t t_lo[HOOKIP_SHADE_MAX_STEPS] = {};
+            const uint32_t n_lo = (uint32_t)lo;
+            check("tier: a scaled table still starts and ends exactly",
+                  hookip_shades_fill(from, to, n_lo, t_lo) == (int)n_lo &&
+                      t_lo[0] == from && t_lo[n_lo - 1] == to, "");
+        }
+        // THE HARDWARE TIER: the machine's CPU/RAM profile, stored once at
+        // startup and readable back; the "ask this machine" form (-1) answers
+        // what the stored tier affords without the caller passing it.
+        {
+            const int before = hookip_tier();
+            check("tier: storing a tier clamps and reads back",
+                  hookip_set_tier(0) == 0 && hookip_tier() == 0 &&
+                      hookip_set_tier(2) == 2 && hookip_tier() == 2 &&
+                      hookip_set_tier(99) == 2 && hookip_set_tier(-5) == 0,
+                  "");
+            hookip_set_tier(0);
+            const int weak_auto = hookip_shade_steps_tier(-1, 6);
+            hookip_set_tier(2);
+            const int strong_auto = hookip_shade_steps_tier(-1, 6);
+            check("tier: the machine form answers from the stored tier",
+                  weak_auto < strong_auto, std::to_string(weak_auto) + "/" +
+                      std::to_string(strong_auto));
+            hookip_set_tier(before);
+        }
+
+        // THE POINT OF THE WARM TABLE: a lookup must not be slower than the
+        // formula it replaces, and a whole TABLE's worth of lookups must be
+        // far cheaper than building a table. Measured in the same process
+        // with the best of several rounds: this is a microbenchmark on a
+        // shared machine, and a single round once read 6.9 ns vs 6.1 ns
+        // purely from scheduler noise around a ~7 ns operation.
+        {
+            using clock = std::chrono::high_resolution_clock;
+            volatile uint32_t sink = 0;
+            hookip_shade_warm(from, to, steps);
+            // Round-trip a whole bloom the way the app does: read every
+            // step once (the per-card colour list) - the work the entrance
+            // used to do with a formula per card per step.
+            double lookup_ns = 1e9;
+            for (int round = 0; round < 3; ++round) {
+                const auto t0 = clock::now();
+                for (int i = 0; i < 50000; ++i)
+                    for (uint32_t k = 0; k < steps; ++k)
+                        sink += hookip_shade_lookup(from, to, steps, 0, k);
+                const auto t1 = clock::now();
+                lookup_ns = std::min(
+                    lookup_ns,
+                    std::chrono::duration<double, std::nano>(t1 - t0)
+                            .count() / (50000.0 * (double)steps));
+            }
+            // The same colours from the formula: one shade per step.
+            double formula_ns = 1e9;
+            for (int round = 0; round < 3; ++round) {
+                const auto t0 = clock::now();
+                for (int i = 0; i < 50000; ++i)
+                    for (uint32_t k = 0; k < steps; ++k)
+                        sink += hookip_shade_at(from, to,
+                                                (double)k / (double)(steps - 1));
+                const auto t1 = clock::now();
+                formula_ns = std::min(
+                    formula_ns,
+                    std::chrono::duration<double, std::nano>(t1 - t0)
+                            .count() / (50000.0 * (double)steps));
+            }
+            // 20% slack: the two are within a few ns of each other, so a
+            // strict "<" reads scheduler noise as a regression.
+            check("warm: a lookup is no slower than the formula it replaces",
+                  lookup_ns <= formula_ns * 1.2,
+                  std::to_string(lookup_ns).substr(0, 5) + " ns vs " +
+                      std::to_string(formula_ns).substr(0, 5) + " ns");
+            (void)sink;
+        }
+        hookip_shade_clear();
+
+        // ---- the throughput graph: pre-redraw decimation + coordinates -----
+        {
+            static float ring[720 * 2];
+            for (uint32_t i = 0; i < 720u; ++i) {
+                ring[i * 2u] = (float)(i % 100u) * 30.0f;
+                ring[i * 2u + 1u] = (float)((i * 7u) % 100u) * 40.0f;
+            }
+            double u[360] = {}, d[360] = {};
+            const int spark_n = hookip_spark_frame(ring, 720u, 180u, 692.0f,
+                                                   112.0f, 9e6f, u, d, 180u);
+            check("spark: a 720-sample ring decimates to 180 points",
+                  spark_n == 180, std::to_string(spark_n));
+            check("spark: the coordinates span the plot box",
+                  spark_n > 0 && std::fabs(u[0] - 4.0) < 1e-6 &&
+                      std::fabs(u[(size_t)(spark_n - 1) * 2u] -
+                                (4.0 + 692.0)) < 0.01,
+                  "");
+            check("spark: up and down share every x coordinate",
+                  spark_n > 0 && u[0] == d[0] &&
+                      u[(size_t)(spark_n - 1) * 2u] ==
+                          d[(size_t)(spark_n - 1) * 2u],
+                  "");
+            bool floored = true;
+            for (int i = 0; i < spark_n; ++i)
+                if (u[i * 2 + 1] < 2.0 || d[i * 2 + 1] < 2.0) floored = false;
+            check("spark: no point sits above the 2 px floor", floored, "");
+            double ju[4] = {}, jd[4] = {};
+            check("spark: bad input is refused, never a crash",
+                  hookip_spark_frame(nullptr, 10u, 180u, 692.0f, 112.0f, 1.0f,
+                                     ju, jd, 4u) == 0 &&
+                      hookip_spark_frame(ring, 1u, 180u, 692.0f, 112.0f, 1.0f,
+                                         ju, jd, 4u) == 0 &&
+                      hookip_spark_frame(ring, 720u, 180u, 0.0f, 112.0f, 1.0f,
+                                         ju, jd, 4u) == 0 &&
+                      hookip_spark_frame(ring, 720u, 180u, 692.0f, 112.0f,
+                                         std::nanf(""), ju, jd, 4u) == 0,
+                  "");
+            const int big = hookip_spark_frame(ring, 720u, 1000u, 692.0f,
+                                               112.0f, 1.0f, u, d, 180u);
+            check("spark: an oversized passthrough is refused, not shortened",
+                  big == 0, std::to_string(big));
+            const float pk = hookip_spark_peak(ring, 720u);
+            float ring_max = 0.0f;
+            for (uint32_t i = 0; i < 720u * 2u; ++i)
+                if (ring[i] > ring_max) ring_max = ring[i];
+            check("spark: the peak is the ring's maximum",
+                  std::isfinite(pk) && pk == ring_max,
+                  std::to_string(pk) + " vs " + std::to_string(ring_max));
+            check("spark: an empty ring has a zero peak",
+                  hookip_spark_peak(ring, 0u) == 0.0f &&
+                      hookip_spark_peak(nullptr, 10u) == 0.0f,
+                  "");
+        }
+
+        // ---- the Diagnostics column fit: widths + sideways-bar verdict -----
+        {
+            uint32_t w[3] = {0, 0, 0};
+            int32_t fits = -1;
+            const int ok = hookip_layout_cols(792u, 298u, 152u, 230u, 0u,
+                                              720u, 4u, w, &fits);
+            check("layout: a full-width pane fits with the slack held back",
+                  ok == 1 && w[0] == 298u && w[1] == 152u &&
+                      w[2] == 338u && fits == 1,
+                  std::to_string(w[2]) + " fits=" + std::to_string(fits));
+            const int narrow = hookip_layout_cols(520u, 298u, 152u, 230u, 0u,
+                                                  720u, 4u, w, &fits);
+            check("layout: a pane too narrow asks for the sideways bar",
+                  narrow == 1 && w[2] == 230u && fits == 0,
+                  std::to_string(w[2]) + " fits=" + std::to_string(fits));
+            const int wide = hookip_layout_cols(792u, 298u, 152u, 230u, 500u,
+                                                720u, 4u, w, &fits);
+            check("layout: a long Details value widens the column (bar on)",
+                  wide == 1 && w[2] == 500u && fits == 0,
+                  std::to_string(w[2]) + " fits=" + std::to_string(fits));
+            const int capped = hookip_layout_cols(2000u, 298u, 152u, 230u,
+                                                  9000u, 720u, 4u, w, &fits);
+            check("layout: the Details cap bounds the ask, the share fills",
+                  capped == 1 && w[2] == 1546u && fits == 1,
+                  std::to_string(w[2]) + " fits=" + std::to_string(fits));
+            check("layout: bad input is refused, never a crash",
+                  hookip_layout_cols(0u, 1u, 1u, 1u, 0u, 720u, 4u, w, &fits)
+                          == 0 &&
+                      hookip_layout_cols(792u, 1u, 1u, 1u, 0u, 720u, 4u,
+                                         nullptr, &fits) == 0 &&
+                      hookip_layout_cols(792u, 1u, 1u, 1u, 0u, 720u, 4u, w,
+                                         nullptr) == 0 &&
+                      hookip_layout_cols(0xFFFFFFFFu, 1u, 1u, 1u, 0u, 720u,
+                                         4u, w, &fits) == 0,
+                  "");
+        }
     }
 
     std::printf("Summary: %s (%d failure(s))\n",

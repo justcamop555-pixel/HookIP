@@ -12,16 +12,23 @@
 These checks use throwaway keys/ports; the live proxy settings are never
 touched.
 """
+import inspect
 import os
 import socket
 import sys
 import threading
 import time
+import types
 import winreg
+from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from hookip import app as appmod  # noqa: E402
 from hookip import regwire, winproxy  # noqa: E402
+
+WARN = appmod.WARN          # the amber a bypassed pill must carry
+WARN_OK = appmod.OK         # the green a healthy pill carries
 
 RESULTS = []
 _KEY = r"Software\HookIPTest\RegWatch"
@@ -278,12 +285,113 @@ def test_wiring_is_complete():
           '".alive"' in psrc, "")
 
 
+def test_pill_cannot_stay_false_green():
+    """A bypass verdict that does not CHANGE must still be painted.
+
+    _set_bypass_state used to return early whenever `on` equalled the
+    stored flag, so the pill kept whatever colour the last writer left.
+    An impostor that holds the port never flips the flag again, which made
+    that a PERMANENT green "● Running" - the one state the anti-tamper
+    work exists to make visible. The colour is now the second source of
+    truth.
+    """
+    import inspect
+
+    App = appmod.App
+
+    class Pill:
+        def __init__(self, fg):
+            self.colour, self.text = fg, ""
+
+        def cget(self, key):
+            return self.colour if key == "fg" else self.text
+
+        def configure(self, **kw):
+            self.colour = kw.get("fg", self.colour)
+            self.text = kw.get("text", self.text)
+
+    def mk(fg, state):
+        a: Any = object.__new__(App)
+        for _k, _v in (("status_pill", Pill(fg)), ("running", True),
+                       ("_bypass_state", state), ("_starting", False),
+                       ("_pill_phase", 0), ("_stop_pill_pulse", lambda: None),
+                       ("_pill_pulse_after", None), ("_bypass_eligible", True),
+                       ("log", types.SimpleNamespace(
+                           debug=lambda *a, **k: None,
+                           info=lambda *a, **k: None))):
+            setattr(a, _k, _v)
+        setattr(a, "root", types.SimpleNamespace(
+            after=lambda _ms, fn: "id", after_cancel=lambda _i: None))
+        return a
+
+    stale = mk(WARN_OK, True)          # stored verdict says bypassed ...
+    App._set_bypass_state(stale, True)  # ... but the pill is still green
+    check("anti-tamper: a stale green pill is repainted on an unchanged verdict",
+          stale.status_pill.colour == WARN,
+          f"fg={stale.status_pill.colour!r}")
+
+    settled = mk(WARN, True)
+    before = settled.status_pill.colour
+    App._set_bypass_state(settled, True)
+    check("anti-tamper: an already-correct pill is not repainted",
+          settled.status_pill.colour == before and before == WARN, "")
+
+    clear = mk(WARN, True)
+    App._set_bypass_state(clear, False)
+    check("anti-tamper: clearing the bypass returns the pill to green",
+          clear.status_pill.colour == WARN_OK,
+          f"fg={clear.status_pill.colour!r}")
+
+
+def test_alternating_squatter_cannot_hide():
+    """Foreign/none alternation must still reach the two-tick threshold.
+
+    The identity probe resets its counter on a "none" answer. An impostor
+    that answers the token probe and then drops the next one therefore
+    returned the counter to zero every other tick: `_ident_seen` never
+    reached 2, the ANTI-TAMPER error never fired, and the header stayed
+    green while that program carried the traffic. Only an answer that
+    PROVES identity may clear the counter.
+    """
+    src = inspect.getsource(appmod.App._system_proxy_guards)
+    _none = src.index('elif who == "none":')
+    _fwd = src.index("self._ident_seen = 0", _none)
+    _ours = src.index("else:", _none)
+    check("anti-tamper: a 'none' answer no longer resets the impostor counter",
+          not (_none < _fwd < _ours),
+          f"reset at offset {_fwd}, none-branch {_none}..{_ours}")
+    check("anti-tamper: an 'ours' answer still clears the counter",
+          src[_ours:_ours + 120].find("self._ident_seen = 0") >= 0, "")
+
+
+def test_pill_tooltip_explains_the_warning():
+    """The pill and ITS OWN tooltip must not contradict each other.
+
+    The tooltip said "'● Running' means Windows traffic goes through HookIP
+    right now" and never mentioned the bypassed state, so the amber
+    "● Running — bypassed" was explained by a sentence claiming the
+    opposite - the exact false position the word is there to prevent.
+    """
+    src = inspect.getsource(appmod)
+    _i = src.index("Tooltip(self.status_pill")
+    tip = src[_i:_i + 900]
+    check("anti-tamper: the pill tooltip explains 'bypassed'",
+          "bypassed" in tip.lower(), "")
+    check("anti-tamper: it says the traffic is NOT protected in that state",
+          "not" in tip.lower() and ("protect" in tip.lower()
+                                    or "past it" in tip.lower()), "")
+
+
 test_watch_sees_a_change_immediately()
 test_watch_never_raises_and_degrades_honestly()
 test_own_writes_are_not_tamper()
 test_identity_catches_an_impostor()
 test_wiring_is_complete()
+test_pill_cannot_stay_false_green()
+test_alternating_squatter_cannot_hide()
+test_pill_tooltip_explains_the_warning()
 
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)
+

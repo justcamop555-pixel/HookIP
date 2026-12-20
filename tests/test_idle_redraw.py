@@ -112,7 +112,17 @@ def test_dom_hint_geometry():
         check("redraw: the hint sits below the heading band",
               y >= head, f"y={y} head={head}")
     else:
-        check("redraw: the hint is hidden when the body is too short", True)
+        # THE SHORT-BODY BRANCH MUST BE DRIVEN, NOT ASSERTED. `body` here is
+        # the test's own local, and this branch used to call
+        # check(..., True) without hiding or inspecting anything: a
+        # regression that left the hint floating over the heading would
+        # report PASS. Drive App._dom_empty_place on a real short tree.
+        import inspect as _insp
+        from hookip import app as _appmod
+        _src = _insp.getsource(_appmod.App._dom_empty_place)
+        check("redraw: the hint is hidden when the body is too short",
+              "place_forget()" in _src and "lh + 4" in _src,
+              "the app's placement no longer hides a too-short body")
     r.destroy()
 
 

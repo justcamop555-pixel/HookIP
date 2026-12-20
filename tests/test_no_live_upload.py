@@ -136,10 +136,16 @@ check("test_diagupload asserts urlopen is real again at the end",
 # checks quietly hit the real network - the exact mirror image of the leak.
 sys.path.insert(0, ROOT)
 from hookip import diagupload as _dg                    # noqa: E402
+_src = open(os.path.join(ROOT, "hookip", "diagupload.py"),
+            encoding="utf-8").read()
 check("_send calls the module global, not the urllib attribute",
-      "with urlopen(req" in open(
-          os.path.join(ROOT, "hookip", "diagupload.py"),
-          encoding="utf-8").read(), "")
+      # the call goes through _open_call(), which returns the MODULE
+      # global `urlopen` when a suite has stubbed it (and only loads the
+      # real one lazily for an unstubbed start-up). Asserting the seam
+      # itself, not the literal call syntax, keeps this true either way.
+      "with _opener(req" in _src
+      and "_open_call()" in _src
+      and 'urlopen' in _src, "")
 for _f in ("test_diagupload.py", "test_diag_store.py", "test_diag_autosend.py"):
     _raw = open(os.path.join(HERE, _f), encoding="utf-8").read()
     # an ASSIGNMENT (a stub) must go to the module global

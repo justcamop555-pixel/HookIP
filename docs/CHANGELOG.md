@@ -7,6 +7,8 @@ keeps the engineering detail that used to live at the bottom of the README.
 
 | Version | Date | One line |
 |---|---|---|
+| [v1.3.3](https://github.com/justcamop555-pixel/HookIP/releases/tag/v1.3.3) | 2026-12-20 | Rust native helper, honest DNS verdicts, redraw and layout fixes, release assets complete |
+| [v1.3.2](https://github.com/justcamop555-pixel/HookIP/releases/tag/v1.3.2) | 2026-12-16 | Bug reports fixed, English gate, ack-watch state fix |
 | [v1.3.1](https://github.com/justcamop555-pixel/HookIP/releases/tag/v1.3.1) | 2026-12-14 | Bug reports reach the server again; the proxy is defended from the first millisecond |
 | [v1.3](https://github.com/justcamop555-pixel/HookIP/releases/tag/v1.3) | 2026-12-12 | No focus outlines, wheel stays under the pointer, unselect without a button |
 | [v1.2.22](https://github.com/justcamop555-pixel/HookIP/releases/tag/v1.2.22) | 2026-12-07 | Verification fallback, SNI-filter evidence, DNS/ACL and redraw fixes |
@@ -21,6 +23,86 @@ keeps the engineering detail that used to live at the bottom of the README.
 Older entries: see the Releases page.
 
 ---
+
+## v1.3.3 highlights
+
+- **The native helper is built from Rust.** `native/hookip_native` is a
+  zero-dependency cdylib crate (parser, the four planners, split copy, load
+  mirror, frame shader, warm shade ring, spark frame, layout columns,
+  self-test). The C++ file is kept as the reference implementation and the
+  C++ suite drives the shipped Rust DLL across the same C ABI (24 exports).
+  `tests/test_native_helpers.py` pins every export list in sync: the Rust and
+  C++ sources, `native._API_MAP`, the build script's `.def` loop and the
+  `dumpbin` manifest check (all 24 symbols).
+- **Per-strategy handler routing with a Python fallback.** `hookip/nativeinfo.py`
+  and `hookip/nativehandlers.py` route each strategy (`smart`, `chunk`, `random`,
+  `coarse`) to its native or Python handler, validate every native plan for
+  losslessness and the no-whole-hostname rule, and fall back to Python on any
+  native error. A hostile-input probe over the whole routing surface raises
+  nothing.
+- **Three more native exports on the UI path.** Frame shader (`shades_fill`,
+  `shade_at`, `shades_pack` and the warm shade ring), the throughput-graph frame
+  (`spark_frame`, `spark_peak`) and the Diagnostics column fit (`layout_cols`),
+  each with a byte-for-byte Python parity test (`test_native_shader.py`,
+  `test_native_spark.py`, `test_layout_fit.py`).
+- **Honest DNS verdicts.** One blocked DoH endpoint among five no longer turns
+  the whole method into "unchecked": a method is trusted only when an endpoint
+  actually answered, and a probe that never ran reads "skipped", never
+  "trusted". Diagnostics also names the addresses an answer carried.
+- **The sleep watcher stops guessing.** Input idleness no longer switches the
+  proxy off after 30 s without a mouse move (that is not a sleep); the watcher
+  reads the Windows sleep counter and the power broadcast instead. A
+  present-but-empty `ProxyServer`/`ProxyOverride`/`AutoConfigURL` survives a
+  restore (it is written after `ProxyEnable`, repeated, and measured 5/5 on this
+  machine).
+- **Faster, calmer launch.** `urllib.request` and `glob` load lazily; the splash
+  keeps its minimum at 0.6 s (was 1.5 s) and queries the Windows setting that
+  actually disables animations (0x1042, not 72); a remote session gets a static
+  card. Legacy plaintext-log migration is bounded to 512 KB per call and drains
+  over later calls instead of blocking the window for seconds.
+- **Redraw and layout.** The graph updates its canvas items in place instead of
+  deleting and recreating them every frame; the header reflow is deferred while
+  a drag or resize is live and flushed when the gesture settles; scale and
+  resolution combinations (15 checked) always fit the window between its minimum
+  and maximum.
+- **Launcher fix.** `--native-check` writes its verdict through a helper that
+  detaches a broken stdout, so a closed console pipe no longer turns a GUI exe
+  into a PyInstaller "Unhandled exception" dialog or exit code 120.
+- **Release assets complete.** `install.ps1` and `FAQ.txt` are attached to the
+  release together with `HookIP.exe` and `HookIP.exe.sha256`; the one-line
+  installer URL in the README now resolves (the v1.3.2 release had no
+  `install.ps1` asset and answered 404).
+- **Docs checked against the build.** README suite and check counts updated
+  (74 suites, 5,700+ checks), the "one C++ helper" wording and the `native/`
+  layout entries now describe the Rust helper, the Restore internet glyph is
+  ↻ everywhere (matching the button), the ARM64 claim no longer promises a
+  published ARM64 exe, and the release procedure lists all four assets.
+- **Test suites stay off the network and out of one machine's folder.**
+  Running a UI suite directly (outside the battery's netblock) let the quiet
+  launch update check reach GitHub for real - measured: `test_gesture_lag.py`
+  connected to 140.82.112.5 and `test_app_logic.py` probed the DoH resolvers,
+  and the update pill it set failed a header gate. The suites now stub the
+  launch update check and the DoH trust probe. Seventeen suites also
+  hard-coded the maintainer's `C:\Users\...\HookIP` checkout path in
+  `sys.path` / `REPO`; they now resolve the repository from `__file__`, and
+  `test_harness.py` fails on any suite that brings a user-profile path back.
+- **Battery: 74 suites, 5,751 checks.** New suites: `test_layout_fit.py`,
+  `test_native_helpers.py`, `test_native_shader.py`, `test_native_spark.py`,
+  `test_display_units.py`, `test_launcher.py`, `test_sleep_truth.py`,
+  `test_diag_details.py`, `test_run_record.py`.
+
+## v1.3.2 highlights
+
+- **Bug reports reach the server again.** The uploader sent its key twice, so
+  Supabase evaluated every insert as the `authenticated` role that the repair
+  SQL had revoked; the grants and the INSERT policy now cover both roles and
+  the repair script verifies itself.
+- **English-only gate.** The FAQ's double-encoded middle dot was fixed and the
+  status bar's Greek sigma was replaced by the U+2211 summation symbol;
+  `tests/test_english.py` scans every user-facing literal, FAQ and README.
+- **Proxy/CONNECT correctness.** The watchdog shared the handler's state
+  (`_ack_cross`), so "answer 502 when the upstream never came up" is live
+  again instead of closing the client with zero bytes.
 
 ## v1.3.1 highlights
 

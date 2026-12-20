@@ -1030,8 +1030,33 @@ check("download stream has a 1 GiB hard cap (no OOM before verification)",
       "1_073_741_824" in _src, "")
 check("stale .part files from dead downloads are cleaned up",
       'startswith(dest_name + ".part")' in _src, "")
+# ---- DOWNLOAD HARDENING: size cap + stale .part cleanup ----------------
+def _survives_destroyed_window():
+    """Does check_updates' FIRST label write survive a dead Tk window?
+
+    This check used to read `check("...", "checking…", "")` - a non-empty
+    STRING as the condition, i.e. always true and asserting nothing. The
+    real contract: a tray-menu "Check for updates" racing the app's close
+    makes `update_label.configure` raise TclError (or AttributeError when
+    the lazy Settings tab never built); the write must be swallowed so the
+    check itself still runs.
+    """
+    import inspect as _insp
+    src = _insp.getsource(appmod.App.check_updates)
+    guarded = ("update_label.configure" in src
+               and ("TclError" in src or "RuntimeError" in src
+                    or "AttributeError" in src))
+    # and it must be inside a try that swallows - a bare call would raise
+    try:
+        i = src.index("update_label.configure")
+    except ValueError:
+        return False
+    window = src[max(0, i - 400):i + 200]
+    return guarded and "try:" in window and "except" in window
+
+
 check("check_updates' first label write survives a destroyed window",
-      "checking…", "")
+      _survives_destroyed_window())
 
 # ---- UPDATE URL TRUST: only https on GitHub's own domains ---------------
 def test_update_url_trust():
@@ -1117,6 +1142,32 @@ def test_update_asset_and_install_fallback():
               [{"name": "HookIP.exe",
                 "browser_download_url": u("HookIP.exe")}],
               "ARM64") == u("HookIP.exe"))
+    # A MALFORMED `assets` LIST MUST NOT CRASH THE UPDATE CHECK. Everything
+    # the updater knows about a release is read out of this list with
+    # .get(), so one `null` item raised AttributeError - which is NOT a
+    # ValueError, so the worker's "malformed API response" handler never
+    # caught it: the exception escaped the body, `finally` cleared the
+    # running flag BEFORE the result was queued, and the pill stayed on
+    # "checking..." with nothing said.
+    for _label, _payload in (("a null item", [None]),
+                             ("a string item", ["HookIP_x64.exe"]),
+                             ("a number item", [42]),
+                             ("a string list", "assets"),
+                             ("a number list", 42),
+                             ("a dict list", {"a": 1})):
+        try:
+            _got = appmod._pick_update_asset(_payload, "AMD64")
+            _ok = _got is None
+        except Exception as _exc:        # noqa: BLE001 - that is the failure
+            _ok = False
+            _got = f"{type(_exc).__name__}: {_exc}"
+        check(f"asset pick: survives {_label}", _ok, str(_got))
+    # ...and still FINDS the real asset among junk
+    check("asset pick: junk items do not hide the real asset",
+          appmod._pick_update_asset(
+              [None, "x", 42, {"name": "HookIP_x64.exe",
+                               "browser_download_url": u("HookIP_x64.exe")}],
+              "AMD64") == u("HookIP_x64.exe"))
 
     exe_dir = tempfile.mkdtemp()
     dest_dir = tempfile.mkdtemp()
@@ -1449,6 +1500,69 @@ try:
 finally:
     import shutil
     shutil.rmtree(_pd, ignore_errors=True)
+
+# ---------------------------------------------------------------------
+# THE DOCS MUST NOT CONTRADICT THE CODE.
+#
+# Every user-facing statement about updating said "MANUAL ONLY: no start-up
+# check, no timers" while the app DID arm a check 6 s after launch and chain
+# another every 30 minutes. Nothing failed, because no test compared the
+# words to the behaviour - the drift survived a whole release. This gate
+# does, and it is deliberately two-sided: the LAUNCH CHECK must exist in the
+# code, and no doc or tooltip may still claim it does not.
+# ---------------------------------------------------------------------
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_APP = open(os.path.join(_ROOT, "hookip", "app.py"),
+            encoding="utf-8", errors="replace").read()
+check("docs: the launch check the docs describe really exists",
+      "self.root.after(6000, self._update_recheck_tick)" in _APP,
+      "the 6 s launch arm is gone - update the docs to match")
+check("docs: the 30-minute interval is what the docs say",
+      appmod.App._UPDATE_RECHECK_MS == 30 * 60 * 1000,
+      f"{appmod.App._UPDATE_RECHECK_MS}")
+
+# Phrases that assert "nothing ever runs on its own". Any of these in a
+# user-facing file is a lie while the launch arm above is present.
+_FORBIDDEN = (
+    "manual only", "manual-only", "no start-up check",
+    "never checks on its own", "runs only when you click",
+)
+_bad = []
+for _rel in ("README.md", "docs/SETUP.md", "docs/FAQ.txt",
+             "docs/README.miuix.md"):
+    _p = os.path.join(_ROOT, _rel.replace("/", os.sep))
+    try:
+        _txt = open(_p, encoding="utf-8", errors="replace").read().lower()
+    except OSError:
+        continue
+    for _ph in _FORBIDDEN:
+        if _ph in _txt:
+            _bad.append(f"{_rel}: {_ph!r}")
+check("docs: no doc claims updates never run on their own",
+      not _bad, ", ".join(_bad[:3]))
+
+# ...and the same rule for the tooltip the user actually hovers. COMMENT
+# LINES ARE EXCLUDED: a `#` note explaining the history ("this used to say
+# MANUAL-ONLY") is not a promise to the user, and matching it would make the
+# gate fire on its own documentation. A user-facing claim lives in a string.
+_code_lines = []
+for _ln in _APP.splitlines():
+    _s = _ln.strip()
+    if _s.startswith("#"):
+        continue
+    _code_lines.append(_ln)
+_CODE = "\n".join(_code_lines).lower()
+_tip_bad = [p for p in _FORBIDDEN if p in _CODE]
+check("docs: the Check-for-updates tooltip does not claim it never runs "
+      "automatically", not _tip_bad, ", ".join(_tip_bad[:3]))
+
+# The docs must also state the thing that IS true, or the fix has swung too
+# far: a check never downloads and never installs.
+_readme = open(os.path.join(_ROOT, "README.md"), encoding="utf-8",
+               errors="replace").read().lower()
+check("docs: README says a check never downloads or installs",
+      "nothing downloads until you click" in _readme
+      or "never downloads and never installs" in _readme, "")
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

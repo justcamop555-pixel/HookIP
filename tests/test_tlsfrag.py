@@ -162,6 +162,55 @@ if tf._native.available():
 else:
     print("SKIP native no-SNI cross-check: DLL not built")
 
+# THE SAME NET ON THE PLANNER PATH (the default one: 'smart' is routed to
+# the helper). If the helper plans a record but reports NO hostname, its
+# plan cannot be hiding the name - and the answer used to be trusted
+# blindly, so fragmentation silently stopped protecting the SNI. The
+# bridge's own "whole hostname" rule cannot catch this either: with no
+# hostname reported there is no range to check, so the plan looks legal.
+if tf._native.available():
+    _native_any = tf._native.plan_any_strategy
+    try:
+        def _no_sni_plan(data, strategy, chunk_size=2, allow_partial=True):
+            # a REAL plan (contiguous, lossless) plus an info dict that
+            # denies any hostname - the exact shape the bug produced
+            parts = [data[i:i + 9] for i in range(0, len(data), 9)]
+            return ({"total": len(data), "sni_start": None,
+                     "sni_end": None, "host": None}, parts)
+        _no_sni_plan = tf._native.plan_any_strategy
+
+        # A piece that SWALLOWS the hostname whole (a coarse split), which
+        # is what a planner that knows no hostname produces: the name sits
+        # inside one 24-byte piece, so the plan cannot be hiding it.
+        def _no_hostname(data, strategy, chunk_size=2, allow_partial=True):
+            return ({"total": len(data), "sni_start": None,
+                     "sni_end": None, "host": None},
+                    [data[0:24], data[24:]])
+        tf._native.plan_any_strategy = _no_hostname
+        try:
+            _planned = tf.fragment(rec, "smart", 2)
+            _py = tf._parse_client_hello_py(rec, False)
+            # the plan built from the BROKEN answer: it swallows the whole
+            # hostname in one piece, so it must never reach the socket
+            _bad = _no_hostname(rec, 0, 2)[1]
+            _bad_carries = not keeps_sni(_bad, _py)
+            check("a native plan with NO hostname is cross-checked by Python",
+                  bool(_planned) and b"".join(_planned) == rec
+                  and _py.get("sni_start") is not None
+                  and keeps_sni(_planned, _py)
+                  # the broken answer's own plan really was unsafe, so the
+                  # assertion above is not vacuous
+                  and _bad_carries,
+                  f"{len(_planned)} pieces, host="
+                  f"{_py.get('host') if _py else None}, "
+                  f"trusted-plan-unSafe={_bad_carries}")
+        finally:
+            tf._native.plan_any_strategy = _no_sni_plan
+    finally:
+        tf._native.plan_any_strategy = _native_any
+else:
+    print("SKIP native plan no-SNI cross-check: DLL not built")
+
 # A native planner exception must fall back to Python, never escape into
 # the proxy connection handler (one bad DLL call would kill the site).
 if tf._native.available():

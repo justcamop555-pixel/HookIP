@@ -119,10 +119,14 @@ rem it exits 0 when something was killed and non-zero when no process by
 rem that name exists — no tasklist|find pipeline (GNU find from Git Bash
 rem shadows Windows find.exe depending on PATH and breaks the check).
 taskkill /F /IM "%EXE_NAME%.exe" >nul 2>&1
-if not errorlevel 1 (
-  echo Killed the running %EXE_NAME%.exe so the build can overwrite it...
-  timeout /t 1 /nobreak >nul
-)
+rem THE PUBLISHED-NAME COPY counts too: dist\HookIP.exe is the same binary,
+rem and the build ends by overwriting it with the fresh one. Only the -x64
+rem name was killed, so a running dist\HookIP.exe held THAT file and
+rem PyInstaller retried the append ("PermissionError, attempt #1 / 20") -
+rem measured on two consecutive builds in this workspace. Both names are
+rem stopped here; nothing is uploaded and nothing is published.
+taskkill /F /IM "HookIP.exe" >nul 2>&1
+if not errorlevel 1 timeout /t 1 /nobreak >nul
 
 rem STALE-ARTIFACT GUARD: a failed PyInstaller can leave the PREVIOUS exe
 rem in dist\, and every later "it did not change" report traces back to
@@ -231,6 +235,21 @@ rem inside?") on every publish and every smoke test.
 for %%f in ("dist\%EXE_NAME%.exe") do set "EXE_BYTES=%%~zf"
 if exist "dist\FAQ.txt" for %%f in ("dist\FAQ.txt") do set "FAQ_BYTES=%%~zf"
 for /f "skip=1 tokens=* delims=" %%h in ('certutil -hashfile "dist\%EXE_NAME%.exe" SHA256') do if not defined EXE_SHA set "EXE_SHA=%%h"
+rem ---- the .sha256 files are WRITTEN HERE, from the bytes just built ------
+rem They used to be refreshed by hand, and that silently went wrong: a
+rem build where PyInstaller retried the append ("PermissionError, attempt
+rem #1 / 20") produced a fresh exe while the checked-in .sha256 still held
+rem the PREVIOUS build's hash - so every user verifying the download was
+rem told a correct file was corrupt. The hash below is computed from the
+rem finished artifact, and the published-name copy gets the SAME bytes and
+rem the SAME hash, so the two can never disagree.
+rem   test variant: the -Test exe is never uploaded, so no hash file for it
+if "%VARIANT%"=="published" if defined EXE_SHA (
+  copy /y "dist\%EXE_NAME%.exe" "dist\HookIP.exe" >nul
+  > "dist\%EXE_NAME%.exe.sha256" echo %EXE_SHA%
+  > "dist\HookIP.exe.sha256" echo %EXE_SHA%
+  echo Hash files: dist\%EXE_NAME%.exe.sha256 + dist\HookIP.exe.sha256
+)
 set "NATIVE_STATE=python-only"
 if defined NATIVE_DATA set "NATIVE_STATE=HookIPNative.dll bundled"
 echo Summary: %EXE_NAME%.exe  %EXE_BYTES% bytes  %NATIVE_STATE%
@@ -252,12 +271,20 @@ rem EVERY SYMBOL hookip/native.py MAPS, not a sample of six. The list used
 rem to stop at selftest, so a DLL that lost hookip_plan_strategy - the ONE
 rem planner the connection path uses for the 'smart' and 'random'
 rem strategies - still shipped, and every connection quietly planned in
-rem Python instead of the native helper. Keep this list in step with
-rem native._API_MAP: test_native_fallback.py asserts they agree.
-for %%e in (hookip_native_abi hookip_parse_client_hello hookip_fragment_chunk ^
-            hookip_plan hookip_plan_strategy hookip_plan_load ^
-            hookip_load_level hookip_set_load hookip_split_copy ^
-            hookip_selftest hookip_spring01) do (
+rem Python instead of the native helper. It now covers the FULL 24-symbol
+rem map (it used to list 11 of 24, so the spark/layout/tier/shade
+rem exports could vanish from the DLL and the build still said "verified").
+rem Keep this list in step with native._API_MAP and the exports of BOTH
+rem implementations (Rust hookip_native/src/lib.rs, C++ hookip_native.cpp):
+rem test_native_helpers.py::asserts they agree.
+for %%e in (hookip_native_abi hookip_native_impl hookip_parse_client_hello ^
+            hookip_fragment_chunk hookip_plan hookip_plan_strategy ^
+            hookip_plan_load hookip_load_level hookip_set_load ^
+            hookip_split_copy hookip_selftest hookip_spring01 ^
+            hookip_tier hookip_set_tier hookip_shade_at hookip_shade_clear ^
+            hookip_shade_lookup hookip_shade_warm hookip_shade_steps_tier ^
+            hookip_shades_fill hookip_shades_pack hookip_spark_frame ^
+            hookip_spark_peak hookip_layout_cols) do (
   dumpbin /nologo /exports "%~1" 2>nul | findstr /r /c:" %%e$" >nul 2>&1
   if errorlevel 1 set "MISSING=!MISSING! %%e"
 )
@@ -265,5 +292,5 @@ if defined MISSING (
   echo FAILED: HookIPNative.dll is missing exports:!MISSING!
   exit /b 1
 )
-echo Native exports verified: abi, parse_client_hello, fragment_chunk, plan, plan_strategy, plan_load, load_level, set_load, split_copy, selftest, spring01
+echo Native exports verified: all 24 hookip_* symbols from native._API_MAP
 exit /b 0

@@ -75,11 +75,27 @@ exe = os.path.join(ROOT, "native", "build", "test_native.exe")
 # the failure looks like a parser bug. build_native.bat is incremental, so
 # this costs nothing when the build is current - and when it is not, the
 # suite BUILDS it (the same command the release uses) instead of skipping.
+# WHICH SOURCE THE DLL COMES FROM. The helper is a Rust cdylib now
+# (native/hookip_native/src/lib.rs, built by cargo) while the C++ test
+# exe and the shared header stay on MSVC. Listing only hookip_native.cpp
+# made the staleness check compare the DLL against a file the build no
+# longer compiles - so every edit to the retired C++ copy looked "stale"
+# and triggered a rebuild that could not change the artifact, while an
+# edit to the Rust source (the one that IS compiled) went unnoticed.
 _NATIVE_SRCS = [os.path.join(ROOT, "native", name)
-                for name in ("hookip_native.cpp", "hookip_native.h",
-                             os.path.join("tests", "test_native.cpp"))]
+                for name in ("hookip_native.h",
+                             os.path.join("tests", "test_native.cpp"),
+                             os.path.join("hookip_native", "src", "lib.rs"),
+                             os.path.join("hookip_native", "src", "spark.rs"),
+                             os.path.join("hookip_native", "src",
+                                          "layout.rs"))]
 _NATIVE_OUT = [os.path.join(ROOT, "native", "build", name)
                for name in ("HookIPNative.dll", "test_native.exe")]
+# THE STALENESS CHECK COMPARES AGAINST THE LAST ARTIFACT THE BUILD MAKES.
+# test_native.exe is written AFTER the DLL is copied, so the export step's
+# own copy lands between the two outputs, and `min` over both would keep
+# reporting stale after a rebuild. Key off the exe instead.
+_LATEST_OUT = os.path.join(ROOT, "native", "build", "test_native.exe")
 
 
 def _oldest(missing):
@@ -92,10 +108,13 @@ def _oldest(missing):
 def _native_is_stale():
     if not all(os.path.isfile(p) for p in _NATIVE_OUT):
         return True
-    out = _oldest(_NATIVE_OUT)
+    try:
+        out = os.path.getmtime(_LATEST_OUT)
+    except OSError:
+        return True
     src = _oldest(_NATIVE_SRCS) if all(os.path.isfile(p)
                                        for p in _NATIVE_SRCS) else None
-    return out is None or src is None or src > out
+    return src is None or src > out
 
 
 _stale = _native_is_stale()
@@ -229,13 +248,14 @@ check("build: native build skips when the outputs are up to date",
       "already up to date" in _bat_txt and "force" in _bat_txt, "")
 check("build: stale DLL is deleted before compiling",
       'del /q "%DLL%" "%TESTEXE%"' in _bat_txt, "")
-check("build: DLL and test exe share ONE object file",
-      # compiled ONCE, then linked into both outputs; the old script
-      # passed "%SRC%" straight to /link, compiling it twice
-      _bat_txt.count('/c /Fo:"%OBJ%"') == 1
-      and _bat_txt.count('"%OBJ%" /link') == 2
-      and _bat_txt.count('"%SRC%" /link') == 0, "")
-check("build: warnings are errors (/WX)", _bat_txt.count("/W4 /WX") >= 2, "")
+check("build: the DLL is built once and copied under the shipping name",
+      # the Rust cdylib is compiled by cargo, then copied to HookIPNative.dll;
+      # the old script compiled hookip_native.cpp twice (once per output).
+      _bat_txt.count("cargo build --release") == 1
+      and 'copy /y "%RUSTDIR%\\target\\release\\hookip_native.dll" "%DLL%"'
+      in _bat_txt
+      and _bat_txt.count('/c /Fo:"%OBJ%"') == 0, "")
+check("build: warnings are errors (/WX)", _bat_txt.count("/W4 /WX") >= 1, "")
 # SELF-INVALIDATING: a toolchain change in the script itself must trigger a
 # rebuild - the old check only looked at source timestamps, so edited flags
 # silently shipped nothing ("already up to date" with a stale DLL).
@@ -245,7 +265,21 @@ check("build: editing build_native.bat triggers a rebuild",
 # build_exe.bat cannot verify the DLL exports and degrades to a silent NOTE.
 check("build: the tool directory is exported to the caller",
       'VC_BIN_DIR=%VC_LOCAL%' in _bat_txt
-      and _bat_txt.count("VC_LOCAL=%") == 2, "")
+      and "call :find_dumpbin_dir" in _bat_txt
+      and "goto :export_tools" in _bat_txt, "")
+# THE UP-TO-DATE PATH MUST EXPORT THE TOOL DIRECTORY TOO. The old incremental
+# branch ran its own `where dumpbin` (which is empty in a plain terminal - VS
+# is not on PATH), exported an empty VC_BIN_DIR, and build_exe.bat printed
+# "NOTE: dumpbin unavailable - export names not verified": the export check
+# silently did nothing on every build where the DLL did not need recompiling.
+check("build: the up-to-date path uses the same tool discovery",
+      "already up to date" in _bat_txt
+      and ":export_tools" in _bat_txt
+      and _bat_txt.index("already up to date")
+      < _bat_txt.index("goto :export_tools"), "")
+check("build: dumpbin discovery asks vswhere when PATH has none",
+      "vswhere.exe" in _bat_txt
+      and "VC\\Tools\\MSVC" in _bat_txt, "")
 _exe_bat = os.path.join(ROOT, "packaging", "build_exe.bat")
 with open(_exe_bat, encoding="utf-8", errors="replace") as _fh:
     _exe_txt = _fh.read()
@@ -350,6 +384,35 @@ else:
     check("native: chunk planner is lossless and SNI-safe",
           parts is not None and b"".join(parts) == planning
           and not whole and pos == len(planning), str(len(parts or ())))
+    # IT MUST BE LOSSLESS ON ITS OWN, not only through the Python guard.
+    # hookip_fragment_chunk used to append the trailing bytes and then
+    # report the count from BEFORE that append, so the last byte of every
+    # record was left out of the plan (measured: 117 bytes tiled to 116).
+    # The Python caller re-validates the tiling and silently fell back, so
+    # only the raw entry point shows it - and only with something AFTER
+    # the record, which the fixture above does not have.
+    if native.available():
+        import ctypes as _ct
+        _dll = native._load()
+        # `_load()` is honestly typed `CDLL | None`: `available()` says the
+        # helper LOADED, it does not narrow the object for a type checker
+        # (a refused or half-loaded DLL still returns None). Guard the value
+        # itself so the raw entry point is only called on a real handle.
+        if _dll is not None:
+            _with_tail = planning + b"GET / HTTP/1.1"
+            _cap = 512
+            _o = (_ct.c_uint32 * _cap)()
+            _l = (_ct.c_uint32 * _cap)()
+            _rc = _dll.hookip_fragment_chunk(_with_tail, len(_with_tail), 2,
+                                             _o, _l, _cap)
+            _n = max(0, _rc)
+            _cov = sum(_l[i] for i in range(_n))
+            _last_end = max((_o[i] + _l[i] for i in range(_n)), default=0)
+            check("native: the raw chunk planner tiles the WHOLE record",
+                  _n > 0 and _cov == len(_with_tail)
+                  and _last_end == len(_with_tail),
+                  f"rc={_rc} covered={_cov}/{len(_with_tail)} "
+                  f"last_end={_last_end}")
     # n=1 produces the maximum number of chunks and was the case where a
     # capacity of exactly len(raw) (instead of len+4) silently rejected an
     # otherwise valid native plan.
@@ -500,6 +563,31 @@ else:
                 _bsafe = False
             _bp = _bn
         check("native: the busy plan still splits the hostname", _bsafe, "")
+        # THE DEFAULT STRATEGY, WHICH THE CHECK ABOVE NEVER USED. 'random'
+        # scatters the whole record, so it hid the bug: the cost-first
+        # planner cut ONCE inside the hostname and carried everything from
+        # there to the end of the record as ONE piece - on the ordinary
+        # first flight that piece held the whole name (measured: pieces
+        # [109, 9] with sni=(95,111)). 'smart' is what the app ships.
+        _rec3 = _hello("busy.example.com")
+        _i3 = native.parse_client_hello(_rec3) or {}
+        native.set_load(2)
+        try:
+            _busy_smart = _tc.fragment(_rec3, "smart", 2)
+        finally:
+            native.set_load(0)
+        _p3 = 0
+        _safe3 = True
+        for _piece in _busy_smart:
+            _n3 = _p3 + len(_piece)
+            if (_i3.get("sni_start") is not None
+                    and _p3 <= _i3["sni_start"]
+                    and _i3["sni_end"] <= _n3):
+                _safe3 = False
+            _p3 = _n3
+        check("native: the busy plan hides the hostname on the DEFAULT "
+              "strategy too", _safe3 and b"".join(_busy_smart) == _rec3,
+              f"{len(_busy_smart)} pieces {[len(p) for p in _busy_smart][:6]}")
         check("native: the cold level is restored after the check",
               native.load_level() == 0, str(native.load_level()))
     _out = bytearray(len(planning))
@@ -771,6 +859,50 @@ else:
           and all(0.0 <= v <= 1.0 for v in sv)
           and abs(sv[1] - native._spring_py(0.2)) < 1e-6
           and abs(sv[2] - native._spring_py(0.5)) < 1e-6, str(sv))
+    # THE FALLBACK IS PART OF THE CONTRACT, NOT ONLY THE DLL. The check above
+    # compared the two paths at 0.2 and 0.5 only, so the fallback could (and
+    # did) return 0.9969808363488774 at t=1.0 while both native builds return
+    # exactly 1.0 - the formula at x=8 is 1 - 9*e^-8, not 1. The old fallback
+    # clamped the INPUT to 1.0 and then still ran the formula. A source run
+    # (DLL not loaded yet -> fallback) therefore disagreed with a packaged
+    # run about the animation's last frame, and the documented endpoint
+    # "1 at t=1" was false on the fallback path.
+    _sp = native._spring_py
+    check("native: the spring FALLBACK matches the native contract at t>=1",
+          _sp(1.0) == 1.0 and _sp(1.5) == 1.0 and _sp(1e9) == 1.0,
+          f"{_sp(1.0)!r} {_sp(1.5)!r}")
+    check("native: the spring fallback clamps NaN/<=0 to 0",
+          _sp(float("nan")) == 0.0 and _sp(-1.0) == 0.0
+          and _sp(float("-inf")) == 0.0,
+          f"{_sp(float('nan'))!r} {_sp(-1.0)!r}")
+    _pair = [(i / 100.0, native.spring01(i / 100.0), _sp(i / 100.0))
+             for i in range(101)]
+    _diff = [p for p in _pair if p[1] != p[2]]
+    check("native: spring fallback and native agree at every sampled t",
+          not _diff, str(_diff[:2]))
+    # NaN MUST NOT ESCAPE THE SPRING CURVE. Every comparison with NaN is
+    # false, so the old `t <= 0.0` / `t >= 1.0` guard pair let a NaN run
+    # through the formula and the export returned NaN - an out-of-range
+    # alpha on the one path that feeds a colour byte. THE WRAPPER HID IT:
+    # `min(1.0, max(0.0, nan))` happens to keep max()'s FIRST argument, so
+    # native.spring01(nan) answered 0.0 on the broken DLL. That is why the
+    # raw export is asked directly here - a wrapper-only check passes on
+    # the bug.
+    _nan = float("nan")
+    _inf = float("inf")
+    check("native: the spring curve clamps NaN to 0 (never NaN)",
+          native.spring01(_nan) == 0.0, repr(native.spring01(_nan)))
+    check("native: the spring curve clamps the infinities",
+          native.spring01(_inf) == 1.0 and native.spring01(-_inf) == 0.0,
+          f"{native.spring01(_inf)!r} {native.spring01(-_inf)!r}")
+    _spring_dll = native._load()
+    if _spring_dll is not None:
+        try:
+            _raw_nan = float(_spring_dll.hookip_spring01(_nan))
+        except Exception as _sexc:      # noqa: BLE001
+            _raw_nan = f"raised {type(_sexc).__name__}"
+        check("native: the RAW DLL export clamps NaN (not only the wrapper)",
+              _raw_nan == 0.0, repr(_raw_nan))
 
 # ---- selfcheck(): verify BEFORE using the helper ---------------------
 import shutil
@@ -941,6 +1073,20 @@ check("selftest: the rebuilt hello is parsed before its copy is checked",
 check("selftest: the copy checks exist (31..33)",
       "return 31;" in _cpp_src and "return 32;" in _cpp_src
       and "return 33;" in _cpp_src, "")
+# TIER PARITY: the C++ self-test must assert the SAME monotonic rule the
+# Rust build does (`t0 <= t1 && t1 <= t2`). The C++ check once used a strict
+# `t0 < t1`, which fails for a base below 4 (the weak rung keeps the caller's
+# own size, so t0 == t1) - a latent disagreement between the two builds.
+try:
+    with open(os.path.join(_root, "native", "hookip_native",
+                           "src", "lib.rs"), "r", encoding="utf-8") as _rfh:
+        _rs_src = _rfh.read()
+except OSError:
+    _rs_src = ""
+check("selftest: the C++ tier assertion matches Rust (non-decreasing)",
+      "if (!(t0 <= t1 && t1 <= t2)) return 75;" in _cpp_src
+      and "!(t0 <= t1 && t1 <= t2)" in _rs_src,
+      "" if _cpp_src and _rs_src else "source unreadable")
 # the same code path really works: a valid plan copies the record whole
 if native.available():
     _probe_hello = (b"\x16\x03\x01\x00\x4a\x01\x00\x00\x46\x03\x03" + b"\x11" * 32
@@ -1413,6 +1559,120 @@ if native.available():
           "hookip_thread_seed" in _cpp and "hookip_splitmix64" in _cpp, "")
 else:
     print("SKIP native timing checks (helper unavailable)")
+
+# ---------------------------------------------------------------------
+# LOADER RACE. _load() set `_loaded = True` inside the lock but assigned
+# `_dll` only at the end of it, and the unlocked fast path answered
+# `return _dll` on the flag alone. Every thread that arrived mid-load
+# therefore got None and its connection silently used the Python planner
+# while the DLL was perfect (measured: 6 of 6 concurrent callers). The
+# fast path may only answer from a VERDICT, never from a started load.
+_race_dll, _race_loaded = native._dll, native._loaded
+_orig_cands = native._candidates
+try:
+    native._dll, native._loaded = None, False
+    native._load_error, native._REFUSED = "", ""
+
+    def _mid_load_candidates():
+        # simulate "another thread is inside the loader right now"
+        native._loaded = True
+        return _orig_cands()
+
+    native._candidates = _mid_load_candidates
+    mid = native._load()
+finally:
+    native._candidates = _orig_cands
+    native._dll, native._loaded = _race_dll, _race_loaded
+    native._REFUSED = ""
+check("loader: a mid-load caller waits instead of getting None",
+      mid is not None, "a thread arriving during the load got None")
+
+# The negative side of the same rule: a settled "no helper" verdict must
+# answer from the flag (taking the lock on every connection of a broken
+# install is the cost the fast path exists to avoid).
+_lr_dll, _lr_loaded, _lr_err = native._dll, native._loaded, native._load_error
+try:
+    native._dll, native._loaded = None, True
+    native._load_error = "simulated: no DLL"
+    native._REFUSED = ""
+    with mock.patch.object(native, "_load_lock") as _lock:
+        settled = native._load()
+    locked = _lock.__enter__.called
+finally:
+    native._dll, native._loaded, native._load_error = _lr_dll, _lr_loaded, _lr_err
+check("loader: a settled no-helper verdict does not retake the lock",
+      settled is None and not locked, f"locked={locked}")
+
+# ---------------------------------------------------------------------
+# ARRAY DECODE. The plan arrays are read as raw bytes. `bytes(arr)`
+# copies the WHOLE capacity - which grows to the largest record ever
+# planned and never shrinks - so after one 64 KB record every later
+# connection paid a 64 KB copy to decode a 47-piece plan (32.5 us against
+# 1.2 us). Both branches must agree, and at the large capacity the helper
+# must read only what it needs.
+_bad = []
+for _cap in (16, 600, 4095, 4096, 4097, 8000, native._ANY_SAFE):
+    for _count in (1, 4, 47, 400):
+        if _count > _cap:
+            continue
+        _arr = (ctypes.c_uint32 * _cap)()
+        for _i in range(_count):
+            _arr[_i] = (_i * 7919 + _cap) & 0xFFFFFFFF
+        _want = struct.unpack(f"<{_count}I", bytes(_arr)[:_count * 4])
+        _got = struct.unpack(f"<{_count}I",
+                             native._array_bytes(_arr, _count, _cap))
+        if _want != _got:
+            _bad.append(f"cap={_cap} count={_count}")
+check("native: both array-decode branches return the same values",
+      not _bad, ", ".join(_bad[:4]))
+
+_Grown = (ctypes.c_uint32 * native._ANY_SAFE)()
+for _i in range(47):
+    _Grown[_i] = _i
+_seen = []
+_orig_string_at = ctypes.string_at
+
+
+def _watch_string_at(*a, **k):
+    _seen.append(len(a))
+    return _orig_string_at(*a, **k)
+
+
+with mock.patch.object(ctypes, "string_at", _watch_string_at):
+    native._array_bytes(_Grown, 47, native._ANY_SAFE)
+    _grown_used_it = bool(_seen)
+    _seen.clear()
+    native._array_bytes(_Grown, 47, 600)
+    _small_used_it = bool(_seen)
+check("native: a grown buffer decodes only the needed bytes",
+      _grown_used_it, "cs tring_at was not used for a 64 KB buffer")
+check("native: a small buffer keeps the cheaper full copy",
+      not _small_used_it, "the slow branch was taken on a small buffer")
+
+# and the real call path must stay lossless once the buffer HAS grown:
+# a big record first, then an ordinary one, which is the sequence that
+# used to pay the 64 KB copy on the ordinary connection.
+if native.available():
+    _big_head = _hello("a" * 200)
+    _big_rec = _big_head + b"B" * (native._ANY_SAFE - 8 - len(_big_head))
+    _before_cap = native._ANY_BUF["cap"]
+    _big_parts = native.plan_any_strategy(_big_rec, 0, 2)
+    _grown_cap = native._ANY_BUF["cap"]
+    _small_rec = _hello("www.example.com")
+    _small_parts = native.plan_any_strategy(_small_rec, 0, 2)
+    check("native: the scratch buffer really grew past the cheap-copy limit",
+          _grown_cap > native._ARRAY_COPY_MAX, f"cap={_grown_cap}")
+    check("native: a plan after the buffer grew is still exact",
+          _small_parts is not None
+          and b"".join(_small_parts[1]) == _small_rec,
+          f"parts={None if _small_parts is None else len(_small_parts[1])}")
+    check("native: the grown buffer's plan is still exact",
+          _big_parts is not None
+          and b"".join(_big_parts[1]) == _big_rec,
+          f"parts={None if _big_parts is None else len(_big_parts[1])}")
+else:
+    print("SKIP native grown-buffer plans (helper unavailable)")
+
 
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")

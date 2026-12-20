@@ -22,7 +22,7 @@ building it from source. If something already broke, go to
 | | |
 |---|---|
 | **OS** | Windows 10 or Windows 11 |
-| **CPU** | x64 (`HookIP_x64.exe`) or ARM64 (`HookIP_ARM64.exe`); other builds use the Python parser |
+| **CPU** | x64 (`HookIP_x64.exe`, published as `HookIP.exe`). An ARM64 build runs too, without the native helper (the Python parser is the fallback); the published release is x64 |
 | **Rights** | A normal user account. No admin, no services, no drivers |
 | **Runtime** | None for the release exe. From source: Python 3.9+ with `tkinter` (included in the python.org installer) |
 | **Disk** | ~15 MB for the exe; data normally lives in `%LOCALAPPDATA%\HookIP` |
@@ -96,7 +96,7 @@ release, so it works where `raw.githubusercontent.com` is blocked.
 protecting. Use the tray menu to show it again, toggle it, check for updates or
 exit for real. Settings → *Hide to tray on X* turns that off.
 
-**Restore internet (↺):** the rescue button. It works at any time — after a
+**Restore internet (↻):** the rescue button. It works at any time — after a
 crash, after a force-kill, and for leftovers from a previous session.
 
 ---
@@ -116,7 +116,7 @@ Useful switches:
 | Command | What it does |
 |---|---|
 | `python run_hookip.py` | Start the desktop app |
-| `python run_hookip.py --native-check` | Exit code 0 if the C++ parser DLL loads; prints why when it does not |
+| `python run_hookip.py --native-check` | Exit code 0 if the native helper DLL loads; prints why when it does not |
 | `python run_hookip.py --hookip-watchdog <backup> <ppid> <stop_event>` | Internal: the crash-safety watchdog HookIP spawns for itself |
 | `HOOKIP_NATIVE=0` (environment) | Force the pure-Python parser, even when the DLL is present |
 
@@ -158,24 +158,31 @@ retention (14 days by default).
 
 ## Updating
 
-HookIP updates **only when you ask**. There is one launch check (six seconds
-after the first paint) and a 30-minute retry **only after a failed** check —
-never polling, never an unsolicited install.
+HookIP updates **only after you ask it to**. One quiet check runs 6 seconds
+after the first paint and repeats every 30 minutes while there is nothing new,
+so a new version is noticed without you watching — but a check only reads a
+version number. It never downloads and never installs anything by itself, and
+the repeat stops once a release is found (you already have the answer).
 
-**Settings → Updates → Check for updates** (or the tray menu).
+**Settings → Updates → Check for updates** (or the tray menu) also checks on
+demand; the header pill does the same and opens the release page when a
+newer version is known.
 
 | Result | Meaning |
 |---|---|
 | *update available: vX.Y.Z* | Newer release published |
 | *up to date* | You are on the latest stable tag |
-| *pre-release ignored* | Your channel ignores pre-releases |
+| *pre-release ignored* | An automatic check ignores pre-releases; a manual check still offers one |
 | *build ahead of GitHub* | A local build is newer than any published tag — no downgrade is ever offered |
 
 Download → checksum verified against the release's `.sha256` (mismatch deletes
-the file; if no checksum can be obtained the download is refused) → **▶ Install
-now** closes HookIP cleanly, swaps the exe in place under the same name and
-folder, and relaunches it. Update bytes come from GitHub only, over https, with
-every redirect checked; an untrusted redirect aborts the download.
+the file; if no checksum can be obtained the download is refused) → on a
+**packaged build the verified download installs itself**: the old exe is
+renamed `.old`, the new one takes the same name and folder, HookIP closes
+cleanly, restores your internet settings, and relaunches. Running **from
+source** you get an **▶ Install now** button instead, because a source run
+must not rename `python.exe`. Update bytes come from GitHub only, over https,
+with every redirect checked; an untrusted redirect aborts the download.
 
 To upgrade by hand instead: download the new exe, close HookIP, replace the
 old file.
@@ -184,7 +191,7 @@ old file.
 
 ## Uninstalling
 
-1. Press **Stop** (or **↺ Restore internet**) and exit HookIP.
+1. Press **Stop** (or **↻ Restore internet**) and exit HookIP.
 2. Delete `HookIP.exe` (and `HookIP.portable` / `FAQ.txt` beside it, if present).
 3. Optional clean-up:
    - `%LOCALAPPDATA%\HookIP` — settings and logs.
@@ -210,11 +217,12 @@ packaging\build_exe.bat test fast   :: arguments in any order
 - Requires 64-bit Python and PyInstaller (the script installs PyInstaller if it
   is missing). A 32-bit interpreter is refused outright: the published name must
   describe the binary.
-- x64 builds also compile the C++ helper first (MSVC, see
+- x64 builds also compile the native helper first (Rust `cargo` for the
+  shipping DLL, MSVC for the import library and the C++ test exe, see
   [`native/README.md`](../native/README.md)); if that fails, the exe is **not**
   built, because shipping without it would silently fall back to the slow parser.
-  The script then verifies with `dumpbin` that the DLL exports every symbol the
-  Python bridge calls.
+  The script then verifies with `dumpbin` that the DLL exports all 24 symbols
+  the Python bridge calls.
 - The version resource is generated from `hookip/__init__.py::__version__` on
   every build — the checked-in `packaging/version_info.txt` is only a template.
 - A failed build restores the previous exe instead of leaving a half-written one.
@@ -236,7 +244,9 @@ HookIP/
 │   ├── app.py                  the Tk UI, dashboard, tabs, Start/Stop sequence
 │   ├── proxy.py                the local HTTP CONNECT proxy
 │   ├── tlsfrag.py              ClientHello parsing, planning and fragmentation
-│   ├── hotpath.py              the shared C++/Python plan contract
+│   ├── hotpath.py              the shared native/Python plan contract
+│   ├── native.py               the native helper bridge (24 exports, fallback)
+│   ├── nativeinfo.py  nativehandlers.py   per-strategy native/Python routing
 │   ├── doh.py                  SNI-less DNS-over-HTTPS + fallbacks
 │   ├── dnsmsg.py               DNS wire format
 │   ├── winproxy.py             Windows proxy settings (WinINET + registry)
@@ -247,13 +257,14 @@ HookIP/
 │   ├── vpn.py  netif.py  uwp.py      environment awareness
 │   ├── notify.py  tray.py  tooltips.py  faq.py  ...   UI support
 │   └── __init__.py             __version__ / __build_id__
-├── native/                     optional C++ helper (x64)
-│   ├── hookip_native.cpp/.h    parser, planner, split-copy, load mirror
-│   ├── tests/test_native.cpp   standalone C++ suite
+├── native/                     optional native helper (x64)
+│   ├── hookip_native/src/      the shipping Rust crate (lib.rs, spark.rs, layout.rs)
+│   ├── hookip_native.cpp/.h    the C++ reference implementation + the ABI header
+│   ├── tests/test_native.cpp   standalone C++ suite (drives the Rust DLL)
 │   └── README.md               the developer notes for this folder
 ├── packaging/
 │   ├── build_exe.bat           PyInstaller build (published / test / fast)
-│   ├── build_native.bat        MSVC build of the helper
+│   ├── build_native.bat        Rust + MSVC build of the helper and its C++ suite
 │   ├── gen_version_info.py     generates the PE version resource
 │   ├── version_info.txt        template only
 │   └── supabase_diagnostics.sql  server-side schema + self-verifying repair

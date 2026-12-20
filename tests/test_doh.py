@@ -4749,7 +4749,8 @@ def test_dns_method_trust_is_proven_not_assumed():
     fresh authenticated DoH answer - and a proven verdict is ENFORCED by
     the resolver, never only reported."""
     from hookip.doh import (DnsMethodTrust, FilteredAnswer, TCP_DNS_FALLBACKS,
-                            TRUSTED, UNTRUSTED, UNCHECKED, trust_of_network)
+                            TRUSTED, UNTRUSTED, UNCHECKED, _REASON_TEXT,
+                            trust_of_network)
     check("trust: every plaintext server and the UDP list are covered",
           len(TCP_DNS_FALLBACKS) >= 4, str(TCP_DNS_FALLBACKS[:3]))
     # 1. evidence -> verdicts
@@ -4835,6 +4836,60 @@ def test_dns_method_trust_is_proven_not_assumed():
     r._plain_wrong = 0
     check("trust: a trusted wire keeps serving", r._method_refusal() is None,
           "")
+    # ONE DEAD ENDPOINT AMONG HONEST ONES DOES NOT CONDEMN THE METHOD.
+    # This shipped as `elif dead: UNCHECKED`: 4 endpoints answering and 1
+    # returning HTTP 403 produced the method verdict
+    # ('unchecked', 'blocked'), which Diagnostics printed as
+    # "DNS-over-HTTPS did not answer (blocked or down)" - a false sentence
+    # while four endpoints had just answered.
+    t6 = DnsMethodTrust()
+    t6.set_peers(["A", "B", "C", "D", "E"])
+    for _n in ("A", "B", "C", "D"):
+        t6.doh_ok(_n, ["93.184.216.34"])
+    t6.doh_fail("E", "HTTP 403 Forbidden")
+    v6 = t6.judge()
+    check("trust: 4 honest endpoints + 1 blocked is a TRUSTED method "
+          "(not 'did not answer')",
+          v6.get("doh", ("",))[0] == TRUSTED, str(v6.get("doh")))
+    # AN ENDPOINT NEVER ASKED IS NOT "TRUSTED": no probe behind the row.
+    t7 = DnsMethodTrust()
+    t7.set_peers(["A", "B"])
+    t7.doh_ok("A", ["93.184.216.34"])
+    t7.judge()
+    rows7 = {(m, n): (v, w) for (m, n, v, w) in t7.rows()}
+    check("trust: a never-asked DoH endpoint reads UNCHECKED, not trusted",
+          rows7.get(("doh", "B"), ("",))[0] == UNCHECKED, str(rows7))
+    check("trust: a never-asked DoH endpoint says it was skipped",
+          t7._name_why("doh", "B") == "skipped", t7._name_why("doh", "B"))
+    check("trust: a never-asked DoH endpoint is not called trusted by name",
+          t7._name_verdict("doh", "B") == UNCHECKED,
+          t7._name_verdict("doh", "B"))
+    # THE EVIDENCE NAMES THE ADDRESS THAT PROVED IT (filter debugging).
+    t8 = DnsMethodTrust()
+    t8.plain_outcome("blockpage", ["146.112.59.12"])
+    check("trust: a blockpage verdict names the block-page address",
+          t8.answer_addresses("plain") == "146.112.59.12",
+          t8.answer_addresses("plain"))
+    t9 = DnsMethodTrust()
+    t9.plain_outcome("sinkhole", ["0.0.0.0"])
+    check("trust: a sinkhole answer is reported with its address",
+          t9.answer_addresses("plain") == "0.0.0.0",
+          t9.answer_addresses("plain"))
+    # THE REASON MUST NOT CLAIM MORE THAN ONE PROBE NAME CAN PROVE.
+    check("trust: the blockpage reason does not claim 'every blocked name'",
+          "every" not in _REASON_TEXT.get("blockpage", ""),
+          _REASON_TEXT.get("blockpage", ""))
+    # A None / empty entry must never print as an address ("None").
+    t10 = DnsMethodTrust()
+    t10._record("plain", "ok", [None], "")
+    t10._record("plain", "ok", [""], "")
+    check("trust: a None/empty answer address is not reported as 'None'",
+          t10.answer_addresses("plain") == "",
+          repr(t10.answer_addresses("plain")))
+    check("trust: answer_addresses never raises for an unknown method",
+          t10.answer_addresses("nope") == ""
+          and t10.answer_addresses("doh", None) == "",
+          repr(t10.answer_addresses("doh", None)))
 
 
 def test_one_idna_rule_for_one_name():
@@ -5183,6 +5238,13 @@ test_doh_health_only_on_proof()
 test_filter_position_is_named_where_it_sits()
 test_self_name_probe_asks_the_resolver_about_itself()
 test_badge_state_carries_the_filter_position()
+# THESE TWO DEFINED 17 CHECKS THAT NEVER RAN. Both functions existed with
+# real assertions (filter-product recognition, the split-horizon trust
+# rules, the hosts-file pin report) but no call site: the suite ends with an
+# explicit list, so an uncalled def is silently dead and the battery reports
+# a green suite that never exercised them.
+test_filter_device_is_named_never_trusted()
+test_pinned_name_is_reported_never_trusted()
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

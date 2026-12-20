@@ -63,3 +63,27 @@ socket.socket.connect_ex = _connect_ex
 # that importing hookip.app pulls no heavy stdlib module), and _send's own
 # guard above is what refuses a real post. The socket block is the backstop
 # for everything else.
+
+# THE DATA-GUARD KEY BACKSTOP RIDES THIS SAME FILE. Python imports only the
+# FIRST sitecustomize on sys.path, and run_all.py puts this folder first: the
+# key-isolation hook in ../_keyiso/sitecustomize.py (written by run_all.py at
+# suite start) was therefore NEVER loaded. Measured with the runner's own
+# PYTHONPATH order: hookip.dataguard._KEY_REGISTRY_PATH stayed
+# "Software\\HookIP" - the user's REAL key - while the reversed order
+# answered "Software\\HookIPTest\\SuiteBackstop". Executing the sibling file
+# here installs BOTH backstops in every suite process; it imports nothing
+# heavy at startup (its temp dir is created only when dataguard is imported).
+def _load_key_isolation():
+    import os
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(os.path.dirname(here), "_keyiso", "sitecustomize.py")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            src = fh.read()
+        ns = {"__name__": "_hookip_key_isolation", "__file__": path}
+        exec(compile(src, path, "exec"), ns)
+    except Exception:          # noqa: BLE001 - a backstop must never raise
+        pass
+
+
+_load_key_isolation()

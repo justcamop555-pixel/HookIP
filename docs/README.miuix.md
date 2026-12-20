@@ -107,7 +107,7 @@ Get-FileHash .\HookIP.exe -Algorithm SHA256
 ## ◈ Everyday tips
 
 - **Tray:** press X and HookIP hides into the tray, still protecting. The tray menu can restore it, toggle it, or quit for real.
-- **Rescue:** *↺ Restore internet* is always there — it works even after a crash or from a previous session.
+- **Rescue:** *↻ Restore internet* is always there — it works even after a crash or from a previous session.
 - **Scroll:** the wheel works anywhere on a page; **Shift** or **Alt** scrolls sideways; **Esc** clears a selection.
 - **Tooltips:** every button explains itself. Disabled ones explain *why* they are disabled.
 - **Autostart:** optional, per-user, no admin — so your browser works before you even open HookIP.
@@ -123,8 +123,8 @@ Get-FileHash .\HookIP.exe -Algorithm SHA256
 | **Still blocked** | Diagnostics → run the checks. The report usually names the cause: a DNS filter, an antivirus scanner, a dead route |
 | **A Store app ignores it** | Store apps are sandboxed from loopback. Diagnostics names the optional one-time command |
 | **Antivirus complains** | HTTPS scanning can break the split. Disable its SSL scanning, or exclude HookIP |
-| **Updates** | Settings → Updates → **Check for updates**. Nothing happens unless *you* ask |
-| **Starting over** | Press **Stop**, or **↺ Restore internet**. Nothing on your system is permanently changed |
+| **Updates** | Settings → Updates → **Check for updates**, or the tray menu / header pill. A quiet check also runs at launch, but it only reads a version number — nothing downloads or installs until you press Download |
+| **Starting over** | Press **Stop**, or **↻ Restore internet**. Nothing on your system is permanently changed |
 
 </div>
 
@@ -152,7 +152,7 @@ More: [TROUBLESHOOTING.md](TROUBLESHOOTING.md) · [FAQ.txt](FAQ.txt)
 | [FAQ.txt](FAQ.txt) | Long-form answers (also bundled in the app) |
 | [CHANGELOG.md](CHANGELOG.md) | Every release, with the technical detail |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How to run the tests, how releases are made |
-| [../native/README.md](../native/README.md) | The C++ helper, for developers |
+| [../native/README.md](../native/README.md) | The native helper (Rust, with a C++ reference build), for developers |
 
 </div>
 

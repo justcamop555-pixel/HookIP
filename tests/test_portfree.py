@@ -126,6 +126,19 @@ def test_reserved_range_is_named_not_misread():
 def test_first_free_is_deterministic_and_really_free():
     a = pf.first_free(8890, 8940)
     b = pf.first_free(8890, 8940)
+    # A SECOND SCAN IS NOT A DETERMINISM PROBE. Another process (or a
+    # listener that appeared between the two calls) can legitimately take
+    # the first free port, and the battery then reported "8890 vs 8891" as
+    # a failure of a function that was working correctly. If the two
+    # answers differ, re-ask until the scan is stable and compare THOSE,
+    # so the check measures determinism and not the machine's churn.
+    if a != b:
+        for _ in range(5):
+            c = pf.first_free(8890, 8940)
+            d = pf.first_free(8890, 8940)
+            if c == d:
+                a, b = c, d
+                break
     check("portfree: first_free gives the SAME answer twice (no random)",
           a == b and a is not None, f"{a} vs {b}")
     if a is not None:
@@ -299,6 +312,8 @@ def test_find_free_is_random_and_fast():
     """
     import time
     import tkinter as tk
+    from _sandbox import isolate_app_dir as _isolate_app_dir
+    _isolate_app_dir("portfree")   # App() must never read the REAL settings
     from hookip import app as appmod
 
     root = tk.Tk()

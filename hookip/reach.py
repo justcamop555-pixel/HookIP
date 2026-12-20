@@ -129,6 +129,20 @@ def classify(exc=None, *, stage="connect", http_status=0, body_head="",
         low += " " + str(target).lower()
     wn = _winerr(exc) if isinstance(exc, OSError) else 0
 
+    # ---- NOTHING FAILED: there is no reach to explain -------------------
+    # `exc=None` means no exception occurred at all. It used to fall
+    # through to the transport branches, where the FINAL one is a TIMEOUT
+    # test - and a bare TimeoutError is an OSError with neither winerror
+    # nor errno, which is EXACTLY the shape this classifier treats as "a
+    # timeout". So "I have no error to explain" came back as "no answer
+    # came back in time", the one headline a user should never be given
+    # about a call that succeeded. Say what is true instead of guessing at
+    # an exception that is not there.
+    if exc is None and not http_status and not body_head:
+        return (UNKNOWN,
+                "HookIP has no network error to explain",
+                "nothing to fix - this is not a failure")
+
     # ---- an HTML page answered: a portal, whatever the exception says ---
     # FIRST, ON PURPOSE. A captive portal usually produces a generic
     # parse/JSON error (its POST "succeeds"), and sometimes a timeout while

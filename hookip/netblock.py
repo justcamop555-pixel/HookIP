@@ -79,8 +79,10 @@ def invalidate():
 def blocked(timeout=25.0):
     """True only when the NETWORK (not our app) is the blocker.
 
-    Throttled to once a minute: the status bar calls this and a 0.7 s
-    subprocess pair must never run on every 1.5 s tick.
+    Throttled to once a minute: this runs on a HOT path (the status bar
+    tick), and a probe costs a subprocess pair. Between probes the answer
+    comes from the cache `probe()` fills - which also mops up the case
+    where the cache is empty, because `v` is then simply None.
     """
     now = time.monotonic()
     if now - _LAST["at"] < _TTL:

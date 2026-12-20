@@ -2,7 +2,6 @@
 import threading
 import time
 import os
-import glob
 from collections import deque
 from typing import Any
 
@@ -274,8 +273,12 @@ class Log:
         the privacy control — that is retention by age
         (purge_old_logs / Config.log_retention_days)."""
         try:
+            # imported here: glob costs ~20 ms at import time and this is
+            # the module the app imports FIRST on the start-up path, so a
+            # module-level import would be paid before the window opens
+            import glob as _glob_mod
             files = [p for pat in ("hookip_*.log", "hookip_*.hlog")
-                     for p in glob.glob(os.path.join(log_dir, pat))]
+                     for p in _glob_mod.glob(os.path.join(log_dir, pat))]
             # A FILE THAT VANISHES BETWEEN glob() AND stat() USED TO ABORT
             # THE WHOLE SWEEP (the OSError escaped the sort key, so no
             # retention ran that session and every file stayed). A missing

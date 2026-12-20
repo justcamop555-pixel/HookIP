@@ -299,16 +299,26 @@ else:
         staged_files = [f for f in staged.decode("utf-8", "replace")
                         .split("\0") if f and not EXAMPLE_PATHS.search(f)]
         index_found = []
+        unreadable = []
         for rel in staged_files:
             try:
                 blob = git("show", f":{rel}") or b""
             except Exception:      # noqa: BLE001
+                # A STAGED FILE WHOSE BLOB CANNOT BE READ IS A GATE HOLE,
+                # not a pass: skipping it silently is how a credential in the
+                # index would never be reported. Record it instead.
+                unreadable.append(rel)
                 continue
             index_found += findings_in(blob.decode("utf-8", "replace"),
                                        f"staged:{rel}",
                                        fixtures=(rel == FIXTURE_FILE))
         check("NO credential is staged for the next commit",
               not index_found, str([(r, l) for r, l, _n in index_found]))
+        check("every staged file could be read for the scan",
+              not unreadable, f"unreadable staged blobs: {unreadable[:5]}")
+    else:
+        check("the staged index could be listed for the scan", False,
+              "git diff --cached --name-only failed")
 
 # ---- 4. HISTORY - a key stays leaked after a later `git rm` -----------
 # The fixture exemption is applied PER DIFF SECTION: this file's own
@@ -337,7 +347,12 @@ if log is not None:
     check("NO credential appears anywhere in git history",
           not hist_found, f"rules found in history: {rules_hit}")
 else:
+    # A SILENT SKIP IS NOT A PASS. Rule 14's history surface is mandatory:
+    # if git log cannot run, the gate must FAIL (it is a normal git repo
+    # here, so a failure means something is wrong with git or the repo).
     print("SKIP history scan: git log could not run")
+    check("NO credential appears anywhere in git history", False,
+          "git log could not run - history scan did not happen")
 
 # ---- 5. the files that must NEVER be tracked -------------------------
 for forbidden in ("CLAUDE.md", "settings.json", "diagnostics_queue.json"):

@@ -49,8 +49,9 @@ Optional tools used by the battery and the editor:
 | Tool | Used by | Needed for |
 |---|---|---|
 | Node.js (`npx`) | `tests/test_types.py` | the pinned Pyright type check (skipped without it) |
-| MSVC (`cl`) | `packaging/build_native.bat` | the C++ helper (x64 only; Python fallback otherwise) |
-| `dumpbin` | `packaging/build_exe.bat` | verifying the DLL exports before packaging |
+| Rust (`cargo`) | `packaging/build_native.bat` | the shipping native helper DLL (x64 only; Python fallback otherwise) |
+| MSVC (`cl`, `lib`) | `packaging/build_native.bat`, `tests/test_types.py` | the import library, the C++ test exe and the C++ reference build check |
+| `dumpbin` | `packaging/build_exe.bat` | verifying the DLL exports all 24 symbols before packaging |
 
 ## The test battery
 
@@ -141,9 +142,12 @@ House rules for tests:
   GitHub only.
 - **Comments explain *why*.** A comment that repeats the code is noise; the
   useful ones record the bug that made the code necessary.
-- **C++** (`native/`): `/W4 /WX`, no exceptions across the DLL boundary, every
-  export listed in `native._API_MAP` in `hookip/native.py` and verified by the
-  build script.
+- **Native helper** (`native/`): the shipped DLL is built from the Rust crate
+  `native/hookip_native` (zero dependencies, `cargo build --release --offline`);
+  the C++ file is the reference implementation, compiled at `/W4 /WX` with no
+  exceptions across the DLL boundary. Both export the same 24-symbol C ABI, and
+  every export must stay listed in `native._API_MAP` in `hookip/native.py` and
+  verified by the build scripts (drift guards live in `tests/test_native_helpers.py`).
 
 ## Commits and pull requests
 
@@ -177,7 +181,10 @@ a real bug.
    opens; the proxy stays stopped; no process is left behind. Record size,
    SHA-256 and FileVersion.
 9. **Commit, tag `v<version>`, publish the release** with `HookIP.exe`,
-   `HookIP.exe.sha256` and `install.ps1`.
+   `HookIP.exe.sha256`, `install.ps1` and `FAQ.txt`. All four are release
+   assets: the README's one-line installer points at `releases/latest/download/
+   install.ps1` and the FAQ tab ships beside the exe, so a release without
+   either leaves a documented path answering 404.
 10. **Prove the update path:** `python tests\check_update_live.py
     --expect-tag v<version> --from-version v<previous>` must report
     `verdict: update`, then install the new build from the previous build end
@@ -199,4 +206,4 @@ is exactly what the source run does not exercise.
 | [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) | support | when a user-visible failure mode changes |
 | [`CHANGELOG.md`](CHANGELOG.md) | release history | every release |
 | [`FAQ.txt`](FAQ.txt) | the single FAQ source | when an answer changes — it ships beside the exe |
-| [`../native/README.md`](../native/README.md) | C++ helper | when an export, planner or measurement changes |
+| [`../native/README.md`](../native/README.md) | native helper (Rust crate + C++ reference) | when an export, planner or measurement changes |

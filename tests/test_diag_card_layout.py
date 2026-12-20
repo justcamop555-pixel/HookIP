@@ -1,7 +1,8 @@
 """Does the consent card show the WHOLE record, unclipped?"""
 import sys
 
-sys.path.insert(0, r"C:\Users\justc\OneDrive\Desktop\SNIper\HookIP")
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 getattr(sys.stdout, "reconfigure", lambda **k: None)(
     encoding="utf-8", errors="replace")
 

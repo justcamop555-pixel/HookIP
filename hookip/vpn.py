@@ -484,125 +484,243 @@ _ADAPTER_MARKERS = {
 # client (Windscribe, CyberGhost, IVPN, GlobalProtect, Zscaler, ...).
 # ONLY A LAST RESORT: the registry + its confirmations run first, so a
 # known VPN keeps its precise wording and this can never override it.
+#
+# THE CATCH-ALL MATTERS MORE THAN ANY ONE NAME. A VPN adapter is named by
+# its vendor ("NordLynx", "Tailscale", "wintun"), and the one word every
+# client uses for its own tunnel is "VPN" — either spelled out ("VPN
+# connection", "VPN Tunnel", "VPN Client", "Corporate VPN") or hidden
+# behind the RFC word for a tunnel interface, "WAN Miniport (IKEv2 |
+# L2TP | PPTP | SSTP | IP)" — the built-in Windows VPN types, which exist
+# ONLY while a VPN connection is installed. Tunnelbear, Mullvad's
+# "Mullvad", Tailscale's "Tailscale" and the like are covered by the
+# vendor names; these two cover the rest of the market.
 _VENDOR_KEYWORDS = (
+    # spelling-based: no registry entry needed, the adapter says it
+    "vpn", "wan miniport",  # ...(IKEv2 | L2TP | PPTP | SSTP | IP | ...)
+    # vendors that carry their own name on the adapter
     "windscribe", "cyberghost", "ivpn", "hide.me", "hideme", "astrill",
     "tunnelbear", "speedify", "ipvanish", "purevpn", "vyprvpn",
     "hotspot shield", "softether", "globalprotect", "anyconnect",
     "forticlient", "fortinet", "zscaler", "netbird", "twingate",
     "zerotier", "psiphon", "outline", "torguard", "airvpn",
-    "perfect privacy", "azirevpn", "speedify", "opera vpn", "surfeasy",
-    "vpn",  # a generic adapter name that still says VPN
+    "perfect privacy", "azirevpn", "opera vpn", "surfeasy",
+    "mullvad", "tailscale", "nordlynx", "protonvpn", "expressvpn",
+    "surfshark", "wireguard", "openvpn", "private internet access",
+    # USER-CHOSEN NAMES. Windows lets the user rename a VPN connection,
+    # and the usual word is the generic one — covered above by "vpn" and
+    # by the WAN Miniport types, which stay in the adapter's DESCRIPTION
+    # whatever the connection is called.
 )
 
+# ADAPTERS THAT ARE NOT A TUNNEL, even though a keyword above matches
+# them. "tap-" (TAP-Windows, used by OpenVPN) also matches "Microsoft
+# Wi-Fi Direct Virtual Adapter", the "Microsoft Teredo"/ISATAP pseudo-
+# adapters and Hyper-V's vethernet switch: none of those is a VPN, and a
+# false "VPN connected" pill is worse than no pill (the user is told to
+# expect the wrong thing while HookIP does the real work).
+_NOT_A_TUNNEL = (
+    "wi-fi direct", "wifi direct", "teredo", "isatap", "6to4",
+    "vethernet", "hyper-v", "vmware", "virtualbox", "loopback",
+)
+# ...and adapters that are a CONNECTION but not a VPN: Windows' own
+# dial-up and PPPoE entries share the "WAN Miniport" prefix with the VPN
+# types (IKEv2/L2TP/PPTP/SSTP/IP), so the two non-tunnel types have to be
+# named explicitly.
+_NOT_A_VPN_ADAPTER = ("wan miniport (modem", "wan miniport (pppoe")
 
-def _vendor_adapter_up():
-    """(display name, True) for an UP adapter of an UNREGISTERED VPN.
 
-    Reads `ipconfig /all` once more ONLY when the registry found nothing,
-    which keeps the usual case at one pass. Never raises: any failure is
-    "no evidence" and the probe stays honest about not knowing.
+def _claims_vpn(header, body_text):
+    """True when THIS adapter is a VPN tunnel, judged from its own header
+    and block text.
+
+    WHY NOT THE HEADER ALONE: a renamed connection ("Office") keeps its
+    type only in the block's "Description ... : WAN Miniport (IKEv2)".
+    WHY NOT THE WHOLE BLOCK: the body also names DEVICES that are not
+    tunnels - "Hyper-V Virtual Ethernet Adapter" under "vEthernet
+    (DockerVPN network)" (MEASURED: the switch was reported as a live VPN
+    tunnel because a Docker network was called "vpn"). So the adapter
+    family exclusions always win, and the free-text "vpn" token counts
+    only in the adapter's own title, never inside a driver description.
     """
-    try:
-        out = subprocess.run(
-            ["ipconfig", "/all"], capture_output=True, text=True,
-            timeout=6, errors="replace",
-            creationflags=CREATE_NO_WINDOW)
-    except (subprocess.SubprocessError, OSError, ValueError):
-        return None
-    if out.returncode != 0:
-        return None
-    lines = (out.stdout or "").splitlines()
+    if any(b in header for b in _NOT_A_TUNNEL):
+        return False
+    if header.startswith(("vethernet", "hyper-v", "vmware",
+                          "virtualbox", "loopback")):
+        return False
+    if any(k in header for k in _VENDOR_KEYWORDS):
+        return True
+    if "wan miniport (" in body_text:
+        kind = body_text.split("wan miniport (", 1)[1].split(")", 1)[0].strip()
+        if kind in ("ikev2", "ip", "sstp", "l2tp", "pptp"):
+            return True
+    # MEASURED: WARP titles its adapter "Cloudflare WARP" with no vendor
+    # keyword, so the live tunnel read "installed, not connected".
+    if "cloudflare warp" in header or "cloudflarewarp" in header:
+        return True
+    return any(k in body_text for k in _VENDOR_KEYWORDS
+               if k not in ("vpn", "wan miniport"))
+
+# Detail lines of an ipconfig block that LOOK like an address but never
+# prove a live tunnel: a leftover DNS server / gateway makes an idle
+# adapter look connected (false pill and toast).
+_NOT_AN_ADDRESS = (
+    "dns servers", "default gateway", "subnet mask", "dhcp server",
+    "subnet prefix", "connection-specific dns suffix",
+)
+# HOW A DISCONNECTED ADAPTER SAYS SO, in an ipconfig block. Windows prints
+# one of these and NO address lines for an adapter that is down — so a
+# branded adapter that still APPEARS after a crash (its tunnel instance
+# was never deleted) used to be read as "tunnel up" from a stale block,
+# or as "no evidence" and then dropped entirely.
+_DOWN_LABELS = ("media state", "media disconnected",
+                "disconnected", "hardware not present")
+
+
+def _adapter_blocks(txt):
+    """[(header_lower, block_lower_text)] for every adapter in ipconfig.
+
+    ONE parser for every adapter question (tunnel up? installed?) so the
+    two answers can never disagree about the same block. An adapter
+    HEADER is a line at column 0 that ends with ':' — ipconfig puts a
+    blank line between the header and its addresses, so blank lines are
+    NOT separators; the next unindented line is.
+    """
+    out = []
+    lines = (txt or "").splitlines()
     for i, line in enumerate(lines):
         if line[:1].isspace() or not line.rstrip().endswith(":"):
-            continue            # only an adapter HEADER starts a block
-        header = line.strip().rstrip(":").lower()
-        if not any(k in header for k in _VENDOR_KEYWORDS):
             continue
-        # the block must be UP: a usable address, never a DNS/gateway line
+        body = []
         for nxt in lines[i + 1:i + 40]:
             if nxt.strip() and not nxt[:1].isspace():
                 break
-            low = nxt.lower()
-            if any(label in low for label in (
-                    "dns servers", "default gateway", "subnet mask",
-                    "dhcp server")):
+            body.append(nxt.lower())
+        out.append((line.strip().rstrip(":").lower(), body))
+    return out
+
+
+def _block_up(body):
+    """True when a block has a usable address, False when it says DOWN,
+    None when the block proves neither (media state present, no address)."""
+    if any(any(d in ln for d in _DOWN_LABELS) for ln in body):
+        return False
+    for ln in body:
+        if any(label in ln for label in _NOT_AN_ADDRESS):
+            continue
+        for ip in re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", ln):
+            if ip == "0.0.0.0" or ip.startswith(("169.254.", "255.")):
                 continue
-            for ip in re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", nxt):
-                if ip == "0.0.0.0" or ip.startswith(("169.254.", "255.")):
+            return True
+        if "ipv6" in ln:
+            # IPv6-only tunnels exist; link-local/loopback do not prove
+            # a live tunnel.
+            import ipaddress as _ipa
+            for ip6 in re.findall(r"\b[0-9a-fA-F:]{2,}\b", ln):
+                try:
+                    a = _ipa.ip_address(ip6)
+                except ValueError:
                     continue
-                # strip the trailing colon of "Adapter name:" headers
-                name = header.replace("adapter", "").strip()
-                return (name or header).title(), True
+                if a.is_link_local or a.is_loopback or a.is_unspecified:
+                    continue
+                return True
     return None
 
-def _adapter_states():
-    """kind -> True/False from ONE `ipconfig /all` pass, or {} when
-    the adapters cannot be read. True = a branded adapter has a usable
-    IPv4 address (tunnel interface up); False = branded adapter exists
-    but has none (installed/idle). Absent = no evidence either way."""
+
+def _ipconfig_text():
+    """One `ipconfig /all` pass, or "" when it cannot be read."""
     try:
         out = subprocess.run(
             ["ipconfig", "/all"], capture_output=True, text=True,
             timeout=6, errors="replace",
             creationflags=CREATE_NO_WINDOW)
     except (subprocess.SubprocessError, OSError, ValueError):
-        return {}
+        return ""
     if out.returncode != 0:
-        return {}
-    txt = out.stdout or ""
+        return ""
+    return out.stdout or ""
+
+
+def _adapter_name(header):
+    """'ethernet adapter vpn corp:' -> 'Vpn Corp' (the connection name).
+
+    THE TRAILING COLON IS PART OF THE HEADER SYNTAX, not of the name:
+    ipconfig writes "<type> adapter <name>:" and the header kept that
+    colon, so a pill read "◇ Ivpn: — not connected" (measured).
+    """
+    name = re.sub(r"^(?:.*?\s)?adapter\s+", "", header.strip()).strip()
+    name = name.rstrip(":").strip()
+    return (name or header.strip().rstrip(":")).title()
+
+
+def _vendor_adapter_up(txt=None):
+    """(display name, up_bool) of the FIRST adapter of a VPN, or None.
+
+    `txt` is an ipconfig /all dump (one is read when omitted). Matches an
+    adapter that NAMES a VPN — the word "vpn", a Windows WAN Miniport
+    (IKEv2/L2TP/PPTP/SSTP/IP), or a vendor ("Mullvad", "Tailscale",
+    "WireGuard", ...) — and returns the name even when the adapter says
+    "Media disconnected", so a VPN that is INSTALLED but idle can be told
+    apart from a machine with no VPN at all. Never raises.
+    """
+    if txt is None:
+        txt = _ipconfig_text()
+    if not txt.strip():
+        return None
+    fallback = None
+    for header, body in _adapter_blocks(txt):
+        # THE WHOLE BLOCK COUNTS, not just the header: a VPN connection
+        # can be RENAMED to anything ("MyConnection", "Office"), and then
+        # the only place its type survives is the block's own
+        # "Description . . . : WAN Miniport (L2TP)" / "Comment" lines.
+        # _claims_vpn keeps a DEVICE description (Hyper-V) from counting.
+        body_text = " ".join(body)
+        if not _claims_vpn(header, body_text):
+            continue
+        up = _block_up(body) is True
+        # THE FIRST MATCH USED TO WIN, so an idle entry listed above a
+        # live one ("Corporate Vpn" off, "Office" connected) reported
+        # "installed, not connected" while a tunnel was up. Prefer a
+        # live tunnel; keep the first idle one as the fallback.
+        if up:
+            return _adapter_name(header), True
+        if fallback is None:
+            fallback = (_adapter_name(header), False)
+    return fallback
+
+
+def _adapter_states(txt=None):
+    """STATES:
+    True  = the adapter is UP (address present) AND its name says VPN.
+    False = it is down, or it carries a VPN vendor's adapter title.
+    Absent = the adapter is not present at all."""
+    if txt is None:
+        txt = _ipconfig_text()
     if not txt.strip():
         return {}
-    lines = txt.splitlines()
+    blocks = _adapter_blocks(txt)
     states = {}
     for kind, markers in _ADAPTER_MARKERS.items():
         found = False
         up = False
-        for i, line in enumerate(lines):
-            low = line.lower()
-            if not any(m in low for m in markers):
+        for header, body in blocks:
+            if not any(m in header for m in markers):
                 continue
-            # only an adapter HEADER starts a block (column 0, ends
-            # with ':'); detail lines are indented. Splitting on blank
-            # lines was wrong: ipconfig puts a blank line between the
-            # header and its addresses.
-            if line[:1].isspace() or not line.rstrip().endswith(":"):
+            if any(b in header for b in _NOT_A_TUNNEL):
                 continue
             found = True
-            for nxt in lines[i + 1:i + 40]:
-                if nxt.strip() and not nxt[:1].isspace():
-                    break
-                # Only an address line proves the tunnel is up. DNS
-                # server/default-gateway/subnet-mask lines are also IPv4
-                # text in the block; scanning them made an idle VPN with
-                # a leftover DNS entry look CONNECTED (false pill/toast).
-                if any(label in nxt.lower() for label in (
-                        "dns servers", "default gateway", "subnet mask",
-                        "dhcp server")):
-                    continue
-                for ip in re.findall(
-                        r"\b\d{1,3}(?:\.\d{1,3}){3}\b", nxt):
-                    if ip == "0.0.0.0" or ip.startswith("169.254.") \
-                            or ip.startswith("255."):
-                        continue
-                    up = True
-                    break
-                if not up and "ipv6" in nxt.lower():
-                    # IPv6-only tunnels exist; link-local/loopback do not
-                    # prove a live tunnel.
-                    import ipaddress as _ipa
-                    for ip6 in re.findall(r"\b[0-9a-fA-F:]{2,}\b", nxt):
-                        try:
-                            a = _ipa.ip_address(ip6)
-                        except ValueError:
-                            continue
-                        if a.is_link_local or a.is_loopback or a.is_unspecified:
-                            continue
-                        up = True
-                        break
-                if up:
-                    break
             if up:
                 break
+            # True = an address is present AND the block is evidence (a
+            # switched-off "Ethernet" that happened to match a vendor
+            # keyword must never read as a live tunnel); False (a "media
+            # disconnected" block) counts as present-but-down, None as
+            # no address seen - all three keep `found`, only a real
+            # address with a VPN identity turns `up` on.
+            # A REAL ADDRESS IS WHAT PROVES A LIVE TUNNEL. An earlier
+            # attempt asked "does the body mention a VPN?" and measured
+            # wrong twice: the live WARP block never says it (its title
+            # does), and a Docker "vpn" name did.
+            up = (_block_up(body) is True) and _claims_vpn(header, " ".join(body))
         if found:
             states[kind] = up
     return states
@@ -628,11 +746,14 @@ def _probe():
     weak = None                       # first presence-only 'state unknown'
     unresolved = False                # a present-but-unreadable CLI state
     adapters = None # lazy: one ipconfig pass, only if a weak case needs it
+    vendor_txt = None                # the SAME pass, shared with the last
+                                     # resort (a second spawn was waste)
 
     def _adapters():
-        nonlocal adapters
+        nonlocal adapters, vendor_txt
         if adapters is None:
-            adapters = _adapter_states()
+            vendor_txt = _ipconfig_text()
+            adapters = _adapter_states(vendor_txt)
         return adapters
 
     for spec in _VPNS:
@@ -705,15 +826,28 @@ def _probe():
                                       # something is unreadable
     if off_answer is not None:
         return off_answer, True
-    # LAST RESORT - an UNREGISTERED VPN: its branded adapter is up. The
+    # LAST RESORT - an UNREGISTERED VPN: its adapter names one. The
     # registry can never list every client, and "no VPN detected" while a
     # tunnel interface is live was the report from those users.
-    vendor = _vendor_adapter_up()
+    #
+    # AN INSTALLED, IDLE VPN IS AN ANSWER TOO. A VPN adapter that says
+    # "Media disconnected" means the product is INSTALLED with no tunnel
+    # up — that is a real, honest fact, and the Diagnostics tab and the
+    # "already have one of those?" question need it. Reporting it as
+    # 'off' never shows a pill (the app hides a mode=='off' state).
+    vendor = _vendor_adapter_up(vendor_txt)
     if vendor is not None:
-        name, _up = vendor
-        return {"kind": "vendor-adapter", "name": name, "mode": None,
-                "detail": "tunnel interface up (vendor adapter)",
-                "connected": True}, True
+        name, up = vendor
+        if up:
+            return {"kind": "vendor-adapter", "name": name, "mode": None,
+                    "detail": "tunnel interface up (vendor adapter)",
+                    "connected": True}, True
+        # THE NAME IS THE CONNECTION'S NAME, which for an unregistered
+        # vendor is usually the generic wording ("Corporate Vpn"). Naming
+        # a product there would be an invention.
+        return {"kind": "vendor-adapter", "name": "VPN", "mode": "off",
+                "detail": "installed, tunnel not connected",
+                "connected": False}, True
     return None, not unresolved       # nothing in the registry answered
 
 
@@ -791,6 +925,34 @@ _INSTALL_MARKERS = (
     ("expressvpn", "ExpressVPN", ("expressvpn",)),
     ("surfshark", "Surfshark", ("surfshark",)),
     ("openvpn", "OpenVPN", ("openvpn",)),
+    # THE VENDORS THE ADAPTER SCAN ALREADY KNOWS BY NAME. 'installed'
+    # and 'detect' must never disagree: with these missing, a machine
+    # whose Zapya-style vendor tunnel was caught by detect() was still
+    # told "none was found installed" in the same Diagnostics report.
+    ("windscribe", "Windscribe", ("windscribe",)),
+    ("cyberghost", "CyberGhost", ("cyberghost",)),
+    ("ivpn", "IVPN", ("ivpn",)),
+    ("astrill", "Astrill", ("astrill",)),
+    ("tunnelbear", "TunnelBear", ("tunnelbear",)),
+    ("speedify", "Speedify", ("speedify",)),
+    ("ipvanish", "IPVanish", ("ipvanish",)),
+    ("torguard", "TorGuard", ("torguard",)),
+    ("airvpn", "AirVPN", ("airvpn",)),
+    ("globalprotect", "GlobalProtect", ("globalprotect", "pancfgp")),
+    ("anyconnect", "Cisco Secure Client", ("anyconnect", "cisco secure")),
+    ("forticlient", "FortiClient", ("forticlient", "fortinet")),
+    ("zscaler", "Zscaler", ("zscaler",)),
+    ("netbird", "NetBird", ("netbird",)),
+    ("twingate", "Twingate", ("twingate",)),
+    ("zerotier", "ZeroTier", ("zerotier",)),
+    # WINDOWS' OWN VPN. The built-in client lives in
+    # 'HKLM\\...\\Services\\RasMan' (the Remote Access Connection
+    # Manager) and its connection profiles under 'HKLM\\...\\Services\\
+    # RasMan\\Profiles' — no uninstall entry and no third-party service,
+    # so a user with a corporate VPN set up in Windows Settings was told
+    # "none was found installed". WAN Miniport adapters (see
+    # _VENDOR_KEYWORDS) are the other half of the same evidence.
+    ("windows-vpn", "Windows VPN (built-in)", ("rasman",)),
 )
 
 _INSTALL_UNINSTALL_KEYS = (
@@ -808,17 +970,20 @@ _INSTALLED_TTL = 600.0             # installs/uninstalls are rare: 10 min
 
 
 def _registry_strings():
-    """(uninstall_displaynames_lower, service_key_names_lower) — ONE pass
-    over the registry. The first draft enumerated the whole Services key
-    (~600 subkeys) once PER VPN — 60 enumerations for 10 markers; this
-    reads everything twice per hive and every match happens in memory.
-    Enumeration only: no value read can raise on odd entries; every
-    OSError is a skip."""
+    """(uninstall_displaynames_lower, service_key_names_lower, vpn_profiles)
+    — ONE pass over the registry. The first draft enumerated the whole
+    Services key (~600 subkeys) once PER VPN — 60 enumerations for 10
+    markers; this reads everything twice per hive and every match happens
+    in memory. `vpn_profiles` is the count of WINDOWS VPN connections the
+    user set up (Windows' own phonebooks — see _vpn_phonebook_entries),
+    which have no uninstall entry at all. Enumeration only: no value read
+    can raise on odd entries; every OSError is a skip."""
     try:
         import winreg
     except ImportError:
-        return set(), set()
+        return set(), set(), 0
     displaynames, services = set(), set()
+    profiles = 0
     for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
         for base in _INSTALL_UNINSTALL_KEYS:
             try:
@@ -845,7 +1010,81 @@ def _registry_strings():
                         continue
         except OSError:
             continue
-    return displaynames, services
+        # WINDOWS' OWN VPN CONNECTIONS. The built-in client stores its
+        # phonebooks in plain .pbk files (rasphone/rasdial read them), not
+        # in the registry: a machine with a corporate VPN set up in
+        # Settings has an entry here and NO uninstall entry at all.
+        profiles += _vpn_phonebook_entries()
+    return displaynames, services, profiles
+
+
+# Phonebooks Windows keeps VPN connections in: the user's own (per-user
+# profiles), the all-users one, and the OLD-format copy Windows copied
+# connections into on upgrade. %APPDATA%/%PROGRAMDATA% are expanded HERE
+# so tests can point them anywhere.
+_INSTALL_PBK_DIRS = (
+    (r"%APPDATA%\Microsoft\Network\Connections\Pbk", r"%APPDATA%\Microsoft\Network\Connections\Pbk\rasphone.pbk"),
+    (r"%PROGRAMDATA%\Microsoft\Network\Connections\Pbk", r"%PROGRAMDATA%\Microsoft\Network\Connections\Pbk\rasphone.pbk"),
+    (r"%APPDATA%\Microsoft\Network\Connections\Pbk", r"%APPDATA%\Microsoft\Network\Connections\Pbk\rasphone.pbk.old"),
+)
+
+
+def _vpn_phonebook_entries():
+    """How many VPN connections Windows' own client has configured.
+
+    A .pbk file is an INI-style list of connections; `rasdial` on a
+    machine with none prints "No connections". A section is a VPN when
+    its keys say so — "VPN=", or a type of 2 (VPN) / 5 (VpnStrategy) —
+    so an old dial-up or PPPoE entry is not counted as a VPN. Best
+    effort: an unreadable or missing phonebook is simply zero.
+    """
+    count = 0
+    seen = set()
+    for folder, _name in _INSTALL_PBK_DIRS:
+        try:
+            base = os.path.expandvars(folder)
+            if not base or "%" in base or not os.path.isdir(base):
+                continue
+            names = [n for n in os.listdir(base) if n.lower().endswith(".pbk")]
+        except OSError:
+            continue
+        for n in names:
+            path = os.path.join(base, n)
+            try:
+                if path in seen or os.path.getsize(path) > 4 * 1024 * 1024:
+                    continue
+                seen.add(path)
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    count += _pbk_vpn_sections(f.read())
+            except OSError:
+                continue
+    return count
+
+
+def _pbk_vpn_sections(text):
+    """Number of VPN entries in one phonebook's text."""
+    blocks, cur = [], None
+    for line in (text or "").splitlines():
+        if line.startswith("[") and line.rstrip().endswith("]"):
+            cur = []
+            blocks.append(cur)
+            continue
+        if cur is not None:
+            cur.append(line)
+    n = 0
+    for body in blocks:
+        keys = {}
+        for line in body:
+            k, sep, v = line.partition("=")
+            if sep:
+                keys[k.strip().lower()] = v.strip()
+        # A SECTION WITHOUT ITS OWN TYPE KEYS IS NOT A VPN: a VPN entry
+        # always records its type (VPN=1) or the VpnStrategy key; a plain
+        # "[phonebook]" header or a dial-up section does not.
+        if keys.get("vpn", "").strip() in ("1", "true", "yes") or \
+                "vpnstrategy" in keys:
+            n += 1
+    return n
 
 
 def installed(force=False):
@@ -858,7 +1097,13 @@ def installed(force=False):
     key, and an unreadable registry answers [] — never raises. Cached
     for 10 minutes (installs and uninstalls are rare); force=True
     re-reads. The PIA marker is 'pia-' (with the dash) to keep 'pia'
-    from matching unrelated words (e.g. 'Olympia', 'thailand')."""
+    from matching unrelated words (e.g. 'Olympia', 'thailand').
+
+    THREE SOURCES, one answer: uninstall DisplayNames, VPN service keys,
+    and Windows' own VPN profiles (RasMan; the built-in client has no
+    uninstall entry). Every name is checked against the SAME
+    _INSTALL_MARKERS as detect()'s vendors, so the Diagnostics tab can
+    never say "running: Windscribe" and "installed: none" at once."""
     global _installed_cache
     with _installed_cache_lock:
         if not force and _installed_cache is not None:
@@ -866,13 +1111,23 @@ def installed(force=False):
             if time.monotonic() - at < _INSTALLED_TTL:
                 return list(names)
     found = []
+    profiles = 0
     try:
-        displaynames, service_names = _registry_strings()
+        displaynames, service_names, profiles = _registry_strings()
     except Exception:                  # noqa: BLE001 — best effort, never raise
-        displaynames, service_names = set(), set()
+        displaynames, service_names, profiles = set(), set(), 0
     for kind, display, markers in _INSTALL_MARKERS:
-        hit = (any(m in dn for dn in displaynames for m in markers)
-               or any(m in sn for sn in service_names for m in markers))
+        if kind == "windows-vpn":
+            # WINDOWS' BUILT-IN VPN: evidence is a RasMan SERVICE (always
+            # present) plus a user/third-party PROFILE, never the service
+            # alone, and never a third-party client (those carry a
+            # product name above, and reporting Windows VPN for a
+            # NordVPN install would be wrong).
+            hit = profiles > 0
+        else:
+            hit = any(m in dn for dn in displaynames for m in markers)
+            if not hit:
+                hit = any(m in sn for sn in service_names for m in markers)
         if kind == "pia":
             # EXACT service names: the old 'pia-' marker also matched
             # unrelated DisplayNames such as 'Olympia-…' (substring),
@@ -953,7 +1208,11 @@ _WHY_CONNECTED_OVERRIDE = {
 def why_text(state):
     """The honest WHY a user should see. Every state gets its own text —
     an unknown or unconfirmed state NEVER receives the full-tunnel
-    explanation, because that could state something false."""
+    explanation, because that could state something false.
+    `mode == 'off'` means INSTALLED BUT NOT CONNECTED, which the state
+    dict itself says (detail: "installed, ...") — so the text is chosen
+    from that detail rather than from the kind, and the idle pill can
+    reuse it verbatim."""
     if not state:
         return ""
     kind = state.get("kind")
@@ -961,6 +1220,13 @@ def why_text(state):
     name = state.get("name") or str(kind or "VPN")
     connected = state.get("connected")
     if mode == "off":
+        # A VENDOR ADAPTER (or any presence-only answer) says "installed,
+        # tunnel not connected": the app is known to be there but HookIP
+        # never read its state, so do not claim more than that.
+        if "tunnel" in str(state.get("detail") or "").lower():
+            return (f"{name} is installed on this machine and its tunnel "
+                    "is NOT connected — HookIP's SNI fragmentation and DoH "
+                    "are doing the real work right now.")
         return (f"{name} is installed but NOT connected — HookIP's SNI "
                 "fragmentation and DoH are doing the real work right "
                 "now.")

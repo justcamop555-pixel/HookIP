@@ -28,8 +28,48 @@ from . import diagscrub, tzinfo
 # The HTTP call, as a MODULE global on purpose: the test suites
 # shadow this name to supply a fake reply, and _send must go through
 # the name so that works. It is the real function otherwise.
-import urllib.request as _ur_mod
-urlopen = _ur_mod.urlopen
+#
+# LOADED LAZILY, NOT AT IMPORT. `urllib.request` costs ~100 ms to import
+# (ssl + http.client + email), and this module is imported during App()
+# start-up, before the window appears - while every machine that has not
+# granted consent never sends anything at all. The proxy resolves the
+# name on first use instead, so start-up pays nothing for a feature it
+# does not use. _send() imports urllib.request itself, so by then the
+# resolver returns the real function, and a test that assigned a stub to
+# this name still wins: only an unset name reaches the loader.
+urlopen = None
+
+
+def _default_urlopen():
+    """The real urlopen - imported on first use, cached afterwards."""
+    global urlopen
+    import urllib.request as _ur_mod
+    # only replace the sentinel: a suite that already planted a stub
+    # (or the function itself, after the first call) keeps it
+    if urlopen is None:
+        urlopen = _ur_mod.urlopen
+    return urlopen
+
+
+def __getattr__(name):
+    # module-level fallback, reached only when the attribute is missing
+    # (PEP 562) - `urlopen = None` above would shadow it, so _send reads
+    # the name through this helper instead of relying on the fallback
+    if name == "urlopen":
+        return _default_urlopen()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _open_call():
+    """The urlopen THIS module should call right now.
+
+    Never cached: the point of the seam is that a test can replace the
+    module name at any moment and the next send picks the stub up. It
+    resolves the lazy binding on first use, so the cost is paid on the
+    first upload instead of at start-up."""
+    fn = globals().get("urlopen")
+    return fn if fn is not None else _default_urlopen()
+
 
 # ---------------------------------------------------------------------------
 # Where the user's choices live.
@@ -687,7 +727,8 @@ class DiagSender:
         # thread, or a stub nobody restored, from posting to the live table.
         test_guard = _test_block() is not None
         _real_open = getattr(urllib.request, "urlopen", None)
-        if test_guard and urlopen is _real_open:
+        _opener = _open_call()
+        if test_guard and _opener is _real_open:
             # NOT A FAILURE: a test process simply has no network on
             # purpose. Reporting it as a failure made every suite that
             # touches the uploader log "could not send" and (before the
@@ -719,7 +760,7 @@ class DiagSender:
         import time as _time
         _t0 = _time.monotonic()
         try:
-            with urlopen(req, timeout=20) as resp:
+            with _opener(req, timeout=20) as resp:
                 if not (200 <= resp.status < 300):
                     return False, f"HTTP {resp.status}"
                 ok, why = self._judge_body(resp)
@@ -743,7 +784,7 @@ class DiagSender:
                     all_ok = True
                     last_why = why
                     for group in batches:
-                        ok, w = self._post_rows(group, _t0)
+                        ok, w = self._post_group(group, _t0, _opener)
                         if not ok:
                             all_ok = False
                             last_why = w
@@ -802,16 +843,50 @@ class DiagSender:
             self._log_send(False, rows, why, (_time.monotonic() - _t0) * 1000)
             return False, why
 
-    def _post_rows(self, rows, t0):
-        """POST one already-uniform group. (ok, why). Never raises.
+    def _post_group(self, rows, t0, opener):
+        """_post_rows with the SAME transport as the failed attempt.
 
-        Used only by the PGRST102 rescue: the group goes through the same
-        urlopen + body judgement as a normal send, so "sent" still means
-        the server stored it.
-        """
+        The rescue used to call _post_rows(), which re-resolved the opener
+        and went back through the system proxy. So a batch that failed
+        because the proxy is dead was retried ON that dead proxy, once per
+        shape group, and the attempt that finally worked (the direct path)
+        was used only after the rescue had already re-failed in the
+        business path. On a corporate machine behind a broken local proxy
+        - the one case this whole rescue is for - every split batch failed
+        twice. When the first attempt was the DIRECT opener, the rescue now
+        also bypasses the proxy and explains a failure with the same
+        classification the normal path uses."""
+        try:
+            if opener is _open_call():
+                return self._post_rows_via(rows, t0, opener)
+        except Exception:      # noqa: BLE001 - fall through to the retry
+            pass
+        # A DIRECT opener: the retry path already does proxy-free HTTP with
+        # the same HTTPS context in _send_direct, so reuse it instead of
+        # hand-rolling a second one.
+        try:
+            import urllib.request
+            body = json.dumps(_uniform_rows(rows)).encode()
+            req = urllib.request.Request(
+                f"{self.url}/rest/v1/{self.table}", data=body, method="POST",
+                headers={"apikey": self.key,
+                         "Authorization": "Bearer " + self.key,
+                         "Content-Type": "application/json",
+                         "Prefer": "return=minimal"})
+            got = self._send_direct(req, rows, t0)
+            if got is not None:
+                return got
+        except Exception as exc:   # noqa: BLE001
+            return False, f"{type(exc).__name__}: {exc}"
+        return self._post_rows_via(rows, t0, opener)
+
+    def _post_rows_via(self, rows, t0, opener):
+        """_post_rows with the opener given, so the direct retry can reuse
+        it. THE DIRECT PATH USED TO SKIP THIS ENTIRELY (no proxy, journal
+        claim, classification), so the SAME failure was explained one way
+        normally and another way right after a split batch."""
         import urllib.error
         import urllib.request
-        import time as _time
         try:
             body = json.dumps(_uniform_rows(rows)).encode()
             req = urllib.request.Request(
@@ -820,7 +895,7 @@ class DiagSender:
                          "Authorization": "Bearer " + self.key,
                          "Content-Type": "application/json",
                          "Prefer": "return=minimal"})
-            with urlopen(req, timeout=20) as resp:
+            with opener(req, timeout=20) as resp:
                 if not (200 <= resp.status < 300):
                     return False, f"HTTP {resp.status}"
                 return self._judge_body(resp)
@@ -831,7 +906,15 @@ class DiagSender:
                 txt = ""
             return False, f"HTTP {exc.code} {txt}"
         except Exception as exc:   # noqa: BLE001
-            return False, f"{type(exc).__name__}: {exc}"
+            why = f"{type(exc).__name__}: {exc}"
+            try:
+                from .reach import classify, stage_of
+                _k, _s, _a = classify(exc, stage=stage_of(exc),
+                                      host_is_local=self._target_is_local())
+                why = f"{_k}: {_s}" + (f" — {_a}" if _a else "")
+            except Exception:      # noqa: BLE001
+                pass
+            return False, why
 
     def _send_direct(self, req, rows, t0):
         """Retry the POST with NO proxy. Returns (ok, why) or None.

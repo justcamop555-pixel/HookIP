@@ -138,6 +138,21 @@ def main():
     check("reach: a 404 that is really a login page reads as a portal",
           k == reach.PORTAL and "login" in s.lower(), k)
 
+    # NOTHING FAILED IS NOT A TIMEOUT. `classify(None)` with no status and
+    # no body means "there is no exception to explain", but the final
+    # transport branch is a TIMEOUT test and a bare TimeoutError carries
+    # neither winerror nor errno - the exact shape `wn == 0` accepts. So
+    # "no error" came back as "no answer came back in time", the one
+    # headline a user must never get about a call that did not fail.
+    k, s, _a = reach.classify(None)
+    check("reach: no exception at all is NOT reported as a timeout",
+          k == reach.UNKNOWN and "time" not in s.lower()[:40], f"{k}: {s}")
+    # ...while a REAL timeout keeps its verdict.
+    import socket as _socket
+    k, _s, _a = reach.classify(_socket.timeout("timed out"))
+    check("reach: a real bare timeout still reads as a timeout",
+          k in (reach.TIMEOUT, reach.OFFLINE), k)
+
     # ---- 5. an unrecognised failure SAYS SO, never 'offline' ----------
     k, s, _a = reach.classify(ValueError("weird"), stage="send")
     check("reach: an unknown failure is admitted, not called offline",

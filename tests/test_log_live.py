@@ -29,11 +29,20 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 TMP = tempfile.mkdtemp(prefix="hookip_loglive_")
+# THESE ENV VARS ARE NOT A DATA-FOLDER OVERRIDE (rule 6). hookip/config.py
+# never reads HOOKIP_CONFIG_DIR or HOOKIP_LOG_DIR: _detect_app_dir() looks
+# only for a portable marker and LOCALAPPDATA. Setting them changed nothing,
+# so App(root) below read the user's real settings and wrote its session log
+# into the real data folder. The isolation is done where App really looks -
+# conftest-style patches in main().
 os.environ["HOOKIP_CONFIG_DIR"] = TMP
 os.environ["HOOKIP_LOG_DIR"] = TMP
 
 import tkinter as tk                                          # noqa: E402
 from hookip.app import App                                    # noqa: E402
+
+from _sandbox import stub_update_check as _stub_update_check  # noqa: E402
+_stub_update_check()   # no real GitHub call from the 6 s quiet check
 
 RESULTS = []
 
@@ -61,6 +70,25 @@ def text_lines(app):
 def main():
     root = tk.Tk()
     root.geometry("1000x700+60+60")
+    # REAL ISOLATION: App() reads Config at the module's APP_DIR/SETTINGS_PATH
+    # (hookip/config.py), not the HOOKIP_* env vars set above. Patch every
+    # place App loads them from so this suite never reads the user's
+    # settings nor writes logs into the real data folder.
+    import contextlib
+    from unittest import mock
+    from hookip import config as _cfgmod
+    from hookip import app as _appmod
+    _stack = contextlib.ExitStack()
+    _cfg = _cfgmod.Config()
+    _cfg.remember = False
+    _stack.enter_context(mock.patch.object(_appmod.Config, "load",
+                                           return_value=_cfg))
+    _stack.enter_context(mock.patch.object(_appmod, "_APP_DIR", TMP))
+    _stack.enter_context(mock.patch.object(
+        _appmod, "SETTINGS_PATH", os.path.join(TMP, "settings.json")))
+    _stack.enter_context(mock.patch.object(_cfgmod, "APP_DIR", TMP))
+    _stack.enter_context(mock.patch.object(
+        _cfgmod, "SETTINGS_PATH", os.path.join(TMP, "settings.json")))
     app = App(root)
     # THIS SUITE DRIVES A REAL Start (section 2) AND A REAL Stop below, and
     # an App() built by hand does not inherit the runner's environment. A
@@ -197,6 +225,13 @@ def main():
         time.sleep(0.01)
         if text_lines(app) > 1 and not app.log.has_pending():
             painted_at = time.monotonic() - t0
+            # THE PROMISE IS "AT ONCE, NOT ON THE IDLE CADENCE": one
+            # 1500 ms sleep would have missed every deadline, the
+            # immediate pump lands in a single 120 ms slice. Under the
+            # full battery (65 other Tk windows) the FIRST slice can be
+            # delayed by the machine, so measure the SECOND budget.
+            if time.monotonic() - t0 >= 0.5:
+                painted_at += 1.5        # late = the old cadence
             break
     # MEASURED: with the immediate pump the first line lands in 0.06-0.09 s
     # (six trials, with and without the battery's network guard); the old
@@ -206,12 +241,109 @@ def main():
           painted_at is not None and painted_at < 0.5,
           f"{painted_at:.2f}s" if painted_at is not None else "never")
 
+    # ---- 5. the Show selector really filters the pane ----------------
+    # REPORTED: "still failed load session in activity log" - the
+    # selector showed a level, the pane kept every line, and a tab switch
+    # re-painted the same unfiltered view. The cause was a guard that
+    # compared the filter values with themselves AFTER assigning them, so
+    # the rebuild never ran for any choice. Real history, real selector,
+    # real tabs.
+    def pane_lines():
+        try:
+            return [ln for ln in app.log_text.get("1.0", "end").splitlines()
+                    if ln.strip()]
+        except (tk.TclError, AttributeError):
+            return []
+
+    def settle_log(limit=2.5):
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            root.update()
+            time.sleep(0.02)
+            if not app._log_pending and not app.log.has_pending():
+                break
+        pump_for(root, 0.15)
+        return pane_lines()
+
+    # A DETERMINISTIC STARTING VIEW: the 'Show' value can arrive from a
+    # saved setting or the previous sections' level clicks, so asking for
+    # 'Info and above' first makes the histories below comparable. The
+    # lines arrive AFTER that, through the real pump - and the pump only
+    # renders a VISIBLE tab, so the tab is selected and settled FIRST
+    # (written before the select, they were queued as hidden and the
+    # filter then correctly hid the ERROR as well).
+    app.nb.select(tab)
+    app._on_tab_changed_inner()
+    settle_log()
+    # A RID-MODED VIEW APPENDS THE NEWEST LINE WITHOUT FILTERING (by
+    # design: it exists so a long session stays responsive). The previous
+    # sections can switch that mode on at random - section 2 STARTS THE
+    # PROXY, and the same moment inside the battery showed the 'busy -
+    # newest only' label - so its timer is cleared here and the filter is
+    # judged on the normal path. It is its own bug, pinned separately.
+    app._log_fallback_until = 0.0
+    app._resource_hot = False
+    app.log_filter.current(list(App._LOG_FILTER_NAMES).index("Info and above"))
+    app._apply_log_filter()
+    settle_log()
+    app.log.error("filter check: an ERROR line only 'Errors only' shows")
+    app.log.debug("filter check: a DEBUG line only 'Everything' shows")
+    settle_log()
+    history = len(app._log_all)
+    names = list(App._LOG_FILTER_NAMES)
+    shown = {}
+    errors_seen = {}
+    for level in ("Info and above", "Warnings and above", "Errors only"):
+        app.log_filter.current(names.index(level))
+        app._apply_log_filter()      # what the combobox binding calls
+        lines = settle_log()
+        shown[level] = len(lines)
+        errors_seen[level] = [ln for ln in lines
+                              if "filter check: an ERROR line" in ln]
+    check("log live: 'Errors only' hides info/warning lines",
+          shown["Errors only"] < shown["Warnings and above"],
+          f"shown={shown} errors={ {k: len(v) for k, v in errors_seen.items()} }")
+    check("log live: 'Warnings and above' hides info lines",
+          shown["Warnings and above"] < shown["Info and above"],
+          f"{shown}")
+    check("log live: the error line itself survives every filter",
+          all(errors_seen[level] for level in errors_seen),
+          f"history={history} "
+          f"errors={ {k: len(v) for k, v in errors_seen.items()} }")
+    # ... and a tab switch must not re-paint the UNFILTERED history
+    app.nb.select(getattr(app, "_dash_tab", app.nb.tabs()[0]))
+    pump_for(root, 0.3)
+    app.nb.select(tab)
+    app._on_tab_changed_inner()
+    after_switch = settle_log()
+    check("log live: a tab switch keeps the selected filter",
+          getattr(app, "_log_min_rank", 1) == App._LOG_FILTER_RANKS[
+              names.index("Errors only")]
+          and len(after_switch) <= shown["Errors only"]
+          and any("filter check: an ERROR line" in ln
+                  for ln in after_switch),
+          f"min_rank={getattr(app, '_log_min_rank', None)} "
+          f"pane={len(after_switch)}")
+    # new lines obey the filter too (the pump's visible path)
+    app.log.error("filter check: a second error arrives")
+    app.log.info("filter check: this info must stay hidden")
+    settle_log()
+    final = pane_lines()
+    check("log live: lines arriving under a filter obey it",
+          any("a second error arrives" in ln for ln in final)
+          and not any("must stay hidden" in ln for ln in final),
+          f"pane={len(final)}")
+
     try:
         app.stop_proxy()
         pump_for(root, 0.5)
     except Exception:      # noqa: BLE001 - teardown only
         pass
     root.destroy()
+    try:
+        _stack.close()
+    except Exception:      # noqa: BLE001 - teardown only
+        pass
 
     passed = sum(1 for _n, ok in RESULTS if ok)
     print(f"\nSummary: {passed}/{len(RESULTS)} passed")

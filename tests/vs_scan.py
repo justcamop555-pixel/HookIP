@@ -45,12 +45,33 @@ def gate_helpers():
         lines = fh.read().splitlines()
     section_at = next(i for i, ln in enumerate(lines)
                       if ln.startswith("# C++ support"))
-    # The gate's own self-test CALLS are the only top-level statements of
-    # the preamble: keep the definitions, drop every one-line call.
-    # (Multi-line calls would not match and are kept whole below only if
-    # the file ever grows one - so the cut is on the CALL pattern.)
-    preamble = [ln for ln in lines[:section_at - 1]
-                if not ln.startswith("check(") and ln.strip() != "_install_failure("]
+    # DROP WHOLE STATEMENTS, NOT THEIR FIRST LINE. The gate's self-tests are
+    # `check(` calls, and most of them span several lines. Filtering on
+    # `ln.startswith("check(")` kept every CONTINUATION line while dropping
+    # the call that opened it, leaving orphaned fragments like
+    # `      _summary_counts(...) == (0, 0, 0))` - an IndentationError that
+    # made this scanner refuse to run at all ("cannot load the gate helpers
+    # ... unexpected indent, line 77"). A statement continues while its
+    # brackets are unbalanced, tracked with a bracket depth counter.
+    preamble: list[str] = []
+    head = lines[:section_at - 1]
+    i = 0
+    while i < len(head):
+        ln = head[i]
+        if ln.startswith("check(") or ln.strip() == "_install_failure(":
+            # drop this statement INCLUDING its continuation lines: keep
+            # consuming while the brackets opened here are still unbalanced
+            depth = 0
+            while i < len(head):
+                cur = head[i]
+                depth += (cur.count("(") + cur.count("[") + cur.count("{")
+                          - cur.count(")") - cur.count("]") - cur.count("}"))
+                i += 1
+                if depth <= 0:
+                    break
+            continue
+        preamble.append(ln)
+        i += 1
     tail = lines[section_at - 1:]
     end = next(i for i, ln in enumerate(tail) if ln.startswith("_cpp_type_check()"))
     shim = "\n".join(preamble + tail[:end]) + "\n"

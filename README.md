@@ -10,7 +10,7 @@ One portable `.exe`. Double-click, press **Start**. Press **Stop** and your
 original Windows settings come back exactly as they were.
 
 [![Release](https://img.shields.io/github/v/release/justcamop555-pixel/HookIP?style=for-the-badge&label=latest&color=2ea44f)](https://github.com/justcamop555-pixel/HookIP/releases/latest)
-[![Checks](https://img.shields.io/badge/checks-4%2C700%2B-brightgreen?style=for-the-badge)](tests/run_all.py)
+[![Checks](https://img.shields.io/badge/checks-5%2C700%2B-brightgreen?style=for-the-badge)](tests/run_all.py)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=for-the-badge)](LICENSE)
 [![Windows](https://img.shields.io/badge/windows-10%20%7C%2011-0078d4?style=for-the-badge)](#requirements)
 [![No admin](https://img.shields.io/badge/no%20admin-%E2%9C%93-2ea44f?style=for-the-badge)](#what-hookip-will-never-do)
@@ -62,9 +62,9 @@ These are promises, not features. Each one is covered by the test battery.
 - **Never asks for admin.** No elevation prompt, no services, no drivers, no firewall rules, no machine-wide settings. If a fix would need admin, it is offered as an *optional diagnostic* with the exact command — never as the way the app works.
 - **Never leaves you offline.** Your proxy settings are backed up (encrypted **and** as a plaintext recovery script), and **two** independent watchdog processes restore them within milliseconds if HookIP dies, freezes, is force-killed, or the machine shuts down.
 - **Never installs a certificate or taps your traffic.** Nothing is decrypted, nothing is proxied through anyone else. HookIP only re-cuts packets that were already going to the real server, then relays the rest byte for byte.
-- **Never phones home uninvited.** Updates are **manual only**: no start-up check, no timers, no unsolicited update toasts. Error reports are opt-in and redacted before they leave the machine.
+- **Never phones home uninvited.** One quiet update check starts 6 s after launch; it never downloads or installs anything by itself, and it tells you only when a newer version exists. Error reports are opt-in and redacted before they leave the machine. **[How updating actually works →](#downloads--updates)**
 - **Never stores plaintext browsing history.** The session log *is* a browsing history, so it is DPAPI-encrypted line by line, and the key is split between two DPAPI-wrapped halves.
-- **Never asks you to trust it blindly.** No pip dependencies: one C++ helper builds in this repo, from source, against a Python parser that is kept as the permanent fallback.
+- **Never asks you to trust it blindly.** No pip dependencies: one small native helper (Rust, with a C++ reference build) compiles in this repo, from source, against a Python parser that is kept as the permanent fallback.
 
 <br>
 
@@ -86,7 +86,7 @@ These are promises, not features. Each one is covered by the test battery.
 The rest of the connection is untouched. After the handshake, HookIP is a
 plain TCP relay — as fast as the network allows.
 
-- **Three fragmentation strategies** (`smart` by default, plus `chunk` and `random`) with a hard rule: **no single TCP segment ever carries the whole hostname**, even if you raise the fragment size for compatibility. A handshake that cannot be parsed at all goes out in random 1–3-byte pieces.
+- **Four fragmentation strategies** (`smart` by default, plus `chunk`, `random` and the compatibility-first `coarse`), with one hard rule that survives all of them: **no single TCP segment ever carries the whole hostname**, even if you raise the fragment size for compatibility. A handshake that cannot be parsed at all goes out in random 1–3-byte pieces.
 - **Adaptive retry.** Every kill is remembered per host. HookIP backs off, escalates to stealthier fragments, and gives a fully-killed host one second round with its hardest split before it gives up — then says so in plain language.
 - **Human-verification friendly.** Anti-bot engines (Arkose, hCaptcha, Cloudflare Turnstile) fingerprint fragmented handshakes and loop "try again". Their hosts get an unfragmented handshake first, with fragmentation kept as fallback.
 - **Verified DNS verdicts.** NXDOMAIN is a *vote*: one filtering resolver cannot kill a domain. A trusted NODATA answer short-circuits the fallback chain, DNS-filter block pages are recognized and named instead of served, and 10 parallel connections cause one lookup, not ten.
@@ -123,7 +123,7 @@ Engineering detail: [`native/README.md`](native/README.md) ·
 
 | | |
 |---|---|
-| **OS** | Windows 10 or 11 (x64 or ARM64) |
+| **OS** | Windows 10 or 11 — the published exe is x64 (an ARM64 build runs without the native helper; the Python parser is the fallback) |
 | **Rights** | A normal user account — no admin, ever |
 | **Runtime** | None. The release is a single self-contained `.exe` (~14 MB) |
 | **From source** | Python 3.9+ with `tkinter` (bundled with python.org). Nothing else |
@@ -151,8 +151,8 @@ any change to your real Windows proxy settings.
 
 | | |
 |---|---|
-| Suites | **58**, from parsers and fuzzing to real sockets, real child processes and a real Tk window |
-| Checks | **4,700+** — the exact total is printed by the runner, so it is never stale documentation |
+| Suites | **74**, from parsers and fuzzing to real sockets, real child processes and a real Tk window |
+| Checks | **5,700+** — the exact total is printed by the runner, so it is never stale documentation |
 | Types | pinned Pyright over `hookip/` + `tests/` — the same engine as VS Code's Pylance, run inside the battery |
 | Secrets | every tracked file, the staged index and `git log -p`, scanned for credentials before a push |
 
@@ -162,7 +162,7 @@ any change to your real Windows proxy settings.
 
 | Version | Build | Notes |
 |---|---|---|
-| **v1.3.2** — latest | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/latest) + `.sha256` | Portable, ~14 MB, no Python |
+| **v1.3.3** — latest | [`HookIP.exe`](https://github.com/justcamop555-pixel/HookIP/releases/latest) + `.sha256` | Portable, ~14 MB, no Python |
 
 Every release is built from this repository and uploaded with its checksum.
 **The repository itself is source-only** — no binaries are committed.
@@ -171,12 +171,27 @@ Every release is built from this repository and uploaded with its checksum.
 Get-FileHash .\HookIP.exe -Algorithm SHA256    # compare with HookIP.exe.sha256
 ```
 
-Updating is **manual and one click**: *Settings → Updates → Check for updates*
-(or the tray menu). The result is stamped next to the button, the download is
-checksum-verified — a mismatch deletes the file, and no checksum means the
-download is **refused** — and *Install now* swaps the exe under the same name
-and folder, then relaunches it. Update bytes come from GitHub only.
-Details: **[docs/SETUP.md#updating](docs/SETUP.md#updating)**.
+### What the updater does — exactly
+
+No surprises, and nothing happens without you:
+
+| When | What happens |
+|---|---|
+| **6 s after launch** | One automatic check. It reads a version number and nothing else — no download, no install, no toast if you are current. |
+| **Every 30 min after** | While there is nothing new, the check quietly repeats. It stops after it finds a release (you already have the answer), when you download, or when HookIP closes. |
+| **A newer version exists** | **Settings → Updates** shows *update available* and enables **⬇ Download**. The header pill and the tray menu offer **Check for updates**. **Nothing downloads until you click Download.** |
+| **You click Download** | The exe is fetched from GitHub over https with every redirect checked, then verified against the release's `.sha256`. A mismatch **deletes** the file; if no checksum can be obtained at all the download is **refused**. |
+| **Download verified** *(packaged build)* | It **installs itself**: your old exe is renamed `.old`, the new one takes the same name and folder, HookIP closes cleanly, restores your internet settings, and relaunches. One click, no wizard. |
+| **Download verified** *(running from source)* | An **▶ Install now** button — a source run never renames `python.exe`. |
+| **Test build** | Never updates itself; points you at the Releases page instead. |
+| **Your build is newer** | `build ahead of GitHub`. No downgrade is ever offered. |
+| **A pre-release is newest** | `pre-release ignored` — automatic checks stay on the stable channel. A **manual** check still offers it. |
+
+**The only network calls are:** the update check, a download you clicked, and
+an error report you opted into. Everything else is loopback.
+
+To upgrade by hand instead: download the new exe, close HookIP, replace the
+old file. Details: **[docs/SETUP.md#updating](docs/SETUP.md#updating)**.
 
 <br>
 
@@ -213,7 +228,7 @@ The long form lives in [`docs/FAQ.txt`](docs/FAQ.txt).
 ```text
 HookIP/
 ├── hookip/              the application package (proxy, DoH, UI, tray, safety)
-├── native/              optional C++ helper + its own C++ test suite
+├── native/              optional native helper (Rust crate + C++ reference) + its C++ test suite
 ├── packaging/           build scripts, version resource, server-side repair SQL
 ├── tests/               the battery (run_all.py) + its own network blocker
 │   └── data/            fixture folders used by the uploader suite
@@ -241,4 +256,4 @@ legally available to you but blocked by ISP-level filtering. Use it in
 accordance with your local laws. It does not encrypt traffic or provide
 anonymity — your existing TLS encryption stays intact end-to-end.
 
-<sub>Built with Python's standard library only, plus one small C++ helper compiled from source.</sub>
+<sub>Built with Python's standard library only, plus one small native helper compiled from source (Rust, with a C++ reference build).</sub>

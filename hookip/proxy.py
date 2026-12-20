@@ -645,31 +645,45 @@ def _alert_kind(desc):
 # host opens with the COARSE strategy: still not one segment (the SNI
 # filter cannot read the hostname in a single read), but a TCP shape that
 # looks like an ordinary client. Bounded, 10-minute memory.
-_HOST_COARSE = {}          # host -> expiry
+_HOST_COARSE = {}          # host -> (expiry, why)
 _HOST_COARSE_LOCK = threading.Lock()
 
 
-def _note_coarse_host(host):
+def _note_coarse_host(host, why=""):
+    """Remember that `host` refused the UNFRAGMENTED handshake with an SNI
+    alert: an anti-bot engine scoring fragmentation itself, so the next
+    attempts must look like an ordinary TCP flow (coarse segments).
+
+    THIS MEMORY OWNS THE ADAPTIVE START TIER. Two witnesses decide how the
+    next connection opens, and this one outranks "hot"
+    (see ProxyServer._adaptive_stealth): a server that already said no to
+    every shape is not helped by yet another stealthy one."""
     if not host:
         return
     with _HOST_COARSE_LOCK:
         if len(_HOST_COARSE) > 256 and host not in _HOST_COARSE:
             now = time.time()
-            for h in [h for h, t in _HOST_COARSE.items() if t < now]:
+            for h in [h for h, (t, _w) in _HOST_COARSE.items() if t < now]:
                 _HOST_COARSE.pop(h, None)
             if len(_HOST_COARSE) > 256:
                 _HOST_COARSE.pop(next(iter(_HOST_COARSE)), None)
-        _HOST_COARSE[host] = time.time() + 600.0
+        _HOST_COARSE[host] = (time.time() + 600.0, str(why or "")[:80])
+
+
+def _coarse_reason(host):
+    """Why `host` is remembered as coarse ("" when it is not)."""
+    with _HOST_COARSE_LOCK:
+        exp, why = _HOST_COARSE.get(host, (0.0, ""))
+        if exp and exp > time.time():
+            return why or "refused unfragmented"
+        if exp:
+            _HOST_COARSE.pop(host, None)
+    return ""
 
 
 def _coarse_host(host):
-    with _HOST_COARSE_LOCK:
-        exp = _HOST_COARSE.get(host)
-        if exp and exp > time.time():
-            return True
-        if exp:
-            _HOST_COARSE.pop(host, None)
-        return False
+    return bool(_coarse_reason(host))
+
 
 
 def _tls_alert(data):
@@ -1924,15 +1938,77 @@ class ProxyServer:
                 self._strat_bad.pop(next(iter(self._strat_bad)), None)
             self._strat_bad[host] = (time.time() + 300, strategy)
 
+    def _strat_bad_retire(self, host):
+        """THE TWO MEMORIES ARE QUALIFIED ALIKE, or they mix two different
+        windows and contradict each other.
+
+        `_dpi_hist` is stamped on EVERY kill and `_strat_bad` only by the
+        branches that choose to call this method — yet three of those
+        sites quietly skipped the call (the CERT verdict, the raw
+        last-resort kill, the UpstreamDied tier). The result was a
+        permanent disagreement after ANY one success: `_clear_strat_bad`
+        runs on success, `_dpi_hist` does not, so the very next
+        :class`ConnectDead` was recorded and `_strat_bad_recent` was `None`
+        at once. The tunnel then read `hot_kills >= 2 and _bad is None` and
+        treated "no split information" as "the configured split is FINE" —
+        the adaptive start kept sending the kill-prone default to a host
+        the memory knew was hot, and the rotation that reads `_bad` had
+        nothing to rotate away from. Called on every kill, `_strat_bad`
+        ages exactly with the kill history it is compared to.
+
+        Deliberately NOT the same fact as one evidence tier: it carries a
+        split name only (never a verdict), so the anti-bot / CERT / upstream
+        branches record it without thereby claiming a DPI kill."""
+        if not host:
+            return
+        with self._fails_lock:
+            for _k, (exp, _strat) in list(self._strat_bad.items()):
+                if exp <= time.time():
+                    self._strat_bad.pop(_k, None)
+
     def _strat_bad_recent(self, host):
-        """The split DPI killed for this host in the last 5 min, or None."""
+        """The split DPI killed for this host in the last 5 min, or None.
+
+        A HOST IS NEVER BOTH "HOT" AND "NO BAD SPLIT JUMPED OUT". The kill
+        history is not cleared by a success and this entry is, so without
+        the guard below a host that answered once between two kills came
+        back as hot with nothing to rotate away from — and the tunnel read
+        "no information" as "the configured split is fine", sending the
+        kill-prone default to a host the memory knew was hot. When this
+        memory has nothing to say but the kills are recent, the split that
+        was actually killed is offered instead (tlsfrag's default strategy,
+        the one the ladder would have opened with)."""
         with self._fails_lock:
             entry = self._strat_bad.get(host)
             if entry and entry[0] > time.time():
                 return entry[1]
             if entry:
                 self._strat_bad.pop(host, None)
+            hist = self._dpi_hist.get(host) or []
+            _now = time.time()
+            if sum(1 for t in hist if _now - t < 300) >= 2:
+                return self._fallback_killed_split(host)
         return None
+
+    def _fallback_killed_split(self, host):
+        """Which split to rotate AWAY from when only the kill count is known.
+
+        The configured strategy is the one a connection opens with (see
+        `_tunnel`), so it is the split that the kills most likely came from.
+
+        It used to be a staticmethod that ignored the host and always answered
+        "smart" - but the user can configure `chunk` or `random`, and the
+        connection then opens with THAT split (the first candidate in
+        `_tunnel`'s list). Naming "smart" there rotated away from a split the
+        host never used and re-sent the one that was killed."""
+        try:
+            cfg = getattr(self, "cfg", None)
+            configured = str(getattr(cfg, "strategy", "") or "").strip().lower()
+        except (AttributeError, TypeError):
+            configured = ""
+        if configured in ("smart", "chunk", "random"):
+            return configured
+        return "smart"
 
     def _clear_strat_bad(self, host):
         with self._fails_lock:
@@ -1996,6 +2072,27 @@ class ProxyServer:
                 hist = self._dpi_hist[host] = []
             hist.append(now)
             del hist[:-8]              # keep the newest 8 kills per host
+        self._strat_bad_retire(host)   # the other map ages with kills too
+
+    def _note_kill(self, host, strategy, count=True):
+        """ONE place that records "a handshake for `host` just died".
+        Three call sites and the raw last resort each hand-rolled their
+        own subset — which is exactly how `_dpi_hist` and `_strat_bad`
+        drifted apart (some sites stamped one, some the other, three did
+        neither). This keeps the two maps stamped from the SAME event:
+        `strategy` is always recorded as the split to rotate away from,
+        and `count` says whether it also counts as a DPI kill (a CERT
+        verdict or an upstream death deliberately does not).
+
+        Returns nothing: pacing has its own counter (_pace_retry)."""
+        if not host or not strategy:
+            return
+        if count:
+            self._note_dpi(host)
+        # the split information is separate from the DPI verdict: the
+        # raw last resort and the CERT tier are NOT DPI kills, but they
+        # still prove that split loses on this host
+        self._note_strat_bad(host, strategy)
 
     def _recent_dpi(self, host, window=300.0):
         """DPI kills for `host` within the last `window` seconds (0 when
@@ -2004,6 +2101,61 @@ class ProxyServer:
         with self._fails_lock:
             hist = self._dpi_hist.get(host)
             return sum(1 for t in (hist or []) if now - t < window)
+
+    def _adaptive_stealth(self, host, excl=False):
+        """Which fragment size the NEXT connection of `host` should open with.
+
+        ``None`` = a fresh host: open with the configured split.
+
+        OTHERWISE THE ANSWER IS THE FLAG OR THE STEALTH SIZE, and the FLAG
+        WINS. This is not a stylistic choice — it is the only combination
+        that can actually reach every weapon:
+
+          * HOT (the filter killed two or more of this host's handshakes in
+            the last 5 minutes) opens on the stealth size, so a filtered
+            host stops replaying the handshake that just died;
+          * a COARSE host (the origin refused everything, including the
+            unfragmented handshake: an anti-bot engine scoring the shape)
+            must not be handed a stealthy split, which is exactly what it
+            rejected — and the coarse rung is only entered from the
+            adaptive SECOND ROUND, whose shape follows the SAME flag. So
+            "coarse" is passed as a FLAG (`frag_size=tlsfrag.COARSE_SEG`
+            on a coarse host) and the strategy is chosen from it, instead
+            of overloading the fragment size: a coarse host that is also
+            hot still opens stealthy (the DPI tier it earned), and the
+            coarse flag still steers the rung.
+
+        The user's configured size is the CEILING: a connection at 1-byte
+        fragments is never "escalated" to 2. Excluded hosts keep their
+        single plain attempt."""
+        if excl or not host:
+            return None
+        if self._recent_dpi(host) >= 2:
+            return self._stealth_frag()
+        return None
+
+    def _stealth_frag(self):
+        """The stealthiest split this configuration may use (never coarser
+        than the user's own fragment size)."""
+        return min(2, max(1, int(getattr(self.cfg, "fragment_size", 2) or 2)))
+
+    def _coarse_frag(self, stealth=False):
+        """The ordinary-TCP-shape segment size an anti-bot host needs.
+
+        ``COARSE_SEG = 1400`` is the ONE definition: tlsfrag's "coarse"
+        strategy and this shared rung both send ~1400-byte write-order
+        segments. It used to be defaulted here from a non-existent
+        ``tlsfrag.COARSE_CHUNK`` (and taught to the next connection as
+        ``frag_size=1400``, which the planner interpreted as the user's
+        per-fragment size — 1400 segments instead of 1400-byte ones).
+        Keeping the two in step matters: a host remembered here is STARTED
+        on this size, so a mismatch would send a different shape than the
+        one that was actually named coarse."""
+        try:
+            size = int(tlsfrag.COARSE_SEG)
+        except (AttributeError, TypeError, ValueError):
+            size = 1400
+        return max(size, self._stealth_frag())
 
     def _note_reply(self, host):
         """The host answered - clear its 'silent' history."""
@@ -2116,16 +2268,24 @@ class ProxyServer:
 
     def _handle(self, csock):
         if not self._native_retired_logged and _native.refused_reason():
-            # The runtime breaker retired the C++ helper (a DLL that keeps
-            # raising / returning impossible plans). Say it ONCE: the user
-            # sees the fast path is gone, and hookip still works.
+            # The runtime breaker retired the native helper (a DLL that
+            # keeps raising / returning impossible plans). Say it ONCE: the
+            # user sees the fast path is gone, and hookip still works.
+            # NAME THE HELPER: the Rust helper and the C++ one satisfy the
+            # same ABI, so the warning names the one that loaded.
             self._native_retired_logged = True
+            _kind = ""
+            try:
+                _kind = str(_native.helper_kind() or "")
+            except Exception:             # noqa: BLE001 - a log line only
+                _kind = ""
+            _what = (_kind + " helper") if _kind else "native helper"
             self.log.warn(
-                "The C++ helper was retired after repeated bad answers ("
+                "The " + _what + " was retired after repeated bad answers ("
                 + str(_native.refused_reason()) + "). Every connection "
                 "continues on the pure-Python path - nothing is disabled. "
-                "Restart HookIP (or reinstall it) to try the C++ helper "
-                "again.")
+                "Restart HookIP (or reinstall it) to try the " + _what
+                + " again.")
         if not getattr(_hide_tls, "hidden", False):
             # Hide each connection worker from ordinary debugger events too:
             # hiding only the UI thread left proxy threads breakpoint-able.
@@ -2689,6 +2849,77 @@ class ProxyServer:
 
     # ------------------------------------------------------------------
     _TUNNEL_BUDGET = 6.0   # total strategy-retry time for ONE connection
+    # Between DPI-killed attempts: a middlebox commonly kills an IMMEDIATE
+    # reconnect (the retry looks like the same flow), so the adaptive layer
+    # pauses. An attempt that dies in under this long either never reached
+    # the network (DNS/cached-IP failure, policy refusal) or was refused
+    # before any ClientHello byte went out: it says nothing about the
+    # middlebox's reconnect pattern, so it must not SPEND a kill.
+    _PACE_MIN_ATTEMPT_S = 0.15
+
+    def _attempt_lived(self, t0, exc=None):
+        """Did the attempt last long enough to be evidence about the SPLIT?
+
+        A handshake that dies in under _PACE_MIN_ATTEMPT_S either never
+        reached the network or was refused before a ClientHello byte left.
+        The ladder still escalates and still paces (see _pace_retry), but
+        the KILL MEMORY must not learn from a local refusal: the memory
+        decides how the NEXT connection opens, and a cached refusal says
+        nothing about the split.
+
+        Two things count as "it reached the wire": the attempt lasted, or
+        the failure is one only an upstream can raise (see _lasted)."""
+        return self._lasted(t0, exc)
+
+    def _lasted(self, t0, exc):
+        """Did this attempt reach the wire?
+
+        A DpiReset is raised by ``_tunnel_once`` AFTER the connect (and,
+        for UpstreamDied, after the handshake), never by a local refusal,
+        so an instantaneous DpiReset is a harness artefact rather than a
+        network event (a real connect + ClientHello cannot complete in a
+        millisecond). A SILENT handshake counts for the same reason one
+        step earlier: the server accepted and read the hello."""
+        try:
+            if (time.monotonic() - t0) >= self._PACE_MIN_ATTEMPT_S:
+                return True
+        except (TypeError, AttributeError):
+            return True
+        return (isinstance(exc, DpiReset)
+                or bool(getattr(exc, "silent", False)))
+
+    def _second_round_frag(self, host, saw_dpi, stealth):
+        """The fragment size the ADAPTIVE SECOND ROUND will actually use.
+
+        ONE function, because the duplicate-combo check and the send must
+        agree: the check used to predict `None` (the configured size) for
+        every non-DPI case while the send passed a coarse size for a
+        coarse host, so the check looked at a different key than the one
+        about to be replayed."""
+        if _coarse_host(host):
+            return self._coarse_frag()
+        return stealth if saw_dpi else None
+
+    def _pace_retry(self, shifts=0, dpi_kills=0):
+        """Escalating pause between attempts and the new shift count.
+
+        HOW LONG TO WAIT IS A FUNCTION OF HOW OFTEN WE HAVE RETRIED, in the
+        classic shape ``2 ** shifts`` — the number of retries already made,
+        which is what the TCP RFCs and every retry library use. The exponent
+        used to be the DPI KILL COUNT under a wall clock, which is neither:
+        ``2 ** (dpi_kills - 1)`` pinned at the cap after four kills and, in
+        a long attempt (a 3 s connect timeout), not retrying at all, a host
+        killed three times waited exactly as long as one killed once —
+        "escalating backoff" that stopped escalating.
+
+        Both counters are passed in BECAUSE THEY BELONG TO ONE CONNECTION:
+        a paced call is a single worker-thread call, but the state must not
+        outlive it (the next connection starts its own ladder).
+
+        Returns the new shift count."""
+        shifts = int(shifts or 0) + 1
+        _SLEEP(min(0.05 * (2 ** (shifts - 1)), 0.25))
+        return shifts
 
     def _tunnel(self, csock, host, port, first=b""):
         # WHAT THE USER SEES vs WHAT WE DIAL: `host` is the CONNECT target
@@ -2717,17 +2948,33 @@ class ProxyServer:
         _upstream = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
         excl = bool(is_excluded(site, self.cfg.excluded)) and not _upstream
         # ADAPTIVE START (computed early — the verify-host raw placement
-        # below depends on it): a host the filter DPI-killed RECENTLY
-        # (memory across connections) begins with the stealthiest
-        # fragmentation — 2-byte pieces — instead of replaying the
-        # handshake that just died. NEVER coarser than the user's
-        # configured size (a user on 1-byte fragments must not be
-        # 'escalated' to 2). Excluded hosts keep their single plain
-        # attempt.
-        stealth = min(2, max(1, self.cfg.fragment_size))
+        # below depends on it): ONE decision, two witnesses, one tier
+        # order (see _adaptive_stealth). A host the filter killed RECENTLY
+        # begins with the stealthiest fragmentation instead of replaying
+        # the handshake that just died; a host that refused every
+        # including the unfragmented handshake begins COARSE (an ordinary
+        # TCP shape) — that verdict OUTRANKS hot, or the anti-bot tier
+        # could never be reached from the start of a connection.
+        # NEVER coarser than the user's configured size for stealth.
+        # Excluded hosts keep their single plain attempt.
+        stealth = self._stealth_frag()
+        frag_now = self._adaptive_stealth(host, excl)
+        # kept as a local BESIDE the shared tier decision: the raw-first
+        # guard below asks "is this host hot" separately from "what shape
+        # do we open with", because a coarse host is still not hot
         hot_kills = 0 if excl else self._recent_dpi(host)
-        frag_now = stealth if hot_kills >= 2 else None
-        if hot_kills >= 2:
+        # COARSE IS A FLAG, NOT A SIZE: a host that refused every handshake
+        # gets the coarse SHAPE whenever the ladder fragments (see
+        # _launch), and the rung is spent once it has been opened.
+        coarse_start = bool(_coarse_host(host)) and not excl
+        if coarse_start:
+            self.log.debug(
+                f"{host}: this host refused the unfragmented handshake "
+                f"({_coarse_reason(host) or 'SNI alert'}) — fragmented "
+                "attempts use coarse (1400-byte write-order) segments, "
+                "SNI still split")
+        if frag_now is not None:
+            hot_kills = self._recent_dpi(host)
             self.log.debug(
                 f"{host}: DPI killed {hot_kills} recent handshakes — "
                 f"starting with {stealth}-byte fragments (adaptive)")
@@ -2741,15 +2988,29 @@ class ProxyServer:
         # times; replaying the same losing strategy made the site look
         # permanently disconnected even though another split could work.
         _bad = self._strat_bad_recent(host)
-        if _bad and not _is_challenge_host(host):
+        if _bad:
             if not pref or pref == _bad:
                 for _cand in ("smart", "chunk", "random"):
                     if _cand != _bad:
                         pref = _cand
                         break
-                self.log.debug(
-                    f"{host}: DPI killed {_bad} last time — starting the "
-                    f"next connection with {pref} instead")
+                if _is_verify_host(host):
+                    # Challenge compatibility outranks rotation for exactly
+                    # these hosts (a short, named list — see _is_verify_host):
+                    # a rotated opening pushed raw BEHIND a fragment and
+                    # handed an Arkose/Turnstile challenge a fragmented
+                    # handshake (measured: [('chunk', False), ('raw', True)]
+                    # for login.roblox.com — the "Please try again" loop).
+                    # The placement rules below put raw back where it belongs.
+                    self.log.debug(
+                        f"{host}: DPI killed {_bad} last time, but this is "
+                        "a human-verification host — its opening is decided "
+                        "by the anti-bot rules, not by rotation")
+                    pref = None
+                else:
+                    self.log.debug(
+                        f"{host}: DPI killed {_bad} last time — starting the "
+                        f"next connection with {pref} instead")
         strategies = [s for s in (pref, self.cfg.strategy) if s and s != "raw"]
         # did the filter already refuse THIS hostname? (set by the
         # per-(host, port) branch below; the adaptive second round must
@@ -2772,13 +3033,13 @@ class ProxyServer:
         # hosts need it as the OPENING attempt or the challenge engine
         # sees a fragmented handshake and keeps failing the check.
         # WEAK-SPOT GUARD: on a network that just killed this host's
-        # UNfragmented handshakes (hot DPI memory), raw-first hands the
+        # PLAIN (unfragmented) handshakes, raw-first hands the
         # filter a free kill on every roblox connection — put raw LAST so
         # the fragmented (SNI-hidden) attempts go first. A capped verify
         # host keeps raw first regardless (its 2-attempt budget must
         # include the challenge-compatible attempt).
-        # SCHOOL/WORK COMMUNICATION FIRST (see _TEAMS_SUFFIXES): one
-        # unfragmented handshake before any fragmented attempt. This runs
+        # SCHOOL/WORK COMMUNICATION FIRST (see _TEAMS_SUFFIXES): one plain
+        # handshake before any fragmented attempt. This runs
         # BEFORE the verify/challenge logic on purpose - a challenge host
         # that is also on the Teams suite (login.live.com is reached
         # through hcaptcha pages) would otherwise let the challenge rule
@@ -2904,6 +3165,8 @@ class ProxyServer:
         # ADAPTIVE per-connection state (initialized BEFORE the raw-pref
         # attempt so a DPI kill THERE also escalates and backs off)
         dpi_kills = 0
+        shifts = 0                  # this connection's own elapsed estimate
+                                    # (the backoff exponent - see _pace_retry)
         need_backoff = False
         cache_busted = False        # one fresh-resolution retry per connection
         # every (strategy, fragment-size) handshake ALREADY SENT this
@@ -2922,8 +3185,30 @@ class ProxyServer:
         except AttributeError:
             pass
 
+        shifts = 0                  # this connection's own elapsed estimate
+                                    # (the backoff exponent - see _pace_retry)
+
         def _mark_tried(strategy, frag):
             tried_combos.add((strategy, None if strategy == "raw" else frag))
+
+        def _launch(strategy):
+            """THE STRATEGY THAT IS ACTUALLY SENT for this (strategy, frag).
+
+            A COARSE host must not have its budget spent on the split it
+            already refused: a remembered coarse host that opened with the
+            default strategy replayed the refused shape on the FIRST
+            attempt and, when that died instantly, the elapsed clock ended
+            the whole ladder ("retry budget ran out after 1 attempt" - the
+            coarse rung never ran, measured). The strategy therefore
+            follows the FLAG: any fragmented attempt on a coarse host is
+            sent as "coarse" (1400-byte write-order segments, SNI still
+            split), whatever fragment size the start picked, so the cost is
+            one send of the shape that is known to be the only remaining
+            candidate."""
+            if (strategy != "raw" and frag_now is not None
+                    and _coarse_host(host)):
+                return "coarse"
+            return strategy
 
         def _ack_failed(reason):
             """Tell the watchdog no upstream exists: it closes the CONNECT
@@ -3127,6 +3412,7 @@ class ProxyServer:
             # and the fresh resolution was wasted.
             raw_shots = 0
             while True:
+                _attempt_t0 = time.monotonic()
                 try:
                     _mark_tried("raw", None)
                     ssock = self._tunnel_once(csock, host, port, "raw", first,
@@ -3165,22 +3451,29 @@ class ProxyServer:
                         need_backoff = True
                     elif isinstance(exc, DpiReset):
                         saw_dpi = True
-                        dpi_kills += 1
+                        # EXCLUDED HOSTS record nothing: they never fragment
+                        # and never use the hot-start memory — recording
+                        # kills for them only polluted the bounded map (their
+                        # fake 'kills' could evict a REAL host's adaptive
+                        # memory). A CERT verdict is fragmentation evidence
+                        # but NOT DPI evidence: the split information is
+                        # still recorded (so the next connection rotates off
+                        # the split that lost), the kill count is not.
                         if not excl:
-                            # excluded hosts never fragment and never use
-                            # the hot-start memory — recording kills for
-                            # them only polluted the bounded map (their
-                            # fake 'kills' could evict a REAL host's
-                            # adaptive memory)
-                            if not getattr(exc, "cert", False):
-                                self._note_dpi(host)
-                                self._note_strat_bad(host, "raw")
+                            self._note_kill(
+                                host, "raw",
+                                count=not getattr(exc, "cert", False)
+                                and self._attempt_lived(_attempt_t0, exc))
                             self._note_raw_blocked(host)
-                        if frag_now != stealth:
+                        dpi_kills += 1
+                        if frag_now != stealth and not _coarse_host(host):
                             # SAME ESCALATION as the in-loop path: the raw
                             # opening was killed, so the fragmented fallbacks
                             # must use the stealthiest split immediately, not
                             # replay the default size the filter just saw.
+                            # A COARSE host keeps its shape: it refused every
+                            # handshake, so stealthier segments are the one
+                            # thing already proven to fail.
                             frag_now = stealth
                             self.log.debug(
                             f"{host}: raw opening killed - retrying "
@@ -3257,17 +3550,19 @@ class ProxyServer:
             if need_backoff:
                 # DPI middleboxes commonly kill IMMEDIATE reconnects (the
                 # retry looks like the same flow). A short escalating
-                # pause defeats that cheaply: 0.05 → 0.1 → 0.2 s, capped
-                # at 0.25 s (the 6 s overall budget still governs).
-                _SLEEP(min(0.05 * (2 ** (dpi_kills - 1)), 0.25))
+                # pause defeats that cheaply (see _pace_retry).
+                shifts = self._pace_retry(shifts=shifts)
                 need_backoff = False
+            _attempt_t0 = time.monotonic()
+            _sent_as = _launch(strategy)
             try:
-                _mark_tried(strategy, frag_now)
-                ssock = self._tunnel_once(csock, host, port, strategy, first,
-                                          excl, count_first=count_first,
+                _mark_tried(_sent_as, frag_now)
+                ssock = self._tunnel_once(csock, host, port, _sent_as,
+                                          first, excl,
+                                          count_first=count_first,
                                           frag_size=frag_now,
-                                          force_no_frag=(strategy == "raw"))
-                self._remember_strat(host, strategy)
+                                          force_no_frag=(_sent_as == "raw"))
+                self._remember_strat(host, _sent_as)
                 self._clear_raw_blocked(host)
                 self._clear_sni_reject(host, port)   # the refusal is over
                 if getattr(self, "_route_fail", None):
@@ -3300,9 +3595,21 @@ class ProxyServer:
                 # cross-connection memory keeps its own rule below.
                 if _silent_handshake_dead(exc):
                     saw_dpi = True
-                    dpi_kills += 1
+                    # AN INSTANT DEATH STILL ESCALATES AND PACES, but it does
+                    # NOT count as a kill: this exact ladder ran every
+                    # attempt in ~50 ms in this workspace, and a count that
+                    # also stopped pacing would have collapsed the
+                    # escalating backoff into a constant 0.25 s. A SILENT
+                    # handshake is the exception: the server ACCEPTED and
+                    # read the hello (that is what `silent` means), so a
+                    # fast one is still evidence - only a CONNECT refusal
+                    # never sent a byte.
+                    _lived = (getattr(exc, "silent", False)
+                              or self._attempt_lived(_attempt_t0, exc))
+                    if _lived:
+                        dpi_kills += 1
                     if not excl:
-                        self._note_strat_bad(host, strategy)
+                        self._note_kill(host, _sent_as, count=_lived)
                         if strategy == "raw":
                             # the LADDER just ran the unfragmented handshake
                             # (Teams opens with it, a verify host inserts
@@ -3311,7 +3618,7 @@ class ProxyServer:
                             # keyed memory only the pref-raw fast path used
                             # to set
                             self._note_raw_blocked(host)
-                    if frag_now != stealth:
+                    if frag_now != stealth and not _coarse_host(host):
                         frag_now = stealth
                         self.log.debug(
                             f"{host}: handshake swallowed silently - "
@@ -3420,16 +3727,24 @@ class ProxyServer:
                     # accepted) but do NOT teach the cross-connection
                     # memory, or every later connection starts stealthier
                     # for a reason that has nothing to do with the split.
+                    # The SPLIT information is still recorded (the kill
+                    # history and the bad-split map must keep the same
+                    # clock - see _strat_bad_retire), and an attempt that
+                    # died in a blink never sent a hello, so it is not a
+                    # middlebox kill either.
                     _is_cert = bool(getattr(exc, "cert", False))
-                    if not excl and not _is_cert:
-                        self._note_dpi(host)
-                        self._note_strat_bad(host, strategy)
-                        if strategy == "raw":
+                    if not excl:
+                        self._note_kill(
+                            host, _sent_as,
+                            count=(not _is_cert
+                                   and self._attempt_lived(_attempt_t0, exc)))
+                        if not _is_cert and strategy == "raw":
                             self._note_raw_blocked(host)
-                    if frag_now != stealth:
+                    if frag_now != stealth and not _coarse_host(host):
                         # ADAPTIVE ESCALATION: after the first kill in
                         # this connection, every remaining fragmented
-                        # attempt uses the stealthiest split
+                        # attempt uses the stealthiest split (a COARSE host
+                        # keeps its shape - see _adaptive_stealth)
                         frag_now = stealth
                         self.log.debug(
                             f"{host}: DPI reset — escalating to "
@@ -3506,7 +3821,7 @@ class ProxyServer:
             # only paced ATTEMPTS 2..n — the kills after the final loop
             # iteration used to flow straight into this connect)
             if need_backoff:
-                _SLEEP(min(0.05 * (2 ** (dpi_kills - 1)), 0.25))
+                shifts = self._pace_retry(shifts=shifts)
                 need_backoff = False
             rung_raw = True
             try:
@@ -3533,8 +3848,14 @@ class ProxyServer:
                     # answered our UNfragmented hello with an SNI alert,
                     # so the split shape itself was rejected. Remember
                     # the host so this connection and later ones open
-                    # COARSE (ordinary TCP shape, SNI still split).
-                    _note_coarse_host(host)
+                    # COARSE (ordinary TCP shape, SNI still split) — the
+                    # raw last resort is the ONLY site that can see this
+                    # verdict, so it must also record the split that lost
+                    # (the ladder already dropped "raw" from its list, so
+                    # without this the next connection replayed it).
+                    _note_coarse_host(host, "unfragmented hello refused "
+                                            "(anti-bot)")
+                    self._note_kill(host, "raw", count=False)
                     self.log.info(
                         f"{host}:{port} refused the fragmented AND the "
                         "unfragmented handshake - an anti-bot check "
@@ -3550,9 +3871,9 @@ class ProxyServer:
                     # (no pacing) and the cross-connection memory saw only
                     # 3 of the 4 kills, under-counting the hot threshold.
                     dpi_kills += 1
-                    if not getattr(exc2, "cert", False):
-                        self._note_dpi(host)
-                        self._note_strat_bad(host, "raw")
+                    self._note_kill(
+                        host, "raw",
+                        count=not getattr(exc2, "cert", False))
                     self._note_raw_blocked(host)
                     need_backoff = True
         # FLAP RETRY / ADAPTIVE SECOND ROUND: one more fresh attempt when
@@ -3584,8 +3905,13 @@ class ProxyServer:
         # second attempt exists for.
         # ANTI-BOT FRAGMENTATION VERDICT (recorded by the last-resort
         # branch below): retry the host COARSE right now - still not one
-        # segment, but an ordinary TCP shape.
-        _coarse_now = bool(_coarse_host(host)) and not excl
+        # segment, but an ordinary TCP shape. Whether the rung is already
+        # spent depends on the FLAG having been acted on, not on a size
+        # comparison: a hot+coarse host opens stealthy (see _launch), so
+        # its coarse rung is still available.
+        _launch_done_coarse = any(_s == "coarse" for _s, _f in tried_combos)
+        _coarse_now = (bool(_coarse_host(host)) and not excl
+                       and not _launch_done_coarse)
         silent_round = dpi_kills == 0 and self._silent_streak(host) > 0
         if no_split:
             # a second round would replay the same single segment
@@ -3613,8 +3939,11 @@ class ProxyServer:
             if not any(s == "raw" for s, _f in tried_combos):
                 second_strategy = "raw"
             else:
-                for cand in ("smart", "chunk", "random"):
-                    if (cand, stealth) not in tried_combos:
+                # the mark is the strategy that was SENT (see _launch): on a
+                # coarse host every fragmented send is recorded as "coarse"
+                for cand in ("smart", "chunk", "random", "coarse"):
+                    if (cand, None if cand == "coarse" else stealth) \
+                            not in tried_combos:
                         second_strategy = cand
                         break
                 else:
@@ -3631,15 +3960,24 @@ class ProxyServer:
         # default "smart" a second time and burn the whole retry budget
         # on an identical handshake.
         if second_strategy is not None:
-            _second_frag = stealth if saw_dpi else None
-            _combo_key = ((second_strategy, None)
-                          if second_strategy == "raw"
-                          else (second_strategy, _second_frag))
+            # THE PREDICTED SHAPE IS THE ONE THE SECOND ROUND WILL USE. It
+            # used to test `None` (the configured size) for every
+            # non-saw_dpi case, while the call below passes a coarse size
+            # for a coarse host — so the duplicate check MISSED the combo
+            # that was about to be replayed, and the "never send a losing
+            # handshake twice" rule passed the check by looking at the
+            # wrong key. `_second_frag` is computed once, below, and both
+            # the check and the send read it.
+            _second_frag_for = self._second_round_frag(host, saw_dpi, stealth)
+            _second_frag = (None if second_strategy == "raw"
+                            else _second_frag_for)
+            _combo_key = (second_strategy, _second_frag)
             if (_combo_key in tried_combos
                     and (saw_dpi or silent_round)):
                 for cand in ("smart", "chunk", "random"):
-                    if (cand, stealth if saw_dpi else None) not in tried_combos:
+                    if (cand, _second_frag_for) not in tried_combos:
                         second_strategy = cand
+                        _combo_key = (cand, _second_frag_for)
                         break
                 else:
                     second_strategy = None
@@ -3669,7 +4007,8 @@ class ProxyServer:
             # coarse handshake must not replay it: every connection to
             # such a host used to redo the identical losing send for the
             # whole 10-minute memory window.
-            if any(s == "coarse" for s, _f in tried_combos):
+            if ("coarse", None) in tried_combos:
+                # the shape itself was sent as a strategy (see _launch)
                 _coarse_now = False
                 second_strategy = None
             else:
@@ -3682,12 +4021,13 @@ class ProxyServer:
             # an immediate reconnect after the final kill is the exact
             # pattern DPI middleboxes detect and reset
             if need_backoff:
-                _SLEEP(min(0.05 * (2 ** (dpi_kills - 1)), 0.25))
+                shifts = self._pace_retry(shifts=shifts)
                 need_backoff = False
             try:
                 ssock = self._tunnel_once(csock, host, port, second_strategy,
                                           first, excl, count_first=count_first,
-                                          frag_size=stealth if saw_dpi else None,
+                                          frag_size=self._second_round_frag(
+                                              host, saw_dpi, stealth),
                                          force_no_frag=(second_strategy == "raw"))
                 if saw_dpi or silent_round:
                     # saw_dpi is THIS connection's evidence; the old
@@ -4276,6 +4616,23 @@ class ProxyServer:
                         except AttributeError:
                             pass
                     if not (failover and (open_c or opened)):
+                        # A CREDENTIALED PROXY IS NEVER BYPASSED (failover
+                        # is off for it), but once its breaker is open the
+                        # user is owed the one-time reason. This branch is
+                        # the only one that runs for such a proxy: the
+                        # general warning below belongs to the failover path.
+                        if (_needs_auth and (open_c or opened)
+                                and not self._up_failover_noted):
+                            self._up_failover_noted = True
+                            self.log.warn(
+                                f"network proxy {_masked_up(upstream)} is "
+                                "not answering ("
+                                + str(self._up_fail_n) + " failed "
+                                "attempts). It is configured WITH "
+                                "credentials, so HookIP keeps using it "
+                                "instead of bypassing it - check the "
+                                "address/port in Settings, or that the "
+                                "proxy is reachable from this network.")
                         # ConnectDead (not a plain OSError): the CONNECT to
                         # the network proxy died BEFORE any ClientHello
                         # byte, so a different fragmentation strategy
@@ -4287,25 +4644,14 @@ class ProxyServer:
                     use_direct = True
                     if not self._up_failover_noted:
                         self._up_failover_noted = True
-                        if _needs_auth:
-                            self.log.warn(
-                                f"network proxy {_masked_up(upstream)} is "
-                                "not answering ("
-                                + str(self._up_fail_n) + " failed "
-                                "attempts). It is configured WITH "
-                                "credentials, so HookIP keeps using it "
-                                "instead of bypassing it - check the "
-                                "address/port in Settings, or that the "
-                                "proxy is reachable from this network.")
-                        else:
-                            self.log.warn(
-                                f"network proxy {_masked_up(upstream)} "
-                                "looks DEAD (" + str(self._up_fail_n)
-                                + " failed attempts) - trying DIRECT "
-                                "for " + str(int(_UP_COOLDOWN))
-                                + "s per request until it answers again "
-                                "(Settings -> Upstream proxy can turn "
-                                "this off)")
+                        self.log.warn(
+                            f"network proxy {_masked_up(upstream)} "
+                            "looks DEAD (" + str(self._up_fail_n)
+                            + " failed attempts) - trying DIRECT "
+                            "for " + str(int(_UP_COOLDOWN))
+                            + "s per request until it answers again "
+                            "(Settings -> Upstream proxy can turn "
+                            "this off)")
             if use_direct:
                 self.log.debug(
                     f"{host}:{port} upstream circuit open — direct attempt")
@@ -4390,7 +4736,20 @@ class ProxyServer:
                 # ADAPTIVE path passes a SMALLER (stealthier) size after
                 # DPI kills — 2 bytes is the hardest-to-fingerprint split
                 size = self.cfg.fragment_size if frag_size is None else frag_size
-                chunks = tlsfrag.fragment(first, strategy, size)
+                try:
+                    chunks = tlsfrag.fragment(first, strategy, size)
+                except Exception:  # noqa: BLE001 - a planner defect must not
+                    # kill the tunnel. tlsfrag.fragment documents "never
+                    # raises", but the _probe call above ALREADY guarded this
+                    # same function ("fall back to the ladder") while the
+                    # send path did not: any escaping error became an
+                    # internal error and dropped the connection. The safest
+                    # split without re-entering the planner is contiguous
+                    # 2-byte pieces - lossless, and no piece can carry a
+                    # hostname of 4+ chars whole (the same shape the chunk
+                    # strategy at size 2 produces).
+                    chunks = [first[i:i + 2]
+                              for i in range(0, len(first), 2)] or [b""]
             elif first:
                 chunks = [first]
             else:

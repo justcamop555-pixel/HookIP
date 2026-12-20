@@ -10,6 +10,29 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
+def _say(text):
+    """Best-effort console line for --native-check's verdict.
+
+    The packaged exe is a GUI-subsystem binary: launched without a console
+    (Explorer), or with stdout on a pipe whose reader is gone, `print()`
+    raises OSError [Errno 22] "Invalid argument". That exception used to
+    escape the verdict write itself - and then the except branch's own
+    print - surfacing as PyInstaller's "Unhandled exception in script"
+    dialog instead of the exit code the caller reads. Writing the line is
+    a convenience; the exit code is the contract.
+
+    A failed write ALSO detaches the broken stream: CPython flushes
+    sys.stdout once more when the interpreter exits, and that flush turns
+    the exit code into 120 even though the write error was caught."""
+    try:
+        print(text, flush=True)
+    except (OSError, ValueError):
+        try:
+            sys.stdout = None        # nothing left for shutdown to flush
+        except Exception:            # noqa: BLE001 - a stub stream can refuse
+            pass
+
+
 def main():
     if "--native-check" in sys.argv:
         # Also exercised by the packaged build: proves the x64 release
@@ -20,14 +43,12 @@ def main():
         try:
             from hookip import native
             ok = native.available()
-            print("native-check: " + ("ok" if ok else "unavailable")
-                  + f" ({native.selfcheck().get('state', '?')}"
-                  + (f"; {native.refused_reason()}" if not ok else "") + ")",
-                  flush=True)
+            _say("native-check: " + ("ok" if ok else "unavailable")
+                 + f" ({native.selfcheck().get('state', '?')}"
+                 + (f"; {native.refused_reason()}" if not ok else "") + ")")
             return 0 if ok else 1
         except Exception as exc:      # noqa: BLE001 - the exit code reports it
-            print(f"native-check: error ({type(exc).__name__}: {exc})",
-                  flush=True)
+            _say(f"native-check: error ({type(exc).__name__}: {exc})")
             return 2
     if "--hookip-watchdog" in sys.argv:
         i = sys.argv.index("--hookip-watchdog")

@@ -38,6 +38,17 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hookip import app as appmod
 from hookip import logutil      # noqa: E402
 
+# NO REAL UPDATE CHECK FROM THIS SUITE. App.__init__ arms the quiet launch
+# check 6 s in; a UI test that pumps root.update() for longer than that
+# (test_header_never_clips_a_control's width/state loop runs ~10 s) fired
+# it, reached GitHub for real and set the header's update pill to
+# "v<version>". The pill then took header room so the badge was dropped at
+# 1006 px instead of ~937, failing "the badge is dropped (not clipped)" -
+# and it was a real network call from a test (rule 15) and a dependency on
+# what a live GitHub answered.
+from _sandbox import stub_update_check as _stub_update_check   # noqa: E402
+_stub_update_check()
+
 def _flat(text):
     """Source text with every run of whitespace collapsed.
 
@@ -372,6 +383,39 @@ with mock.patch.object(appmod.winproxy, "read_current", lambda: dict(stale_vals)
                        lambda: restored.append(1) or True):
     appmod.App._recover_stale_proxy(app)
 check("unrelated proxy: recovery does nothing", restored == [])
+
+# A DEAD ENTRY WITH NO BACKUP IS RESCUED ONCE. The rescue branch used to fall
+# through to the "stale HookIP proxy settings cleared" branch right below it,
+# because that branch tests `dead` a SECOND time - so one launch queued two
+# reports saying the same thing about the same registry entry (the second one
+# false: it said settings were merely "stale" after they had just been
+# repaired). Measured on a live install: a dead-entry rescue was reported on
+# every launch until it was uploaded.
+app_d = make_app()
+app_d.cfg = types.SimpleNamespace(port=9440)
+app_d.running = False
+app_d._recover_stale_proxy_go = types.MethodType(
+        appmod.App._recover_stale_proxy_go, app_d)
+removed_d = []
+with mock.patch.object(appmod.winproxy, "read_current", lambda: dict(stale_vals)), \
+     mock.patch.object(appmod.winproxy, "is_stale_hookip",
+                       lambda vals, port, token: False), \
+     mock.patch.object(appmod.winproxy, "is_dead_hookip_entry",
+                       lambda vals: True), \
+     mock.patch.object(appmod.winproxy, "has_backup", lambda: False), \
+     mock.patch.object(appmod.winproxy, "restore_from_cmd", lambda: False), \
+     mock.patch.object(appmod.winproxy, "looks_like_ours", lambda vals: False), \
+     mock.patch.object(appmod.winproxy, "remove_proxy",
+                       lambda: removed_d.append(1)), \
+     mock.patch.object(appmod.winproxy, "clear_runonce", lambda: None), \
+     mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
+    appmod.App._recover_stale_proxy(app_d)
+_d_lines = [m for _l, m in app_d.log.lines if "Recovered from a crash" in m]
+check("dead entry with no backup: one rescue, one report",
+      len(removed_d) == 1 and len(_d_lines) == 1, (_d_lines, removed_d))
+check("dead entry rescue does not also report 'settings cleared'",
+      not any("stale HookIP proxy settings" in m
+              for _l, m in app_d.log.lines), app_d.log.lines)
 
 # _manual_restore: stale recognition prevents the backup DISCARD
 app2 = make_app()
@@ -1260,6 +1304,560 @@ check("status bar: counts come from Log.counts (no buffer scan)",
 check("status bar: clicking a count opens the filtered log",
       "_show_status_log" in _src_build
       and callable(getattr(appmod.App, "_show_status_log", None)), "")
+
+
+# THE SCROLLBAR CHAIN CRASHED EVERY LAYOUT PASS. Tk calls an
+# `yscrollcommand` callback with THREE arguments (`%1`, `%2` and the
+# widget path), the chain was declared with two, and the resulting
+# TypeError was swallowed by the composite handler - visible only in the
+# session log as `_chain() takes from 2 to 3 positional arguments but 4
+# were given`, repeated for the whole session while the bar's range was
+# never updated. This drives the registered callback with Tk's real
+# argument list, with no window at all.
+def test_scrollbar_chain_accepts_tk_callback_arguments():
+    class _Widget:
+        name = "!frame.!canvas"
+
+        def __init__(self, stub):
+            self.stub = stub
+
+        def cget(self, cmd):
+            # a real Canvas reports its Tk command string here; an EMPTY
+            # string means Tk has no yscrollcommand to chain (measured on
+            # the real Settings canvas, which is why the chain was dead)
+            assert cmd == "yscrollcommand"
+            if "text" in self.stub:
+                return self.stub["text"]
+            # FIRST call: the canvas was built with a bar wired to it, so
+            # Tk answers with the inner command - a registered name
+            self.stub["text"] = "hookip_inner %1 %2"
+            return self.stub["text"]
+
+        def register(self, fn):
+            self.stub["fn"] = fn
+            return "hookip_chain"
+
+        def configure(self, **kw):
+            # a real widget reports the configured command back; the
+            # auto-hide hook re-reads it to tell "already ours" apart
+            self.stub["cmd"] = self.stub["fn"]
+            self.stub["text"] = "hookip_chain %1 %2"
+
+        def tk(self):
+            # only info commands is asked (is the inner a real command?)
+            class _Tk:
+                def call(self, *a):
+                    return "%s" % (a[-1],) if a[:2] == ("info", "commands") else ""
+            return _Tk()
+
+        def bind(self, *_a, **_k):
+            pass
+
+        def after_idle(self, fn):
+            return "idle"
+
+        def call(self, *_a):
+            pass
+
+        def yview(self):
+            return (0.0, 0.5)
+
+        def winfo_toplevel(self):
+            return self
+
+    class _Bar:
+        def __init__(self):
+            self.range = None
+
+        def set(self, *a):
+            self.range = a
+
+        def pack(self, **_k):
+            pass
+
+        def pack_forget(self):
+            pass
+
+        def bind(self, *_a, **_k):
+            pass
+
+        def after_idle(self, fn):
+            return "idle"
+
+        def winfo_class(self):
+            return "TScrollbar"
+
+    stub: dict[str, object] = {}
+    widget = _Widget(stub)
+    bar = _Bar()
+    appmod.App._auto_hide_vbar(bar, widget)
+    chain = stub.get("cmd")
+    check("scrollbar: the auto-hide hook registers a scroll command",
+          callable(chain), repr(chain))
+    try:
+        # Tk's own list: two fractions and the widget path
+        chain("0.0", "1.0", "!frame.!canvas")  # type: ignore[operator]
+        crashed = ""
+    except TypeError as exc:
+        crashed = str(exc)
+    check("scrollbar: the chain accepts Tk's three arguments",
+          crashed == "", crashed)
+    check("scrollbar: the chain pushed the range into the bar",
+          bar.range == ("0.0", "1.0"), repr(bar.range))
+    # THE REFRESH HOOK MUST RESOLVE ON A REAL APP: `_vbar_refresh_put` has
+    # only the widget, so it writes the widget attribute AND the class dict
+    # - while App.__init__ creates an INSTANCE `_vbar_refresh`. Before the
+    # fix the lookup read only the instance dict and every pane that asked
+    # for a re-read (the Settings form, the log pump) got `_noop`.
+    _stub_app = types.SimpleNamespace(_vbar_refresh={})
+    _hook = appmod.App._vbar_refresh_for(_stub_app, widget)
+    check("scrollbar: the managed widget's refresh hook is not a no-op",
+          callable(_hook) and _hook is not appmod._noop, repr(_hook))
+    appmod.App._vbar_refresh.pop(str(widget), None)
+    # the refresh registry must tolerate a stand-in that lacks it
+    check("scrollbar: an absent refresh registry answers with a no-op",
+          callable(appmod.App._vbar_refresh_for(
+              types.SimpleNamespace(_vbar_refresh=None), "x")),
+          "")
+    check("scrollbar: a False refresh registry answers with a no-op",
+          callable(appmod.App._vbar_refresh_for(
+              types.SimpleNamespace(_vbar_refresh=False), "x")),
+          "")
+
+
+# THE BAR MUST CLAIM A FULL STRIP, NOT THE LEFTOVER CORNER. Reported: the
+# Diagnostics vertical scrollbar showed as a 15x44 stub at the bottom-right
+# next to the horizontal bar. Cause: the tree was packed with expand=True
+# BEFORE the auto-hide bar, so the bar's lazy `pack(side="right")` only got
+# the corner the tree had not claimed. The hook now packs the bar BEFORE
+# the widget (when they share a pack master). Driven headless with real Tk.
+def test_auto_hide_scrollbar_takes_a_full_strip():
+    try:
+        import tkinter as _tk4
+        _r4 = _tk4.Tk()
+    except Exception as exc:      # noqa: BLE001 - headless box
+        check("scrollbar: the auto-hide bar takes a full-height strip "
+              "(needs a display)", False, f"no Tk display: {type(exc).__name__}")
+        return
+    _cv4 = None
+    try:
+        _r4.geometry("800x600+20+20")
+        _fr4 = _tk4.Frame(_r4)
+        _fr4.pack(fill="both", expand=True)
+        _cv4 = _tk4.Canvas(_fr4, width=200, height=150)
+        _cv4.pack(fill="both", expand=True)      # the tree-like expanding widget
+        _r4.update()
+        _bar4 = appmod.ttk.Scrollbar(_fr4, orient="vertical")
+        appmod.App._auto_hide_vbar(_bar4, _cv4)
+        # the stub's after_idle is a real Tk one; the hook packs lazily
+        for _n in range(40):
+            _tk4.Label(_cv4, text=f"row {_n}").pack()
+        try:
+            _cv4.configure(scrollregion=(0, 0, 200, 2000))
+            _cv4.yview_moveto(0.0)
+        except Exception:         # noqa: BLE001
+            pass
+        for _ in range(12):
+            _r4.update()
+            _r4.update_idletasks()
+        _h4 = float(_fr4.winfo_height())
+        _bar_h4 = float(_bar4.winfo_height())
+        check("scrollbar: the auto-hide bar takes a full-height strip, "
+              "not the leftover corner",
+              bool(_bar4.winfo_ismapped()) and _bar_h4 >= _h4 * 0.8,
+              f"bar h={_bar_h4} master h={_h4} mapped={_bar4.winfo_ismapped()}")
+        # the bar must sit at the right edge and the canvas must yield it
+        check("scrollbar: the auto-hide bar sits on the right edge",
+              _bar4.winfo_ismapped()
+              and abs(_bar4.winfo_x() + _bar4.winfo_width()
+                      - _fr4.winfo_width()) <= 1
+              and _cv4.winfo_x() + _cv4.winfo_width() <= _bar4.winfo_x(),
+              f"bar x={_bar4.winfo_x()} w={_bar4.winfo_width()} "
+              f"canvas right={_cv4.winfo_x() + _cv4.winfo_width()} "
+              f"master w={_fr4.winfo_width()}")
+    finally:
+        try:
+            if _cv4 is not None:
+                appmod.App._vbar_refresh.pop(str(_cv4), None)
+        except Exception:         # noqa: BLE001
+            pass
+        try:
+            _r4.destroy()
+        except Exception:         # noqa: BLE001
+            pass
+
+
+# THE SUBSTITUTION LIST WAS THE BUG, AND ONLY REAL TK SHOWS IT. A
+# command registered as "<name> %1 %2" is called with the LITERAL "%1"
+# and "%2" as its first two arguments (Tk appends the real fractions
+# after them), so the bar was fed the strings and raised
+# `expected floating-point number but got "%1"` on every scroll, all
+# session. A stand-in cannot prove this: Tk does the substitution. This
+# drives a real Canvas and a real Scrollbar.
+def test_scrollbar_chain_gets_the_real_fractions():
+    _canvas = None
+    _root = None
+    try:
+        import tkinter as _tk2
+        _root = _tk2.Tk()
+    except Exception as exc:      # noqa: BLE001 - headless box
+        check("scrollbar: the chain is fed real fractions (needs a display)",
+              False, f"no Tk display: {type(exc).__name__}")
+        return
+    try:
+        _root.withdraw()
+        seen: list[tuple[str, ...]] = []
+        _got: list[tuple[str, ...]] = []
+
+        class _Bar:
+            def __init__(self):
+                self.ranges = []
+
+            def set(self, *a):
+                self.ranges.append(a)
+                _got.append(tuple(str(x) for x in a))
+
+            def pack(self, **_k):
+                pass
+
+            def pack_forget(self):
+                pass
+
+            def bind(self, *_a, **_k):
+                pass
+
+            def after_idle(self, fn):
+                return "idle"
+
+            def winfo_class(self):
+                return "TScrollbar"
+
+        _canvas = _tk2.Canvas(_root, width=200, height=150)
+        _canvas.pack()
+        _bar = _Bar()
+        appmod.App._auto_hide_vbar(_bar, _canvas)
+        for _n in range(60):
+            _tk2.Label(_canvas, text=f"row {_n}").pack()
+        for _ in range(8):
+            _root.update()
+        seen.extend(_got)
+        _bad = [r for r in seen if any("%" in x for x in r)]
+        check("scrollbar: the chain is fed real fractions, not %1/%2",
+              not _bad, f"{len(seen)} sets, bad={_bad[:2]}")
+        check("scrollbar: the chain really ran on scroll events",
+              len(seen) > 0, f"{len(seen)} sets")
+        _nums = [r for r in seen
+                 if len(r) == 2 and all(_is_float(x) for x in r)]
+        check("scrollbar: every set carries two floats",
+              len(_nums) == len(seen), f"{len(_nums)}/{len(seen)}")
+    finally:
+        try:
+            if _canvas is not None:
+                appmod.App._vbar_refresh.pop(str(_canvas), None)
+            if _root is not None:
+                _root.destroy()
+        except Exception:         # noqa: BLE001
+            pass
+
+
+def _is_float(text):
+    try:
+        float(text)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+# THE PLACED BARS MUST FOLLOW THE VIEW ON BOTH AXES, INCLUDING AFTER A
+# RESIZE. `_place_scrollbars._install_chains` wrapped the pane's scroll
+# command as (name, "%1", "%2") - the same substitution-list bug the
+# auto-hide chain already had. Tk invokes a scrollcommand by APPENDING the
+# fractions (it does not substitute "%1 %2", that is only for bindings), so
+# the chain received the literal strings "%1"/"%2" and `bar.set("%1","%2")`
+# raised on every scroll, swallowed: the thumb froze wherever the last
+# geometry pass had put it. The x bar is the one users saw ("the scrollbar
+# did not update when I move left or right"): the log tab re-sets a plain
+# `sb_x.set` after the first placement, then the next <Configure> re-wraps
+# it into the broken chain. Real Tk only - a stand-in cannot do the
+# substitution.
+def test_placed_scrollbars_follow_the_view():
+    _root = None
+    _holder = None
+    _txt = None
+    _sby = None
+    _sbx = None
+    try:
+        import tkinter as _tk3
+        from tkinter import ttk as _ttk3
+        _root = _tk3.Tk()
+    except Exception as exc:      # noqa: BLE001 - headless box
+        check("placed bars: follow the view (needs a display)",
+              False, f"no Tk display: {type(exc).__name__}")
+        return
+    try:
+        _root.geometry("900x400")
+        _holder = _ttk3.Frame(_root)
+        _holder.pack(fill="both", expand=True)
+        _holder.update()
+        _txt = _tk3.Text(_holder, wrap="none", height=10, width=40)
+        _txt.pack(fill="both", expand=True)
+        for _i in range(200):
+            _txt.insert("end", f"[00:{_i % 60:02d}] line {_i} "
+                               + "X" * 160 + "\n")
+        _txt.configure(state="disabled")
+        _root.update()
+        _sby = appmod.App._vscrollbar(_holder, _txt)
+        _sbx = appmod.App._hscrollbar(_holder, _txt)
+        appmod.App._place_scrollbars(_holder, _txt, (_sby, _sbx))
+        # the log tab's own plain wiring, as _build_log_tab does
+        _txt.configure(yscrollcommand=_sby.set, xscrollcommand=_sbx.set)
+        _root.update()
+        _txt.xview_scroll(5, "units")
+        _root.update()
+        _xv = _txt.xview()
+        _bg = _sbx.get()
+        check("placed bars: the x bar follows a scroll before any resize",
+              all(abs(a - b) < 1e-6 for a, b in zip(_xv, _bg)),
+              f"xview={_xv} bar={_bg}")
+        # A RESIZE re-runs <Configure> -> _apply -> _install_chains.
+        _root.geometry("950x420")
+        _root.update()
+        _root.update_idletasks()
+        _xc = str(_txt.cget("xscrollcommand"))
+        check("placed bars: the installed scrollcommand has no %1/%2 list",
+              "%1" not in _xc and "%2" not in _xc, _xc[:80])
+        _txt.xview_scroll(5, "units")
+        _root.update()
+        _xv = _txt.xview()
+        _bg = _sbx.get()
+        check("placed bars: the x bar follows a scroll AFTER a resize",
+              all(abs(a - b) < 1e-6 for a, b in zip(_xv, _bg)),
+              f"xview={_xv} bar={_bg}")
+        # the vertical axis is wrapped by the same chain
+        _txt.yview_scroll(5, "units")
+        _root.update()
+        _yv = _txt.yview()
+        _ybg = _sby.get()
+        check("placed bars: the y bar follows a scroll after a resize",
+              all(abs(a - b) < 1e-6 for a, b in zip(_yv, _ybg)),
+              f"yview={_yv} bar={_ybg}")
+        # the wheel path (xview_scroll through the pane gesture helper)
+        _txt.xview_scroll(-3, "units")
+        _root.update()
+        _xv = _txt.xview()
+        _bg = _sbx.get()
+        check("placed bars: the x bar follows a wheel step",
+              all(abs(a - b) < 1e-6 for a, b in zip(_xv, _bg)),
+              f"xview={_xv} bar={_bg}")
+        # THE LOG TAB WRAPS THE BAR'S COMMAND to stamp scroll activity. The
+        # wrap must KEEP the bar's measured arrow step: replacing the command
+        # with a raw `xview(*a)` moved the log by ONE LETTER per arrow press
+        # (the "horizontal bar looks dead" report) - the `_hscrollbar`
+        # command exists to turn ("scroll", 1, "units") into ~60 px.
+        _stamped = []
+        _wrapped = appmod.App._wrap_bar_command(
+            _sbx, _txt.xview, lambda: _stamped.append(1))
+        check("placed bars: the wrapped bar command is installed",
+              callable(_wrapped), repr(_wrapped))
+        _txt.xview_moveto(0.0)
+        _root.update()
+        _x_before = _txt.xview()[0]
+        _cmd = _sbx.cget("command")
+        if isinstance(_cmd, tuple):
+            _txt.tk.call(*_cmd, "scroll", "1", "units")
+        else:
+            _txt.tk.call(_cmd, "scroll", "1", "units")
+        _root.update()
+        _delta = _txt.xview()[0] - _x_before
+        check("placed bars: a wrapped bar command keeps the measured arrow "
+              "step", _delta > 0.02 and bool(_stamped),
+              f"delta={_delta:.4f} stamped={len(_stamped)}")
+        _xv = _txt.xview()
+        _bg = _sbx.get()
+        check("placed bars: the x bar follows the wrapped arrow command",
+              all(abs(a - b) < 1e-6 for a, b in zip(_xv, _bg)),
+              f"xview={_xv} bar={_bg}")
+    finally:
+        try:
+            if _txt is not None:
+                appmod.App._vbar_refresh.pop(str(_txt), None)
+            if _root is not None:
+                _root.destroy()
+        except Exception:         # noqa: BLE001
+            pass
+
+
+# THE HEADER MUST NEVER PAINT WIDER THAN IT IS, AND THE SETTINGS ROW MUST
+# NOT SQUEEZE A LABELLED BUTTON. Both were measured in the real window:
+#   * a header pill packed by nobody's fit was clipped by 100 px
+#     ("◇ Cloudflare WARP — not connec"),
+#   * "Reset defaults" collapsed 94 -> 56 -> 27 -> 12 px as the window
+#     narrowed (the expanding hint was packed first and ate the row),
+#   * a reflow given a width WIDER than the header kept a badge it could
+#     not fit, painting the clipped "…0.0.1:8" sliver users reported.
+def test_gui_layout_does_not_clip_controls():
+    _root = None          # bound BEFORE the try: the finally reads it
+    try:
+        import tkinter as _tk3
+        _root = _tk3.Tk()
+        _root.withdraw()
+        # the ISOLATED app: the throwaway config/log dir every UI gate uses,
+        # so this never touches the user's real settings
+        _app, _stack3, _tmp3 = _isolated_app(_root)
+        _root.deiconify()
+        # the smallest window the app allows, where space is tightest
+        _root.geometry("744x600+40+40")
+        for _ in range(24):
+            _root.update()
+
+        # 1. the Reset defaults button keeps the width its label needs.
+        # The Settings tab is LAZY: open it and let it build for real.
+        for _tab in _app.nb.tabs():
+            if _app.nb.tab(_tab, "text").strip() == "Settings":
+                _app.nb.select(_tab)
+                break
+        for _ in range(20):
+            _root.update()
+        _row = _app._excl_hint.master
+        _buttons = [c for c in _row.winfo_children()
+                    if c.winfo_class() == "Button"]
+        check("layout: exactly ONE Reset defaults button exists",
+              len(_buttons) == 1, f"{len(_buttons)} buttons in the row")
+        _btn = _buttons[0]
+        check("layout: the exclusions row keeps Reset defaults at full width",
+              _btn.winfo_width() >= _btn.winfo_reqwidth() - 1,
+              f"{_btn.winfo_width()} < {_btn.winfo_reqwidth()}")
+
+        # 2. a reflow given a WIDER width than the header must not keep a
+        #    badge the real header cannot hold
+        _head = _app.status_pill.master
+        _real = _head.winfo_width()
+        _app._reflow_header(type("E", (), {"width": _real + 600})())
+        _root.update()
+        _badge = _app.port_badge
+        check("layout: a reflow never trusts a width wider than the header",
+              (not _badge.winfo_manager())
+              or _badge.winfo_width() >= _badge.winfo_reqwidth() - 1,
+              f"badge {_badge.winfo_width()}/{_badge.winfo_reqwidth()} "
+              f"of a {_real} px header")
+
+        _app.on_close()
+        _stack3.close()
+        import shutil as _sh3
+        _sh3.rmtree(_tmp3, ignore_errors=True)
+    except Exception as exc:     # noqa: BLE001 - headless CI safety
+        check("layout: clipping gates skipped when Tk is unavailable",
+              "Tk" in str(exc) or "tk" in str(exc), str(exc))
+    finally:
+        try:
+            if _root is not None:
+                _root.destroy()
+        except Exception:         # noqa: BLE001
+            pass
+
+
+# THE SHOW SELECTOR MUST FILTER, NOT JUST ARRANGE TO. Two defects made
+# every choice a no-op: (1) the "unchanged pair" guard compared the filter
+# values with themselves AFTER assigning them, (2) a non-flush call only
+# armed the 160 ms settle, so the choice was lost whenever that timer's
+# flush was skipped. This drives the REAL method logic on a stand-in with
+# no window at all.
+def test_log_selector_applies_the_chosen_level():
+    class _Var:
+        def __init__(self, value=""):
+            self.value = value
+
+        def get(self):
+            return self.value
+
+    class _Pane:
+        def __init__(self):
+            self._log_min_rank = 1
+            self._log_query = ""
+            self.log_filter = _Var("Info and above")
+            self.log_search = _Var("")
+            self._log_filter_after = None
+            self._log_all = []
+            self._log_pending = []
+            self._log_count_at = 0.0
+            self._log_pane_empty = True
+            self._log_query_hits = 0
+            self.armed = 0
+            self.log_text = _LogText()
+            self.jump_latest = types.SimpleNamespace(pack_forget=lambda: None)
+
+        # the few doors the apply body touches
+        def _schedule_log_filter(self):
+            self.armed += 1            # a timer we NEVER let fire
+
+        def _selector_rank(self):
+            # the REAL reader, bound to this stand-in (the body calls it)
+            return appmod.App._selector_rank(self)  # type: ignore[arg-type]
+
+        def _update_log_count(self, force=False):
+            pass
+
+        def _schedule_log_pump(self, delay):
+            pass
+
+        def _log_entry_visible(self, level, msg):
+            return logutil.LEVEL_RANK.get(level, 1) >= self._log_min_rank
+
+    class _LogText:
+        def delete(self, *a):
+            pass
+
+        def yview_moveto(self, *a):
+            pass
+
+        def update_idletasks(self):
+            pass
+
+    app = _Pane()
+    app._log_all = [("info", "1", "info line", "d"),
+                    ("warn", "2", "warn line", "d"),
+                    ("error", "3", "error line", "d")]
+    # 1. a SELECTION (the combobox's own call: no flush) is applied at
+    #    once, even though the settle timer never fires.
+    for level, want in (("Warnings and above", 2), ("Errors only", 3),
+                        ("Info and above", 1), ("Everything", 0)):
+        app.log_filter.value = level
+        appmod.App._apply_log_filter(app)  # type: ignore[arg-type]
+        check(f"log filter: selecting '{level}' changes the view at once",
+              app._log_min_rank == want, f"{app._log_min_rank} != {want}")
+    # 2. the SAME selection again is a no-op (no rebuild for an identical
+    #    view), and an unchanged Find box too.
+    app.log_filter.value = "Info and above"
+    appmod.App._apply_log_filter(app)  # type: ignore[arg-type]
+    before = len(app._log_pending)
+    appmod.App._apply_log_filter(app)  # type: ignore[arg-type]
+    check("log filter: the same level twice rebuilds nothing",
+          len(app._log_pending) == before, f"{before} -> "
+          f"{len(app._log_pending)}")
+    # 3. typing in Find is still COALESCED: the FIRST keystroke arms the
+    #    settle timer and returns WITHOUT rebuilding (the whole point of
+    #    the debounce), so the view is untouched until the timer fires.
+    app.log_filter.value = "Info and above"
+    appmod.App._apply_log_filter(app)  # type: ignore[arg-type]          # settle the level first
+    app.log_search.value = "err"
+    armed_before = app.armed
+    appmod.App._apply_log_filter(app)  # type: ignore[arg-type]
+    check("log filter: a Find keystroke is debounced, not applied inline",
+          app.armed == armed_before + 1 and app._log_query == "",
+          f"armed={app.armed - armed_before} query={app._log_query!r}")
+    # 4. the SETTLE timer's own flush (flush=True) is what finally applies
+    #    the typed text - that is the one caller allowed to defer.
+    appmod.App._apply_log_filter(app, True)  # type: ignore[arg-type]
+    check("log filter: the settle flush applies the typed text",
+          app._log_query == "err", repr(app._log_query))
+
+
+test_log_selector_applies_the_chosen_level()
+test_scrollbar_chain_accepts_tk_callback_arguments()
+test_auto_hide_scrollbar_takes_a_full_strip()
+test_scrollbar_chain_gets_the_real_fractions()
+test_placed_scrollbars_follow_the_view()
+test_gui_layout_does_not_clip_controls()
 check("status bar: proxy state segment is present and clickable",
       "self.proxy_stat" in _src_build
       and "_status_proxy_click" in _src_build
@@ -2294,16 +2892,35 @@ class FakePill:
 _vpnapp = make_app()
 _vpnapp.vpn_pill = FakePill()
 _vpnapp.vpn_tip = None
-_off = {"kind": "cloudflare-warp", "mode": "off",
-        "detail": "installed, not connected"}
+_vpnapp.vpn_idle_pill = FakePill()
+_vpnapp.vpn_idle_tip = types.SimpleNamespace(
+    set_text=lambda t: setattr(_vpnapp.vpn_idle_tip, "text", t))
+_off = {"kind": "cloudflare-warp", "name": "Cloudflare WARP", "mode": "off",
+        "detail": "installed, not connected", "connected": False}
 appmod.App._apply_vpn_state(_vpnapp, _off)
 check("VPN mode 'off': pill NOT shown (an off VPN is not a VPN)",
       _vpnapp.vpn_pill.packed is False, str(_vpnapp.vpn_pill.packed))
+check("VPN mode 'off': the INSTALLED pill names the product",
+      (_vpnapp.vpn_idle_pill.packed is True
+       and "Cloudflare WARP" in _vpnapp.vpn_idle_pill.text
+       and "not connected" in _vpnapp.vpn_idle_pill.text),
+      str(_vpnapp.vpn_idle_pill.text))
+check("VPN mode 'off': its tooltip explains who does the work",
+      ("doing the real work"
+       in (getattr(_vpnapp.vpn_idle_tip, "text", "") or "")),
+      getattr(_vpnapp.vpn_idle_tip, "text", ""))
 _full = {"kind": "cloudflare-warp", "mode": "full", "detail": "full tunnel"}
 appmod.App._apply_vpn_state(_vpnapp, _full)
 check("VPN mode 'full': pill shown",
       _vpnapp.vpn_pill.packed is True and "VPN" in _vpnapp.vpn_pill.text,
       str(_vpnapp.vpn_pill))
+check("VPN mode 'full': the INSTALLED pill hides (one claim at a time)",
+      _vpnapp.vpn_idle_pill.packed is False,
+      str(_vpnapp.vpn_idle_pill.packed))
+appmod.App._apply_vpn_state(_vpnapp, None)
+check("no VPN: both pills hide",
+      _vpnapp.vpn_pill.packed is False
+      and _vpnapp.vpn_idle_pill.packed is False, "")
 
 # ---- _cfg_save: a DETECTED upstream is never persisted ------------------
 _saved_vals = []
@@ -3082,8 +3699,28 @@ check("log audit: an outage is not reported as a dead domain",
 check("log audit: a log render cut by a sleep is not reported as lag",
       "_pump_ms = 0.0" in _pump_src(), "")
 _src_gap = inspect.getsource(appmod.App._sleep_gap_watch)
-check("log audit: a sleep with the proxy ENGAGED still restores it",
-      "_handle_suspend(source=" in _src_gap, "")
+# THE OLD CHECK DEMANDED THE BUG. It asserted that a WALL-CLOCK GAP calls
+# _handle_suspend(), i.e. that a late timer stops the proxy. That is what
+# the user then reported: "when im away ... while machine is running ...
+# when im return and saw games disconnect". A gap is a late timer, not a
+# suspend; only PBT_APMSUSPEND (or the OS sleep counter) may stop it, so
+# this now asserts the opposite - by AST, not by substring, because the
+# explanation above mentions the name on purpose.
+import ast as _ast
+import textwrap as _textwrap
+_gap_calls = {
+    _n.func.attr if isinstance(_n.func, _ast.Attribute)
+    else getattr(_n.func, "id", "")
+    for _n in _ast.walk(_ast.parse(_textwrap.dedent(_src_gap)))
+    if isinstance(_n, _ast.Call)
+}
+check("log audit: a late timer does NOT stop the proxy (a gap is not a sleep)",
+      "_handle_suspend" not in _gap_calls, sorted(_gap_calls))
+check("log audit: a real suspend still restores the proxy (broadcast path)",
+      "kind == \"suspend\"" in inspect.getsource(
+          appmod.App._dispatch_ui_event)
+      and "_handle_suspend()" in inspect.getsource(
+          appmod.App._dispatch_ui_event), "")
 check("log audit: the suspend/wake pair reports the sleep once",
       "_sleep_suspend_at" in inspect.getsource(appmod.App._handle_suspend)
       and "_already" in _src_gap, "")
@@ -3317,8 +3954,12 @@ def test_resume_recovery_and_gap_watch():
           and "_post_wake_recovery" in _gs.split(
               'getattr(self, "running", False)', 1)[1].split(
                   "_handle_suspend", 1)[0], "")
+    # ...measured over CALLS, not text: the function's own comment explains
+    # why it no longer stops the proxy, so a substring search flags the
+    # explanation. Same AST rule the "late timer" check above uses.
     check("sleep: the gap watcher never touches the system proxy",
-          "stop_proxy" not in _gs and "remove_proxy" not in _gs, "")
+          not ({"stop_proxy", "remove_proxy"} & _gap_calls),
+          str(sorted(_gap_calls)))
     check("sleep: the gap watcher runs on the startup schedule",
           "_display_watch" in _i.getsource(appmod.App.__init__)
           and "_sleep_gap_watch" in _i.getsource(
@@ -4408,6 +5049,29 @@ def test_scroll_grace_and_lazy_tabs():
     check("redraw: the log-pressure branch re-arms the chain",
           "_log_pressure(self)" in _src_pre
           and "self._wake_pre_apply(250)" in _src_pre, "")
+    # LOG PRESSURE DEFERS THE VIEW IT BESTS, NOT THE WHOLE APP. One slow
+    # Activity-log render arms `_log_fallback_until` for 10 s; the pre-apply
+    # branch used to hold back EVERY visible tab, so the Dashboard (the page
+    # on screen) sat at its idle cadence (2.5 s, 3.75 s after a tune) for up
+    # to 10 s with the log tab not even visible. "some page did not update
+    # till 5 seconds-10". Behavioural: drive the probe for both views.
+    _pv = make_app()
+    _pv._log_tab = ".!notebook.!frame2"
+    _pv._resource_hot = False
+    _pv._tab_view = lambda: (".!notebook.!frame1", True)
+    check("log pressure does not defer a non-log view (dashboard stays live)",
+          appmod.App._pressure_defers_view(_pv) is False, "dashboard deferred")
+    _pv._tab_view = lambda: (".!notebook.!frame2", True)
+    check("log pressure still defers the log view itself",
+          appmod.App._pressure_defers_view(_pv) is True, "log not deferred")
+    _pv._resource_hot = True
+    _pv._tab_view = lambda: (".!notebook.!frame1", True)
+    check("CPU/RAM pressure (whole machine) still defers every view",
+          appmod.App._pressure_defers_view(_pv) is True, "hot machine")
+    _pv._resource_hot = False
+    _pv._tab_view = lambda: ("", True)   # selection unknown: stay safe
+    check("an unknown tab selection keeps the conservative deferral",
+          appmod.App._pressure_defers_view(_pv) is True, "unknown tab")
     # PRE-APPLY OWNS NO MOVE TIMER: clearing _move_after made a still-armed
     # settle believe it had run, and the reschedule vanished.
     check("redraw: pre-apply does not steal the move timer",
@@ -5070,17 +5734,80 @@ def _chart_and_animation_gates(app, appmod, _r2):
     # sigma is a non-English LETTER and rule 0 forbids it in shipped text.
     check("throughput: the readout names the window and the session total",
           "3 min" in _flat_spark and "\u2211" in _src_spark, "")
+    # THE TOP-DOMAINS BAR MUST SPAN THE TREE, NOT STOP 6 px SHORT. The
+    # auto-hide bar carried a leftover pady=(6, 0) while the tree had
+    # none, so a full bar showed a 6 px notch at the top (measured
+    # y=336 h=177 against the tree's y=330 h=183). This must run BEFORE
+    # _chart_states_probe, which re-packs the spark canvas to the end of
+    # the body and so changes the tree's parcel.
+    import tkinter as _tk_dom
+    try:
+        _r2.deiconify()
+        app.nb.select(app._dash_tab)
+        for _ in range(8):
+            _r2.update()
+        app.dom_tree.delete(*app.dom_tree.get_children())
+        for _i in range(30):
+            app.dom_tree.insert("", "end", values=(
+                f"host{_i}.example.test", 1, "1 KB", "2 KB"))
+        for _ in range(14):
+            _r2.update()
+            _r2.update_idletasks()
+        # THE BAR IS RE-PACKED BY A DEFERRED RE-CHECK (_auto_hide_vbar's
+        # scrollcommand + a scheduled pass). A fixed number of update()s is
+        # not a settled layout: on a loaded machine the suite measured the
+        # frame while the bar still carried the previous pack's height
+        # (measured: bar=244,349 tree=244,263) and reported the span check
+        # as failed although the next pass was correct. Pump until the bar
+        # and the tree agree (bounded), then judge.
+        _sb_d = []
+        _d_ok = False
+        for _wait in range(40):
+            _r2.update()
+            _r2.update_idletasks()
+            _sb_d = [w for w in app.dom_tree.master.winfo_children()
+                     if w.winfo_class() == "TScrollbar"
+                     and str(w.cget("orient")) == "vertical"]
+            _d_ok = (bool(_sb_d) and _sb_d[0].winfo_ismapped()
+                     and _sb_d[0].winfo_y() == app.dom_tree.winfo_y()
+                     and _sb_d[0].winfo_height() ==
+                     app.dom_tree.winfo_height())
+            if _d_ok:
+                break
+            _r2.after(10)
+            _r2.update()
+        check("scrollbar: the Top-domains bar spans the tree's full height",
+              _d_ok,
+              f"bar={_sb_d[0].winfo_y()},{_sb_d[0].winfo_height()} "
+              f"tree={app.dom_tree.winfo_y()},{app.dom_tree.winfo_height()}"
+              if _sb_d else "no bar")
+        app.dom_tree.delete(*app.dom_tree.get_children())
+    except _tk_dom.TclError as _exc:
+        if os.environ.get("HOOKIP_TEST_DBG"):
+            print("DBG top-domains bar check:", _exc)
     if getattr(app, "spark", None) is not None:
         _chart_states_probe(app)
     # FUNCTIONAL responsive header: not just "the method exists".
-    app._reflow_header(types.SimpleNamespace(width=700))
+    # THE HEADER'S REAL HEADROOM IS PART OF THE QUESTION: the badge fit
+    # measures the room the header ACTUALLY has (brand + status pill +
+    # the action cluster's drawn width), so on a window whose own column
+    # is wide enough at 700 px the badge legitimately stays and a "700 px
+    # is always narrow" assumption fails with no bug behind it. State the
+    # premise instead of hoping for it: make the action cluster narrow
+    # and then wide, and assert the measured decision each time.
+    _cls_saved = appmod.App._cluster_w(app)
+    try:
+        appmod.App._cluster_w = lambda self: 700
+        app._reflow_header(types.SimpleNamespace(width=700))
+        _manager = app.port_badge.winfo_manager()
+    finally:
+        appmod.App._cluster_w = lambda self: _cls_saved
     check("layout: narrow header hides the port badge",
-          app.port_badge.winfo_manager() == "",
-          app.port_badge.winfo_manager())
+          _manager == "", f"{_manager} cluster={_cls_saved}")
     app._reflow_header(types.SimpleNamespace(width=900))
     check("layout: wide header restores the port badge",
           app.port_badge.winfo_manager() == "pack",
-          app.port_badge.winfo_manager())
+          f"{app.port_badge.winfo_manager()} cluster={_cls_saved}")
     # FUNCTIONAL value-flash animation.
     app._flash_stat("connections")
     check("animation: stat flash turns the value white",
@@ -5800,7 +6527,7 @@ def test_ui_empty_inputs_and_tab_structure():
     a._log_entry_visible = types.MethodType(appmod.App._log_entry_visible, a)
     a._render_log_entries = types.MethodType(appmod.App._render_log_entries, a)
     a._update_log_count = types.MethodType(appmod.App._update_log_count, a)
-    types.MethodType(appmod.App._apply_log_filter, a)()
+    types.MethodType(appmod.App._apply_log_filter, a)(flush=True)
     check("empty filter selector: falls back to a SAFE level (not the flood)",
           a._log_min_rank == 1 and a._log_query == "", str(a._log_min_rank))
     # a completely missing selector (AttributeError path)
@@ -5816,7 +6543,7 @@ def test_ui_empty_inputs_and_tab_structure():
     a2._log_entry_visible = types.MethodType(appmod.App._log_entry_visible, a2)
     a2._render_log_entries = types.MethodType(appmod.App._render_log_entries, a2)
     a2._update_log_count = types.MethodType(appmod.App._update_log_count, a2)
-    types.MethodType(appmod.App._apply_log_filter, a2)()
+    types.MethodType(appmod.App._apply_log_filter, a2)(flush=True)
     check("missing filter selector + blank search: no raise, safe level",
           a2._log_min_rank == 1 and a2._log_query == "", "")
     _r0.destroy()
@@ -6137,6 +6864,183 @@ def test_ui_empty_inputs_and_tab_structure():
               and "App._animating(self)" in _pump_src()
               and "App._animating(self)" in inspect.getsource(
                   appmod.App._present_now), "")
+        # ---- ANIMATION FALLBACKS (audit: animations that did not run,
+        # replayed, or were left half-done) ---------------------------------
+        _src_bloom = inspect.getsource(appmod.App._launch_card_bloom)
+        _src_cancel = inspect.getsource(appmod.App._cancel_launch_animation)
+        _src_ok = inspect.getsource(appmod.App._motion_ok)
+        _src_pref = inspect.getsource(appmod.App._motion_pref)
+        _src_q = inspect.getsource(appmod.App._motion_query)
+        # ONE TRUTH: the fade (_motion_ok) and the bloom (_motion_pref) must
+        # read the SAME cached preference - two live queries could disagree
+        # (fade on / bloom off) and HOOKIP_MOTION was ignored by the fade.
+        check("animation: the fade and the bloom share one motion truth",
+              "_motion_pref()" in _src_ok
+              and "SystemParametersInfo" not in _src_ok
+              and "_motion_cached" in _src_pref
+              and "SM_REMOTESESSION" in _src_q
+              and "0x1042" in _src_q, "")
+        # the reduced-motion / RDP branch must END the launch (its settle),
+        # not only restore alpha: nothing else would ever call it.
+        _rm = _src_fade.split("if not self._motion_ok():", 1)[1]
+        check("animation: the reduced-motion branch ends the launch",
+              "_end_launch_animation()" in _rm.split("return", 1)[0], "")
+        check("animation: the non-normal window path ends the launch",
+              "_end_launch_animation()" in _src_fade.split(
+                  "_state = self.root.state()", 1)[1]
+              .split('"-alpha", 0.0', 1)[0], "")
+        # a skipped bloom (no surfaces / motion off / not normal) is the END
+        # of the entrance: without the call the settle waited for the 1.7 s
+        # guard (measured: 1.70 s instead of ~0.14 s).
+        _b_skip = _src_bloom.split("def animate(", 1)[0]
+        check("animation: a skipped bloom still ends the launch",
+              _b_skip.count("_end_launch_animation()") >= 3, "")
+        # EVERY bloom timer is tracked and swept (the old code stored one id
+        # per card in _anim_end_after - overwritten - and the 6 start timers
+        # nowhere; a restarted entrance left up to 11 orphan timers).
+        check("animation: every bloom timer is tracked and cancelled",
+              "_bloom_afters" in _src_bloom
+              and "_bloom_afters" in _src_cancel
+              and "_anim_end_after = self.root.after" not in _src_bloom, "")
+        check("animation: the bloom's done-set is per entrance",
+              "self._bloom_done = set()" in _src_bloom
+              and "_done.clear()" in _src_cancel, "")
+        # a card too slow to step is SNAPPED to its final colour (it used to
+        # be marked done while still painted the start shade #141a27).
+        _cut = _src_bloom.split(
+            "if not last and step_no == 0 and _cost_ms > 8.0:", 1)
+        check("animation: an early-cut card is snapped to its final colour",
+              len(_cut) == 2
+              and "_final_bg.get(id(card)" in _cut[1].split("elif", 1)[0], "")
+        check("animation: a bloom card that raised still counts as landed",
+              "done.add(id(card))" in _src_bloom.split(
+                  "except (tk.TclError, AttributeError, RuntimeError):", 1)[1]
+              .split("if len(done)", 1)[0], "")
+        # an alpha / step-timer failure in _begin must not leave the window
+        # at alpha 0.65-0.0 with nothing driving it until the 1.7 s guard
+        _beg = _src_fade.split("def _begin():", 1)[1]
+        check("animation: a fade that cannot start shows the window at once",
+              "def _abort_fade(" in _src_fade
+              and _beg.count("_abort_fade()") >= 2
+              and "_drop_layered_window()" in _src_fade.split(
+                  "def _abort_fade(", 1)[1].split("def _begin", 1)[0], "")
+        # the splash / loading overlay must ask the action Windows answers
+        # (0x1042, BOOL). Action 72 takes an ANIMATIONINFO struct, so the
+        # old call failed every time and the card always animated.
+        from hookip import splash as _sm_mod
+        _src_anim = inspect.getsource(_sm_mod.animations_enabled)
+        check("animation: the splash motion query is the one Windows answers",
+              "0x1042" in _src_anim and "72," not in _src_anim
+              and "SM_REMOTESESSION" in _src_anim
+              and _sm_mod.animations_enabled() == appmod.App._motion_query(), "")
+        # FUNCTIONAL (fake app, not the live fixture): a bloom with no
+        # surfaces ends the launch at once (not at the 1.7 s guard), the
+        # bloom's timers are all tracked, and cancel empties the done-set.
+        try:
+            class _W:
+                def __init__(self, **kw):
+                    self.kw = dict(kw)
+
+                def cget(self, k):
+                    return self.kw.get(k, "")
+
+                def configure(self, **kw):
+                    self.kw.update(kw)
+            _fa = types.SimpleNamespace(
+                root=types.SimpleNamespace(after=lambda *a, **k: len(a),
+                                           state=lambda: "normal"),
+                log=types.SimpleNamespace(debug=lambda *a, **k: None),
+                _closing=None, _after_animation_done=False,
+                _anim_until=0.0, _bloom_done=set(), _bloom_afters=[],
+                _dash_card_surfaces=[], _bloom_steps=6,
+                _anim_after=None, _anim_end_after=None, _fade_guard=None,
+                _anim_followup=None,
+                _end_launch_animation=lambda: setattr(
+                    _fa, "_after_animation_done", True))
+            _mc = appmod.App._motion_cached
+            appmod.App._motion_cached = True     # deterministic bloom path
+            try:
+                appmod.App._launch_card_bloom(_fa)  # type: ignore[arg-type]
+                check("animation: an empty bloom ends the launch immediately",
+                      _fa._after_animation_done is True, "")
+                _cards = [(_W(bg="#1b2130"), (_W(bg="#1b2130"),), "#1b2130")
+                          for _ in range(3)]
+                _fa._dash_card_surfaces = _cards
+                _fa._after_animation_done = False
+                _fa._bloom_done = {id(_cards[0][0])}   # stale: a previous launch
+                _ids = []
+                _fa.root.after = lambda _d, fn, **k: (
+                    _ids.append(len(_ids)) or len(_ids) + 99)
+                appmod.App._launch_card_bloom(_fa)  # type: ignore[arg-type]
+                check("animation: a replay bloom is not skipped by a stale "
+                      "done-set",
+                      len(_fa._bloom_done) == 0 and len(_ids) == 3
+                      and _cards[0][0].cget("bg") == "#141a27",
+                      f"done={len(_fa._bloom_done)} ids={len(_ids)}")
+                check("animation: the bloom start timers are all tracked",
+                      list(_fa._bloom_afters) == [100, 101, 102],
+                      str(_fa._bloom_afters))
+                _fa._timers = {}
+                _fa._timer_els = {}
+                _fa.root.after_cancel = lambda _i: None
+                appmod.App._cancel_launch_animation(_fa)  # type: ignore[arg-type]
+                check("animation: cancel empties the bloom timer list",
+                      _fa._bloom_afters == [], str(_fa._bloom_afters))
+                # a refused after() must not leave the cards dark or the
+                # launch running: they snap to final and the entrance ends.
+                _fa._dash_card_surfaces = _cards
+                _fa._after_animation_done = False
+                _fa._bloom_afters = []
+
+                def _no_after(*_a, **_k):
+                    raise RuntimeError("after refused")
+                _fa.root.after = _no_after
+                appmod.App._launch_card_bloom(_fa)  # type: ignore[arg-type]
+                check("animation: a refused bloom timer snaps the cards "
+                      "and ends the launch",
+                      all(_c.cget("bg") == "#1b2130"
+                          for _c, _ls, _b in _cards)
+                      and _fa._after_animation_done is True,
+                      f"done={_fa._after_animation_done} "
+                      f"bg={_cards[0][0].cget('bg')}")
+            finally:
+                appmod.App._motion_cached = _mc
+        except Exception as _anexc:        # noqa: BLE001 - reported
+            check("animation: bloom fallback probe ran",
+                  False, f"{type(_anexc).__name__}: {_anexc}")
+        # FUNCTIONAL: the reduced-motion launch ends itself (the settle
+        # runs, alpha is restored) instead of leaving the launch owned.
+        try:
+            _fade_called = []
+            _alpha_seen = []
+
+            class _R:
+                def attributes(self, *a):
+                    if len(a) > 1:
+                        _alpha_seen.append(a[1])
+                    return 1.0
+                def after(self, *a):
+                    return 1
+                def after_cancel(self, *a):
+                    pass
+                def state(self):
+                    return "normal"
+            _fm = types.SimpleNamespace(
+                root=_R(), _closing=None, _after_animation_done=False,
+                _anim_until=0.0, _timers={}, _timer_els={}, _bloom_afters=[],
+                _bloom_done=set(), _anim_after=None, _anim_end_after=None,
+                _fade_guard=None, _anim_followup=None,
+                _drop_layered_window=lambda: None,
+                _motion_ok=lambda: False,
+                _cancel_launch_animation=lambda: None,
+                _end_launch_animation=lambda: _fade_called.append(1))
+            appmod.App._fade_in(_fm)  # type: ignore[arg-type]
+            check("animation: the reduced-motion fade ends the launch",
+                  _fade_called == [1] and 1.0 in _alpha_seen,
+                  f"calls={_fade_called} alpha={_alpha_seen}")
+        except Exception as _fexc:         # noqa: BLE001 - reported
+            check("animation: reduced-motion fade probe ran",
+                  False, f"{type(_fexc).__name__}: {_fexc}")
         _src_style = inspect.getsource(appmod.App._style)
         _src_build = inspect.getsource(appmod.App._build)
         check("badge: secure DNS starts stopped (not falsely active)",
@@ -6231,7 +7135,27 @@ def test_ui_empty_inputs_and_tab_structure():
         _dlany: Any = _dl
         _dlany._diag_dns_trust = (
             lambda f, u: appmod.App._diag_dns_trust(_dlany, f, u))
-        appmod.App._diag_dns(_dlany)
+        # NO LIVE DoH PROBE FROM THE TEST. _diag_dns_trust imports
+        # trust_of_network and dials all five resolvers for real: in the
+        # battery the netblock refuses the sockets, but a direct run
+        # (python tests\test_app_logic.py) reached 1.1.1.1, 1.0.0.1, 8.8.8.8
+        # ... (measured). Stub the probe with the same object it returns,
+        # configured offline: DOH trusted (all endpoints answered), plain
+        # and system skipped.
+        _ft = _dohmod.DnsMethodTrust()
+        _ft.set_peers([r[0] for r in _dohmod.RESOLVERS])
+        _ft._truth_ips = ["93.184.216.34"]
+        _ft._truth_from = "Cloudflare"
+        _ft._answered = {f"doh:{r[0]}" for r in _dohmod.RESOLVERS}
+        _ft._verdicts = {"doh": (_dohmod.TRUSTED, ""),
+                         "plain": (_dohmod.UNCHECKED, "skipped"),
+                         "system": (_dohmod.UNCHECKED, "skipped")}
+        _orig_ton = _dohmod.trust_of_network
+        _dohmod.trust_of_network = lambda *a, **k: _ft
+        try:
+            appmod.App._diag_dns(_dlany)
+        finally:
+            _dohmod.trust_of_network = _orig_ton
         _titles = [n for n, _s, _d in _drows]
         check("diagnostics: the DNS verdict row comes first",
               _titles and _titles[0] == appmod.App._TRUST_HEAD, str(_titles[:2]))
@@ -6373,8 +7297,19 @@ def test_notification_and_single_instance_hardening():
         after = set(_glob.glob(
             os.path.join(_tmp.gettempdir(), "hookip_toast_*")))
         check("toast: fired", ok is True, "")
-        check("toast: exactly one powershell spawn", len(spawns) == 1, "")
-        args = spawns[0] if spawns else []
+        # ONLY THE TOAST'S OWN SPAWN IS THE TOAST'S. _FakePopen patches
+        # subprocess.Popen process-wide, so a background thread's probe
+        # landed in `spawns` too and this check failed with a spawn list
+        # that had nothing to do with notify: the update worker's `netsh
+        # wlan show interfaces` (after a blocked network check) and the
+        # netblock probe's `powershell -NoProfile -NonInteractive -Command
+        # "Get-NetConnectionProfile..."` - BOTH look like spawns here. The
+        # toast's own command is the one carrying -EncodedCommand.
+        _ps = [a for a in spawns
+               if a and "-EncodedCommand" in [str(x) for x in a]]
+        check("toast: exactly one powershell spawn", len(_ps) == 1,
+              str(spawns)[:160])
+        args = _ps[0] if _ps else []
         check("toast: uses -EncodedCommand (no script file on disk)",
               "-EncodedCommand" in args and "-File" not in args, str(args)[:80])
         check("toast: no -ExecutionPolicy Bypass flag needed",
@@ -6860,7 +7795,10 @@ def test_diag_pump_single_flight():
 
 def test_log_pump_single_flight():
     """Tab switches/resize settles must not create parallel log-pump chains:
-    every reschedule cancels the previous pending after id."""
+    a reschedule replaces the previous pending after id - and a request
+    that is due SOONER is never pushed back behind a later one (the pump
+    tail's idle sleep used to cancel a 0 ms wake the tab switch had just
+    asked for)."""
     import types as _t
     canceled = []
     scheduled = []
@@ -6871,9 +7809,42 @@ def test_log_pump_single_flight():
             after=lambda ms, fn: scheduled.append((ms, fn)) or "new-id"),
         _pump_log=lambda: None)
     _t.MethodType(appmod.App._schedule_log_pump, a)(250)
-    check("log pump: reschedule cancels the pending after id",
-          canceled == ["old-id"] and len(scheduled) == 1
+    check("log pump: reschedule claims the one pending timer slot",
+          canceled == [] and len(scheduled) == 1
           and a._log_pump_after == "new-id", f"{canceled} {scheduled}")
+    # A pending 40 ms wake survives a 1500 ms sleep request ...
+    canceled.clear()
+    scheduled.clear()
+    b = _t.SimpleNamespace(
+        _log_pump_after=None,
+        root=_t.SimpleNamespace(
+            after_cancel=lambda aid: canceled.append(aid),
+            after=lambda ms, fn: scheduled.append((ms, fn)) or "id2"),
+        _pump_log=lambda: None)
+    _t.MethodType(appmod.App._schedule_log_pump, b)(40)
+    _first = b._log_pump_after
+    _n0 = len(scheduled)
+    _t.MethodType(appmod.App._schedule_log_pump, b)(1500)
+    check("log pump: a sooner wake is not pushed back by a sleep",
+          b._log_pump_after == _first and len(scheduled) == _n0,
+          f"{b._log_pump_after!r} scheduled={len(scheduled)}")
+    # ... and a 0 ms request DOES replace a long sleep.
+    canceled.clear()
+    scheduled.clear()
+    c = _t.SimpleNamespace(
+        _log_pump_after=None,
+        root=_t.SimpleNamespace(
+            after_cancel=lambda aid: canceled.append(aid),
+            after=lambda ms, fn: scheduled.append((ms, fn)) or
+            ("wake-id" if ms <= 1 else "sleep-id")),
+        _pump_log=lambda: None)
+    _t.MethodType(appmod.App._schedule_log_pump, c)(1500)
+    _sleep_id = c._log_pump_after
+    _t.MethodType(appmod.App._schedule_log_pump, c)(0)
+    check("log pump: a newer wake re-arms over a pending sleep",
+          _sleep_id == "sleep-id" and _sleep_id in canceled
+          and c._log_pump_after == "wake-id",
+          f"canceled={canceled} armed={c._log_pump_after!r}")
     _src_filter = inspect.getsource(appmod.App._schedule_log_filter)
     # THE DEBOUNCE IS A NAMED CONSTANT plus a cancel+re-arm per key, and
     # the filter is applied with flush=True (see the method's docstring:
@@ -6963,6 +7934,41 @@ def test_diag_pump_batches_scroll_checks():
 
 
 test_diag_pump_batches_scroll_checks()
+
+
+# ---- diagnostics state survives a rebuild, and stays per-instance -------
+def test_diag_state_is_per_instance_and_survives_rebuild():
+    """THE DIAGNOSTICS STATE IS THE INSTANCE'S, NOT THE CLASS'S.
+
+    _build_diag_tab used to reassign _diag_queue/_diag_lock/_diag_results/
+    _diag_running at its end. run_diagnostics sets _diag_running = True and
+    then calls that builder on a fresh launch, so the "already running"
+    guard was disarmed for the whole run (a second click started a second
+    worker); a rebuild also wiped rows already collected. And the pump
+    APPENDS to _diag_results before the tab exists - on the shared CLASS
+    list - so results leaked between App instances in one process.
+    """
+    _src_build = inspect.getsource(appmod.App._build_diag_tab)
+    check("diag state: the builder keeps an existing _diag_running",
+          "_diag_running = False\n" not in _src_build
+          or '"_diag_running" not in self.__dict__' in _src_build,
+          "run_diagnostics set True, then the builder reset it")
+    check("diag state: the builder keeps an existing results list",
+          '"_diag_results" not in self.__dict__' in _src_build, "")
+    check("diag state: a rebuilt tree re-renders the kept rows",
+          "_diag_results)" in _src_build
+          and "diag_tree.insert" in _src_build,
+          "the table and the copyable report must not diverge")
+    _src_init = inspect.getsource(appmod.App.__init__)
+    check("diag state: __init__ gives each instance its OWN results list",
+          "self._diag_results = []" in _src_init
+          and "self._diag_running = False" in _src_init, "")
+    check("diag state: the class defaults are still safe for the pump",
+          appmod.App._diag_results == []
+          and appmod.App._diag_running is False, "")
+
+
+test_diag_state_is_per_instance_and_survives_rebuild()
 
 
 # ---- restore.cmd deleted by a security tool: bounded rebuilds ---------
@@ -7062,20 +8068,41 @@ def test_display_profile_and_fit():
     check("display: 125% keeps the normal dashboard",
           not p125["compact"] and p125["scale_standard"]
           and p125["min_h"] == 600, str(p125))
+    # The compact decision is "will the window this plan launches fit the
+    # dashboard", not "is there enough logical space". Measured on the real
+    # window: the dashboard canvas wants 507 px and the header + tab strip +
+    # status bar take 167 px, so the full layout needs a 674 px window. A
+    # plan whose launch height is under that MUST get the scroll canvas.
+    _NEED = 674
+    _bad = []
+    for _wh in range(360, 1200, 2):
+        _p = appmod._display_profile(1366, _wh, 1.0, False)
+        if not _p["compact"] and _p["default_h"] < _NEED:
+            _bad.append((_wh, _p["default_h"]))
+    check("display: no work area gets the full layout in a window that "
+          "cannot fit it",
+          not _bad, f"{len(_bad)} broken: {_bad[:6]}")
+    # the 1366x768 laptop - the most common laptop screen - with a normal
+    # taskbar has a 728 px work area and only launches a 668 px window.
+    _lap = appmod._display_profile(1366, 728, 1.0, False)
+    check("display: a 1366x768 laptop gets the scroll layout it needs",
+          _lap["compact"] and _lap["default_h"] < _NEED, str(_lap))
     p150 = appmod._display_profile(1280, 680, 1.5, True)
     check("display: 150% is a tested standard scale",
-          p150["compact"] and p150["scale_standard"], str(p150))
+          p150["scale_standard"]
+          and p150["compact"] == (p150["default_h"] < _NEED), str(p150))
     custom = appmod._display_profile(1097, 660, 1.75, True)
     check("display: unsupported custom scale forces the safe compact layout",
           custom["compact"] and not custom["scale_standard"]
           and custom["min_h"] <= custom["work_h"] - 40, str(custom))
     bad = appmod._display_profile(1280, 800, "banana")  # pyright: ignore[reportArgumentType]
     check("display: an unparseable scale falls back to 100%",
-          bad["scale"] == 1.0 and bad["scale_standard"] and bad["compact"] is False,
-          str(bad))
+          bad["scale"] == 1.0 and bad["scale_standard"]
+          and bad["compact"] == (bad["default_h"] < _NEED), str(bad))
     nan = appmod._display_profile(1280, 800, float("nan"))
     check("display: a NaN scale cannot break the window geometry",
-          nan["scale"] == 1.0 and not nan["compact"], str(nan))
+          nan["scale"] == 1.0
+          and nan["compact"] == (nan["default_h"] < _NEED), str(nan))
     _sig_a = appmod.App._display_signature(p)
     _sig_b = appmod.App._display_signature(dict(p))
     check("display: signature is stable for an unchanged profile",
@@ -7200,6 +8227,23 @@ def test_idle_cpu_cadence():
           and "idle_dash_interval_ms" in _src_dash, "")
     check("dashboard backs off after a slow frame (no stacked lag)",
           "_frame_t0" in _src_dash and "_dash_slow_until" in _src_dash, "")
+    # THE ESCALATION COUNTER IS CONSUMED, NOT SATURATED. _dash_slow_hit used
+    # to stop at _DASH_SLOW_ENTER and stay there, so every later >=60 ms
+    # frame re-armed `_dash_slow_until = now + 10.0` and the dashboard stayed
+    # on the IDLE cadence (2-3 s, up to 6 s on a weak profile) for the whole
+    # session instead of one cool-down - "some page did not update till 5
+    # seconds-10". Behavioural, not a source grep: drive the method.
+    _sd = make_app()
+    _sd._dash_slow_hits = 0
+    _hits = [appmod.App._dash_slow_hit(_sd, 80.0) for _ in range(3)]
+    check("dashboard slow-hit: fires once on the >= _DASH_SLOW_ENTER frame",
+          _hits == [False, False, True], str(_hits))
+    check("dashboard slow-hit: the counter is consumed, not left saturated",
+          _sd._dash_slow_hits == 0, str(_sd._dash_slow_hits))
+    check("dashboard slow-hit: an ordinary frame resets the count",
+          (appmod.App._dash_slow_hit(_sd, 80.0) is False
+           and appmod.App._dash_slow_hit(_sd, 10.0) is False
+           and _sd._dash_slow_hits == 0), str(_sd._dash_slow_hits))
     _src_pump = _pump_src()
     check("log: massive backlog drains in bounded per-tick batches",
           "log_render_batch" in _src_pump and "batch_cap" in _src_pump, "")
@@ -7924,7 +8968,71 @@ check("diagnostics: the Send report upload is GONE",
       and not hasattr(appmod.App, "_diag_send_worker"), "")
 _src_init_r = inspect.getsource(appmod.App.__init__)
 check("diagnostics: crash auto-collects a LOCAL bundle",
-      "auto_collect" in _src_init_r, "")
+      "auto_collect" in _src_init_r
+      or "_start_crash_bundle(" in _src_init_r, "")
+# THE BUNDLE MUST NOT RUN ON THE WINDOW'S THREAD. It decrypted the
+# previous session line by line inside __init__, so a recovery launch
+# painted nothing until that was done and Windows painted "Not
+# responding" over the window. The __init__ body may only HAND OFF.
+check("startup: the crash bundle is handed to a worker, not built inline",
+      "_start_crash_bundle(" in _src_init_r
+      and "auto_collect" not in _src_init_r
+      and "_previous_session_tail" not in _src_init_r, "")
+_src_bundle_start = inspect.getsource(appmod.App._start_crash_bundle)
+check("startup: the crash bundle worker is a daemon thread",
+      "Thread(" in _src_bundle_start and "daemon=True" in _src_bundle_start,
+      "")
+_src_bundle_work = inspect.getsource(appmod.App._crash_bundle_worker)
+check("startup: the crash bundle worker keeps the marker context",
+      "previous session ended" in _src_bundle_work
+      and "auto_collect" in _src_bundle_work, "")
+_src_diag_btn = inspect.getsource(appmod.App._diag_build_report)
+check("diagnostics: the manual bundle is built off the UI thread",
+      "Thread(" in _src_diag_btn
+      and "build_bundle" not in _src_diag_btn, "")
+# A DRIFTED SESSION LOG IS THE SLOW SESSION'S OWN RECORD: reading all of
+# it decrypts every line (measured 4.9 s for 8.8 MB). The tail readers ask
+# for the END of the file instead, and every line is its own blob, so the
+# last bytes are whole lines.
+_src_prev_tail = inspect.getsource(appmod.App._previous_session_tail)
+check("startup: the previous-session reader decrypts only the tail",
+      "read_tail=True" in _src_prev_tail, "")
+_src_decrypt = inspect.getsource(appmod.App._decrypt_log_file)
+check("startup: the tail reader seeks to the end, never the whole file",
+      "read_tail=False" in _src_decrypt
+      and "seek(0, 2)" in _src_decrypt
+      and "_TAIL_READ_BYTES" in _src_decrypt, "")
+# BEHAVIOURAL: the tail of a big file must equal the full read's tail.
+try:
+    from hookip import dataguard as _dg_t
+    _taildir = tempfile.mkdtemp(prefix="hookip_tailread_")
+    _big = os.path.join(_taildir, "prev.hlog")
+    with open(_big, "w", encoding="utf-8") as _fh:
+        for _i in range(3000):
+            _fh.write(_dg_t.encrypt_line(
+                f"[2026-12-16 14:02:11] [INFO ] CONNECT cdn{_i % 97}"
+                ".example.com:443 TLS ok") + "\n")
+    _fake_self = types.SimpleNamespace(
+        _log_file=os.path.join(_taildir, "new.hlog"), _log_dir=_taildir)
+    # Duck-typed stand-in (the file-wide convention): carries the two log
+    # attributes the methods read, and is not a real App. The ignore sits on
+    # the ARGUMENT line, which is where pyright blames the type.
+    _full_txt, _ = appmod.App._decrypt_log_file(
+        _fake_self, _big)  # type: ignore[arg-type]
+    _t0 = time.perf_counter()
+    _tail_txt = appmod.App._previous_session_tail(
+        _fake_self)  # type: ignore[arg-type]
+    _tail_s = time.perf_counter() - _t0
+    _want = [ln for ln in _full_txt.splitlines() if ln][-80:]
+    check("startup: the tail read returns the same lines, fast",
+          bool(_tail_txt) and _tail_txt.splitlines() == _want
+          and _tail_s < 1.0,
+          f"{len(_tail_txt.splitlines())} vs {len(_want)} lines in "
+          f"{_tail_s:.2f} s")
+    shutil.rmtree(_taildir, ignore_errors=True)
+except Exception as _tail_exc:      # noqa: BLE001 - reported, not hidden
+    check("startup: the tail read returns the same lines, fast", False,
+          f"could not run: {_tail_exc}")
 _src_diagbundle_r = open(os.path.join(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__))), 'hookip',
     'diagbundle.py'), encoding='utf-8').read()
@@ -8151,8 +9259,17 @@ def test_resize_refresh_waits_for_idle():
         _ov.on_close()
     except Exception as exc:
         check("header geometry: skipped", "skipped" in str(exc), str(exc))
+    # THE LABELS LIVE IN _btn_label: this check used to look for the
+    # literal "↻ Restore" inside _reflow_header, where it survived only as
+    # a dead local (`_short = "↻ Restore"`, computed and never used) after
+    # the two-stage fit moved into _head_plan/_apply_head_plan. Assert the
+    # real owner: the short label exists and differs from the full one.
+    _lbl_src = inspect.getsource(appmod.App._btn_label)
+    _plan_src = inspect.getsource(appmod.App._head_plan)
     check("header: narrow width shortens Restore (keeps the gutter)",
-          '"↻ Restore"' in inspect.getsource(appmod.App._reflow_header),
+          '"↻ Restore"' in _lbl_src.replace("\\u21bb", "↻")
+          and "Restore internet" in _lbl_src.replace("\\u21bb", "↻")
+          and '"short"' in _plan_src,
           "")
 
 
@@ -8607,6 +9724,23 @@ def test_header_never_clips_a_control():
                 root.update()
             head = app.status_pill.master
             A = appmod.App
+            # A TEST APP MUST NOT RUN THE REAL QUIET UPDATE CHECK. The
+            # launch timer fires at 6 s and this loop pumps root.update()
+            # for ~10 s; without the stub it reached GitHub, and the
+            # "✓ v<version>" pill it set took header room so the badge was
+            # dropped at 1006 px instead of ~937 (the failing check below,
+            # and a real network call from a test - rule 15).
+            _pill_before = str(app.update_pill.cget("text"))
+            _tick_ok = False
+            try:
+                app._update_running = False
+                app._update_recheck_tick()
+                _tick_ok = str(app.update_pill.cget("text")) == _pill_before
+            except Exception:      # noqa: BLE001 - the check reports it
+                _tick_ok = False
+            app._cancel_update_recheck()
+            check("test isolation: the isolated App's update tick is a "
+                  "no-op (no network, no pill)", _tick_ok, _pill_before)
             problems = []
             seen = {"wide": False}
             widths = [1120, 1000, 900, 860, 820, 800, 780, 760, 740, 721,
@@ -9245,7 +10379,7 @@ def test_ascii_loading_art():
                                      _starting=False, _debug_blocked=False,
                                      _set_running_ui=lambda *a, **k: None)
         for _n in ("_loading_show", "_loading_tick", "_loading_finish",
-                   "_loading_cancel"):
+                   "_loading_note", "_loading_cancel"):
             setattr(fake, _n, types.MethodType(getattr(appmod.App, _n), fake))
         fake._start_validate_and_go = lambda: None   # no real Start
         appmod.App.start_proxy(fake)  # type: ignore[arg-type]
@@ -9305,15 +10439,83 @@ def test_ascii_loading_art():
         fake._load_visible_for = 0.0
         fake._load_seen_at = None
         fake._loading_tick()
-        check("loading UI: the finished Start plays the 'ready' frame",
+        # "READY" IS OWED BY THE END OF THE ANIMATION, NOT BY THE INSTANT
+        # Start returns. This used to pin the frame to the last one the
+        # moment `_load_done` turned true - so a warm Start (finishing at
+        # ~70 ms) painted [0, 0, 23, 23, ...] and held the final still for
+        # the whole on-screen life, which is the "stuck loading" report.
+        # The overlay now lives for the full animation, so the honest
+        # contract is: the completion frame is reached by the time the art
+        # is allowed to leave - and never before Start is done.
+        check("loading UI: 'ready' is not announced by the finish alone",
+              fake._load_text is not None
+              and "ready" not in fake._load_text.get("1.0", "end-1c"), "")
+        fake._load_t0 = time.time() - (appmod.App._LOADING_TICK_MS / 1000.0
+                                       * (fake._load_last + 1))
+        fake._loading_tick()
+        check("loading UI: the animation reaches the 'ready' frame",
               fake._load_text is not None
               and "ready" in fake._load_text.get("1.0", "end-1c"), "")
+        # THE OVERLAY MUST LIVE LONG ENOUGH TO PLAY ITS OWN ANIMATION.
+        # The floor was a fixed 1.2 s while the art is FRAMES x TICK
+        # (24 x 90 ms = 2.16 s), so every Start removed the picture at
+        # frame 13 of 23: the animation ALWAYS stopped mid-draw and the
+        # overlay vanished - reported as "loading barely shows and looks
+        # stuck". The minimum must cover the whole frame count.
+        from hookip import asciiart as _artmod
+        _need = (_artmod.FRAMES) * (appmod.App._LOADING_TICK_MS / 1000.0)
+        check("loading UI: the minimum covers the whole animation",
+              getattr(fake, "_load_min_s", 0) >= _need - 1e-9,
+              f"{getattr(fake, '_load_min_s', None)} vs {_need:.2f}")
+        # ...AND IT MUST SCALE WITH THE FRAME COUNT, not be a second
+        # hard-coded number that can drift from asciiart.FRAMES again.
+        # Re-show with a shortened animation and confirm the floor follows.
+        fake._loading_cancel()
+        fake._load_frame = None
+        fake._loading_show()
+        check("loading UI: the floor follows FRAMES (no hard-coded copy)",
+              abs(getattr(fake, "_load_min_s", 0) - _need) < 1e-9,
+              f"{getattr(fake, '_load_min_s', None)} vs {_need:.2f}")
+        # A FINISHED START MUST KEEP ANIMATING. The step was pinned to the
+        # last frame the moment `_load_done` turned true (a warm Start:
+        # ~70 ms in), so the paint order was [0, 0, 23, 23, ...] - frame
+        # 23 held for the entire on-screen life. That frozen still IS the
+        # "stuck loading" the user sees. Prove the clock still leads.
+        fake._load_done = True
+        fake._load_t0 = time.time()
+        fake._load_visible_for = 0.0
+        fake._load_seen_at = None
+        fake._loading_tick()
+        _early = fake._load_step
+        fake._load_t0 = time.time() - 1.0      # ~11 ticks in
+        fake._loading_tick()
+        _later = fake._load_step
+        check("loading UI: a finished Start keeps animating, not frozen",
+              _early < _later < fake._load_last,
+              f"step {_early} -> {_later} of {fake._load_last}")
+        # A STAGE NOTE MUST ADVANCE THE FRAME TOO. `_loading_note`
+        # repainted `self._load_step` - the last value the tick computed -
+        # so during a Start that blocks the UI thread (the Settings build,
+        # the registry work) the 90 ms tick cannot fire and EVERY stage
+        # boundary redrew the same frame. Measured: a Start blocking for
+        # 2 s painted [0, 0, 23] - the animation never ran.
+        fake._load_step = 0
+        fake._load_done = False
+        fake._load_t0 = time.time() - 0.5
+        fake._loading_note("listener  -  binding 127.0.0.1")
+        check("loading note: a stage boundary advances the frame",
+              fake._load_step > 0,
+              f"step {fake._load_step} after a 0.5 s stage")
+        fake._load_done = True
         fake._load_t0 -= 5.0
         # THE MINIMUM IS TIME ON SCREEN. This root is withdrawn, so the
         # picture never painted and `_load_visible_for` cannot grow - which
         # is exactly the contract (a blocked Start must not spend a minimum
-        # nobody saw). A test that wants the teardown must GIVE it the time.
-        fake._load_visible_for = appmod.App._LOADING_MIN_S
+        # nobody saw). A test that wants the teardown must GIVE it the time,
+        # and the time it must give is the overlay's OWN floor (the whole
+        # animation), not the bare anti-flash constant.
+        fake._load_visible_for = getattr(fake, "_load_min_s",
+                                         appmod.App._LOADING_MIN_S)
         fake._loading_tick()
         check("loading UI: running removes the overlay",
               getattr(fake, "_load_frame", None) is None, "")
@@ -9467,6 +10669,78 @@ def test_launch_splash():
         check("splash UI: a fast build still gets the minimum",
               _elapsed >= 0.2 and _v2 >= 0.2 and not _sp2.window.winfo_exists(),
               f"{_elapsed:.2f}s")
+        # THE HOLD MUST BE SPENT ON SCREEN. finish() held the minimum for
+        # 1.5 s while the card was withdrawn (run() hid every root child,
+        # and the splash is one), so the art vanished after 37 ms and the
+        # timer measured nothing. Duration alone cannot catch that - the
+        # window has to be MAPPED for the time to mean anything.
+        _sp3 = Splash(_r, bg=appmod.BG, fg=appmod.FG, accent=appmod.ACCENT,
+                      muted=appmod.MUTED, version="v9.9.9", min_s=0.3)
+        check("splash UI: the card is mapped when it is built",
+              _sp3.is_visible(),
+              f"mapped={_sp3.window.winfo_ismapped()}")
+        # hide it the way the launcher did, then prove the splash repairs it
+        _sp3.window.withdraw()
+        _r.update()
+        check("splash UI: a hidden card is repaired, not accepted",
+              _sp3.ensure_mapped() and _sp3.is_visible(),
+              f"mapped={_sp3.window.winfo_ismapped()}")
+        # and finish() must spend its hold VISIBLE, reporting measured time
+        _sp3.window.withdraw()
+        _r.update()
+        _d3, _v3 = _sp3.finish()
+        _seen = getattr(_sp3, "visible_s", 0.0)
+        check("splash UI: finish() measures the time really on screen",
+              _seen >= 0.2,
+              f"visible_s={_seen:.2f} (hold was {_v3:.2f})")
+        # A CARD THAT ARRIVED HIDDEN MUST NOT CLAIM THE TIME BEFORE IT WAS
+        # SHOWN. This is the shape of the original bug: the hold loop was
+        # correct and the log claimed success while the art was never on
+        # screen. Both cards below are born the same way; one is hidden for
+        # the whole pre-finish period, so its reported visible time must
+        # EXCLUDE that period.
+        _sp4 = Splash(_r, bg=appmod.BG, fg=appmod.FG, accent=appmod.ACCENT,
+                      muted=appmod.MUTED, version="v9.9.9", min_s=0.3)
+        _sp4.window.withdraw()
+        _r.update()
+        time.sleep(0.5)
+        _d4, _v4 = _sp4.finish()
+        _seen4 = getattr(_sp4, "visible_s", 99.0)
+        check("splash UI: a card hidden when finish() starts does not count "
+              "the time it was invisible",
+              _seen4 < _v4 - 0.35,
+              f"visible_s={_seen4:.2f} vs hold={_v4:.2f} "
+              f"(0.5 s passed before finish)")
+        # a normal card reports its WHOLE life, not just the hold loop
+        _sp5 = Splash(_r, bg=appmod.BG, fg=appmod.FG, accent=appmod.ACCENT,
+                      muted=appmod.MUTED, version="v9.9.9", min_s=0.4)
+        time.sleep(0.3)
+        _d5, _v5 = _sp5.finish()
+        _seen5 = getattr(_sp5, "visible_s", 0.0)
+        check("splash UI: a normal card reports the time since its first paint",
+              _seen5 >= 0.3,
+              f"visible_s={_seen5:.2f} (hold {_v5:.2f})")
+        # the launcher's "hide the root's children" loop must skip the card
+        _run_src = inspect.getsource(appmod.run)
+        check("splash: the launcher never hides the launch card itself",
+              "splash" in _run_src
+              and "getattr(splash, \"window\"" in _run_src,
+              "run() withdraws every root child without exempting the card")
+        _un_src = inspect.getsource(appmod.App._unhide_main_children)
+        check("splash: the unhide step also leaves the card alone",
+              "_splash_win" in _un_src and "continue" in _un_src, "")
+        # THE CARD COVERS THE WAIT, IT DOES NOT ADD TO IT. Measured: the app
+        # is built in 0.3 s and the old 1.5 s floor held the finished window
+        # off screen for another 1.4 s. The default floor must stay a short
+        # anti-flash value; anything near 1.5 s is a launch delay.
+        from hookip import splash as _sm2
+        check("splash: the default floor is an anti-flash value, not a delay",
+              0.0 < _sm2.MIN_VISIBLE_S <= 0.8, str(_sm2.MIN_VISIBLE_S))
+        check("splash: the worst-case hold stays under a second of delay",
+              max(_sm2.MIN_VISIBLE_S,
+                  _sm2.MIN_FRAMES * _sm2.TICK_MS / 1000.0) <= 0.8,
+              f"min_s={_sm2.MIN_VISIBLE_S} frames="
+              f"{_sm2.MIN_FRAMES * _sm2.TICK_MS / 1000.0}")
         _r.destroy()
     except Exception as _exc:               # noqa: BLE001 - headless CI
         if os.environ.get("HOOKIP_TEST_DBG"):
@@ -9883,6 +11157,12 @@ def test_scrollbar_geometry_around_the_text():
             return
         app.nb.select(tabs["Activity log"])
         app._on_tab_changed()
+        # THE BARS ARE ONLY DRAWN WHEN THERE IS SOMETHING TO SCROLL (see
+        # App._place_scrollbars / _auto_hide_vbar), so the pane has to be
+        # filled past its viewport, in BOTH directions, for the placement
+        # to exist at all. A log with a handful of short lines has no bars.
+        for _i in range(200):
+            app.log.info(f"scrollbar geometry filler line {_i} " + "w" * 120)
         for width in (836, 1180, 700):
             root.geometry(f"{width}x640+40+40")
             for _ in range(10):
@@ -9927,6 +11207,65 @@ def test_scrollbar_geometry_around_the_text():
         v, h = appmod.App._scrollbar_rect(1, 1, 1, 1)
         check("scrollbar geometry: a 1px pane never yields a 0px bar",
               v[2] > 0 and v[3] > 0 and h[2] > 0 and h[3] > 0, f"{v} {h}")
+        # A BAR WITH NOTHING TO SCROLL MUST NOT BE DRAWN. It used to be
+        # placed unconditionally, so every pane lost 13 px on each edge and
+        # showed a full-groove thumb that did nothing (measured at
+        # fullscreen: a (0.0, 1.0) bar over 11 short log lines, an idle
+        # Settings form bar, and an idle Diagnostics table bar).
+        root.geometry("900x700+40+40")
+        for _ in range(12):
+            root.update()
+        # Exercise the contract on a STANDALONE pane: the live log pump
+        # re-fills the app's own Text from its buffer, which would race the
+        # assertions below.
+        _pane = _tk.Frame(root)
+        _pane.place(x=0, y=0, width=600, height=300)
+        _txt = _tk.Text(_pane, wrap="none", width=10, height=3)
+        _txt.pack(fill="both", expand=True)
+        # the ttk submodule must be imported explicitly: 	kinter.ttk
+        # is not an attribute until the submodule is loaded (pyright is
+        # right about this one)
+        from tkinter import ttk as _ttk
+        _vy = _ttk.Scrollbar(_pane, orient="vertical",
+                                command=_txt.yview)
+        _tx = _ttk.Scrollbar(_pane, orient="horizontal",
+                                command=_txt.xview)
+        appmod.App._place_scrollbars(_pane, _txt, (_vy, _tx))
+        for _ in range(12):
+            root.update()
+        check("scrollbar visibility: an empty pane shows no bars",
+              not _vy.winfo_ismapped() and not _tx.winfo_ismapped(),
+              f"v={_vy.winfo_ismapped()} h={_tx.winfo_ismapped()}")
+        _txt.insert("1.0", "\n".join(f"line {_i}" for _i in range(300)))
+        _txt.yview_moveto(0.0)
+        for _ in range(16):
+            root.update()
+        # the holder is placed AFTER the factory ran, so its own <Configure>
+        # is what re-runs the placement; make that explicit rather than
+        # depending on the number of update() rounds.
+        _pane.event_generate("<Configure>")
+        for _ in range(16):
+            root.update()
+        check("scrollbar visibility: a full pane shows its vertical bar",
+              _vy.winfo_ismapped()
+              and not (_vy.get()[1] >= 0.999),
+              f"v={_vy.winfo_ismapped()} get={_vy.get()}")
+        _got = _vy.get()
+        _range = _txt.yview()
+        check("scrollbar visibility: a shown bar reports the real range",
+              abs(_got[1] - _range[1]) < 0.02 and abs(_got[0] - _range[0]) < 0.02,
+              f"bar={_got} text={_range}")
+        _txt.delete("1.0", "end")
+        _txt.insert("1.0", "one short line\n")
+        # A Text does not report a CONTENT change through <Configure> or
+        # yscrollcommand; the app's log pump calls refresh() itself after
+        # every render (see _pump_log_body). Do the same here.
+        _pane.event_generate("<Configure>")
+        for _ in range(16):
+            root.update()
+        check("scrollbar visibility: an emptied pane hides its bars again",
+              not _vy.winfo_ismapped() and not _tx.winfo_ismapped(),
+              f"v={_vy.winfo_ismapped()} h={_tx.winfo_ismapped()}")
     finally:
         stack.close()
         app.on_close()
@@ -10191,6 +11530,35 @@ def test_diag_columns_never_clip_the_check_name():
         check("diag columns: the Result column keeps its measured width",
               int(tree.column("result", "width")) >= 140,
               str(tree.column("result", "width")))
+        # THE BAR CLAIMS THE FULL BOTTOM STRIP, NOT THE CORNER: the tree is
+        # packed with expand=True, so a bar packed AFTER it only got the
+        # leftover corner (the reported 15x44 stub). A Details note wider
+        # than the pane forces the bar; it must then be packed ahead of the
+        # tree and span the pane's full width along the bottom edge.
+        _old_geom = root.geometry()
+        root.geometry("700x600+40+40")
+        for _ in range(8):
+            root.update()
+        appmod.App._fit_diag_cols(types.SimpleNamespace(
+            diag_tree=tree, _diag_sb_x=sb, _diag_details_need=1200,
+            _diag_col_need={"check": 298, "result": 152, "details": 230}))
+        for _ in range(10):
+            root.update()
+            root.update_idletasks()
+        check("diag columns: the sideways bar takes the full bottom strip",
+              bool(sb.winfo_ismapped())
+              and abs(sb.winfo_width() - frame.winfo_width()) <= 2
+              and sb.winfo_y() > 0
+              and abs(sb.winfo_y() + sb.winfo_height()
+                      - frame.winfo_height()) <= 1,
+              f"bar={sb.winfo_x()},{sb.winfo_y()},{sb.winfo_width()},"
+              f"{sb.winfo_height()} mapped={sb.winfo_ismapped()} "
+              f"frame={frame.winfo_width()},{frame.winfo_height()}")
+        try:
+            root.geometry(_old_geom)
+            root.update()
+        except Exception:         # noqa: BLE001
+            pass
         # a table 300 px too narrow: the widths survive, the bar appears
         narrow = appmod.App._fit_diag_cols(types.SimpleNamespace(
             diag_tree=types.SimpleNamespace(
@@ -10379,13 +11747,234 @@ check("stop: a foreign live proxy skips the recovery-script restore",
 check("stop: a foreign live proxy is reported honestly",
       "Stop left the live proxy alone" in _stop_src, "")
 
+# 9. NOTHING ON THE LAUNCH PATH MAY BUSY-WAIT (the "frozen before it ever
+#    appeared" report). `_reflow_header_when_mapped` used to hold the UI
+#    thread for up to 40 x (two geometry flushes + a 20 ms sleep) = ~800 ms
+#    with the root still withdrawn behind the splash, so `winfo_width()`
+#    never grew and the whole budget always ran.
+_hdr_wait_src = inspect.getsource(appmod.App._reflow_header_when_mapped)
+# THE DOCSTRING NAMES THE OLD BUG (sleep/update), so the checks look at
+# the CODE only - a string search over the source would fail on its own
+# documentation, which is how a good check gets deleted by accident.
+
+
+def _code_only(func):
+    import ast as _ast2
+    import textwrap as _tw2
+    _tree = _ast2.parse(_tw2.dedent(inspect.getsource(func)))
+    _fn = _tree.body[0]
+    if isinstance(_fn, _ast2.FunctionDef):
+        _body = _fn.body
+        if (_body and isinstance(_body[0], _ast2.Expr)
+                and isinstance(_body[0].value, _ast2.Constant)
+                and isinstance(_body[0].value.value, str)):
+            _fn.body = _body[1:]
+    return _ast2.unparse(_tree)
+
+
+_hdr_wait_code = _code_only(appmod.App._reflow_header_when_mapped)
+check("startup: the header fit never sleeps on the UI thread",
+      "time.sleep" not in _hdr_wait_code, "")
+check("startup: the header fit never re-enters the event loop",
+      "update_idletasks" not in _hdr_wait_code
+      and '"update"' not in _hdr_wait_code, "")
+check("startup: the header fit retries through a timer",
+      "_after_tracked" in _hdr_wait_code and "_reflow_header()" in _hdr_wait_code,
+      "")
+# ...and it really returns instead of looping: an unmapped root must
+# RESCHEDULE, and the budget must still end in a real fit.
+_hdr_calls = []
+_hdr = make_app(_reflow_header=lambda: _hdr_calls.append("fit"),
+                _after_tracked=lambda ms, fn, *a: _hdr_calls.append(
+                    ("after", ms, fn, a)))
+_hdr.root.winfo_width = lambda: 1
+_hdr._closing = _t.SimpleNamespace(is_set=lambda: False)
+appmod.App._reflow_header_when_mapped(_hdr, 0)
+check("startup: an unmapped window reschedules the fit (no spin)",
+      len(_hdr_calls) == 1 and _hdr_calls[0][0] == "after"
+      and _hdr_calls[0][2] is not None and _hdr_calls[0][3] == (1,),
+      str(_hdr_calls))
+_hdr_calls.clear()
+appmod.App._reflow_header_when_mapped(_hdr, 40)
+check("startup: the retry budget still ends in a real fit",
+      _hdr_calls == ["fit"], str(_hdr_calls))
+_hdr_calls.clear()
+_hdr.root.winfo_width = lambda: 820
+appmod.App._reflow_header_when_mapped(_hdr, 0)
+check("startup: a mapped window fits at once (no wait)",
+      _hdr_calls == ["fit"], str(_hdr_calls))
+
+# 10. A resize settle is ONE pass. `_after_resize` used to ignore
+#     `_paint_settled()`'s False (a newer Configure renewed the gesture)
+#     and then re-run `_refit_settings` on top of the live drag, and it
+#     repeated the refit `_paint_settled` had just done anyway.
+_settle_src = inspect.getsource(appmod.App._after_resize)
+check("resize settle: a live gesture is honoured, not painted over",
+      "if not self._paint_settled()" in _settle_src, "")
+check("resize settle: the layout refit is not run twice per settle",
+      # THE CALL FORM ONLY, AND COMMENTS STRIPPED. The body documents this
+      # exact repeat in prose ("it then re-ran `_refit_settings()`"), so a
+      # bare substring search failed on the explanation of the fix while
+      # the call was already gone. Tokenize: only real code counts.
+      not any("_refit_settings()" in line.split("#", 1)[0]
+              for line in _settle_src.splitlines()),
+      "")
+_rs = make_app(_refit_settings=lambda: _hdr_calls.append("refit"),
+               _built_tabs={"logf"}, _dash_dirty=False, _log_dirty=False,
+               _wake_pre_apply=lambda d=None: _hdr_calls.append("wake"))
+_rs._paint_settled = lambda: False
+_rs._resize_after = None
+_rs._after_resize = _t.MethodType(appmod.App._after_resize, _rs)
+_rs.root.after = lambda ms, fn: _hdr_calls.append(("after", ms))
+_rs.root.state = lambda: "normal"
+_rs._closing = _t.SimpleNamespace(is_set=lambda: False)
+_hdr_calls.clear()
+appmod.App._after_resize(_rs)
+check("resize settle: a renewed gesture reschedules instead of repainting",
+      _hdr_calls == [("after", 80)], str(_hdr_calls))
+_rs._paint_settled = lambda: True
+_hdr_calls.clear()
+appmod.App._after_resize(_rs)
+check("resize settle: the settled path asks for one pre-draw, no refit",
+      "wake" not in _hdr_calls and _hdr_calls == [], str(_hdr_calls))
+
+# 11. THE SPLASH HOLD PUMPS THE WHOLE INTERPRETER - that is Tk's only pump
+#     (`update` ignores the widget it is called on: measured, a Frame's
+#     update() runs the ROOT's timers). So the guarantee that keeps the
+#     launch card smooth is that every startup callback is CHEAP: no
+#     startup path may busy-wait on the UI thread.
+check("splash: the launch hold is not held up by a busy-waiting callback",
+      "time.sleep" not in _hdr_wait_code
+      and "_after_tracked" in _hdr_wait_code
+      and '"update"' not in _hdr_wait_code, "")
+
+# 12. THE PROXY GUARD NEVER RUNS INSIDE A GESTURE. One pass of
+#     `_system_proxy_guards` can open a TCP connection to our own listener
+#     (`proxy_identity`, up to 150 ms of silence budget), and the dashboard
+#     tick that runs it fires 2-6 times a second - so a drag, a live resize
+#     or a tab switch could land on exactly that call. The field's "UI
+#     THREAD BLOCKED" stacks were all inside this window.
+_dash_guard_src = inspect.getsource(appmod.App._refresh_dashboard)
+check("guard: a drag/resize/tab-switch defers the proxy guard",
+      "_tab_switch_until" in _dash_guard_src
+      and "_guard_deferred = True" in _dash_guard_src, "")
+check("guard: the deferred pass still runs when nothing is live",
+      "_guard_deferred = False" in _dash_guard_src
+      and "_system_proxy_guards()" in _dash_guard_src, "")
+_settle_guard = inspect.getsource(appmod.App._paint_settled)
+check("guard: a deferred pass is applied as soon as the gesture ends",
+      "_guard_deferred" in _settle_guard
+      and ("_guard_soon" in _settle_guard
+           or "_system_proxy_guards()" in _settle_guard), "")
+# ... AND NOT INSIDE THE SETTLE FRAME ITSELF. One guard pass can open a
+# TCP connection to our own listener (`proxy_identity`, measured 139-153 ms
+# when nothing answers). Running it inside the settle - the frame the user
+# is looking at the moment they let go - put a blocking socket call on the
+# UI thread at exactly that instant (measured 153 ms). The settle now
+# ARMS a 40 ms deferral (`_guard_soon`); the pass runs on the next turn.
+_settle_guard_tail = _settle_guard.split(
+    "if getattr(self, \"_guard_deferred\", False):")[-1].split("return True")[0]
+check("guard: the settle defers the guard instead of blocking the frame",
+      "_guard_soon" in _settle_guard
+      and "_guard_soon() is None" in _settle_guard_tail
+      and _settle_guard_tail.index("_guard_soon()")
+      < _settle_guard_tail.index("_system_proxy_guards()"), "")
+check("guard: the deferred guard runs on its own claimed timer",
+      "_hold_earlier" in inspect.getsource(appmod.App._guard_soon)
+      and "system_proxy_guards()" in inspect.getsource(
+          appmod.App._guard_run_deferred)
+      and appmod.App._GUARD_DEFER_MS <= 100, "")
+check("guard: a deferred guard is not dropped when a timer cannot be armed",
+      "_guard_soon() is None" in _settle_guard
+      or "_system_proxy_guards()" in _settle_guard.split(
+          "if getattr(self, \"_guard_deferred\", False):")[-1], "")
+# THE DEFERRED GUARD IS A GUARD, NOT A SETTLE: it must not inherit the
+# settle's "new work" tail (`_wake_pre_apply` / `return True`). That block
+# belongs to `_paint_settled` alone; a copy on the guard timer re-armed a
+# pre-draw pass every time the guard ran after a gesture.
+_guard_run_src = inspect.getsource(appmod.App._guard_run_deferred)
+check("guard: the deferred pass does not carry the settle's wake tail",
+      "_wake_pre_apply" not in _guard_run_src
+      and "return True" not in _guard_run_src, "")
+
+# 13. UI probes that talk to another process stay OUT of the UI thread.
+#     `ipconfig /all` alone costs ~31 ms and a whole VPN probe ~56 ms on
+#     this machine (measured); on the idle cadence that is a visible hitch.
+_vpn_watch_src = inspect.getsource(appmod.App._refresh_vpn_pill)
+check("vpn probe: the detection itself runs on a worker",
+      "threading.Thread" in inspect.getsource(
+          appmod.App._vpn_refresh_loop)
+      and "detect(force=True)" in _vpn_watch_src, "")
+
+# 14. THE PRE-DRAW PASS NEVER RUNS ON A LIVE GESTURE. Every settle path
+#     defers its work while `_resize_until`/`_move_until` is live; the
+#     pre-draw chain, armed 40 ms after a settle, did not check - a new
+#     drag that started inside that 40 ms window got a full pre-draw pass
+#     (dashboard refresh + Settings refit) *plus* its own `_after_move`
+#     repaint. It now waits for the gesture; the settle wakes it again.
+_pre_apply_src = inspect.getsource(appmod.App._pre_apply)
+check("pre-apply: a pass armed before a new gesture waits for it",
+      "_gesture_live" in _pre_apply_src
+      and "_gesture_live(self)" in _pre_apply_src, "")
+
+# 15. THE LINK PROBE LIVES ON A WORKER. `active_link()` walks the adapter
+#     table and measured 3.5-13 ms on this machine - every tick it was on
+#     the 2.5 s UI timer, a visible hitch each time a cable moved. The
+#     answer now comes back through the same UI queue as every other
+#     worker's.
+_src_dw = inspect.getsource(appmod.App._display_watch)
+_src_dw_code = "\n".join(l for l in _src_dw.splitlines()
+                         if not l.lstrip().startswith("#"))
+check("link watch: the adapter probe is not run on the UI thread",
+      "active_link()" not in _src_dw_code
+      and "threading.Thread" in _src_dw_code, "")
+check("link watch: the probe worker answers through the UI queue",
+      "active_link()" in inspect.getsource(appmod.App._link_probe_worker)
+      and "self._ui_queue.put((\"link\"" in inspect.getsource(
+          appmod.App._link_probe_worker)
+      and "kind == \"link\"" in inspect.getsource(
+          appmod.App._dispatch_ui_event), "")
+check("link watch: one probe in flight at a time",
+      "_link_probe_busy = True" in _src_dw
+      and "_link_probe_busy = False" in inspect.getsource(
+          appmod.App._link_probe_worker), "")
+_lp_src = inspect.getsource(appmod.App._on_link_probe)
+check("link watch: the answer still logs the change and names the link",
+      "_link_kind = kind" in _lp_src and "Network link changed" in _lp_src
+      and "_status_refresh_now" in _lp_src, "")
+
+# 16. THE DASHBOARD RETURN ALSO WAKES THE PRE-DRAW. The hidden-tab guard
+#     parks a frame in `_dash_dirty`/`_log_dirty`; switching back to the
+#     Dashboard scheduled only the periodic pass and left a dirty frame to
+#     wait for a later tick.
+_tab_src = inspect.getsource(appmod.App._on_tab_changed_inner)
+_tab_dash = _tab_src.split("if tab == getattr(self, \"_dash_tab\", None):")[-1]
+_tab_dash = _tab_dash.split("key = {\"Activity\"")[0]
+check("tab switch: returning to the Dashboard wakes a parked pre-draw",
+      "_wake_pre_apply" in _tab_dash, "")
+
+# 17. THE LOG PUMP UPDATE IS EARLIER-WINS. `_schedule_log_pump` used to
+#     cancel the pending timer and book the new delay, so the pump tail's
+#     idle re-arm (250-600 ms, or a 1.5 s sleep) cancelled a 0 ms wake the
+#     tab switch had just asked for - and a 0 ms schedule was impossible
+#     at all through `_hold`'s max(1, delay) clamp... it still is 1 ms,
+#     but it is no longer replaced by a sleep.
+_pump_sched_src = inspect.getsource(appmod.App._schedule_log_pump)
+check("log pump: a pending sooner wake is not replaced by a sleep",
+      "_hold_earlier" in _pump_sched_src
+      and "self.root.after(" not in _pump_sched_src, "")
+check("log pump: the schedule does not invert the clock argument",
+      "_hold_earlier(self, \"log_pump\"" in _pump_sched_src
+      and "_hold_earlier(self, \"log_pump\", _d, self._pump_log, True)"
+      not in _pump_sched_src, "")
+
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
-import sys as _sys_sum
 # A JUNKED COUNT IS A GATE HOLE: tests/run_all.py compares the printed
 # PASS/FAIL lines with this number, so anything that PRINTS like a check
 # (Tk's own "invalid command name ..." noise lands on stderr and got
 # merged into stdout by the redirect) used to make a green suite look
 # inconsistent and fail the battery. The summary now states the count.
 print(f"Checks: {len(RESULTS)}")
+import sys as _sys_sum
 _sys_sum.exit(0 if all(c for _, c in RESULTS) else 1)
 

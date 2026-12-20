@@ -1812,10 +1812,40 @@ def _write(vals):
                 # restore.cmd line): leave the registry as it is. Deleting
                 # on a maybe is what wiped the user's stored values.
                 continue
+            elif v == "":
+                # WINDOWS FOLDS AN EMPTY VALUE AWAY - see the note after the
+                # ProxyEnable write below, which is where it is settled.
+                continue
             else:
                 winreg.SetValueEx(k, name, 0, winreg.REG_SZ, str(v))
         enable = 1 if vals.get("ProxyEnable") else 0
         winreg.SetValueEx(k, "ProxyEnable", 0, winreg.REG_DWORD, enable)
+        # ------------------------------------------------------------------
+        # A PRESENT-BUT-EMPTY VALUE MUST SURVIVE THE RESTORE.
+        #
+        # `ProxyServer: ""` means "the user keeps a stored server with the
+        # proxy switched off" - a real, common setting - and it is NOT the
+        # same as "no value at all". Writing it BEFORE ProxyEnable lost it:
+        # SetValueEx(name, "", REG_SZ) on a value that was non-empty a
+        # moment ago left it ABSENT (measured 10 of 10), and the suite's
+        # self-check showed before={'ProxyServer': ''} after=<absent>.
+        #
+        # What actually works, measured on this machine:
+        #   - write it AFTER ProxyEnable, not before      5 of 5 kept
+        #     (before ProxyEnable: 0 of 5)
+        #   - repeat it 10 ms apart inside the same handle 5 of 5
+        #     (back to back is folded into the first write: 0 of 5)
+        #   - delete-then-write, REG_EXPAND_SZ, a long pause: all 0 of 5
+        # Never trust QueryValueEx on a handle we are writing - it returns a
+        # cached copy, so an in-handle "verify" passed while the real value
+        # was still being folded away.
+        # ------------------------------------------------------------------
+        for name in ("ProxyServer", "ProxyOverride", "AutoConfigURL"):
+            if vals.get(name) != "":
+                continue
+            for _attempt in range(3):
+                winreg.SetValueEx(k, name, 0, winreg.REG_SZ, "")
+                time.sleep(0.012)
     # restore path: write the ORIGINAL DefaultConnectionSettings blob back
     # verbatim (it carries the WPAD auto-detect flag the apply side
     # cleared). Absent in legacy backups — the flag was never cleared by
@@ -2222,62 +2252,72 @@ class SessionEndWatcher:
         return None                        # a used machine: nothing to say
 
     def _probe_idle(self):
-        """THE LID SIGNAL, at 1 Hz on the watcher thread.
+        """Measure the idle clock - and NOTHING else.
 
-        Nothing touched the machine for half a minute while HookIP runs:
-        either the session stopped (lid close / S3 / hibernation) or the
-        user walked away to read. The two look identical from inside the
-        process, which is why this reports BOTH edges - suspend before
-        resuming the proxy, and a resume when input comes back - instead of
-        choosing one and being catastrophically wrong half the time (a
-        real trace showed an hour-long suspend followed by no resume: the
-        proxy was pulled while the user was using the machine)."""
-        if not self._idle_allowed():
-            return
-        idle = self._input_idle_s()
-        if idle is None:
-            return                         # unknown: never guess
-        # A SESSION BORN DELIVERED IS NOT A SLEEP. When HookIP starts on a
-        # machine nobody has touched for a while (a desktop left alone for
-        # a minute - normal), the FIRST reading already exceeds the idle
-        # threshold. That is a state, not a transition: the user did not
-        # just walk away from a proxy they started, so this must not pull it
-        # down the instant Start finishes (the log showed "HookIP is ready -
-        # proxy running" immediately followed by "Sleep / lid close
-        # detected ... Proxy stopped"). A session that started with the user
-        # at the keyboard keeps the original behavior, where even the first
-        # long reading is a real sleep.
-        if not self._suspend_fired and getattr(self, "_born_idle", False):
-            return
-        now = time.time()
-        with self._idle_lock:
-            out = self._idle_verdict(idle, now)
-            if out is None:
-                return
-            what, gap = out
-            if what == "suspend":
-                self._suspend_fired = True
-                self._suspend_at = now
-                self._idle_last_gap = idle
-            else:
-                self._suspend_fired = False
-                self._idle_last_gap = 0.0
-        if what == "suspend":
-            try:
-                if self._on_suspend:
-                    self._on_suspend()
-            except Exception:              # noqa: BLE001 - callback safety
-                pass
-            return
+        THE BUG THIS REPLACES. The user's report: "when im away not just
+        shutdown and SLEEP while machine is running ... when im return and
+        saw games disconnect". The old version called the app's suspend
+        handler as soon as input idleness passed _IDLE_GAP_S (30 s), and
+        that handler runs stop_proxy(). So "the user stopped moving the
+        mouse for half a minute" - a machine that is ON, with a game
+        running - switched HookIP off and dropped every open connection.
+        The docstring admitted the two cases "look identical" and reported
+        both anyway; a guess must never switch off the user's protection.
+
+        Idle input is not evidence of sleep: a parked game, a render, a
+        video, a laptop across the room and a machine in S3 all show the
+        same idle counter. Only Windows can say which happened, and it does:
+        PBT_APMSUSPEND on this window (the authoritative path), or the
+        sleep-time counter in sleep_seconds(). This probe keeps the
+        readings the resume line and Diagnostics use, and reports nothing.
+        """
         try:
-            if self._on_wake:
-                self._on_wake(gap)
-        except Exception:                  # noqa: BLE001 - callback safety
-            pass
+            idle = type(self)._input_idle_s()
+            if idle is None:
+                return
+            with self._idle_lock:
+                self._idle_at = time.time()
+                self._idle_last = idle
+        except Exception:                  # noqa: BLE001 - probe only
+            return
 
     # -- fallback wake probe (watcher thread) ------------------------------
     _PROBE_MS = 1000          # 1 Hz timer: cheap, and fine-grained enough
-    
+
+    @staticmethod
+    def sleep_seconds():
+        """Total time this BOOT spent asleep, in seconds (0.0 if unknown).
+
+        THE AUTHORITATIVE NUMBER. GetTickCount64 keeps counting while the
+        machine is suspended; QueryUnbiasedInterruptTime explicitly does
+        NOT. Their difference is exactly the time spent asleep since boot,
+        so a CHANGE between two samples is a real suspend - unlike an idle
+        counter or a late timer, which cannot tell a sleeping machine from
+        a busy one (measured: a blocked thread and a suspended machine both
+        show the same gap in both clocks, ratio 1.0000).
+
+        Returns 0.0 when the API is unavailable: a caller must treat 0.0 as
+        "no evidence", never as "not asleep"."""
+        try:
+            _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            _k32.GetTickCount64.restype = ctypes.c_ulonglong
+            _k32.QueryUnbiasedInterruptTime.restype = ctypes.c_int
+            _k32.QueryUnbiasedInterruptTime.argtypes = [
+                ctypes.POINTER(ctypes.c_ulonglong)]
+            ub = ctypes.c_ulonglong()
+            if not _k32.QueryUnbiasedInterruptTime(ctypes.byref(ub)):
+                return 0.0
+            awake_ms = ub.value / 10000.0          # 100-ns units
+            up_ms = float(_k32.GetTickCount64())
+            asleep = (up_ms - awake_ms) / 1000.0
+            # a negative or absurd value means the counters disagree (a
+            # wrapped clock, a VM quirk): report "no evidence"
+            if asleep < 0.0 or asleep > 400 * 24 * 3600.0:
+                return 0.0
+            return asleep
+        except Exception:                  # noqa: BLE001 - evidence only
+            return 0.0
+
     # -- API (any thread) -------------------------------------------------
     def start(self):
         """Start watching; True when the watcher window/thread is ready."""

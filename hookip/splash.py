@@ -28,8 +28,17 @@ from .asciiart import (FRAMES, HEIGHT, LAST_PROGRESS_STEP, TAG_LINES,
                        WIDTH, render)
 
 TICK_MS = 80         # ~12 fps: smooth, still cheap on any CPU
-MIN_VISIBLE_S = 1.5  # long enough to READ the art, not a flash
+MIN_VISIBLE_S = 0.6  # the anti-flash floor: long enough to read the art
+# THE FLOOR IS NOT A DELAY. Measured: the app is fully built 0.33 s after
+# launch, and the old 1.5 s floor then held the finished window off screen
+# for another 1.43 s - the art became a speed bump in front of the app,
+# which is the opposite of what a launch card is for. The card exists to
+# COVER the wait, so it leaves when the wait ends; MIN_VISIBLE_S only
+# stops it flashing away on a machine that starts instantly.
 MIN_FRAMES = 8       # ... and never fewer than 8 painted frames
+# The hold loop cannot outlive its minimum by more than this (see
+# finish()): the bound is the wall clock, which no blocked Tk call stops.
+FINISH_HARD_CAP_S = 2.0
 FONT = ("Consolas", 14)
 
 
@@ -161,14 +170,29 @@ def animations_enabled():
 
     A launch card that flickers through 14 frames ignores an explicit
     accessibility preference; with animations off the art is drawn once,
-    finished, and held for a shorter minimum."""
+    finished, and held for a shorter minimum.
+
+    THE RIGHT ACTION IS 0x1042 (SPI_GETCLIENTAREAANIMATION), A BOOL, the
+    same setting the app's own motion gate reads. This asked action 72
+    (SPI_GETANIMATION) - which takes an ANIMATIONINFO struct, not an int
+    - so the call FAILED every time and this returned True unconditionally:
+    the card animated (and held the full minimum) even with Windows'
+    animations switched off, while the window behind it skipped its fade.
+    A failed query still means "do not disable motion"; but the query
+    itself must be the one Windows actually answers.
+
+    On an RDP session the card is static too (the app's gate treats a
+    remote session as reduced motion)."""
     if os.name != "nt":
         return True
     try:
         import ctypes
+        user32 = ctypes.windll.user32
+        if user32.GetSystemMetrics(0x1000):          # SM_REMOTESESSION
+            return False
         on = ctypes.c_int(1)
-        if ctypes.windll.user32.SystemParametersInfoW(
-                72, 0, ctypes.byref(on), 0):
+        if user32.SystemParametersInfoW(
+                0x1042, 0, ctypes.byref(on), 0):
             return bool(on.value)
     except Exception:      # noqa: BLE001 - cosmetic only
         pass
@@ -393,9 +417,45 @@ class Splash:
         except tk.TclError:
             pass
 
+    # ---- visibility ----------------------------------------------------
+    def is_visible(self):
+        """True when the card is really on screen (not just created)."""
+        if getattr(self, "closed", False):
+            return False
+        try:
+            return bool(self.window.winfo_ismapped())
+        except tk.TclError:
+            return False
+
+    def ensure_mapped(self):
+        """Re-map the card if anything hid it. Returns True when visible.
+
+        The card is a Toplevel child of the root, so every "hide the root's
+        children" step in the launcher can catch it. Rather than depend on
+        each of them skipping it correctly, the splash re-asserts itself
+        before and during the hold: being on top is its whole contract."""
+        if getattr(self, "closed", False):
+            return False
+        if self.is_visible():
+            return True
+        try:
+            self.window.deiconify()
+            self.window.lift()
+            self.window.update_idletasks()
+            return bool(self.window.winfo_ismapped())
+        except (tk.TclError, AttributeError):
+            return False
+
     # ---- painting ------------------------------------------------------
     def _paint(self, step):
-        """Draw one frame with the shared colour tags."""
+        """Draw one frame with the shared colour tags.
+
+        AFTER close() THE WIDGET IS GONE, and paint_art's TclError is not
+        the only way to find out: between `closed = True` and destroy()
+        the call can also raise on a half-destroyed widget tree. Closing
+        is final - never paint into it again."""
+        if getattr(self, "closed", False):
+            return
         try:
             paint_art(self.text, step, extra=getattr(self, "detail", None))
         except tk.TclError:
@@ -407,10 +467,40 @@ class Splash:
         if self.closed:
             return
         if not self.animate:
+            # ONE PAINT, BOTH FRAMES. finish() calls tick() inside its
+            # hold loop, so painting here on every pass redrew an
+            # identical glyph art ~8 times for nothing - the hold loop's
+            # own update() was already the whole redraw.
             self.step = min(self.step, LAST_PROGRESS_STEP)
-            self._paint(self.step)
+            if not getattr(self, "_static_painted", False):
+                self._static_painted = True
+                self._paint(self.step)
             return
         self.step = min(self.step + 1, FRAMES - 1)
+        self._paint(self.step)
+
+    def pulse(self, detail=None):
+        """Prove the card is ALIVE while a long stage is still running.
+
+        THE REPORTED "STUCK DURING LOADING": the window was created with
+        `withdraw()` and only `deiconify()`d at the END of __init__, and
+        the app's first progress call comes 1142 lines into it (config,
+        session log, crypto). Every one of those stages is a SINGLE
+        uninterruptible stretch of main-thread work, so the Tcl event loop
+        never ran during them and the art could not advance a frame: on a
+        slow machine (cold antivirus scan, DPAPI, a OneDrive log folder,
+        or a legacy-log migration) the user saw ONE frozen frame for
+        seconds. Measured here: a 1299-line legacy .log costs 2.5 s of
+        that stretch, 5 MB costs 13.3 s.
+
+        A pulse paints the CURRENT frame and text but still never pumps
+        events, so the half-built app cannot be re-entered. `detail` is
+        the only thing that changes - which is exactly the signal a user
+        needs to tell "working" from "hung"."""
+        if self.closed:
+            return
+        if detail:
+            self.note(detail)
         self._paint(self.step)
 
     def note(self, detail):
@@ -471,25 +561,80 @@ class Splash:
 
     def finish(self):
         """Keep the art up to the minimum (counted from the first paint),
-        then close it. Returns (paint_delay_s, visible_s) for the log."""
+        then close it. Returns (paint_delay_s, visible_s) for the log.
+
+        THE HOLD IS HARD-BOUNDED. This loop runs inside main() BEFORE
+        mainloop(), inside a `try` whose except-handler only runs AFTER
+        the block: anything that hangs here - a display that is closing,
+        a blocked Tk call, a machine that just started swapping - holds
+        the launch card on screen forever, with no window behind it and
+        no thread that could report it. That is the reported "stuck on
+        loading, sometimes it never finishes". The wall clock is the one
+        bound that cannot itself be blocked, so the loop stops on it.
+        """
         if self.painted_at is None:
             try:
                 self.window.update()
             except tk.TclError:
                 pass
             self.painted_at = time.time()
+        # THE HOLD ONLY MEANS SOMETHING IF THE CARD IS ON SCREEN. The min-
+        # visible timer used to run while the window was withdrawn (run()
+        # hid every root child, and the splash IS one), so 1.5 s elapsed,
+        # the log reported "kept on screen 1.7 s", and the user saw the art
+        # for a third of a second. Re-assert the map here and count only
+        # the time it is really visible.
+        _mapped_on_arrival = self.is_visible()
+        self.ensure_mapped()
         delay = self.painted_at - self.t0
         target = max(self.min_s, MIN_FRAMES * TICK_MS / 1000.0)
+        deadline = time.time() + target + FINISH_HARD_CAP_S
         n = 0
+        seen_s = 0.0
+        _seen_from = time.time()
         while not self.closed and (time.time() - self.painted_at) < target:
+            if time.time() > deadline:
+                break
             self.tick()
             n += 1
+            # THE PUMP IS THE WHOLE INTERPRETER, not this window: Tk's
+            # `update` command ignores the widget it is called on (measured:
+            # a Frame's update() runs the ROOT's timers), so `update()` here
+            # necessarily runs the app's own pending callbacks too. That is
+            # exactly why every startup callback has to be CHEAP - the
+            # 60 ms header fit used to busy-wait ~800 ms and froze this loop
+            # (see App._reflow_header_when_mapped). Making the app's
+            # timers cheap is the fix that works; there is no per-window
+            # pump in Tk to prefer.
             try:
                 self.root.update()
             except tk.TclError:
                 break
+            # MEASURE WALL TIME, NOT THE NOMINAL TICK. `root.update()` pumps
+            # the whole interpreter, so one pass can take far longer than
+            # TICK_MS while a startup callback runs; counting a flat
+            # TICK_MS per pass under-reported the visible time (measured
+            # 0.32 s for a card that was mapped the whole 0.64 s hold).
+            _now = time.time()
+            if self.is_visible():
+                seen_s += max(0.0, _now - _seen_from)
+            _seen_from = _now
             time.sleep(TICK_MS / 1000.0)
         visible = time.time() - self.painted_at
+        # WHAT THE USER ACTUALLY SAW, in seconds.
+        #
+        # The card is on screen during the BUILD too, not only in this
+        # loop, so the hold-loop count alone under-reports a normal launch
+        # (measured 0.37 s for a card that had been up since the first
+        # paint). When it was mapped on arrival the whole life since
+        # `painted_at` was visible, and that is the number to report. When
+        # it arrived HIDDEN - the launcher used to withdraw it - only the
+        # part this loop rescued was seen, so that is what gets reported;
+        # the small value is the honest signal that the art was missed.
+        if _mapped_on_arrival and self.is_visible():
+            self.visible_s = visible
+        else:
+            self.visible_s = seen_s
         self.close()
         return delay, visible
 

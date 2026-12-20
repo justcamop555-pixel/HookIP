@@ -6,10 +6,31 @@
 
 Exit code 0 only when EVERY suite passes.
 """
+import json
 import os
 import subprocess
 import sys
 import time
+
+# NO BYTECODE, FROM THE FIRST IMPORT ON.
+#
+# THIS MUST BE ABOVE EVERY `from hookip import ...` BELOW. The harness
+# itself imports hookip (winproxy, dataguard, vpn) while it is still
+# building the per-suite environment - so setting the flag only in that
+# environment left the HARNESS's own imports writing .pyc files, and the
+# first suite then imported stale bytecode anyway (measured: a sweep at
+# line ~520 still found __pycache__ recreated).
+#
+# WHY IT MATTERS: Python validates a .pyc on (mtime, size) alone, so a
+# source re-write inside the same second at the same length leaves the
+# PREVIOUS bytecode valid. That is not hypothetical here - it produced
+#     TypeError: _hold_due() takes 2 positional arguments but 3 were given
+# in four suites at once (a call from the new source reaching a function
+# object from the old bytecode). Rules 5 clears the caches around a
+# RELEASE; nothing enforced it during a run, so a suite could flip red for
+# a defect that did not exist.
+sys.dont_write_bytecode = True
+os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 
 def _real_proxy_snapshot():
@@ -79,33 +100,63 @@ def _restore_real_proxy(snap):
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
-# BACKSTOP (rule 6, "isolate tests from the user"): a suite that uses the
-# data guard for anything BUT its own sandboxed key writes the user's REAL
-# registry key and keystore. Measured: test_app_logic.py::hlog encrypts /
-# decrypts lines directly, which on a fresh key -- or a session whose key
-# was dropped -- CREATED and rotated HKCU\Software\HookIP's DataKey, and a
-# KeyMaterialChanged mismatch made run_all's canary flag the next suite as
-# a leak. This sitecustomize puts the key in a private Temp dir at
-# interpreter start, before any suite builds a hookip App around it.
+# BACKSTOP (rule 6, "isolate tests from the user"): the injected
+# sitecustomize below redirects TWO user environments to private Temp
+# folders at interpreter start, before any suite code runs:
+#
+# 1. the data guard's split key (HKCU\Software\HookIP + keystore3.bin).
+#    Measured: test_app_logic.py::hlog encrypts / decrypts lines directly,
+#    which on a fresh key -- or a session whose key was dropped -- CREATED
+#    and rotated HKCU\Software\HookIP's DataKey.
+# 2. the app data folder (%LOCALAPPDATA%\HookIP). Measured: five suites
+#    built a REAL App(root) with no sandbox, so Config.load() read the
+#    user's real settings.json under the ISOLATED key - the blob would not
+#    decrypt, the file was QUARANTINED to settings.json.bad.<ts> and the
+#    next save replaced it with defaults; test_dacls.py hardened the real
+#    folder. hookip.config.APP_DIR / SETTINGS_PATH are redirected instead.
+#
+# The generated file (tests/_keyiso/sitecustomize.py, gitignored) is
+# rewritten from this literal on every run, so it can never drift.
 _KEY_ISOLATION = '''"""Injected into every test process by tests/run_all.py.
 
-The data guard's split key must never touch the user's REAL
-HKCU\\\\Software\\\\HookIP or keystore3.bin. This runs at interpreter start
-and redirects the key to a private Temp folder the moment
-hookip.dataguard is imported - so a suite that uses encrypt_line /
-decrypt_line WITHOUT its own sandbox cannot create or rotate the user's
-key. A suite that wants finer isolation still patches these itself.
+Two backstops run at interpreter start, before any suite code:
+
+1. THE DATA GUARD'S SPLIT KEY must never touch the user's REAL
+   HKCU\\\\Software\\\\HookIP or keystore3.bin. The moment hookip.dataguard
+   is imported the key is redirected to a private Temp folder - so a
+   suite that uses encrypt_line / decrypt_line WITHOUT its own sandbox
+   cannot create or rotate the user's key.
+
+2. THE APP DATA FOLDER (%LOCALAPPDATA%\\\\HookIP) must never be read,
+   written, quarantined or hardened by a test. Measured: five suites
+   built a REAL App(root) with no sandbox, so Config.load() read the
+   user's real settings.json under the ISOLATED key (backstop 1) - the
+   blob failed to decrypt, the file was QUARANTINED to
+   settings.json.bad.<ts> and the next save replaced it with defaults;
+   test_dacls.py called dataguard.harden_dir(APP_DIR) on the real
+   folder. The moment hookip.config is imported, APP_DIR and
+   SETTINGS_PATH are redirected to a private Temp folder, so every
+   suite - including one that never sandboxes itself - reads, writes,
+   quarantines and hardens ONLY that folder.
+
+NOTHING HEAVY IS IMPORTED, NOT EVEN AT PATCH TIME. tests/test_perf.py
+asserts that a fresh interpreter importing hookip.app has NOT loaded
+tempfile or shutil, and hookip.app imports hookip.dataguard - so the
+patch below runs there. The private Temp dirs are therefore built with
+os alone (no tempfile, no shutil) and removed by hand at exit.
 """
 import os as os_u
-import shutil as shutil_u
-import tempfile as tempfile_u
 
-_dir = tempfile_u.mkdtemp(prefix="hookip_suite_keys_")
-if tempfile_u.gettempdir() not in _dir:
-    raise SystemExit("unexpected Temp dir: " + _dir)
+_hookip_key_dir = {"dir": ""}
+_hookip_data_dir = {"dir": ""}
+# re-entrancy guard: importing a module from its own "import" audit hook
+# fires the event again (measured: an unguarded self-import recursed to
+# RecursionError). One flag per target module keeps the nested import
+# straight through to the real load, then the patch lands on it.
+_hookip_patching = {"names": set()}
 
 
-def hookip_key_isolation(reg_path, keystore_path):
+def hookip_key_isolation(reg_path, keystore_path, keydir=None):
     """Return the private (registry path, keystore) for a REAL one.
 
     A path already pointing somewhere else (a suite's own sandbox) is kept
@@ -116,43 +167,142 @@ def hookip_key_isolation(reg_path, keystore_path):
     if reg.replace("/", "\\\\").lower() == "software\\\\hookip":
         reg = "Software\\\\HookIPTest\\\\SuiteBackstop"
     store = keystore_path
-    if store is None or "hookip" in store.lower() \\
-            and "hookip_suite_keys_" not in store:
-        store = os_u.path.join(_dir, "keystore3.bin")
+    if keydir and (store is None
+                   or "hookip" in store.lower()
+                   and "hookip_suite_keys_" not in store):
+        store = os_u.path.join(keydir, "keystore3.bin")
     return reg, store
+
+
+def hookip_data_isolation(app_dir, settings_path, localappdata, datadir=None):
+    """Return the private (APP_DIR, SETTINGS_PATH) for the REAL app folder.
+
+    Only the user's own %LOCALAPPDATA%\\\\HookIP is redirected; a path that
+    already points somewhere else (a suite's own sandbox, a portable
+    folder) is kept as is."""
+    if not datadir or not app_dir:
+        return app_dir, settings_path
+    real = os_u.path.join(localappdata, "HookIP") if localappdata else ""
+    app = app_dir
+    if not real or os_u.path.normcase(os_u.path.abspath(app_dir)) == \\
+            os_u.path.normcase(os_u.path.abspath(real)):
+        app = datadir
+    path = settings_path
+    if not settings_path or os_u.path.normcase(os_u.path.dirname(
+            os_u.path.abspath(settings_path))) == \\
+            os_u.path.normcase(os_u.path.abspath(app_dir)):
+        path = os_u.path.join(app, "settings.json")
+    return app, path
+
+
+def _rmtree(path):
+    """rm -r with os only (shutil is on the import diet)."""
+    try:
+        for root, dirs, files in os_u.walk(path, topdown=False):
+            for name in files:
+                try:
+                    os_u.remove(os_u.path.join(root, name))
+                except OSError:
+                    pass
+            for name in dirs:
+                try:
+                    os_u.rmdir(os_u.path.join(root, name))
+                except OSError:
+                    pass
+        os_u.rmdir(path)
+    except OSError:
+        pass
+
+
+def _private_dir(store, prefix):
+    """A private Temp dir for this process, made on first use."""
+    if not store["dir"]:
+        base = os_u.environ.get("TEMP") or os_u.environ.get("TMP") or ""
+        if not base or not os_u.path.isdir(base):
+            raise SystemExit("unexpected Temp dir: %r" % (base,))
+        d = os_u.path.join(base, "%s%d_%s"
+                           % (prefix, os_u.getpid(), os_u.urandom(4).hex()))
+        os_u.makedirs(d, exist_ok=False)
+        try:
+            import atexit as atexit_u
+            atexit_u.register(_rmtree, d)
+        except Exception:      # noqa: BLE001 - cleanup is best effort
+            pass
+        store["dir"] = d
+    return store["dir"]
+
+
+def _key_dir():
+    """The private Temp dir for the data-guard key, made on first use."""
+    return _private_dir(_hookip_key_dir, "hookip_suite_keys_")
+
+
+def _data_dir():
+    """The private Temp app-data dir, made on first use."""
+    return _private_dir(_hookip_data_dir, "hookip_suite_data_")
 
 
 def _patch():
     try:
         from hookip import dataguard as dg
         dg._KEY_REGISTRY_PATH, dg._KEYSTORE_PATH = hookip_key_isolation(
-            dg._KEY_REGISTRY_PATH, dg._KEYSTORE_PATH)
+            dg._KEY_REGISTRY_PATH, dg._KEYSTORE_PATH, _key_dir())
+    except Exception:          # noqa: BLE001 - a backstop must never raise
+        pass
+
+
+def _patch_config():
+    try:
+        from hookip import config as cf
+        cf.APP_DIR, cf.SETTINGS_PATH = hookip_data_isolation(
+            cf.APP_DIR, cf.SETTINGS_PATH,
+            os_u.environ.get("LOCALAPPDATA", ""), _data_dir())
     except Exception:          # noqa: BLE001 - a backstop must never raise
         pass
 
 
 def _hook(event, args):
-    if event == "import" and args[0] == "hookip.dataguard":
-        _patch()
+    if event != "import":
+        return
+    name = args[0]
+    if name not in ("hookip.config", "hookip.dataguard"):
+        return
+    if name in _hookip_patching["names"]:
+        return
+    _hookip_patching["names"].add(name)
+    try:
+        if name == "hookip.config":
+            _patch_config()
+        else:
+            _patch()
+    finally:
+        _hookip_patching["names"].discard(name)
 
 
 _installed = globals().get("_hookip_key_hook_installed")
 if not _installed:
     import sys as sys_u
-    sys_u.addaudithook(_hook)          # fires right AFTER the import
+    sys_u.addaudithook(_hook)          # fires right BEFORE the module body
     globals()["_hookip_key_hook_installed"] = True
 
 if __name__ == "__main__":             # self-check mode: print, exit
+    import sys as _sys_chk
+    _root = os_u.path.dirname(os_u.path.dirname(os_u.path.dirname(
+        os_u.path.abspath(__file__))))
+    if _root not in _sys_chk.path:
+        _sys_chk.path.insert(0, _root)
+    import hookip.config as cf         # noqa: E402
     import hookip.dataguard as dg      # noqa: E402
+    print(repr((cf.APP_DIR, cf.SETTINGS_PATH)))
     print(repr((dg._KEY_REGISTRY_PATH, dg._KEYSTORE_PATH)))
-
-import atexit as atexit_u
-atexit_u.register(shutil_u.rmtree, _dir, ignore_errors=True)
 '''
 
 SUITES = [
     "test_harness.py",     # the runner itself — a broken runner hides
                            # every other failure, so it goes first
+    "test_run_record.py",  # the battery's run record + the app-data
+                           # isolation backstop (%LOCALAPPDATA%\HookIP
+                           # must never be read or written by a suite)
     "test_types.py",       # pyright over hookip/ + tests/ — the same
                            # findings VS Code's Pylance shows, surfaced
                            # in the battery instead of via screenshots
@@ -177,6 +327,15 @@ SUITES = [
     "test_native.py",      # C++ parser bridge + C++ test exe parity
     "test_native_fallback.py",  # the helper/Python COMBINATION: every
                                 # decline path stays lossless and reported
+    "test_native_shader.py",  # C++-only frame shader: the PRE-REDRAW shade
+                               # table and the per-frame REDRAW shade, and
+                               # their byte parity with the Python fallback
+    "test_native_helpers.py",  # helper identity (Rust vs C++) and the two
+                               # handlers (native, Python): names, capability
+                               # list, routing agreement
+    "test_native_spark.py",  # the throughput graph's native PRE-REDRAW +
+                             # REDRAW: frame parity with the Python fallback,
+                             # refusals, and the _draw_spark wiring
     "test_dataguard.py",
     "test_dacls.py",       # the ACE reader vs the real ACL struct, and
                            # that a repair really makes files openable
@@ -195,6 +354,8 @@ SUITES = [
     "test_diag_notify_fail.py", # a failed upload announces itself, once
     "test_diag_store.py",       # a 2xx is not proof; failures are logged
     "test_diag_row_layout.py",  # the status row must fit the window
+    "test_diag_details.py",   # ...and the Details column is never hidden
+    "test_display_units.py",  # a scaled laptop never clips the window
     "test_no_live_upload.py",  # the battery must never POST to prod
     "test_secrets.py",       # rule 14: no credential in the repo
     "test_diag_offline_toast.py",  # a failed send SAYS so - on the
@@ -205,6 +366,9 @@ SUITES = [
     "test_english.py",         # rule 0: no non-English letter in shipped
     #                            text (a Greek sigma used as a glyph and a
     #                            double-encoded FAQ middle dot both shipped)
+    "test_sleep_truth.py",     # a machine that is ON but idle keeps its
+    #                            proxy: no idle timeout and no late timer
+    #                            may stop it (games disconnected on return)
     "test_winproxy.py",
     "test_app_logic.py",
     "test_faq.py",         # FAQ.txt reader + the FAQ tab (search, missing file)
@@ -219,6 +383,8 @@ SUITES = [
     "test_gesture_lag.py",  # drag/resize lag: no hidden repaints, no
     #                         self-armed pressure, uploads visible
     "test_ui_stress.py",   # rapid tab switching / failed lazy builds
+    "test_layout_fit.py",  # tab layout fit + show-time completeness
+    #                         (native column fit, no late pop-in)
     "test_update.py",
     "test_vpn.py",
     "test_doh.py",
@@ -268,6 +434,9 @@ SUITES = [
                               # the dead-port restore
     "test_antitamper.py",  # OS key watch + listener identity (real
                            # registry events / real listener, last)
+    "test_launcher.py",   # --native-check survives a console-less exe
+                          # (broken/closed stdout used to surface as the
+                          # "Unhandled exception in script" dialog)
 ]
 
 
@@ -382,6 +551,17 @@ def _summary_integrity(output, summary, counted=None):
         if stated != counted:
             return False, (f"the suite printed {stated} checks but the "
                            f"summary says {passed}/{wanted} - suite bug")
+        # THE STATED COUNT IS NOT A LICENCE TO SKIP THE FAIL-LINE CHECK.
+        # Returning True here meant the four suites that print "Checks: N"
+        # (test_app_logic, test_field_reports, test_uwp, test_wheel_layout)
+        # could print FAIL lines and then summarize "N/N passed" and still
+        # pass the battery - the exact hole this function exists to close.
+        if n_fail:
+            return False, (f"the suite printed {n_fail} FAIL line(s) but "
+                           f"summarized {passed}/{wanted} - suite bug")
+        if passed and n_pass and n_pass != passed:
+            return False, (f"the suite printed {n_pass} PASS line(s) but "
+                           f"summarized {passed}/{wanted} - suite bug")
         return True, ""
     if not (n_pass or n_fail):
         return True, ""
@@ -454,6 +634,106 @@ def _external_proxy_writer():
     return None
 
 
+# ---- THE RUN RECORD ---------------------------------------------------------
+# Every battery run writes ONE JSON record of what happened - per suite:
+# PASS/FAIL, checks passed/total, seconds, skipped count, the summary line,
+# and (when it failed) its name; plus the totals, the exit verdict, the
+# version and whether a live HookIP session was running. Records live in
+# tests/_runs/ (gitignored, so the repo stays clean and the user's app
+# folder is never written by the harness) so the coverage of a session
+# survives the console scrollback, and a bare `summary` can be compared
+# across runs without trusting it.
+#
+# HOOKIP_TEST_RUN_DIR overrides the folder; "" disables the record (used
+# by tests/test_run_record.py and any sandboxed run).
+RUN_DIR_NAME = "_runs"
+_RUN_DIR_OVERRIDE = "HOOKIP_TEST_RUN_DIR"
+
+
+def _run_dir():
+    """Where the run records go: tests/_runs under the repo (or the
+    override).
+
+    A record is only written for a REAL battery invocation - the runner
+    executed as a program (`__name__ == "__main__"`). A suite that calls
+    main() with mocked suites (tests/test_harness.py) must not drop a
+    record into the user's folder unless it opts in with the override."""
+    override = os.environ.get(_RUN_DIR_OVERRIDE)
+    if override is not None:
+        return override or None
+    if __name__ != "__main__":
+        return None
+    return os.path.join(HERE, RUN_DIR_NAME)
+
+
+def _write_run_record(path, record):
+    """Write the JSON record atomically; best effort, never raises."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + f".{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(record, fh, indent=1, ensure_ascii=False)
+            fh.write("\n")
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def _record_path(when):
+    """A unique record name for this run (local time)."""
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(when))
+    return os.path.join(_run_dir() or "", f"run-{stamp}-{os.getpid()}.json")
+
+
+def _version_stamp():
+    """The release version for the record, read without importing hookip."""
+    try:
+        with open(os.path.join(ROOT, "hookip", "__init__.py"),
+                  encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("__version__"):
+                    return line.split("=", 1)[1].strip().strip('"\'')
+    except OSError:
+        pass
+    return ""
+
+
+def _build_record(results, started, finished, ok, skipped, live_hookip,
+                  fail_detail=None):
+    """The dict written as one run record (see the block comment above)."""
+    suites = []
+    for suite, summary, dt, s_ok, s_skip in results:
+        passed, total = _nums(summary)
+        suites.append({
+            "suite": suite,
+            "ok": bool(s_ok),
+            "passed": passed,
+            "total": total,
+            "seconds": round(float(dt), 1),
+            "skipped": int(s_skip),
+            "summary": summary,
+        })
+    return {
+        "schema": 1,
+        "started": time.strftime("%Y-%m-%dT%H:%M:%S",
+                                 time.localtime(started)),
+        "finished": time.strftime("%Y-%m-%dT%H:%M:%S",
+                                  time.localtime(finished)),
+        "seconds": round(finished - started, 1),
+        "ok": bool(ok),
+        "version": _version_stamp(),
+        "live_hookip": bool(live_hookip),
+        "checks_passed": sum(s["passed"] for s in suites),
+        "checks_total": sum(s["total"] for s in suites),
+        "skipped": int(skipped),
+        "suite_count": len(suites),
+        "failed": [s["suite"] for s in suites if not s["ok"]],
+        "failures": dict(fail_detail or {}),
+        "suites": suites,
+    }
+
+
 def main(argv=None):
     # a bare string must be ONE token, not char-iterable ('h' in
     # 'no_such_suite' matched test_harness.py and spawned infinite
@@ -469,8 +749,10 @@ def main(argv=None):
     if not picked:
         picked = SUITES
 
+    started = time.time()
     snap = _real_proxy_snapshot()
     results = []
+    fail_detail = {}
     global _LIVE_HOOKIP
     _LIVE_HOOKIP = _any_hookip_running()
     if _LIVE_HOOKIP:
@@ -497,9 +779,35 @@ def main(argv=None):
             # Internet Settings; only the canary noticed. The app turns
             # apply/restore into a dry run while this is set.
             _env["HOOKIP_TEST_SUITE"] = "1"
+            # NO BYTECODE, ALWAYS. A suite imports hookip/ while something
+            # else may still be writing it; Python's .pyc key is
+            # (mtime, size), so a re-write inside the same second at the
+            # same length leaves the PREVIOUS source valid and the process
+            # runs it. That is not hypothetical: it produced
+            #     TypeError: _hold_due() takes 2 positional arguments but
+            #                3 were given
+            # in four suites at once - a call from the new source reaching
+            # a function object from the old bytecode. Rules 5 clears the
+            # caches around a RELEASE; nothing enforced it during a run, so
+            # a green-to-red flip could be a stale .pyc rather than a
+            # defect. PYTHONDONTWRITEBYTECODE stops new ones and the sweep
+            # below drops the ones already on disk.
+            _env["PYTHONDONTWRITEBYTECODE"] = "1"
+            try:
+                import shutil as _shutil
+                for _pkg in ("hookip", os.path.join("tests", "_netblock"),
+                             os.path.join("tests", "_keyiso")):
+                    _c = os.path.join(ROOT, _pkg, "__pycache__")
+                    if os.path.isdir(_c):
+                        _shutil.rmtree(_c, ignore_errors=True)
+            except Exception:      # noqa: BLE001 - a sweep never fails a run
+                pass
             _netblock = os.path.join(HERE, "_netblock")
-            # the key backstop rides the SAME sitecustomize folder (one
-            # sitecustomize per process: a second one would be ignored)
+            # ONE sitecustomize IS IMPORTED PER PROCESS, so the key backstop
+            # cannot be a second folder on PYTHONPATH: _netblock is first and
+            # Python would silently ignore _keyiso (measured: the real
+            # HKCU\Software\HookIP key stayed in use). _netblock/sitecustomize
+            # .py execs the file written below, so both backstops are on.
             _keyiso = os.path.join(HERE, "_keyiso")
             _iso_file = os.path.join(_keyiso, "sitecustomize.py")
             try:
@@ -577,12 +885,31 @@ def main(argv=None):
                                       else "").splitlines()
                          if ln.startswith("SKIP"))
         results.append((suite, summary, dt, ok, skip_lines))
+        if not ok:
+            fail_detail[suite] = [
+                ln for ln in ((proc.stdout or "") if proc else "").splitlines()
+                if ln.startswith("FAIL ")][:20]
+        # READ THE STATE BEFORE RESTORING IT, or the canary below could
+        # never see a leak: it compares its own re-read against the
+        # snapshot, and an unconditional restore runs BEFORE that read.
+        now = _real_proxy_snapshot() if snap is not None else None
+        # UNCONDITIONAL RESTORE AFTER EVERY SUITE. The canary below only
+        # RESTORES when it READS a difference, and a suite killed at its own
+        # timeout, or one whose own `finally` did not run, leaves the
+        # machine pointing at a live loopback port: whoever runs the battery
+        # then has no internet, and the next suite's first live-HookIP gate
+        # fires on a proxy that suite volume never asked for. Measured: the
+        # "end task" suite left ProxyEnable 0 -> 1 behind and the battery
+        # reported 5297/5298 with no name. Writing back an IDENTICAL
+        # snapshot costs one registry write per suite (~0.2 ms) and settles
+        # the machine whatever happened.
+        if snap is not None:
+            _restore_real_proxy(snap)
         # per-suite canary: name the suite that leaked instead of only
         # failing at the end — the WPAD flag is checked here too (a leak
         # there is silent and would flip the user's 'Automatically detect
         # settings' state)
         if snap is not None:
-            now = _real_proxy_snapshot()
             # None = the snapshot itself failed this time (registry read
             # raced) — verify-elsewhere, never crash the runner here
             if now is not None and now[1] != snap[1]:
@@ -609,8 +936,11 @@ def main(argv=None):
                           "Internet Settings — original values restored, "
                           "run FAILED.")
             elif snap[2][1] is not None or snap[2][2] is not None:
-                wpad_now = (now[2][1] if len(now) > 2 else None)
-                flags_now = (now[2][2] if len(now) > 2 else None)
+                # `now` is read above, BEFORE the restore; it is None only
+                # when that read itself failed, which pyright cannot infer
+                # from the hoisted variable
+                wpad_now = (now[2][1] if now is not None else None)
+                flags_now = (now[2][2] if now is not None else None)
                 blob_drift = (wpad_now is not None
                               and wpad_now != snap[2][1])
                 flags_drift = (flags_now is not None and snap[2][2] is not None
@@ -711,11 +1041,27 @@ def main(argv=None):
                 except OSError:
                     pass
     total_skipped = sum(r[4] for r in results)
+    # THE RUN RECORD: one JSON file per run under the app data folder, so
+    # the per-suite verdicts, counts and times survive the scrollback.
+    # Best effort: a read-only folder never fails the battery.
+    record = _build_record(results, started, time.time(),
+                           not failed and bool(results), total_skipped,
+                           _LIVE_HOOKIP, fail_detail)
+    record_note = ""
+    try:
+        if _run_dir():
+            rec_path = _record_path(started)
+            if rec_path and _write_run_record(rec_path, record):
+                record_note = f"\nrecord: {rec_path}"
+    except Exception:      # noqa: BLE001 — a record never fails a run
+        record_note = ""
     print()
     print(f"TOTAL: {total_pass}/{total_all} checks in {len(results)} suites — "
           f"{'ALL GREEN' if not failed and results else 'FAILURES PRESENT'}"
           + (f" ({total_skipped} SKIPPED — counted as passes but did not "
              f"run on this machine)" if total_skipped else ""))
+    if record_note:
+        print(record_note.strip())
     return 0 if (not failed and results) else 1
 
 

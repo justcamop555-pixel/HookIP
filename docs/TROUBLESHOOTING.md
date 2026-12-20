@@ -37,7 +37,8 @@ checks described below.
 number in Settings. HookIP tells apart:
 
 - **in use** — another program holds the port; press **Find free** (it picks a
-  random free port from 9000–9899) or choose another number.
+  random free port from 9000–9899 first, then 10000–65000) or choose another
+  number.
 - **reserved** — Windows (Hyper-V, WSL, Docker, some VPN clients) reserved the
   range. Pick a port outside it.
 - **taken by another program after start** — HookIP names the program and falls
@@ -149,7 +150,7 @@ Defender's definitions first:
 
 ## Internet does not come back after Stop
 
-1. Press **↺ Restore internet**. It recognises its own stale entries from
+1. Press **↻ Restore internet**. It recognises its own stale entries from
    earlier sessions (port or token changed after a crash) and clears them.
 2. Still stuck? Run `restore.cmd` by hand if it exists next to the exe or in
    `%LOCALAPPDATA%\HookIP` — it is the plaintext last resort. It is deleted as

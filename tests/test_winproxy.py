@@ -1583,6 +1583,15 @@ def test_winhttp_stale_target_detection():
     srv.listen(1)
     live_port = srv.getsockname()[1]
     srv.close()
+    # BIND, READ THE PORT, CLOSE - THEN ASK. The two ports are chosen with
+    # bind(("127.0.0.1", 0)) so the OS picks a genuinely usable one, and
+    # both NAMES must exist even if a step below raises OSError (an
+    # exhausted port table, a firewall hooking bind): the checks after the
+    # try block read them, and an unbound name is a NameError that takes
+    # the whole SUITE down rather than failing one check. That is what made
+    # this suite report "339/340" once with an unrelated check blamed.
+    dead_port = None
+    live_port = None
     dead = socket.socket()
     dead.bind(("127.0.0.1", 0))
     dead_port = dead.getsockname()[1]
@@ -1594,16 +1603,19 @@ def test_winhttp_stale_target_detection():
         srv2.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv2.bind(("127.0.0.1", 0))
         srv2.listen(1)
-        lp = srv2.getsockname()[1]
+        live_port = srv2.getsockname()[1]
         check("winhttp stale: a LIVE loopback target is not flagged",
-              wpx.winhttp_target_dead(f"127.0.0.1:{lp}") is False)
+              wpx.winhttp_target_dead(f"127.0.0.1:{live_port}") is False)
         srv2.close()
     except OSError:
         pass
     check("winhttp stale: remote hosts are not probed",
           wpx.winhttp_target_dead("filter.school.edu:8080") is False)
     check("winhttp stale: the first entry of a list is used",
-          wpx.winhttp_target_dead(f"127.0.0.1:{dead_port};x.test:1") is True)
+          dead_port is not None
+          and wpx.winhttp_target_dead(
+              f"127.0.0.1:{dead_port};x.test:1") is True,
+          f"dead_port={dead_port}")
     check("winhttp stale: direct/empty never flags",
           wpx.winhttp_target_dead("") is False
           and wpx.winhttp_target_dead("Direct") is False)
@@ -1957,12 +1969,14 @@ def test_idle_guard():
           "SetThreadExecutionState(0x80000001)" not in src
           and "SetThreadExecutionState(0x00000001)" not in src
           and "SendInput" not in src and "_ac_power_now" not in src, "")
-    vsrc = _ins.getsource(wpx.SessionEndWatcher._idle_verdict)
-    check("suspend guard: the suspend is the clock RISING, once",
-          "crossed" in vsrc and "_suspend_fired" in vsrc, "")
-    check("suspend guard: the resume is the clock FALLING, once",
-          "resume" in vsrc and "idle < self._IDLE_GAP_S" in vsrc, "")
-
+    # THESE CHECKS USED TO DEMAND THE BUG. They asserted that a long idle
+    # reading fires "suspend" - i.e. that HookIP stops the proxy whenever
+    # the user stops moving the mouse. That is the reported failure: "when
+    # im away not just shutdown and SLEEP while machine is running ... when
+    # im return and saw games disconnect". Idle input cannot distinguish a
+    # sleeping machine from a busy one, so the probe must now report
+    # NOTHING, keep its reading for diagnostics, and leave the decision to
+    # the authoritative PBT_APMSUSPEND path.
     events = []
     seen = []
     guard._on_suspend = lambda: events.append("suspend")
@@ -1979,14 +1993,12 @@ def test_idle_guard():
     finally:
         wpx.SessionEndWatcher._input_idle_s = orig
     flat = [e for row in seen for e in row]
-    # 2/29 -> quiet, 31 -> suspend once (60 is the same sleep), 0.4/1.2 ->
-    # resume once, 33 -> the next real sleep, 34 -> nothing again
-    check("suspend guard: one suspend and one resume per sleep",
-          flat == ["suspend", ("resume", 31), "suspend"], str(flat))
-    check("suspend guard: a long idle reading reports the suspend once",
-          seen[:4] == [[], [], ["suspend"], []], str(seen[:4]))
-    check("suspend guard: the resume is the clock's fall (one sample)",
-          seen[4:6] == [[("resume", 31)], []], str(seen[4:6]))
+    check("suspend guard: an idle clock NEVER declares a suspend",
+          flat == [], str(flat))
+    check("suspend guard: ...so a running machine keeps its proxy",
+          not any(row for row in seen), str(seen))
+    check("suspend guard: the idle reading is still recorded",
+          guard._idle_last == 34.0, str(guard._idle_last))
     guard._start_sighted = wpx.SessionEndWatcher._IDLE_START_MAX + 1.0
     check("suspend guard: no user at the console means no guard",
           guard._idle_allowed() is False, "")
@@ -2091,10 +2103,16 @@ test_session_end_watcher()
 
 
 def test_wake_probe_fallback():
-    """A resume the power broadcast never announced must still be noticed.
-    The old body watched the WALL CLOCK; this machine measures a suspend
-    in the input-idle clock (which also keeps counting), so the same
-    two-sided test now drives that clock sample by sample."""
+    """Idle input must NEVER be turned into a suspend.
+
+    This test used to drive the idle clock and demand "suspend" when it rose
+    past 30 s. That is the reported bug: HookIP pulled the proxy from a
+    machine that was merely unattended, so a parked game lost every open
+    connection ("during im away ... games disconnect"). A missed power
+    broadcast is caught by the app's gap watcher (with the OS sleep counter
+    as evidence) - never by an idle timeout - so the honest contract here is
+    that the probe reports NOTHING and only records its reading.
+    """
     calls = []
     w = wpx.SessionEndWatcher(
         lambda: calls.append("end"),
@@ -2102,26 +2120,21 @@ def test_wake_probe_fallback():
         lambda: calls.append("resume"),
         lambda gap: calls.append(("wake", round(gap))))
     w._start_sighted = 0.0
-    seq = iter([3.0, 3.0, 41.0, 44.0, 0.2, 1.0])   # last = the user's gesture
+    seq = iter([3.0, 3.0, 41.0, 44.0, 0.2, 1.0])
     orig = wpx.SessionEndWatcher._input_idle_s
-    wpx.SessionEndWatcher._input_idle_s = staticmethod(lambda: next(seq))
+    wpx.SessionEndWatcher._input_idle_s = staticmethod(lambda: next(seq, 1.0))
     try:
-        w._probe_idle()
-        w._probe_idle()
-        check("wake probe: a normal 1 s tick stays silent",
-              calls == [], str(calls))
-        w._probe_idle()          # the machine slept, nobody broadcast it
-        check("wake probe: a suspend with NO broadcast is caught",
-              calls == ["suspend"], str(calls))
-        w._probe_idle()          # the same sleep, one second later
-        check("wake probe: the same sleep is never reported twice",
-              calls == ["suspend"], str(calls))
-        w._probe_idle()          # the user is back: the clock fell
-        check("wake probe: the clock falling reports the resume",
-              calls == ["suspend", ("wake", 41)], str(calls))
+        for _ in range(6):
+            w._probe_idle()
     finally:
         wpx.SessionEndWatcher._input_idle_s = orig
-    check("wake probe: state is re-armed for the next sleep",
+    check("wake probe: an idle clock never reports a suspend",
+          "suspend" not in calls, str(calls))
+    check("wake probe: ...and never fabricates a wake either",
+          not any(isinstance(c, tuple) for c in calls), str(calls))
+    check("wake probe: the reading is recorded for Diagnostics",
+          w._idle_last == 1.0, str(w._idle_last))
+    check("wake probe: no suspend was left marked",
           w._suspend_fired is False, str(w._suspend_fired))
 
 
@@ -2540,6 +2553,12 @@ def test_env_no_proxy_migration():
           f"{ok} {detail} {_ENV.get('NO_PROXY')}")
 
 
+# DEFINED BUT NEVER CALLED: the NO_PROXY migration check sat in a function
+# that no line invoked, so the suite reported green without it. Every other
+# block here ends with its call.
+test_env_no_proxy_migration()
+
+
 # ---- WinINET FAIL-CLOSED STRUCTS (the quiet-restore hole) ----------------
 import ctypes as _ct
 _sz_opt = _ct.sizeof(wpx._PerConnOption)
@@ -2875,6 +2894,38 @@ def test_restore_is_exact():
           tree.get("ProxyServer") == "9.9.9.9:9"
           and "AutoConfigURL" not in tree and "ProxyOverride" not in tree,
           str(tree))
+    # A PRESENT-BUT-EMPTY VALUE IS NOT "ABSENT", AND WINDOWS FOLDS IT AWAY
+    # UNLESS IT IS WRITTEN AFTER ProxyEnable. Restoring a snapshot that
+    # recorded `ProxyServer: ""` (a stored server with the proxy switched
+    # off) used to leave NO value at all - measured 10 of 10, and the
+    # end-task suite's self-check caught it as
+    # before={'ProxyServer': ''} after=<absent>. The order is the fix:
+    # 5 of 5 kept after ProxyEnable versus 0 of 5 before it.
+    tree = _write_into({"ProxyEnable": 0, "ProxyServer": "",
+                        "ProxyOverride": None, "AutoConfigURL": None})
+    check("restore: an EMPTY value is written back, not dropped",
+          tree.get("ProxyServer") == "", str(tree))
+    _order = []
+
+    class _K2:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    with mock.patch.object(wpx, "winreg", mock.MagicMock(
+            HKEY_CURRENT_USER=object(), REG_SZ=1, REG_DWORD=4,
+            CreateKey=lambda root, path: _K2(),
+            SetValueEx=lambda k, n, r, t, v: _order.append(n))), \
+         mock.patch.object(wpx, "_read_conn_blob", lambda: None), \
+         mock.patch.object(wpx, "_conn_flags", lambda: None), \
+         mock.patch.object(wpx, "notify_shell", lambda: None):
+        wpx._write({"ProxyEnable": 0, "ProxyServer": "",
+                    "ProxyOverride": None, "AutoConfigURL": None})
+    check("restore: the empty value is written AFTER ProxyEnable",
+          bool(_order) and _order.index("ProxyEnable") < _order.index(
+              "ProxyServer"), str(_order))
 
     # the plaintext crash belt obeys the same rules
     seen = {}

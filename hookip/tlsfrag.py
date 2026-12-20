@@ -6,6 +6,7 @@ import struct
 
 from . import hotpath
 from . import native as _native
+from . import nativeinfo
 
 
 # C0 controls, space-or-below, DEL and C1 controls: what would break a
@@ -191,11 +192,24 @@ def parse_client_hello(data, allow_partial=False):
             # whole and a DPI filter would block every site). The extra
             # parse only runs for no-SNI hellos, not the normal path.
             if got.get("sni_start") is None:
-                py = _parse_client_hello_py(data, allow_partial)
-                if py is not None and py.get("sni_start") is not None:
-                    return py
+                return _cross_check_sni_less(data, got, allow_partial)
             return got
     return _parse_client_hello_py(data, allow_partial)
+
+
+def _cross_check_sni_less(data, got, allow_partial):
+    """The native answer has no hostname: is that really what the bytes say?
+
+    ONE implementation of the rule for every native caller (the parser and
+    the combined planner both reach it). A native edge case must never
+    silently turn fragmentation OFF - the hello would then go out whole
+    and a DPI filter blocks every site - so a hostname the Python parser
+    can still find wins. Returns the native dict itself when Python agrees
+    there is no hostname, or cannot parse the record at all."""
+    py = _parse_client_hello_py(data, allow_partial)
+    if py is not None and py.get("sni_start") is not None:
+        return py
+    return got
 
 
 def hello_needed(data):
@@ -279,6 +293,15 @@ def _ensure_sni_split(parts, head, info):
 # larger than pre-2024 ones).
 _FRAG_SEND_CAP = 128
 
+# The "ordinary TCP shape" segment size: what an anti-bot host gets after it
+# has refused every fragmented handshake AND the unfragmented one. Still not
+# a single segment (the filter cannot read the whole SNI in one read), but
+# close to what a stock client looks like on the wire. ONE definition, used
+# by the "coarse" strategy below and by the proxy's shared coarse rung; the
+# two used to carry their own 1400s, and the proxy's copy was reachable as a
+# per-connection fragment size that turned this shape into 1400 segments.
+COARSE_SEG = 1400
+
 
 # REMOVED: _native_smart_plan(). It called hotpath.plan(), which froze a
 # native smart plan per distinct record behind a hash key. fragment() below
@@ -310,6 +333,13 @@ def _cost_first(data, strategy, planned, info=None):
     """
     if strategy in ("coarse", "chunk"):
         return planned
+    # ONE ATOMIC READ, BEFORE ANY WORK. This used to build the (s, e)
+    # tuple first and only then ask the level, so EVERY connection paid a
+    # dict lookup pair on a plan it was about to return unchanged ~99% of
+    # the time. Below level 2 there is nothing to ask the helper, so the
+    # cheapest possible exit comes first.
+    if _native.load_level() < 2:
+        return planned
     sni = None
     if info:
         s, e = info.get("sni_start"), info.get("sni_end")
@@ -319,9 +349,7 @@ def _cost_first(data, strategy, planned, info=None):
         # ASK THE LEVEL FIRST: plan_under_load() answers None (and counts a
         # "no plan" fallback) below level 2, which would report a Python
         # fallback on every single connection - a false alarm in
-        # Diagnostics. One atomic read costs ~0.16 us.
-        if _native.load_level() < 2:
-            return planned
+        # Diagnostics. The check above already answered it.
         cheap = _native.plan_under_load(data, sni)
     except Exception:      # noqa: BLE001 - the native path is optional
         return planned
@@ -336,7 +364,10 @@ def _cost_first(data, strategy, planned, info=None):
 # only, with 'chunk' behind HOOKIP_NATIVE_FRAG), so 'random' and 'coarse'
 # silently ran their Python planner on every connection. C++ ids:
 # 0 smart, 1 chunk, 2 random, 3 coarse (hookip_plan_strategy).
-_NATIVE_STRATEGIES = {"smart": 0, "chunk": 1, "random": 2, "coarse": 3}
+# ONE SOURCE: the strategy ids and the routing set live in nativeinfo (which
+# is what the handler report reads), so the router and the report cannot
+# disagree about which strategies the helper plans or which are sent to it.
+_NATIVE_STRATEGIES = nativeinfo.STRATEGY_IDS
 
 # WHICH SIDE PLANS EACH STRATEGY: measured, not assumed. A strategy is
 # listed only when the helper beat the Python planner by a clear margin
@@ -355,7 +386,7 @@ _NATIVE_STRATEGIES = {"smart": 0, "chunk": 1, "random": 2, "coarse": 3}
 # A strategy listed here is STILL fully guarded: plan_any_strategy
 # validates the plan and native_plan_strategy falls back to Python on
 # None, and the plan is re-checked for losslessness below.
-_NATIVE_WINS = frozenset({"smart", "random"})
+_NATIVE_WINS = nativeinfo.NATIVE_WINS
 
 # AND ONLY FOR A SMALL PIECE SIZE. The helper's advantage is that ONE
 # call replaces a per-piece randint + slice in Python, so it needs ENOUGH
@@ -372,7 +403,7 @@ _NATIVE_WINS = frozenset({"smart", "random"})
 #   piece size 16         -> a wash (0.93x - 1.21x)
 #   piece size 64 / 255   -> PYTHON wins (0.63x - 1.04x)
 # The default (2) and the adaptive escalation (1-2) are safely inside.
-_NATIVE_MAX_CHUNK = 16
+_NATIVE_MAX_CHUNK = nativeinfo.NATIVE_MAX_CHUNK
 
 
 def native_plan_strategy(data, strategy, chunk_size):
@@ -384,16 +415,18 @@ def native_plan_strategy(data, strategy, chunk_size):
     in Python without paying a second parse. None means "plan in Python
     from scratch"."""
     sid = _NATIVE_STRATEGIES.get(strategy)
-    if sid is None or not data or strategy not in _NATIVE_WINS:
+    if sid is None or not data:
         return None
-    # NOT FOR EVERY PIECE SIZE. The helper only pays off while the plan
-    # has enough pieces to cover the crossing (see _NATIVE_MAX_CHUNK): a
-    # large configured fragment size makes the Python planner the cheaper
-    # side, and the table must not send those records to the helper.
+    # ONE DECISION: whether this request is ELIGIBLE for the native handler
+    # (the strategy table AND the piece-size rule) is answered by nativeinfo
+    # - the same table the handler report shows, so the router and the
+    # report cannot describe two different systems. Eligibility only: the
+    # no-available()-gate rule below still applies, and plan_any_strategy
+    # is what records WHY the Python path ran.
     try:
-        if int(chunk_size) > _NATIVE_MAX_CHUNK:
+        if not nativeinfo.routes_native(strategy, chunk_size):
             return None
-    except (TypeError, ValueError):
+    except Exception:      # noqa: BLE001 - routing must never raise
         return None
     # NO available() GATE HERE. This used to return early when the helper
     # was unavailable, which skipped plan_any_strategy entirely - and that
@@ -452,8 +485,38 @@ def fragment(data, strategy="smart", chunk_size=2):
     info = parts_n = None
     if isinstance(got, tuple) and len(got) == 2:
         info, parts_n = got
+    # THE SAME SAFETY NET AS THE PARSER (one implementation, above): the
+    # helper's "no hostname" must not be taken at its word while the
+    # Python parser can still find one. 'smart' is routed to the helper,
+    # so this is the DEFAULT path - and here the answer was trusted
+    # blindly: a helper that missed the SNI produced a plan with no
+    # hostname range, which the bridge's "no whole hostname" check cannot
+    # police (there is no range to check), so the name could ride one
+    # piece and fragmentation silently stopped hiding it.
+    #
+    # THE PLAN IS DROPPED WHEN THE CROSS-CHECK FINDS A HOSTNAME. A plan
+    # made from "no hostname" was not built to hide one; returning it
+    # would be trusting a plan whose premise just proved wrong. The parse
+    # is kept, so the Python planner below re-plans from it without paying
+    # a second parse. Costs one Python parse of an ordinary record, and
+    # ONLY when the helper itself reported no hostname - never on the
+    # healthy path.
+    if isinstance(info, dict) and info.get("sni_start") is None:
+        found = _cross_check_sni_less(data, info, allow_partial=True)
+        if found is not info and isinstance(found, dict) and \
+                found.get("sni_start") is not None:
+            info, parts_n = found, None
+        else:
+            info = found
     # the parts bound lives in hotpath (MAX_PLAN_PARTS), one rule for the
     # cache and for what is allowed onto the wire
+    if parts_n and len(parts_n) > hotpath.MAX_PLAN_PARTS:
+        # A usable native plan that is TOO FRAGMENTED is dropped and the
+        # Python planner runs - record WHY. Without this the Diagnostics
+        # row's "too fragmented" explanation could never appear: its only
+        # other recorder lived in hotpath.plan(), which has no caller on
+        # the connection path any more.
+        _native._note_fallback("too fragmented")
     if parts_n and len(parts_n) <= hotpath.MAX_PLAN_PARTS:
         # PROVE THE PLAN BEFORE IT REACHES A SOCKET. The bridge checks the
         # plan twice - the pieces are the record (lossless) and no piece
@@ -466,12 +529,12 @@ def fragment(data, strategy="smart", chunk_size=2):
         # the ~5 us call it guards.
         if b"".join(parts_n) != data:
             _native._note_fallback("not lossless")
+            # the native parse is still good: reuse it and plan in Python
+            # below rather than paying a second parse for the same record.
+            parts_n = None
         else:
             parts_n = _cost_first(data, strategy, parts_n, info)
             return parts_n
-        # the native parse is still good: reuse it and plan in Python
-        # below rather than paying a second parse for the same record.
-        parts_n = None
     # COST-FIRST UNDER LOAD: when the app's own CPU/RAM verdict says the
     # machine is busy, the record rides in a few coarse segments instead of
     # the strategy's scatter. The verdict has been mirrored into the DLL
@@ -479,6 +542,11 @@ def fragment(data, strategy="smart", chunk_size=2):
     # for that plan - the load level was set and then never read, so the
     # whole mechanism did nothing. It still splits the hostname (see
     # hookip_plan_load), so this is a cheaper plan, not a weaker one.
+    # (A native parse that SUCCEEDED but came with no plan arrives here
+    # with info already set and parts_n=None, so this guard does NOT parse
+    # again - the helper's parse is reused. Nothing is None here for a
+    # record the partial retry below can still read; that branch owns the
+    # truncated case.)
     if info is None:
         info = parse_client_hello(data)
     if info is None and data[:1] == b"\x16":
@@ -516,9 +584,76 @@ def fragment(data, strategy="smart", chunk_size=2):
         # 4096-byte relay split — there is no SNI to hide in it
         return [data[i:i + 4096] for i in range(0, len(data), 4096)] or [b""]
 
+    plan = python_fragment_plan(data, strategy, info, n)
+    if plan is not None:
+        return plan
+    # the Python planner declined (a malformed info dict, or nothing to
+    # do): fall through to the emergency split below, exactly as before.
+    if data[:1] == b"\x16":
+        parts = []
+        i = 0
+        while i < len(data):
+            size = random.randint(1, 3)
+            parts.append(data[i:i + size])
+            i += size
+        return parts or [b""]
+    return ([data[i:i + 4096] for i in range(0, len(data), 4096)]
+            or [b""])
+
+def python_fragment_plan(data, strategy, info, chunk_size=2):
+    """The PYTHON handler: plan ``data`` from an already-parsed ``info``.
+
+    The same rules ``fragment`` applies after the native fast path has
+    declined, exposed as ONE function so ``nativehandlers`` (and a test) can
+    drive the Python handler directly instead of re-deriving it. It is the
+    fallback every caller can rely on: a source run, an unsupported machine,
+    a missing or retired helper.
+
+    ``info`` is the dict ``parse_client_hello`` returns. Returns the list of
+    pieces, or None when there is nothing to plan (no parse, or non-TLS
+    bytes - the caller's own emergency split covers those). Never raises on
+    a bad argument: a planning failure is a None, not an exception on the
+    connection path.
+    """
+    if not data or not isinstance(info, dict):
+        return None
+    total = info.get("total")
+    if not isinstance(total, int) or total <= 0 or total > len(data):
+        return None
+    try:
+        n = min(255, max(1, int(chunk_size)))
+    except (TypeError, ValueError, OverflowError):
+        n = 2
+    # THE SNI RANGE IS VALIDATED, NEVER ASSUMED. The docstring promises
+    # "never raises on a bad argument", but the range was read as
+    # `info["sni_start"]`: a dict without the key raised KeyError straight
+    # out of the FALLBACK planner (the one path that must always work), and
+    # a dict whose range is reversed (start > end) was trusted - then
+    # hotpath.smart_plan emitted an overlapping prefix (0..start) and
+    # suffix (end..len) and the pieces NO LONGER JOINED to the record
+    # (measured: a 480-byte hello came back as 490 bytes, ten bytes
+    # duplicated onto the wire). Our own parsers always emit a valid range
+    # or None, so this is the defensive edge for a caller-built dict: a
+    # range that cannot be trusted is REFUSED (None -> the caller's
+    # emergency split), never guessed at.
+    s_raw = info.get("sni_start")
+    e_raw = info.get("sni_end")
+    if s_raw is None:
+        has_sni = False
+    else:
+        if e_raw is None:
+            return None
+        try:
+            s, e = int(s_raw), int(e_raw)
+        except (TypeError, ValueError):
+            return None
+        if s < 0 or e < s or e > total:
+            return None
+        has_sni = True
+        # downstream branches read the dict; hand them the validated ints
+        info = {**info, "sni_start": s, "sni_end": e}
     head = data[:info["total"]]
     rest = data[info["total"]:]
-    has_sni = info["sni_start"] is not None
     if not has_sni and data[:1] == b"\x16" and hello_needed(data) != 0:
         # truncated record whose SNI never arrived complete — no structure
         # to split at, but a partial hello must not leave the proxy as one
@@ -545,7 +680,8 @@ def fragment(data, strategy="smart", chunk_size=2):
         # split - for anti-bot systems that score ClientHello
         # fragmentation as a proxy/bot signal, this is the compromise
         # between hiding the SNI and looking ordinary.
-        parts = [head[i:i + 1400] for i in range(0, len(head), 1400)]
+        parts = [head[i:i + COARSE_SEG]
+                 for i in range(0, len(head), COARSE_SEG)]
     elif strategy == "chunk":
         # POST-QUANTUM HELLO BOUND: Chrome/Edge/Firefox enabled
         # X25519+ML-KEM-768 key shares in 2024 — the ClientHello grew
@@ -563,7 +699,7 @@ def fragment(data, strategy="smart", chunk_size=2):
             parts = []
             i = 0
             while i < s:                       # pre-SNI: coarse
-                size = min(1400, s - i)
+                size = min(COARSE_SEG, s - i)
                 parts.append(head[i:i + size])
                 i += size
             i = s
@@ -573,7 +709,7 @@ def fragment(data, strategy="smart", chunk_size=2):
                 i += size
             i = e
             while i < len(head):               # post-SNI: coarse
-                size = min(1400, len(head) - i)
+                size = min(COARSE_SEG, len(head) - i)
                 parts.append(head[i:i + size])
                 i += size
         else:
@@ -597,7 +733,7 @@ def fragment(data, strategy="smart", chunk_size=2):
             parts.append(head[i:i + size])
             i += size
         while i < len(head):
-            size = min(1400, len(head) - i)
+            size = min(COARSE_SEG, len(head) - i)
             parts.append(head[i:i + size])
             i += size
     else:  # "smart": keep everything before the SNI hostname intact,

@@ -1,0 +1,32 @@
+[package]
+name = "hookip_native"
+version = "1.0.0"
+edition = "2021"
+description = "HookIP native ClientHello parser, fragment planners and frame shader"
+license = "MIT"
+publish = false
+
+[lib]
+# The PACKAGE name stays lowercase so Cargo does not warn; the shipping
+# artifact is named HookIPNative.dll by the build step (cargo produces
+# hookip_native.dll, build_native.bat copies it under the ABI name the
+# Python bridge and the header use).
+name = "hookip_native"
+crate-type = ["cdylib"]
+
+# NO DEPENDENCIES ON PURPOSE.
+#
+# The release build runs on the user's machine from a clean cache (rule 5) and
+# must not need the network, a crates.io cache or a vendored registry to
+# produce the shipped DLL. Everything the helper needs - the RNG, the atomics,
+# the libc entry points - is in `std`, so `cargo build --release --offline` is
+# the whole build. A dependency here would be one more thing that can stop a
+# release from being rebuilt.
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

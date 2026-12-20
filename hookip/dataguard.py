@@ -626,6 +626,13 @@ _CRYPTPROTECT_UI_FORBIDDEN = 0x1
 LOG_MAGIC = "HKLOG1:"
 CFG_MAGIC = "HKCFG1:"
 
+# HOW MUCH LEGACY PLAINTEXT ONE migrate_plaintext_logs() CALL MAY ENCRYPT.
+# Priced, not guessed: one line = one DPAPI call = 1.272 ms measured, so
+# 512 KB of source is ~0.5-0.7 s of main-thread time at launch (the app
+# pulses the splash across it) and the backlog drains over a few launches.
+# The old value was "everything, every launch" - 13.3 s for one 5 MB file.
+MIGRATE_BUDGET_BYTES = 512 * 1024
+
 
 def _blob(data):
     """Return (DATA_BLOB, backing_buffer) — keep the buffer referenced
@@ -1685,8 +1692,24 @@ def _decode_legacy(raw):
     return raw.decode("latin-1")   # unreachable; latin-1 never fails
 
 
-def migrate_plaintext_logs(log_dir):
+def migrate_plaintext_logs(log_dir, budget_bytes=MIGRATE_BUDGET_BYTES):
     r"""Encrypt legacy .log files (older versions wrote plaintext).
+
+    BOUNDED WORK PER CALL — THE "STUCK DURING LOADING" FIX. This runs on
+    the MAIN THREAD before the window is usable, and every legacy line
+    costs ONE DPAPI call. Measured on this machine: 1.272 ms per line, so
+    a single 1299-line legacy .log = 2.5 s and a 5 MB one = 13.3 s, with
+    up to 200 files in the folder. The old loop converted EVERY file,
+    every launch, before the logger opened - a user with months of old
+    plaintext logs saw a splash that never moved (no event-loop turns, no
+    frames) and reasonably called it hung.
+
+    Files are now claimed until `budget_bytes` of source text has been
+    handled; the rest stay as they are and are picked up by the NEXT
+    caller (the background guard thread, then the next launch). The same
+    idempotent claim/marker protocol makes a partial pass safe: a file is
+    either unconverted (still .log/.migrating) or converted with its
+    marker, never half.
 
     Per file: read BINARY, decode utf-8 -> cp1252 -> latin-1 (so
     non-UTF-8 bytes survive instead of being 'replace'-altered), split
@@ -1729,8 +1752,17 @@ def migrate_plaintext_logs(log_dir):
     # claim from an unfinished pass is still in place), then fresh .log
     leftovers = [n for n in names if n.endswith(".log.migrating")]
     logs = [n for n in names if n.endswith(".log")]
+    # THE MAIN-THREAD BUDGET (see the docstring). `budget_bytes <= 0`
+    # means "no limit", the pre-fix behavior, kept for tests and any
+    # caller that is not the launch path.
+    spent = 0
     for name in leftovers + logs:
         is_leftover = name.endswith(".log.migrating")
+        if budget_bytes and budget_bytes > 0 and spent >= budget_bytes:
+            # NOTHING CLAIMED, NOTHING HALF-DONE: the file is untouched
+            # and the next caller (background guard / next launch) sees
+            # exactly the same state this call did.
+            break
         if is_leftover:
             migrating = os.path.join(log_dir, name)
             base = migrating[:-len(".migrating")]      # ...\foo.log
@@ -1745,6 +1777,21 @@ def migrate_plaintext_logs(log_dir):
             dst = src[:-4] + ".hlog"
             migrating = src + ".migrating"
             orig_name = name
+        try:
+            if budget_bytes and budget_bytes > 0 and not is_leftover:
+                # a file larger than what is left of the budget would
+                # blow it on its own: leave it whole for the next pass
+                try:
+                    # a leftover claims its `.migrating` file instead, and
+                    # `src` is None there - the budget clause only ever
+                    # applies to the fresh `.log` path, so say that instead
+                    # of handing os.path.getsize a None
+                    if src is not None and os.path.getsize(src) > budget_bytes - spent:
+                        continue
+                except OSError:
+                    continue
+        except (OSError, TypeError):
+            continue
         tmp = dst + ".mig"
         try:
             if is_leftover:
@@ -1768,6 +1815,7 @@ def migrate_plaintext_logs(log_dir):
             with open(migrating, "rb") as fh:
                 raw = fh.read()
             src_sha = hashlib.sha256(raw).hexdigest()   # over the RAW bytes
+            spent += len(raw)                            # see budget_bytes
 
             # read the existing .hlog FIRST and settle the leftover-marker
             # case BEFORE any decode/encrypt work — a claim whose merge

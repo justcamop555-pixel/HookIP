@@ -16,13 +16,17 @@ at every supported width:
 """
 import sys
 
-sys.path.insert(0, r"C:\Users\justc\OneDrive\Desktop\SNIper\HookIP")
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 getattr(sys.stdout, "reconfigure", lambda **k: None)(
     encoding="utf-8", errors="replace")
 
 import tkinter as tk                                      # noqa: E402
 import time                                               # noqa: E402
 
+from _sandbox import isolate_app_dir as _isolate_app_dir  # noqa: E402
+
+_isolate_app_dir("diag_row_layout")   # App() must never read the REAL settings
 from hookip import app as appmod, diagui                  # noqa: E402
 
 FAILED = []
@@ -244,6 +248,26 @@ if lbl is not None and canvas is not None:
         check("the update result label re-wraps with the form",
               _after != 520 or _before != 520,
               f"wrap {_before} -> {_after}")
+
+    # THE EXCLUSIONS COUNT HAD wraplength=520 BAKED IN. The count sentence
+    # measures 565 px at 8 pt, so a 520 wrap broke it onto TWO lines (32 px
+    # tall) at 1000 px AND at the default 820 px, while the row had room
+    # for ONE (the unwrapped height is 19 px). It is packed fill="x", so
+    # its own row is the right measure.
+    _xc = getattr(win, "excl_count", None)
+    if _xc is not None:
+        _xc.configure(
+            text="142 exclusion patterns parsed from your list; * and ? "
+                 "are wildcards and a bare domain also covers subdomains.")
+        root.geometry("1000x700")
+        settle_quiet(root)
+        win._reapply_layouts()
+        settle_quiet(root)
+        _w_now = int(float(_xc.cget("wraplength")))
+        _h_now = int(_xc.winfo_height())
+        check("the exclusions count is ONE line when the row has room",
+              _w_now > 520 and _h_now <= 22,
+              f"wrap {_w_now} h {_h_now}")
 
 # ---- section headers must not crowd the block above them -------------
 # With pady=0 a header sat flush against the previous block (measured:

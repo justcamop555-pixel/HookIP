@@ -722,8 +722,13 @@ with mock.patch.object(vpndetect.subprocess, "run",
                        lambda *a, **k: types.SimpleNamespace(
                            returncode=0, stdout=_vendor_down, stderr="")):
     _vend2 = vpndetect._vendor_adapter_up()
+# An APIPA address means the adapter is NOT a live tunnel. It is still
+# EVIDENCE that the VPN is installed — that is what makes "installed but
+# not connected" reportable — so the answer is (name, up=False), never
+# None and never True. (None here would silently drop the very fact the
+# Diagnostics tab needs: this machine HAS that VPN.)
 check("vpn: an APIPA (media disconnected) adapter is not claimed up",
-      _vend2 is None, str(_vend2))
+      _vend2 is not None and _vend2[1] is False, str(_vend2))
 # an unreadable WARP status does not hide a presence-only answer either
 st = reg_detect(("nordvpn.exe", "warp-svc.exe"), {"warp-cli": None}, {})
 check("unreadable warp does not hide nordvpn presence answer",
@@ -785,12 +790,14 @@ check("tailscale trailing offline token still reads as disconnected",
       st is not None and st["connected"] is False, str(st))
 
 # ---- installed(): registry-based, sees CLOSED-and-stopped VPNs ---------
-def make_fake_winreg(uninstall, services):
+def make_fake_winreg(uninstall, services, ras_profiles=None):
     """A fake winreg module. `uninstall` maps hive->list of uninstall
     entries: (key_name, display_name) pairs; `services` maps
-    hive->list of service-key name strings. Note OpenKey's first arg is
-    the PARENT key object for subkey opens (not a hive) — the fake
-    tracks the parent context on each key."""
+    hive->list of service-key name strings; `ras_profiles` maps
+    hive->list of Windows VPN provider/profile names (RasMan Profiles).
+    Note OpenKey's first arg is the PARENT key object for subkey opens
+    (not a hive) - the fake tracks the parent context on each key."""
+    ras_profiles = ras_profiles or {}
     class FakeKey:
         def __init__(self, subs, display=None, pairs=None):
             self._subs = subs           # names for EnumKey
@@ -817,6 +824,13 @@ def make_fake_winreg(uninstall, services):
         if path.endswith("Uninstall"):
             return FakeKey([n for n, _ in uninstall.get(hive, [])],
                            pairs=uninstall.get(hive, []))
+        if path.endswith("Profiles"):
+            # Windows' own VPN profiles (RasMan). Absent unless a test
+            # asks for them: a real machine without a VPN has either
+            # none or only the Microsoft-shipped providers.
+            if not ras_profiles.get(hive):
+                raise OSError("no Profiles key")
+            return FakeKey(ras_profiles.get(hive, []))
         if "Services" in path:
             return FakeKey(services.get(hive, []))
         return FakeKey([])
@@ -1022,12 +1036,12 @@ check("confirmable VPN: adapter evidence survives a missing CLI",
 
 # installed(): the old PIA marker matched 'Olympia-...' by substring
 with mock.patch.object(vpndetect, "_registry_strings",
-                       lambda: ({"olympia tools"}, set())):
+                       lambda: ({"olympia tools"}, set(), 0)):
     names = vpndetect.installed(force=True)
 check("installed: PIA does not match an Olympia DisplayName",
       "Private Internet Access" not in names, str(names))
 with mock.patch.object(vpndetect, "_registry_strings",
-                       lambda: ({"olympia tools"}, {"pia"})):
+                       lambda: ({"olympia tools"}, {"pia"}, 0)):
     names = vpndetect.installed(force=True)
 check("installed: the exact PIA service name IS detected",
       "Private Internet Access" in names, str(names))
@@ -1055,6 +1069,192 @@ def test_native_process_enum():
 
 
 test_native_process_enum()
+
+
+# ---- VPN DETECTION COVERAGE: the adapters users actually have ---------
+def vendor(ipconfig):
+    return vpndetect._vendor_adapter_up(ipconfig)
+
+
+# WINDOWS' OWN VPN (IKEv2/L2TP/PPTP/SSTP): the adapter is called
+# "WAN Miniport (IKEv2)" — no vendor name, no "VPN" word, so the old
+# keyword list missed every built-in Windows VPN.
+WIN_IKEV2 = """Windows IP Configuration
+
+PPP adapter VPN Corp:
+
+   Connection-specific DNS Suffix  . :
+   IPv4 Address. . . . . . . . . . . : 10.8.0.6
+   Subnet Mask . . . . . . . . . . . : 255.255.255.255
+"""
+WIN_IKEV2_DESC = """Windows IP Configuration
+
+Unknown adapter WAN Miniport (IKEv2):
+
+   Connection-specific DNS Suffix  . :
+   Description . . . . . . . . . . . : WAN Miniport (IKEv2)
+   IPv4 Address. . . . . . . . . . . : 10.8.0.6
+"""
+check("adapter: a 'VPN ...' connection name is detected",
+      vendor(WIN_IKEV2) == ("Vpn Corp", True), str(vendor(WIN_IKEV2)))
+check("adapter: a 'WAN Miniport (IKEv2)' description is detected",
+      vendor(WIN_IKEV2_DESC) is not None, str(vendor(WIN_IKEV2_DESC)))
+
+# The one name that beats every vendor list: "VPN" spelled on the adapter.
+CORP_VPN = """Windows IP Configuration
+
+Ethernet adapter Corporate VPN:
+
+   Media State . . . . . . . . . . . : Media disconnected
+   Connection-specific DNS Suffix  . :
+"""
+check("adapter: an installed-idle 'Corporate VPN' is reported as INSTALLED",
+      vendor(CORP_VPN) == ("Corporate Vpn", False), str(vendor(CORP_VPN)))
+
+# A user-made tunnel with a generic Windows name ("MyConnection") is still
+# recognised through the WAN Miniport DESCRIPTION.
+RENAMED = """Windows IP Configuration
+
+Unknown adapter MyConnection:
+
+   Connection-specific DNS Suffix  . :
+   Description . . . . . . . . . . . : WAN Miniport (L2TP)
+   Media State . . . . . . . . . . . : Media disconnected
+   Comment . . . . . . . . . . . . . : WAN Miniport (L2TP)
+"""
+check("adapter: a RENAMED connection is found via its WAN Miniport type",
+      vendor(RENAMED) == ("Myconnection", False), str(vendor(RENAMED)))
+
+for name, up, why in (
+        ("Ethernet adapter Mullvad:", "10.64.0.2", True),
+        ("Ethernet adapter Tailscale:", "100.101.5.7", True),
+        ("OpenVPN Wintun adapter OpenVPN Wintun:", "10.8.0.2", True),
+        ("Ethernet adapter WireGuard:", "10.7.0.5", True),
+        ("Ethernet adapter NordLynx:", "10.5.0.2", True),
+        ("Ethernet adapter Windscribe:", "10.255.255.2", True),
+        ("Ethernet adapter ProtonVPN:", "10.2.0.2", True)):
+    dump = ("Windows IP Configuration\n\n" + name + "\n\n"
+            "   IPv4 Address. . . . . . . . . . . : " + up + "\n")
+    got = vendor(dump)
+    check(f"adapter: {name.split(' adapter ')[-1].rstrip(':')} detected",
+          got is not None and got[1] is True, str(got))
+
+# FALSE POSITIVES ARE WORSE THAN A MISS: Windows' own virtual adapters
+# match "tap-"/"vpn"-ish text but are NOT tunnels.
+for name in ("Microsoft Wi-Fi Direct Virtual Adapter",
+             "Microsoft Wi-Fi Direct Virtual Adapter #2",
+             "Teredo Tunneling Pseudo-Interface",
+             "isatap.{1234}",
+             "vEthernet (Default Switch)",
+             "Ethernet adapter Ethernet"):
+    dump = ("Windows IP Configuration\n\n" + name + ":\n\n"
+            "   IPv4 Address. . . . . . . . . . . : 192.168.1.9\n")
+    check(f"adapter: '{name[:34]}' is NOT reported as a VPN",
+          vendor(dump) is None, str(vendor(dump)))
+
+# A disconnected adapter must never read as UP, and a live one never as
+# DOWN — the same parser answers both questions.
+MEDIA_DISCONNECTED = """Windows IP Configuration
+
+Ethernet adapter Corporate VPN:
+
+   Media State . . . . . . . . . . . : Media disconnected
+   Autoconfiguration Enabled . . . . : Yes
+"""
+check("adapter: 'Media disconnected' is DOWN even in a VPN block",
+      vendor(MEDIA_DISCONNECTED) == ("Corporate Vpn", False),
+      str(vendor(MEDIA_DISCONNECTED)))
+
+UNINSTALL_HKLM = 0x80000002
+# installed(): a machine whose only evidence is a Windows phonebook
+# entry. Point %APPDATA%/%PROGRAMDATA% at an empty temp dir so the REAL
+# user's VPN connections never decide a check.
+_pbk_tmp = tempfile.mkdtemp(prefix="hookip_vpn_pbk_")
+_pbk_env = {"APPDATA": _pbk_tmp, "PROGRAMDATA": _pbk_tmp}
+with mock.patch.dict(os.environ, _pbk_env), \
+        mock.patch.dict(sys.modules, {"winreg": make_fake_winreg(
+            {}, {}, {UNINSTALL_HKLM: ["kbwrapib"]})}):
+    names = vpndetect.installed(force=True)
+check("installed: no Windows phonebook -> no Windows VPN claimed",
+      names == [], str(names))
+
+import shutil as _pbk_shutil   # noqa: E402 - local helper, cleaned up below
+# The REAL format: a .pbk is an INI list; only sections that declare a
+# VPN (VPN=1 or a VpnStrategy) count — a dial-up/PPPoE entry does not.
+_pbk_dir = os.path.join(_pbk_tmp, "Microsoft", "Network", "Connections", "Pbk")
+os.makedirs(_pbk_dir, exist_ok=True)
+with open(os.path.join(_pbk_dir, "rasphone.pbk"), "w", encoding="utf-8") as f:
+    f.write("[Corp VPN]\r\nEncoding=1\r\nType=2\r\n"
+            "VPN=1\r\nVpnStrategy=5\r\nPhoneNumber=corp.example.com\r\n\r\n"
+            "[Dialup]\r\nType=0\r\nPhoneNumber=5551234\r\n\r\n"
+            "[PPPoE]\r\nType=5\r\nPhoneNumber=\r\n")
+with mock.patch.dict(os.environ, _pbk_env), \
+        mock.patch.dict(sys.modules, {"winreg": make_fake_winreg({}, {}, {})}):
+    names = vpndetect.installed(force=True)
+check("installed: a Windows phonebook VPN connection IS detected",
+      names == ["Windows VPN (built-in)"], str(names))
+_pbk_shutil.rmtree(_pbk_tmp, ignore_errors=True)
+
+with mock.patch.dict(sys.modules, {"winreg": make_fake_winreg(
+        {UNINSTALL_HKLM: [("ws", "Windscribe")]}, {})}):
+    names = vpndetect.installed(force=True)
+check("installed: vendors the adapter scan knows are named, not 'none'",
+      names == ["Windscribe"], str(names))
+
+# ---- FALSE POSITIVES the sweep found (each one was MEASURED) -----------
+# 1. "WAN Miniport (PPPOE)" is a broadband session and "(Modem)" is a
+#    phone line: Windows files both under the same prefix as the VPN
+#    types, and the PPPoE one was reported as a live tunnel.
+for _bad in ("PPPOE", "Modem"):
+    _dump = ("Windows IP Configuration\n\nPPP adapter Link:\n\n"
+             "   Description . . . . . . . . . . . : WAN Miniport (" + _bad + ")\n"
+             "   IPv4 Address. . . . . . . . . . . : 100.64.1.9\n")
+    check(f"adapter: WAN Miniport ({_bad}) is NOT a VPN tunnel",
+          vendor(_dump) is None, str(vendor(_dump)))
+
+# 2. A Docker network named "vpn" made the Hyper-V switch look like a
+#    live tunnel (the driver DESCRIPTION carried the match).
+_HYPERV_DOCKER = """Windows IP Configuration
+
+Ethernet adapter vEthernet (DockerVPN network):
+
+   Description . . . . . . . . . . . : Hyper-V Virtual Ethernet Adapter
+   IPv4 Address. . . . . . . . . . . : 172.18.0.1
+"""
+check("adapter: a vEthernet switch named '...VPN...' is NOT a tunnel",
+      vendor(_HYPERV_DOCKER) is None, str(vendor(_HYPERV_DOCKER)))
+
+# 3. An idle VPN listed ABOVE a live one used to win ("installed, not
+#    connected" while a tunnel was up).
+_IDLE_THEN_LIVE = """Windows IP Configuration
+
+Ethernet adapter Corporate VPN:
+
+   Media State . . . . . . . . . . . : Media disconnected
+
+PPP adapter Office:
+
+   Description . . . . . . . . . . . : WAN Miniport (IKEv2)
+   IPv4 Address. . . . . . . . . . . : 10.8.0.6
+"""
+check("adapter: a LIVE tunnel wins over an idle one listed first",
+      vendor(_IDLE_THEN_LIVE) == ("Office", True), str(vendor(_IDLE_THEN_LIVE)))
+
+# 4. The pill showed the raw header, colon included ("Ivpn: — not ...").
+check("adapter name: the header colon is not part of the name",
+      vpndetect._adapter_name("ethernet adapter ivpn:") == "Ivpn",
+      vpndetect._adapter_name("ethernet adapter ivpn:"))
+
+# 5. A connection RENAMED to anything keeps its type in the description.
+_RENAMED_DOWN = """Windows IP Configuration
+
+PPP adapter Office:
+
+   Description . . . . . . . . . . . : WAN Miniport (L2TP)
+   Media State . . . . . . . . . . . : Media disconnected
+"""
+check("adapter: a renamed connection still reports INSTALLED when down",
+      vendor(_RENAMED_DOWN) == ("Office", False), str(vendor(_RENAMED_DOWN)))
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

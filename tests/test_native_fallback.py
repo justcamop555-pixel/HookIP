@@ -58,6 +58,26 @@ REC_BIG = make_hello(pad=6000)
 STRATEGIES = ("smart", "chunk", "random", "coarse")
 
 
+def make_hello_late_sni(host="www.example.com", pad=4000):
+    """A padded hello whose SNI sits AFTER the padding.
+
+    That is the shape that makes the 'random' strategy draw hundreds of
+    pieces: its randomised prefix runs from offset 0 through the END of
+    the hostname, so a late hostname puts the whole padding in that range.
+    """
+    sn = host.encode()
+    ext_sni = (b"\x00\x00" + struct.pack(">H", len(sn) + 5)
+               + struct.pack(">H", len(sn) + 3) + b"\x00"
+               + struct.pack(">H", len(sn)) + sn)
+    pad_ext = b"\x00\x15" + struct.pack(">H", pad) + b"\x00" * pad
+    exts = pad_ext + ext_sni
+    body = (b"\x01\x00\x00\x00\x03\x03" + b"\x11" * 32
+            + b"\x20" + b"\x22" * 32 + b"\x00\x04\x13\x01\x13\x02"
+            + b"\x01\x00" + struct.pack(">H", len(exts)) + exts)
+    body = b"\x01" + len(body).to_bytes(3, "big") + body[4:]
+    return b"\x16\x03\x01" + struct.pack(">H", len(body)) + body
+
+
 def main():
     available = native.available()
     print(f"# native helper: {'loaded (' + str(len(native.api_report()['present'])) + ' exports)' if available else 'NOT available - fallback-only run'}")
@@ -320,6 +340,22 @@ def main():
                       and len(got[1]) <= hotpath.MAX_PLAN_PARTS))
             check(f"combine: the helper's '{strat}' plan is lossless",
                   ok, "None" if got is None else f"{len(got[1] or [])} pieces")
+        # A NATIVE PLAN OVER THE PIECE BOUND IS COUNTED, NOT JUST DROPPED.
+        # fragment() refuses a native plan above hotpath.MAX_PLAN_PARTS and
+        # re-plans in Python; without a counter the Diagnostics row's
+        # "too fragmented" line could never appear (its only other recorder
+        # lived in hotpath.plan(), which has no caller on the connection path
+        # any more). The late-SNI padded hello guarantees a plan above the
+        # bound even on a weak tier (4-byte floor -> >1000 pieces).
+        late = make_hello_late_sni(pad=4000)
+        native.reset_fallback_counters()
+        late_parts = tlsfrag.fragment(late, "random", 2)
+        late_report = native.fallback_report()
+        check("combine: an over-bound native plan is counted as too "
+              "fragmented",
+              late_report.get("too fragmented", 0) >= 1
+              and b"".join(late_parts) == late,
+              str(late_report))
 
     # ---- 5. no wrapper claims to be wired when nothing calls it ------
     # Every entry in _API_MAP needs a Python wrapper, and every wrapper in
@@ -493,6 +529,142 @@ def main():
     if available:
         check("routing: the default piece size still uses the helper",
               tlsfrag.native_plan_strategy(REC, "smart", 2) is not None, "")
+
+    # ---- 11. a DECLINE is not a REJECTION -----------------------------
+    # The combined planner answers 0 for two different things: "this is
+    # not a ClientHello" and "I parsed it but will not plan it" (no SNI,
+    # a zero-length host_name). The bridge called BOTH "rejected the
+    # record", so an ordinary IP-literal host or ECH-only client reported
+    # a broken record on every connection and the Diagnostics row pointed
+    # at a fault that was never there. The parse left in the struct is
+    # what tells them apart.
+    def _no_sni_hello():
+        """A structurally valid ClientHello with NO server_name ext."""
+        exts = b"\x00\x2b\x00\x03\x02\x03\x04"     # supported_versions
+        body = (b"\x01\x00\x00\x00\x03\x03" + b"\x11" * 32
+                + b"\x20" + b"\x22" * 32
+                + b"\x00\x04\x13\x01\x13\x02"
+                + b"\x01\x00" + struct.pack(">H", len(exts)) + exts)
+        body = b"\x01" + len(body).to_bytes(3, "big") + body[4:]
+        return b"\x16\x03\x01" + struct.pack(">H", len(body)) + body
+
+    _ns = _no_sni_hello()
+    native.reset_fallback_counters()
+    _got_ns = native.plan_any_strategy(_ns, 0, 2)
+    check("decline: a no-SNI hello is answered with no plan",
+          _got_ns is None or _got_ns[1] is None, str(_got_ns))
+    check("decline: a no-SNI hello is NOT counted as a rejected record",
+          native.fallback_report().get("rejected", 0) == 0,
+          str(native.fallback_report()))
+    check("decline: a no-SNI hello is counted as 'no sni'",
+          native.fallback_report().get("no sni", 0) == 1,
+          str(native.fallback_report()))
+    check("decline: a no-SNI decline is NOT a fault",
+          native.faults() == 0, str(native.faults()))
+
+    # A record that is NOT a ClientHello at all stays a rejection: the
+    # parser zeroes the struct it hands back, which is the signal the
+    # bridge uses to tell the two apart.
+    native.reset_fallback_counters()
+    _got_junk = native.plan_any_strategy(b"not a tls record at all", 0, 2)
+    check("decline: a non-ClientHello is still 'rejected'",
+          _got_junk is None
+          and native.fallback_report().get("rejected", 0) == 1,
+          str(native.fallback_report()))
+
+    # An empty record is a REAL input (fragment() returns [b''] for it),
+    # and it must say so instead of leaving the Diagnostics row blank.
+    native.reset_fallback_counters()
+    _got_empty = native.plan_any_strategy(b"", 0, 2)
+    check("decline: an empty record is counted, not silent",
+          _got_empty is None
+          and native.fallback_report().get("empty input", 0) == 1,
+          str(native.fallback_report()))
+
+    # ---- 10. the PYTHON planner's own defensive contract --------------
+    # python_fragment_plan documents "never raises on a bad argument: a
+    # planning failure is a None". It used to read info["sni_start"]
+    # directly - a dict without the key raised KeyError straight out of the
+    # FALLBACK path - and it trusted a reversed range (start > end): then
+    # hotpath.smart_plan emitted an overlapping prefix (0..start) and a
+    # suffix (end..len) and the pieces NO LONGER JOINED to the record
+    # (measured: a 480-byte hello came back as 490 bytes, ten bytes
+    # duplicated onto the wire). Our own parsers always emit a valid range
+    # or None; this pins the defensive edge for a caller-built dict.
+    _info = tlsfrag.parse_client_hello(REC)
+    _bad_infos = {
+        "missing sni": {"total": len(REC)},
+        "missing end": {"total": len(REC), "sni_start": _info["sni_start"]},
+        "reversed": {"total": len(REC), "sni_start": 70, "sni_end": 60},
+        "end past total": {"total": len(REC), "sni_start": 61,
+                           "sni_end": len(REC) + 50},
+        "negative": {"total": len(REC), "sni_start": -5, "sni_end": 60},
+        "non-int": {"total": len(REC), "sni_start": "x", "sni_end": "y"},
+    }
+    _raised = []
+    _lossy = []
+    for _label, _inf in _bad_infos.items():
+        for _strat in STRATEGIES:
+            try:
+                _p = tlsfrag.python_fragment_plan(REC, _strat, _inf, 2)
+            except Exception as _exc:   # noqa: BLE001
+                _raised.append((_label, _strat, type(_exc).__name__))
+                continue
+            if _p is not None and b"".join(_p) != REC:
+                _lossy.append((_label, _strat, sum(map(len, _p)), len(REC)))
+    check("fallback plan: a malformed parse never raises",
+          not _raised, str(_raised[:3]))
+    check("fallback plan: a malformed parse never yields a lossy plan",
+          not _lossy, str(_lossy[:3]))
+    check("fallback plan: a reversed SNI range is REFUSED, not planned",
+          tlsfrag.python_fragment_plan(
+              REC, "smart",
+              {"total": len(REC), "sni_start": 70, "sni_end": 60}, 2) is None,
+          "")
+    # the valid parse still plans normally after the validation
+    _ok_plan = tlsfrag.python_fragment_plan(REC, "smart", _info, 2)
+    check("fallback plan: a valid parse still plans (lossless)",
+          _ok_plan is not None and b"".join(_ok_plan) == REC, "")
+
+    # ---- 11. a REJECTED native answer must say WHY on the hot path ----
+    # plan_any_strategy is the ONE planner the proxy calls on every
+    # connection. Its four "the answer is wrong" branches called _fault()
+    # and returned None WITHOUT a fallback note, so - unlike plan_smart,
+    # fragment_chunk and plan_under_load, which all pair _fault with
+    # _note_fallback("invalid native answer") - the Diagnostics row showed
+    # no reason and no fallback count when the helper answered nonsense on
+    # the live path: the worst place to be blind.
+    class _LyingHelper:
+        """Answers rc=2 with a zero-length first piece (not lossless)."""
+
+        def hookip_plan_strategy(self, sid, buf, n, partial, chunk, infop,
+                                 offs, lens, cap):
+            info = infop._obj
+            info.total = len(buf)
+            info.sni_start = 0
+            info.sni_end = 0
+            info.has_sni = 0
+            offs[0] = 0
+            lens[0] = 0
+            offs[1] = 0
+            lens[1] = len(buf)
+            return 2
+
+    _real_load = native._load
+    native.reset_refusal()
+    native.reset_fallback_counters()
+    native._load = lambda: _LyingHelper()
+    try:
+        _bad = native.plan_any_strategy(REC, 0, 2)
+        _report = dict(native.fallback_report())
+    finally:
+        native._load = _real_load
+        native.reset_refusal()
+        native.reset_fallback_counters()
+    check("hot path: a lossy native strategy plan is refused",
+          _bad is None, str(_bad))
+    check("hot path: the refusal records the fallback kind",
+          _report.get("invalid native answer", 0) == 1, str(_report))
 
     passed = sum(1 for _n, ok in RESULTS if ok)
     print(f"\nSummary: {passed}/{len(RESULTS)} passed")

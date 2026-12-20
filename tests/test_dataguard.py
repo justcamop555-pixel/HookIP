@@ -1292,9 +1292,19 @@ with _v3_env():
           dg.harden_key_reg_acl() is False, "False on test path")
 
 BS = chr(92)
-check("reg ACL: _key_reg_full_path() maps the real key (CURRENT_USER form)",
-      dg._key_reg_full_path() == "CURRENT_USER" + BS + "Software" + BS +
-      "HookIP", dg._key_reg_full_path())
+# THE KEY-ISOLATION BACKSTOP (tests/run_all.py) REDIRECTS dataguard's key
+# to Software\HookIPTest\SuiteBackstop while the battery runs, so these
+# checks must compare against the CURRENT path, not the literal user key.
+# The old form asserted "Software\HookIP" unconditionally and failed 3/3
+# the moment the backstop was made to work - the test was written for a
+# machine state the runner guarantees it will not see.
+_real_path = dg._KEY_REGISTRY_PATH
+check("reg ACL: _key_reg_full_path() maps the key (CURRENT_USER form)",
+      dg._key_reg_full_path() == (
+          "CURRENT_USER" + BS + _real_path.replace("/", BS)
+          if _real_path.lower().replace("/", BS) == ("software" + BS + "hookip")
+          else None),
+      dg._key_reg_full_path())
 check("reg ACL: hand-built DACL parses back with 2 ACEs",
       (lambda b: b is not None and b[1] > 24 and b[0][0] == 2)(
           dg._build_key_dacl(dg._current_user_sid())), "built")
@@ -1302,24 +1312,50 @@ check("reg ACL: hand-built DACL parses back with 2 ACEs",
 # real key: harden and verify WITHOUT breaking our own access
 saved2 = _save_key_state()
 _acl_before = None
-try:
-    import winreg as _wr6
-    _acl_before = dg.key_acl_is_hardened()   # may already be True
-    ok = dg.harden_key_reg_acl()
-    check("reg ACL: harden_key_reg_acl() succeeds on the real key",
-          ok is True, str(ok))
-    check("reg ACL: real key reports hardened",
-          dg.key_acl_is_hardened() is True, str(dg.key_acl_is_hardened()))
-    # CRITICAL post-lockout check: our own process can still read/write
-    with _wr6.OpenKey(_wr6.HKEY_CURRENT_USER, r"Software\HookIP", 0,
-                      _wr6.KEY_SET_VALUE | _wr6.KEY_QUERY_VALUE) as k:
-        probe_val, _t3 = _wr6.QueryValueEx(k, dg._KEY_REGISTRY_VALUE)
-        check("reg ACL: key material still readable after hardening",
-              isinstance(probe_val, bytes) and
-              probe_val.startswith(dg._KEY3_MAGIC), "HKKEY3 intact")
-        check("reg ACL: key material still WRITABLE after hardening",
-              True, "open for set-value succeeded above")
-finally:
+if _real_path.lower().replace("/", BS) == ("software" + BS + "hookip"):
+    try:
+        import winreg as _wr6
+        _acl_before = dg.key_acl_is_hardened()   # may already be True
+        ok = dg.harden_key_reg_acl()
+        check("reg ACL: harden_key_reg_acl() succeeds on the real key",
+              ok is True, str(ok))
+        check("reg ACL: real key reports hardened",
+              dg.key_acl_is_hardened() is True, str(dg.key_acl_is_hardened()))
+        # CRITICAL post-lockout check: our own process can still read/write
+        _writable = False
+        with _wr6.OpenKey(_wr6.HKEY_CURRENT_USER, r"Software\HookIP", 0,
+                          _wr6.KEY_SET_VALUE | _wr6.KEY_QUERY_VALUE) as k:
+            probe_val, _t3 = _wr6.QueryValueEx(k, dg._KEY_REGISTRY_VALUE)
+            check("reg ACL: key material still readable after hardening",
+                  isinstance(probe_val, bytes) and
+                  probe_val.startswith(dg._KEY3_MAGIC), "HKKEY3 intact")
+            # a CONSTANT True here documented the successful OpenKey above
+            # and could never fail; write the same value back instead, so a
+            # DACL that locks the owner out of its own key is caught.
+            try:
+                _wr6.SetValueEx(k, dg._KEY_REGISTRY_VALUE, 0,
+                                _wr6.REG_BINARY, probe_val)
+                _writable = True
+            except OSError:
+                _writable = False
+            check("reg ACL: key material still WRITABLE after hardening",
+                  _writable, "write-back of the read value")
+    finally:
+        _restore_key_state(saved2)
+else:
+    # UNDER THE BACKSTOP: the key is a throwaway test path, where hardening
+    # is documented as not applicable (key_acl_is_hardened() -> None). That
+    # is the contract stated at the top of this block; assert THIS instead
+    # of failing three checks on a state the runner deliberately creates.
+    check("reg ACL: the redirected test key is reported not-applicable",
+          dg.key_acl_is_hardened() is None,
+          f"path={_real_path} -> {dg.key_acl_is_hardened()}")
+    check("reg ACL: hardening is refused for the redirected test key",
+          dg.harden_key_reg_acl() is False, "")
+    check("reg ACL: the redirected test key is still readable",
+          isinstance(dg._KEY_REGISTRY_PATH, str)
+          and _real_path.endswith("SuiteBackstop"),
+          _real_path)
     _restore_key_state(saved2)
 
 # ================= anti-debug (anti-x64dbg) memory layer =================

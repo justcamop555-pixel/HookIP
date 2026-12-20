@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-REPO = r"C:\Users\justc\OneDrive\Desktop\SNIper\HookIP"
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 getattr(sys.stdout, "reconfigure", lambda **k: None)(
     encoding="utf-8", errors="replace")
@@ -26,6 +26,9 @@ getattr(sys.stdout, "reconfigure", lambda **k: None)(
 import tkinter as tk                                        # noqa: E402
 
 from hookip import app as appmod, config, diagupload       # noqa: E402
+
+from _sandbox import stub_update_check as _stub_update_check  # noqa: E402
+_stub_update_check()   # no real GitHub call from the 6 s quiet check
 
 _pass = _fail = 0
 
