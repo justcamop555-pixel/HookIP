@@ -89,14 +89,28 @@ def _cut_points(k):
     return sorted(slots[:max(0, min(k, len(slots)))])
 
 
-def pieces(k, host=HOST):
+def _pieces_py(k, host=HOST):
     """The hostname cut at the first k positions - the pieces the filter
     gets to see. ''.join(pieces(k)) is always `host`."""
     cuts = [0] + _cut_points(k) + [len(host)]
     return [host[a:b] for a, b in zip(cuts, cuts[1:]) if b > a]
 
 
-def caption(frac):
+def pieces(k, host=HOST):
+    """Rust-served pieces with the pure-Python implementation as fallback."""
+    if isinstance(k, int) and isinstance(host, str):
+        try:
+            from . import rustcore
+            if rustcore.available():
+                got = rustcore.ascii_pieces(k, host)
+                if isinstance(got, list):
+                    return got
+        except Exception:      # noqa: BLE001 - Rust core is optional
+            pass
+    return _pieces_py(k, host)
+
+
+def _caption_py(frac):
     """What the start is doing, in plain words."""
     if frac < 0.22:
         return "reading the ClientHello"
@@ -109,7 +123,23 @@ def caption(frac):
     return "ready - fragmented handshakes on"
 
 
-def detail(frac, extra=None):
+def caption(frac):
+    """Rust-served caption with the pure-Python implementation as fallback."""
+    # Coerce only real numbers in Rust: `float("0.5")` would make a string
+    # succeed through the DLL while the Python fallback raises TypeError.
+    if isinstance(frac, (int, float)):
+        try:
+            from . import rustcore
+            if rustcore.available():
+                got = rustcore.ascii_caption(frac)
+                if isinstance(got, str):
+                    return got
+        except Exception:      # noqa: BLE001 - Rust core is optional
+            pass
+    return _caption_py(frac)
+
+
+def _detail_py(frac, extra=None):
     """WHAT the caption is doing, with the exact step.
 
     The caption alone ("opening the tunnel") says nothing about progress,
@@ -146,6 +176,21 @@ def detail(frac, extra=None):
         return note[:DETAIL_ROOM]
     keep = max(0, room - min(len(note), room // 2))
     return (stage[:keep].rstrip() + joiner + note)[:DETAIL_ROOM]
+
+
+def detail(frac, extra=None):
+    """Rust-served detail with the pure-Python implementation as fallback."""
+    if isinstance(frac, (int, float)):
+        try:
+            from . import rustcore
+            if rustcore.available():
+                note = str(extra or "")
+                got = rustcore.ascii_detail(frac, note)
+                if isinstance(got, str):
+                    return got
+        except Exception:      # noqa: BLE001 - Rust core is optional
+            pass
+    return _detail_py(frac, extra)
 
 
 DETAIL_ROOM = WIDTH - 13      # "    " indent + the stage column
@@ -185,8 +230,23 @@ def _stage_frac(frac):
     return lo + (hi - lo) * (seg - k)
 
 
-def render(step, host=HOST, extra=None):
+def _display_host(host):
+    """Sanitize line-breaking/control chars without changing char count.
+
+    The frame contract is exactly WIDTH x HEIGHT lines; a raw CR/LF or
+    Unicode line separator in a host name would otherwise break the box.
+    Spaces keep the cut offsets and piece join identical."""
+    if not isinstance(host, str):
+        return host
+    return "".join(
+        " " if (ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f
+                or c in "\u2028\u2029") else c
+        for c in host)
+
+
+def _render_py(step, host=HOST, extra=None):
     """One frame of the animation, ASCII only, exactly WIDTH x HEIGHT."""
+    host = _display_host(host)
     frac = max(0.0, min(1.0, step / float(FRAMES - 1)))
     # ONE BLADE PER FRAME. The spinner used to sit on the same blade for
     # whole slots, and during Start the overlay repaints that same step
@@ -194,7 +254,7 @@ def render(step, host=HOST, extra=None):
     # it read as frozen. A blade per step means every repaint shows motion.
     spin = "|/-\\"[int(step) % 4]
     cuts = _cuts_step(step, host)
-    _p = pieces(cuts, host)
+    _p = _pieces_py(cuts, host)
     if len(_p) <= 3:
         shown = " + ".join('"' + p + '"' for p in _p)
     else:
@@ -222,10 +282,25 @@ def render(step, host=HOST, extra=None):
         "  name    " + "|".join(_p)[:WIDTH - 10],
         "  filter  " + shown,
         "",
-        "  > " + caption(frac),
-        "    " + (detail(frac, extra) if frac < 1.0 else READY_DETAIL),
+        "  > " + _caption_py(frac),
+        "    " + (_detail_py(frac, extra) if frac < 1.0 else READY_DETAIL),
     ]
     out = [(ln[:WIDTH]).ljust(WIDTH) for ln in lines]
     while len(out) < HEIGHT:
         out.append(" " * WIDTH)
     return "\n".join(out[:HEIGHT])
+
+
+def render(step, host=HOST, extra=None):
+    """Rust-served frame with the pure-Python implementation as fallback."""
+    if isinstance(step, int) and isinstance(host, str):
+        try:
+            from . import rustcore
+            if rustcore.available():
+                note = str(extra or "")
+                got = rustcore.ascii_render(step, host, note)
+                if isinstance(got, str):
+                    return got
+        except Exception:      # noqa: BLE001 - Rust core is optional
+            pass
+    return _render_py(step, host, extra)

@@ -45,6 +45,27 @@ def _menu_event(cmd_id):
     return {MENU_SHOW: "show", MENU_TOGGLE: "toggle", MENU_EXIT: "exit",
             MENU_UPDATE: "update", MENU_RESTORE: "restore"}.get(cmd_id)
 
+_POSTMESSAGE = _user32.PostMessageW
+_POSTMESSAGE.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                         wintypes.LPARAM]
+_POSTMESSAGE.restype = wintypes.BOOL
+
+
+def _wake_tray(tray):
+    """Wake the Tk thread so it drains a tray event NOW.
+
+    The tray thread never touches Tk; the app's wake hook posts one
+    WM_NULL to the Tk window's cached HWND (pure Win32). Best effort: a
+    tray with no wake hook, or a closed window, still gets the event on
+    the next _pump_tick (<= 500 ms while stopped)."""
+    try:
+        wake = getattr(tray, "_wake", None)
+        if callable(wake):
+            wake()
+    except Exception:      # noqa: BLE001 - a wake is an optimisation only
+        pass
+
+
 _user32.CreatePopupMenu.restype = wintypes.HMENU
 _user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT,
                                 ctypes.c_size_t, wintypes.LPCWSTR]
@@ -106,16 +127,20 @@ class POINT(ctypes.Structure):
 def _load_app_icon():
     """hIcon for the tray: the packaged exe's own icon resource, or the
     project's hookip.ico when running from source."""
-    try:
-        _shell32.ExtractIconExW.restype = wintypes.UINT
-        _shell32.ExtractIconExW.argtypes = [wintypes.LPCWSTR, ctypes.c_int,
-                                            ctypes.POINTER(wintypes.HICON),
-                                            ctypes.POINTER(wintypes.HICON), wintypes.UINT]
-        big = wintypes.HICON()
-        if _shell32.ExtractIconExW(sys.executable, 0, None, ctypes.byref(big), 1) and big.value:
-            return big.value
-    except Exception:
-        pass
+    # ONLY a frozen exe embeds HookIP's icon. In a source run sys.executable
+    # is python.exe, so ExtractIconExW happily returned PYTHON's icon for
+    # the HookIP tray; source runs use the project .ico below instead.
+    if getattr(sys, "frozen", False):
+        try:
+            _shell32.ExtractIconExW.restype = wintypes.UINT
+            _shell32.ExtractIconExW.argtypes = [wintypes.LPCWSTR, ctypes.c_int,
+                                                ctypes.POINTER(wintypes.HICON),
+                                                ctypes.POINTER(wintypes.HICON), wintypes.UINT]
+            big = wintypes.HICON()
+            if _shell32.ExtractIconExW(sys.executable, 0, None, ctypes.byref(big), 1) and big.value:
+                return big.value
+        except Exception:
+            pass
     try:
         proj = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         paths = [os.path.join(proj, "assets", "hookip.ico"),
@@ -138,6 +163,18 @@ def _load_app_icon():
                 return h
     except Exception:
         pass
+    # NEVER return None to NIM_ADD: without NIF_ICON the shell can create a
+    # tray slot with no visible image (the "tray icon does not show" report
+    # on a machine whose ico/exe resource could not be loaded). A generic
+    # system icon is worse than HookIP's but better than an invisible tray.
+    try:
+        _user32.LoadIconW.restype = wintypes.HICON
+        _user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+        fallback = _user32.LoadIconW(None, ctypes.c_void_p(32512))  # IDI_APPLICATION
+        if fallback:
+            return fallback
+    except Exception:
+        pass
     return None
 
 
@@ -153,7 +190,7 @@ class TrayIcon:
     posted WM_NULL after (Raymond Chen's fix) makes it dismiss on the
     first outside click, every time."""
 
-    def __init__(self, title):
+    def __init__(self, title, wake=None):
         self.events = queue.Queue()
         self._title = title[:127]
         self._hicon = _load_app_icon()
@@ -164,16 +201,36 @@ class TrayIcon:
         self._failed = False
         self._menu_running = False    # proxy running (menu label only)
         self._menu_starting = False   # two-phase Start in progress
+        # the app's wake hook (posts WM_NULL to its hidden wake window):
+        # a tray click must not wait for the next pump tick to be seen
+        self._wake = wake
+        self._class_name = ""         # registered class, freed at shutdown
+        self._stop_requested = False  # stop() called: start() must not revive
+        self._retry_active = False    # one background re-add retry at a time
+        self._retry_lock = threading.Lock()
 
     # -- public ------------------------------------------------------------
     def start(self):
-        if self._thread:
+        # ONE LIVE TRAY THREAD PER INSTANCE. A second start() while the
+        # thread is alive is a no-op; after stop() a fresh thread (and a
+        # fresh window, icon and class) is created. The old guard only
+        # looked at `self._thread`, which stop() never cleared - a
+        # restarted TrayIcon answered every start() with a dead thread and
+        # a dead window.
+        if self._stop_requested:
             return
+        th = self._thread
+        if th is not None and getattr(th, "is_alive", lambda: False)():
+            return
+        self._ready.clear()
         self._thread = threading.Thread(target=self._run, name="hookip-tray", daemon=True)
         self._thread.start()
         self._ready.wait(timeout=3)
 
     def stop(self):
+        # remember the request even when no thread is alive yet (a
+        # start()/stop() race must not leave a hidden icon behind)
+        self._stop_requested = True
         try:
             if self._hwnd:
                 # break an OPEN TRACK POPUP first: TrackPopupMenuEx runs a
@@ -198,6 +255,35 @@ class TrayIcon:
                 th.join(1.0)
             except RuntimeError:
                 pass                    # join from the thread itself
+        # THE ICON HANDLE IS OURS TO FREE: _load_app_icon() LoadImageW'd /
+        # ExtractIconExW'd it for the Shell_NotifyIconW calls and nothing
+        # ever destroyed it - one leaked HICON per TrayIcon. DestroyIcon
+        # after the message loop has ended and the icon was removed.
+        alive = th is not None and getattr(th, "is_alive", lambda: False)()
+        hicon = self._hicon
+        if hicon and not alive:
+            self._hicon = None
+            try:
+                _user32.DestroyIcon.argtypes = [wintypes.HICON]
+                _user32.DestroyIcon.restype = wintypes.BOOL
+                _user32.DestroyIcon(hicon)
+            except Exception:      # noqa: BLE001 - exit path
+                pass
+        if not alive:
+            # the thread is gone but the hidden window may still exist (the
+            # loop ended without WM_DESTROY, e.g. a stomped hwnd): destroy it
+            # here, and forget the class so the next start() gets a clean
+            # window. A thread still alive keeps its window: it is the one
+            # that owns the class.
+            hwnd, self._hwnd = self._hwnd, None
+            if hwnd:
+                try:
+                    _user32.DestroyWindow.argtypes = [wintypes.HWND]
+                    _user32.DestroyWindow.restype = wintypes.BOOL
+                    _user32.DestroyWindow(hwnd)
+                except Exception:      # noqa: BLE001 - exit path
+                    pass
+            self._class_name = ""
 
     def _after_add(self, ok):
         """Record an add attempt: _visible only on success, and a FAILED
@@ -211,19 +297,70 @@ class TrayIcon:
         elif self._failed:
             self._failed = False       # TaskbarCreated recovery
 
-    _READD_RETRIES = 3
+    _READD_RETRIES = 6
     _READD_DELAY = 1.5 # s between attempts; explorer finishing startup
 
+    def _start_readd_retry(self):
+        """Start ONE bounded background retry after an add failure.
+
+        A failed FIRST add (logon launch before the shell's tray is ready)
+        and a failed TaskbarCreated re-add both use this. Without it a
+        single failed NIM_ADD left the icon missing for the whole session:
+        TaskbarCreated had already been broadcast before HookIP started."""
+        with self._retry_lock:
+            if self._retry_active or self._stop_requested:
+                return
+            self._retry_active = True
+        def _run():
+            try:
+                self._retry_readd()
+            finally:
+                with self._retry_lock:
+                    self._retry_active = False
+        try:
+            threading.Thread(target=_run, name="hookip-tray-readd",
+                             daemon=True).start()
+        except Exception:
+            with self._retry_lock:
+                self._retry_active = False
+
+    def _readd(self):
+        """Restore the icon, tolerating 'already exists'.
+
+        Shell_NotifyIcon(NIM_ADD) returns FALSE when the same hWnd/uID is
+        already in the tray (measured on Windows 11). A duplicate
+        TaskbarCreated broadcast, or a transient NIM_MODIFY failure while
+        the icon is still alive, therefore used to mark a WORKING icon as
+        failed/unavailable: the app then refused to hide to tray and
+        stopped updating the tooltip. Try NIM_MODIFY when NIM_ADD says no;
+        that only succeeds when the shell really still knows the icon."""
+        if self._add():
+            self._after_add(True)
+            return True
+        if self._modify():
+            self._after_add(True)
+            return True
+        self._after_add(False)
+        return False
+
     def _retry_readd(self):
-        """Bounded background retry after a failed TaskbarCreated re-add.
+        """Bounded background retry after a failed add/re-add.
         Runs OFF the tray thread (Shell_NotifyIconW is thread-agnostic);
         every attempt records the same _after_add bookkeeping so a failed
         retry keeps the tray honestly marked unavailable, and a successful
         one clears the failed mark like the broadcast path does."""
         for _ in range(self._READD_RETRIES):
             time.sleep(self._READD_DELAY)
-            if self._after_add(self._add()):
+            if self._stop_requested:
+                # stop() ran while a TaskbarCreated retry was sleeping: an
+                # add here would re-create the icon after its window was
+                # destroyed - a ghost icon no click could reach
                 return
+            try:
+                if self._readd():
+                    return
+            except Exception:
+                self._failed = True
         # still no icon — _failed stays set (available() is honest)
 
     def set_menu_state(self, running, starting=False):
@@ -238,16 +375,36 @@ class TrayIcon:
 
     def set_tip(self, tip):
         self._title = tip[:127]
-        if self._visible and not self._modify():
+        if not self._visible:
+            # a failed initial add exhausted its first retry window (slow
+            # logon / explorer restart): a state change is a cheap cue to
+            # try again. Only once the tray thread is really up (ready)
+            # and still owns a window; stop() or another retry suppresses it.
+            if (self._ready.is_set() and self._hwnd
+                    and not self._stop_requested):
+                self._start_readd_retry()
+            return
+        if not self._modify():
             # NIM_MODIFY failed: the icon vanished under us (explorer
             # restarted between add and modify) while _visible still said
             # True — every later tip update would silently fail forever.
-            # Re-add now; _after_add re-marks the failed state if that
-            # fails too, so available() stops claiming an icon exists.
-            self._after_add(self._add())
+            # Re-add now; _readd also recognises an icon that still exists,
+            # and schedules a bounded retry when the shell is momentarily
+            # busy instead of condemning a live icon forever.
+            if not self._readd() and not self._stop_requested:
+                self._start_readd_retry()
 
     @property
     def available(self):
+        # a stopped tray has no icon to bring the window back: reporting
+        # True (the old answer: _ready stays set and _failed stays False
+        # after stop()) would let the X button withdraw the window with no
+        # way to restore it
+        if self._stop_requested:
+            return False
+        th = self._thread
+        if th is not None and not getattr(th, "is_alive", lambda: True)():
+            return False
         return self._ready.is_set() and not self._failed
 
     # -- internals -----------------------------------------------------------
@@ -266,6 +423,7 @@ class TrayIcon:
                 if msg == WM_APP_TRAY:
                     if lparam in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
                         self.events.put(("show",))
+                        _wake_tray(self)
                     elif lparam == WM_RBUTTONUP:
                         self._show_menu(hwnd)
                     return 0
@@ -280,10 +438,11 @@ class TrayIcon:
                     # can still fail while the shell finishes coming up
                     # (the icon then stayed missing until the NEXT
                     # explorer restart). A few spaced retries heal it.
-                    ok = self._after_add(self._add())
-                    if not ok:
-                        threading.Thread(target=self._retry_readd,
-                                         daemon=True).start()
+                    if self._stop_requested:
+                        return 0
+                    ok = self._readd()
+                    if not ok and not self._stop_requested:
+                        self._start_readd_retry()
                     return 0
                 if msg == WM_APP_SHUTDOWN:
                     _user32.DestroyWindow(hwnd)
@@ -345,6 +504,7 @@ class TrayIcon:
                 self._failed = True
                 self._ready.set()
                 return
+            self._class_name = wc.lpszClassName
             # never-visible top-level window (message-only windows are not
             # reliably delivered tray callbacks by all shells)
             self._hwnd = _user32.CreateWindowExW(
@@ -358,11 +518,18 @@ class TrayIcon:
             # abandon the message loop — with the window alive but no
             # loop, every later click would queue forever and _failed
             # would never be revisited by the TaskbarCreated recovery
+            _added = False
             try:
-                self._after_add(self._add())
+                _added = self._readd()
             except Exception:
                 self._failed = True
             self._ready.set()
+            if not _added and not self._stop_requested and self._hwnd:
+                # explorer/shell can still be bringing the tray up at logon:
+                # a single failed initial NIM_ADD used to mean NO icon for
+                # the whole session (TaskbarCreated was already broadcast
+                # before HookIP launched). Retry in the background bounded.
+                self._start_readd_retry()
             msg = wintypes.MSG()
             while _user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 _user32.TranslateMessage(ctypes.byref(msg))
@@ -372,6 +539,26 @@ class TrayIcon:
             # ran — the icon would ghost in the tray. _remove() is guarded
             # by _visible, so the normal WM_DESTROY path no-ops here.
             self._remove()
+            # AFTER THE LOOP NOTHING IS LEFT TO RECEIVE MESSAGES: destroy
+            # the hidden window (if the loop ended without WM_DESTROY) and
+            # free the window class it was created under - a class left
+            # registered for the life of the process is a handle leak, and
+            # DestroyWindow after WM_DESTROY is a harmless no-op.
+            hwnd, self._hwnd = self._hwnd, None
+            if hwnd:
+                try:
+                    _user32.DestroyWindow(hwnd)
+                except Exception:      # noqa: BLE001 - exit path
+                    pass
+            cls, self._class_name = self._class_name, ""
+            if cls:
+                try:
+                    _user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR,
+                                                         wintypes.HINSTANCE]
+                    _user32.UnregisterClassW.restype = wintypes.BOOL
+                    _user32.UnregisterClassW(cls, hinst)
+                except Exception:      # noqa: BLE001 - exit path
+                    pass
         except Exception:
             self._failed = True
             self._ready.set()
@@ -424,10 +611,15 @@ class TrayIcon:
             ev = _menu_event(cmd or 0)
             if ev:
                 self.events.put((ev,))
+                _wake_tray(self)
         finally:
             _user32.DestroyMenu(menu)
 
     def _add(self):
+        # stop() may race a background retry: never add an icon after the
+        # stop request, and never with a destroyed window handle.
+        if self._stop_requested or not self._hwnd:
+            return False
         nid = NOTIFYICONDATAW()
         nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
         nid.hWnd = self._hwnd

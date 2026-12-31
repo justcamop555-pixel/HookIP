@@ -98,6 +98,34 @@ check("faq: an answer-less question is dropped, not shown empty",
       faqmod.parse("WHY X?\n\nWHY Y?\n  b\n") == [("WHY Y?", ["b"])], "")
 check("faq: empty input parses to nothing",
       faqmod.parse("") == [] and faqmod.parse("  \n\n===\n") == [], "")
+check("faq: a blank line closes the answer (indented stray not glued on)",
+      faqmod.parse("WHY X?\n  a\n\n  b\n") == [("WHY X?", ["a"])],
+      str(faqmod.parse("WHY X?\n  a\n\n  b\n")))
+
+# ---- candidate lookup order: beside the exe before the bundled copy ----
+import unittest.mock as _mock                                   # noqa: E402
+with tempfile.TemporaryDirectory() as _td:
+    _exe_dir = os.path.join(_td, "app")
+    _mei_dir = os.path.join(_td, "_MEI123")
+    os.makedirs(_exe_dir)
+    os.makedirs(_mei_dir)
+    _fake_exe = os.path.join(_exe_dir, "HookIP.exe")
+    with _mock.patch.object(sys, "frozen", True, create=True), \
+         _mock.patch.object(sys, "executable", _fake_exe), \
+         _mock.patch.object(sys, "_MEIPASS", _mei_dir, create=True), \
+         _mock.patch.object(sys, "argv", [_fake_exe]), \
+         _mock.patch.dict(os.environ, {faqmod.APP_DIR_ENV: ""}):
+        _cands = faqmod.faq_candidates()
+    _exe_faq = os.path.abspath(os.path.join(_exe_dir, "FAQ.txt"))
+    _mei_faq = os.path.abspath(os.path.join(_mei_dir, "FAQ.txt"))
+    check("faq: candidate list holds FAQ.txt files, never bare folders",
+          bool(_cands) and all(
+              os.path.basename(p) == "FAQ.txt" for p in _cands),
+          str(_cands[:5]))
+    check("faq: the portable exe FAQ is tried before _MEIPASS",
+          _exe_faq in _cands and _mei_faq in _cands
+          and _cands.index(_exe_faq) < _cands.index(_mei_faq),
+          str(_cands[:5]))
 
 # ---- search -------------------------------------------------------------
 hits = faqmod.search_hits(entries, "vpn")
@@ -120,6 +148,8 @@ check("faq search: a question word finds its answer",
 # ---- rendered line map --------------------------------------------------
 bl = faqmod.blocks(entries[:3])
 check("faq blocks: the first block starts on line 1", bl[0][0] == 1, str(bl))
+check("faq blocks: each block includes its trailing blank line",
+      bl[0][1] == bl[0][0] + 1 + len(bl[0][3]), str(bl[:1]))
 check("faq blocks: blocks are contiguous",
       all(bl[i][1] + 1 == bl[i + 1][0] for i in range(len(bl) - 1)), str(bl))
 

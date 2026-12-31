@@ -89,6 +89,20 @@ with mock.patch.object(uwp, "_run", _fake_run(True, REAL_LIST)):
     check("uwp: a successful list is returned",
           len(uwp.list_exemptions() or []) == 2, "")
 
+# LOCALIZED OUTPUT WITH ENTRIES: the blocks and SIDs are still printed,
+# only the 'Name:' label is translated. parse_exemptions() finds nothing;
+# returning [] would claim '0 apps exempted' on a machine that has
+# entries, so the result must be None (unknown).
+LOCALIZED = (
+    "\r\nList Loopback Exempted AppContainers \r\n\r\n"
+    "[1] -----------------------------------------------------------------\r\n"
+    "    Nom : microsoft.windowsstore_8wekyb3d8bbwe\r\n"
+    "    SID:  S-1-15-2-1609473798-1231923017-684268153-4268514328-"
+    "882773646-2760585773-1760938157\r\n\r\nOK.\r\n")
+with mock.patch.object(uwp, "_run", _fake_run(True, LOCALIZED)):
+    check("uwp: a localized list with entries is UNKNOWN, not 'none exempted'",
+          uwp.list_exemptions() is None, "")
+
 # ---- labels: GUID placeholders are not user-meaningful ------------------
 GUID = "1527c705-839a-4832-9118-54d4Bd6a0c89"
 check("uwp: a GUID-named package is labelled from its family",
@@ -108,10 +122,78 @@ PKGS = [("Microsoft.WindowsStore", "Microsoft.WindowsStore_8wekyb3d8bbwe"),
 iso, ex = uwp.split_isolated(PKGS, ["MICROSOFT.WINDOWSSTORE_8WEKYB3D8BBWE"])
 check("uwp: an exemption matches regardless of case",
       [n for n, _f in ex] == ["Microsoft.WindowsStore"], ex)
-check("uwp: the rest are reported as bypassing HookIP",
+check("uwp: the rest are reported as not exempted",
       len(iso) == 2 and all(f for _n, f in iso), iso)
 check("uwp: an unknown package list is not an empty one",
       uwp.list_packages.__name__ == "list_packages", "")
+
+# ---- full-trust MSIX packages are NOT sandboxed -------------------------
+# A desktop-bridge MSIX package declaring runFullTrust reaches loopback and
+# reads the system proxy like any desktop app. Diagnostics used to list
+# every third-party package as "NOT exempted ... will bypass HookIP";
+# measured on this machine 13 of 14 were full-trust (Teams, Claude, Codex,
+# Notepad++, Unity Hub, ...), which was a false alarm. A package with no
+# network capability (a desktop theme) can never use a proxy either.
+class _P:
+    def __init__(self, rc, out):
+        self.returncode, self.stdout, self.stderr = rc, out, ""
+
+_calls = []
+
+
+def _fake_ps(args, **kw):
+    _calls.append((list(args), dict(kw.get("env") or {})))
+    return _P(0, "MSTeams_8wekyb3d8bbwe|1|1\n"
+                 "NotepadPlusPlus_2247w0b46hfww|0|1\n"
+                 "msstorefast.PusheenBaristaOfficialTheme_x_y|0|0\n"
+                 "garbage line without bars\n")
+
+
+with mock.patch.object(uwp.subprocess, "run", _fake_ps):
+    _tr = uwp.classify_families(["MSTeams_8wekyb3d8bbwe",
+                                 "NotepadPlusPlus_2247w0b46hfww",
+                                 "msstorefast.PusheenBaristaOfficialTheme_x_y"])
+check("uwp: classify_families keys are lowercased family names",
+      set(_tr or {}) == {"msteams_8wekyb3d8bbwe",
+                         "notepadplusplus_2247w0b46hfww",
+                         "msstorefast.pusheenbaristaofficialtheme_x_y"},
+      _tr)
+check("uwp: classify_families reads runFullTrust and network separately",
+      (_tr or {}).get("msteams_8wekyb3d8bbwe") == {"fulltrust": True,
+                                                   "network": True}
+      and (_tr or {}).get("notepadplusplus_2247w0b46hfww") == {
+          "fulltrust": False, "network": True}
+      and (_tr or {}).get(
+          "msstorefast.pusheenbaristaofficialtheme_x_y") == {
+              "fulltrust": False, "network": False},
+      _tr)
+check("uwp: the families travel in an environment variable",
+      bool(_calls) and "MSTeams_8wekyb3d8bbwe"
+      in _calls[0][1].get("HOOKIP_UWP_FAMILIES", ""), "")
+check("uwp: the manifest probe uses only read-only appx cmdlets",
+      bool(_calls) and "Get-AppxPackageManifest" in _calls[0][0][-1]
+      and "runFullTrust" in _calls[0][0][-1]
+      and "-a" not in _calls[0][0], "")
+
+with mock.patch.object(uwp.subprocess, "run",
+                       lambda *a, **k: _P(1, "")):
+    check("uwp: a failed manifest probe is None (unknown), not an empty dict",
+          uwp.classify_families(["MSTeams_8wekyb3d8bbwe"]) is None, "")
+
+
+def _ps_boom(*a, **k):
+    raise OSError("powershell missing")
+
+
+with mock.patch.object(uwp.subprocess, "run", _ps_boom):
+    check("uwp: a missing PowerShell is None, never raises",
+          uwp.classify_families(["MSTeams_8wekyb3d8bbwe"]) is None, "")
+_spawned_empty = []
+with mock.patch.object(uwp.subprocess, "run",
+                       lambda *a, **k: _spawned_empty.append(a)):
+    _empty_ft = uwp.classify_families([])
+check("uwp: no families -> empty dict without spawning PowerShell",
+      _empty_ft == {} and _spawned_empty == [], (_empty_ft, _spawned_empty))
 
 # ---- advice: the form that works --------------------------------------
 ADV = uwp.advice("Microsoft.ZuneMusic_8wekyb3d8bbwe")
@@ -196,11 +278,16 @@ if os.name == "nt":
         check("uwp: a Windows component is never counted as a Store app",
               all(not str(n).lower().startswith(("microsoft.", "windows."))
                   for n, _f in store), store[:4])
+        tr_live = uwp.classify_families([f for _n, f in store])
+        check("uwp: manifest traits are readable without admin",
+              tr_live is None
+              or set(tr_live) <= {str(f).lower() for _n, f in store},
+              tr_live)
 else:
     # NOT A PASS: the whole Store-app audit above only runs on Windows, and
     # this branch claiming True made a non-Windows run look as if the audit
     # had been performed. Rule 6: a skip must be VISIBLE as a skip.
-    check("uwp: the live probe is Windows-only (skipped)", True, "SKIP")
+    print("SKIP uwp: the live probe is Windows-only")
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 print(f"Checks: {len(RESULTS)}")

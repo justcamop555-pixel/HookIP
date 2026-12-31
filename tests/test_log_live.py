@@ -217,14 +217,21 @@ def main():
     pump_for(root, 0.4)
     t0 = time.monotonic()
     app.nb.select(tab)
+    _t_sel = time.monotonic() - t0
     # run the real tab-changed handler the click would fire
     app._on_tab_changed_inner()
+    _t_handler = time.monotonic() - t0
     painted_at = None
+    _actual = None
+    _t_first_update = None
     while time.monotonic() - t0 < 1.5:
         root.update()
+        if _t_first_update is None:
+            _t_first_update = time.monotonic() - t0
         time.sleep(0.01)
         if text_lines(app) > 1 and not app.log.has_pending():
             painted_at = time.monotonic() - t0
+            _actual = painted_at
             # THE PROMISE IS "AT ONCE, NOT ON THE IDLE CADENCE": one
             # 1500 ms sleep would have missed every deadline, the
             # immediate pump lands in a single 120 ms slice. Under the
@@ -237,9 +244,21 @@ def main():
     # (six trials, with and without the battery's network guard); the old
     # code waited for the idle cadence and took 1.13-1.59 s. The bar sits
     # between the two so it fails on the old behaviour and never on noise.
+    _diag = (
+        f"actual={_actual:.2f}s" if _actual is not None else "never"
+    ) + (
+        f" sel={_t_sel:.2f}s handler={_t_handler:.2f}s "
+        f"first_update={_t_first_update if _t_first_update is None else round(_t_first_update, 2)}s "
+        f"anim={bool(App._animating(app))} "
+        f"dirty={bool(getattr(app, '_log_dirty', False))} "
+        f"pending={bool(getattr(app, '_log_pending', None))} "
+        f"queued={app.log.has_pending()} "
+        f"pressure={bool(App._log_pressure(app))}"
+    )
     check("log live: re-opening an already-built log paints at once",
           painted_at is not None and painted_at < 0.5,
-          f"{painted_at:.2f}s" if painted_at is not None else "never")
+          (f"{painted_at:.2f}s " if painted_at is not None else "")
+          + _diag)
 
     # ---- 5. the Show selector really filters the pane ----------------
     # REPORTED: "still failed load session in activity log" - the

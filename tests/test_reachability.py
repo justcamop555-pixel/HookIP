@@ -297,8 +297,22 @@ def test_dns_filtered_reach_uses_secure_resolution():
 
         def __init__(self, host, port, timeout=None, context=None):
             seen["connected_to"] = host
+            self.host = host
+            self.port = port
+            self.timeout = timeout
+            self.source_address = None
+
+        def _create_connection(self, address, timeout=None,
+                               source_address=None):
+            seen["dialed"] = address
 
         def request(self, method, path, body=None, headers=None):
+            # Mirror real HTTPConnection.connect(): dial through
+            # _create_connection with (self.host, self.port), while SNI
+            # would be derived from self.host.
+            self._create_connection((self.host, self.port), self.timeout,
+                                    self.source_address)
+            seen["sni_host"] = self.host
             seen["headers"] = headers or {}
 
         def getresponse(self):
@@ -338,6 +352,104 @@ def test_dns_filtered_reach_uses_secure_resolution():
     check("reach: ...while the server still sees its real Host name",
           seen.get("headers", {}).get("Host") == "example.invalid",
           str(seen.get("headers", {}).get("Host")))
+    check("reach: the socket dials the secure IP, not the blocked OS name",
+          seen.get("dialed") == ("203.0.113.9", 443)
+          and seen.get("sni_host") == "example.invalid",
+          f"dialed={seen.get('dialed')} sni={seen.get('sni_host')}")
+
+    # ---- the SECURE RESOLVER really runs with what the callers pass -----
+    # Every check above stubs reach.resolve_over_https, so NONE of them
+    # noticed that the real function raised AttributeError the moment it
+    # was given the arguments the app actually passes: cfg=None (the
+    # direct-fetch retry is a @staticmethod with no config in hand, and the
+    # uploader had no cfg attribute at all) and log=None. resolve() reads
+    # cfg.doh_enabled and logs with self.log.debug, so the function
+    # returned {} - the whole "Secure DNS can still find the host" rescue
+    # was dead code on exactly the filtered networks it exists for.
+    try:
+        _real = reach.resolve_over_https("api.github.com", None, None,
+                                         timeout_s=1.0)
+        _raised = None
+    except Exception as exc:      # noqa: BLE001 - the raise IS the finding
+        _real = None
+        _raised = exc
+    check("reach: the secure fallback does not raise on a missing config",
+          _raised is None, repr(_raised))
+    check("reach: it returns a dict, not a crash",
+          isinstance(_real, dict), str(_real)[:80])
+
+    # The helper swallows the resolver's own exception into a box, so a
+    # return value of {} looks the same whether DNS was filtered (honest)
+    # or the function crashed on a None config (the bug). Drive the
+    # resolver directly with what the helper hands it and read the error.
+    _cfg_for_probe = None
+    try:
+        from hookip.config import Config as _CfgProbe
+        _cfg_for_probe = _CfgProbe()
+    except Exception:      # noqa: BLE001
+        _cfg_for_probe = None
+    if _cfg_for_probe is not None:
+        _probe_log = _NullLog()
+        _box = {}
+
+        def _probe_resolve():
+            try:
+                _r = doh.Resolver(_cfg_for_probe, _probe_log, chunk=2)
+                _box["ips"] = _r.resolve("localhost")
+            except Exception as exc:      # noqa: BLE001
+                _box["err"] = f"{type(exc).__name__}: {exc}"
+
+        _probe_resolve()
+        check("reach: a Resolver built from the neutral config works",
+              "err" not in _box, str(_box.get("err", ""))[:100])
+
+    # BOTH halves of the bug, pinned at the boundary the helper owns.
+    # Resolver(cfg, log) legitimately requires both arguments, and the
+    # helper used to pass the caller's None straight through - so
+    # resolve() raised AttributeError (cfg.doh_enabled, then log.debug)
+    # and the helper returned {} as if DNS had no answer. What must hold
+    # is the helper's contract: whatever the caller passes, it hand the
+    # resolver a usable pair. Verified by inspecting what it actually
+    # built, not by re-testing the Resolver's own requirements.
+    _seen = {}
+    _real_resolver = doh.Resolver
+
+    class _SpyResolver:
+        def __init__(self, cfg, log, chunk=2):
+            _seen["cfg"] = cfg
+            _seen["log"] = log
+
+        def resolve(self, host):
+            return []
+
+    try:
+        doh.Resolver = _SpyResolver
+        reach.resolve_over_https("api.github.com", None, None, timeout_s=1.0)
+    finally:
+        doh.Resolver = _real_resolver
+    check("reach: the fallback hands the resolver a real config",
+          _seen.get("cfg") is not None
+          and hasattr(_seen.get("cfg"), "doh_enabled"),
+          str(type(_seen.get("cfg")).__name__))
+    check("reach: the fallback hands the resolver a real logger",
+          _seen.get("log") is not None
+          and hasattr(_seen.get("log"), "debug"),
+          str(type(_seen.get("log")).__name__))
+
+    # And the crash was not hypothetical: prove the resolver path itself is
+    # reachable with the neutral config the helper substitutes.
+    from hookip import doh as _doh
+    from hookip.config import Config as _Config
+    _cfg = _Config()
+    _res = _doh.Resolver(_cfg, log, chunk=2)
+    check("reach: the neutral config has the fields the resolver reads",
+          hasattr(_cfg, "doh_enabled") and hasattr(_cfg, "excluded"),
+          str(getattr(_cfg, "doh_enabled", None)))
+    _source = inspect.getsource(reach.resolve_over_https)
+    check("reach: the fallback substitutes a config when none is given",
+          "cfg is None" in _source and "Config()" in _source, "")
+    check("reach: the fallback substitutes a logger when none is given",
+          "log is None" in _source and "_Silent" in _source, "")
 
 
 class _NullLog:

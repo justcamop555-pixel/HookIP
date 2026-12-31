@@ -10,19 +10,12 @@ from .perf import profile
 
 LEVEL_RANK = {"debug": 0, "info": 1, "ok": 1, "warn": 2, "error": 3}
 
-# BATCHED SESSION-LOG SINK. DPAPI CryptProtectData is an OS round trip
-# (measured 0.32 ms here — 91% of a log write), so a burst of N lines paid
-# N round trips on the writer's thread. Lines that arrive close together
-# are queued and encrypted as ONE blob (measured 46x faster, 0.007 ms per
-# line), which is still per-line encrypted at rest: the blob is the
-# DPAPI-encrypted join of those exact lines. `_CRYPT_BURST_WINDOW` is how
-# long after a write the sink keeps batching — long enough to fold one
-# connection burst, short enough that nothing stays in plaintext in RAM.
-_CRYPT_BATCH = 32                # lines per blob (one DPAPI call)
-_CRYPT_BURST_WINDOW = 0.25       # seconds a burst keeps batching
-_CRYPT_BATCH_MAX_LINES = 4000    # safety cap on one queued blob
-_CRYPT_BATCH_MAX_CHARS = 4_000_000
-_UNSET_FH = object()       # "no handle baseline recorded yet"
+# SESSION-LOG SINK: every log line is encrypted INDIVIDUALLY before it
+# touches disk. DPAPI CryptProtectData is an OS round trip (~0.32 ms here),
+# and that is the price of keeping the promise literal: one disk line is
+# one DPAPI blob, never a multi-line batch that a reader has to split.
+# Encryption runs OUTSIDE the global lock so a burst still overlaps across
+# threads instead of serializing every writer behind one file I/O guard.
 
 
 def _mtime_or_zero(path):
@@ -107,19 +100,48 @@ def open_shared(path, mode="a"):
     [Errno 13]" on the user's OWN file. This requests
     FILE_SHARE_READ | WRITE | DELETE and falls back to the plain open()
     (and its honest error) only when the sharing open itself fails."""
-    if os.name != "nt":
+    mode = str(mode or "a")
+    # Validate before creating a Win32 handle: an unsupported/binary mode
+    # used to fail only after CreateFileW succeeded (or pass encoding to a
+    # binary stream). Standard open() mode grammar is accepted.
+    if (not mode or mode[0] not in "rwxa"
+            or any(ch not in "bt+" for ch in mode[1:])
+            or mode.count("+") > 1 or mode.count("b") > 1
+            or mode.count("t") > 1 or ("b" in mode and "t" in mode)):
+        raise ValueError(f"invalid mode: {mode!r}")
+
+    def _fallback_open():
+        if "b" in mode:
+            return open(path, mode)
         return open(path, mode, encoding="utf-8")
+
+    if os.name != "nt":
+        return _fallback_open()
     import msvcrt
     ctypes, cfw = _create_file_rw()
     k32 = ctypes.windll.kernel32
     GENERIC_READ = 0x80000000
     GENERIC_WRITE = 0x40000000
+    OPEN_EXISTING = 3
     OPEN_ALWAYS = 4
+    CREATE_ALWAYS = 2
+    CREATE_NEW = 1
     SHARE_ALL = 0x1 | 0x2 | 0x4
     FILE_ATTRIBUTE_NORMAL = 0x80
-    access = GENERIC_WRITE | GENERIC_READ
+    readable = "+" in mode or "r" in mode
+    writable = any(ch in mode for ch in "wa+x")
+    access = (GENERIC_READ if readable else 0) | \
+        (GENERIC_WRITE if writable else 0)
+    if mode.startswith("r"):
+        disposition = OPEN_EXISTING
+    elif mode.startswith("x"):
+        disposition = CREATE_NEW
+    elif mode.startswith("w"):
+        disposition = CREATE_ALWAYS
+    else:                            # "a" (the session-log append mode)
+        disposition = OPEN_ALWAYS
     h = cfw(os.fspath(path), access, SHARE_ALL, None,
-            OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, None)
+            disposition, FILE_ATTRIBUTE_NORMAL, None)
     if not h or h == ctypes.c_void_p(-1).value:
         # the sharing open was REFUSED (an empty/denied ACL is the usual
         # cause - see dataguard.empty_dacl_paths). Say WHICH Win32 error
@@ -128,20 +150,41 @@ def open_shared(path, mode="a"):
         # user has before the next start repairs the folder.
         err = int(ctypes.get_last_error()) or 0
         try:
-            return open(path, mode, encoding="utf-8")
+            return _fallback_open()
         except OSError as exc:
             if err:
                 raise OSError(exc.errno or err,
                               f"{exc.strerror} (shared open refused: "
                               f"Windows error {err})") from exc
             raise
+    flags = os.O_BINARY | os.O_NOINHERIT
+    if mode.startswith("a"):
+        flags |= os.O_WRONLY | os.O_APPEND
+    elif mode.startswith("w"):
+        flags |= os.O_WRONLY | os.O_TRUNC
+    elif mode.startswith("r"):
+        flags |= os.O_RDONLY
+    else:
+        flags |= os.O_WRONLY | os.O_APPEND
+    if "+" in mode:
+        flags = (flags & ~(os.O_RDONLY | os.O_WRONLY)) | os.O_RDWR
+        if mode.startswith("a"):
+            # "+" must not clear O_APPEND: a+ writes at EOF, not offset 0.
+            flags |= os.O_APPEND
     try:
-        fd = msvcrt.open_osfhandle(h, os.O_APPEND | os.O_WRONLY
-                                   | os.O_BINARY | os.O_NOINHERIT)
+        fd = msvcrt.open_osfhandle(h, flags)
     except OSError:
         k32.CloseHandle(ctypes.c_void_p(h))
-        return open(path, mode, encoding="utf-8")
-    return open(fd, "a", encoding="utf-8")
+        return _fallback_open()
+    try:
+        return open(fd, mode) if "b" in mode else open(fd, mode,
+                                                       encoding="utf-8")
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
 
 class Log:
     def __init__(self, maxlen=None):
@@ -166,14 +209,10 @@ class Log:
         # walking the buffer (a log can hold thousands of entries).
         self._n_warn = 0
         self._n_error = 0
-        # batched sink state (see _CRYPT_BATCH): queued plaintext lines and
-        # the burst marker. Empty until a burst actually starts.
-        self._plainq = []
-        self._crypt_last = 0.0
-        self._crypt_fh = _UNSET_FH
-        # per-sink override of the burst window; 0.0 disables batching
-        # outright (the per-line flush policy still applies)
-        self._CRYPT_BURST_WINDOW: float = _CRYPT_BURST_WINDOW
+        # Retained compatibility hooks: the old batched sink queued
+        # plaintext lines here, and the promise is line-by-line, so these
+        # stay empty and the flush helpers are no-ops.
+        self._plainq: list[str] = []
 
     def subscribe(self, callback):
         """callback(level, timestamp, message) for every *new* entry."""
@@ -194,22 +233,12 @@ class Log:
         """
         with self._lock:
             # a previous file sink (re-attach) must not leak its handle.
-            # A QUEUED BURST belongs to that OLD session file, so hand both
-            # to the slow path below instead of dropping them.
             old, self._file = self._file, None
-            take = self._plainq[:] if self._plainq else None
-            if take:
-                del self._plainq[:]
-        if take and old:
-            # OUTSIDE the lock (see the _emit note): encryption is the
-            # expensive part and must never serialize other threads.
-            blob = self._encrypt_lines(take)
-            if blob:
-                try:
-                    old.write(blob)
-                    old.flush()
-                except Exception:      # noqa: BLE001 - old handle is going
-                    pass
+        if old:
+            try:
+                old.flush()
+            except Exception:      # noqa: BLE001 - old handle is going
+                pass
         with self._lock:
             if old:
                 try:
@@ -222,7 +251,9 @@ class Log:
             try:
                 if path.endswith(".log"):
                     path = path[:-4] + ".hlog"
-                os.makedirs(os.path.dirname(path), exist_ok=True)
+                parent = os.path.dirname(path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
                 fh = open_shared(path, "a")
                 fh.write(dataguard.encrypt_line(
                     f"# HookIP session log started {time.strftime('%Y-%m-%d %H:%M:%S')}",
@@ -246,10 +277,6 @@ class Log:
                     self.file_error = str(exc)
 
     def close_file(self):
-        # A QUEUED BURST MUST LAND ON DISK: the batched sink holds lines
-        # in RAM until the batch fills or the timer flushes them; closing
-        # without this lost the tail of the session.
-        self.flush_pending()
         with self._lock:
             if self._file:
                 try:
@@ -277,7 +304,8 @@ class Log:
             # the module the app imports FIRST on the start-up path, so a
             # module-level import would be paid before the window opens
             import glob as _glob_mod
-            files = [p for pat in ("hookip_*.log", "hookip_*.hlog")
+            files = [p for pat in ("hookip_*.log", "hookip_*.hlog",
+                                   "hookip_*.log.migrating")
                      for p in _glob_mod.glob(os.path.join(log_dir, pat))]
             # A FILE THAT VANISHES BETWEEN glob() AND stat() USED TO ABORT
             # THE WHOLE SWEEP (the OSError escaped the sort key, so no
@@ -286,7 +314,10 @@ class Log:
             # delete-the-old-ones sweep.
             files = sorted(files, key=_mtime_or_zero, reverse=True)
             for old in files[keep:]:
-                os.remove(old)
+                try:
+                    os.remove(old)
+                except OSError:
+                    continue     # one locked/vanished file must not stop the rest
         except OSError:
             pass
 
@@ -305,45 +336,20 @@ class Log:
         plain = f"[{date} {ts}] [{level.upper():5}] {msg}"
         line = None
         if fh is not None:
-            # DPAPI CryptProtectData is an OS round trip: measured 0.32 ms
-            # per call on this machine, i.e. 91% of a log write. A
-            # connection burst paid that per LINE on the writer's thread
-            # (235 ms for 600 entries). Quiet writers still encrypt
-            # straight away so nothing lingers in plaintext; a burst is
-            # queued and encrypted as ONE blob (measured 46x faster,
-            # 0.007 ms/line) by whichever call finds the queue ready or by
-            # the periodic flush. At rest the file stays per-line encrypted:
-            # the blob is the DPAPI-encrypted JOIN of those lines, and each
-            # queued line is already fully formatted.
-            # WARN/ERROR NEVER QUEUE: they are the lines a crash
-            # post-mortem needs, and they are rare enough that a DPAPI
-            # call per line costs nothing. Everything else batches while a
-            # burst is running.
-            if self._in_crypt_burst() and level not in ("warn", "error"):
-                with self._lock:
-                    self._plainq.append(plain)
-                    ready = (len(self._plainq) >= _CRYPT_BATCH
-                             or len(self._plainq) >= _CRYPT_BATCH_MAX_LINES
-                             or sum(len(p) for p in self._plainq)
-                             >= _CRYPT_BATCH_MAX_CHARS)
-                    if ready:
-                        take = self._plainq[:]
-                        del self._plainq[:]
-                    else:
-                        take = None
-                # encrypt+zap OUTSIDE the lock (see the note above)
-                line = self._encrypt_lines(take) if take else None
-            else:
-                try:
-                    line = dataguard.encrypt_line(plain) + "\n"
-                except Exception as exc:  # noqa: BLE001 — a logging failure
-                                          # must never escape into the caller
-                                          # (it used to propagate out of
-                                          # log.warn() into the proxy handler)
-                    line = None
-                    if not self.file_error:
-                        self.file_error = f"log encryption failed: {exc}"
-            self._mark_crypt_write()
+            # ONE LINE = ONE DPAPI BLOB. Encrypt outside the lock so
+            # concurrent handlers still overlap instead of serializing on
+            # the file guard; nothing is queued in plaintext and no
+            # multi-line blob is ever written.
+            try:
+                line = dataguard.encrypt_line(plain) + "\n"
+            except Exception as exc:  # noqa: BLE001 — a logging failure
+                                      # must never escape into the caller
+                                      # (it used to propagate out of
+                                      # log.warn() into the proxy handler)
+                line = None
+                if not self.file_error:
+                    self.file_error = f"log encryption failed: {exc}"
+        hook = None
         with self._lock:
             if line is not None and self._file is fh and self._file:
                 try:
@@ -363,19 +369,21 @@ class Log:
                         self.file_error = str(exc)
             # ALWAYS buffered — a failed write used to lose the entry too
             self._buf.append(entry)
-            # WAKE THE VIEW: a stopped app's log pump sleeps between reads
-            # (see App._pump_log); whoever writes says so instead of the
-            # pump polling an empty queue four times a second forever.
+            # WAKE THE VIEW: capture the hook under the lock, CALL it
+            # outside the lock so a callback that reads the log or touches
+            # Tk cannot deadlock or stall every other writer.
             if self.on_write is not None and screen:
-                try:
-                    self.on_write()
-                except Exception:      # noqa: BLE001 - a wake-up hook
-                    pass
+                hook = self.on_write
             if level == "warn":
                 self._n_warn += 1
             elif level == "error":
                 self._n_error += 1
             subs = list(self._subs) if screen else []
+        if hook is not None:
+            try:
+                hook()
+            except Exception:      # noqa: BLE001 - a wake-up hook
+                pass
         for cb in subs:
             try:
                 cb(*entry[:3])      # subscriber contract stays 3-arg
@@ -385,91 +393,14 @@ class Log:
     def write(self, level, msg, screen=True):
         self._emit(level, time.strftime("%H:%M:%S"), msg, screen)
 
-    # ---- batched session-log sink (see _CRYPT_BATCH) --------------------
-    def _in_crypt_burst(self):
-        """True when the PREVIOUS write to this same handle was recent.
-
-        One write is not a burst: it writes its line encrypted at once and
-        only LEAVES A MARK, so the next write inside `_CRYPT_BURST_WINDOW`
-        queues instead of paying its own DPAPI round trip. The window
-        slides with every write, so a steady stream folds into large blobs
-        while an occasional entry still goes to disk immediately.
-        """
-        fh = self._file
-        prev = getattr(self, "_crypt_fh", _UNSET_FH)
-        # A REPLACED handle (re-attach, a test double) writes at once: a
-        # fresh sink's expectations are the plain per-line ones. The very
-        # first write establishes the baseline, so _UNSET_FH counts as
-        # "same" there and only there.
-        same = prev is _UNSET_FH or (fh is not None and fh is prev)
-        if not same:
-            return False
-        return (time.monotonic() - getattr(self, "_crypt_last", 0.0)
-                < self._burst_window()
-                or bool(getattr(self, "_plainq", None)))
-
-    def _burst_window(self):
-        """Burst window for THIS sink (0 disables batching outright)."""
-        return self._CRYPT_BURST_WINDOW
-
-    def _mark_crypt_write(self):
-        """Remember that a write just went to this handle."""
-        self._crypt_fh = self._file
-        self._crypt_last = time.monotonic()
-
-    def _encrypt_lines(self, lines):
-        """Join formatted plaintext lines into ONE encrypted blob.
-
-        Returns the blob (newline-terminated) or None. One DPAPI call for
-        the whole batch: measured 46x cheaper per line than encrypting
-        each. Never raises — a logging failure must not reach the caller.
-        """
-        if not lines:
-            return None
-        try:
-            return dataguard.encrypt_line("\n".join(lines)) + "\n"
-        except Exception as exc:  # noqa: BLE001 — see _emit
-            if not self.file_error:
-                self.file_error = f"log encryption failed: {exc}"
-            return None
-
-    def _flush_plainq_locked(self):
-        """Encrypt and write the queued plaintext lines now.
-
-        Named for its historical caller (it used to run under the lock);
-        it now takes the lock only to swap the queue and to write.
-        """
-        with self._lock:
-            take = self._plainq[:] if self._plainq else None
-            if take:
-                del self._plainq[:]
-        blob = self._encrypt_lines(take) if take else None
-        fh = self._file
-        if blob is None or fh is None:
-            return
-        with self._lock:
-            if self._file is not fh:
-                return                 # re-attached meanwhile: drop these
-            try:
-                self._file.write(blob)
-                if time.monotonic() - self._last_flush >= 1.0:
-                    self._file.flush()
-                    self._last_flush = time.monotonic()
-            except Exception as exc:   # noqa: BLE001 — see _emit
-                if not self.file_error:
-                    self.file_error = str(exc)
-
+    # ---- compatibility with the old batched-sink callers ---------------
     def flush_pending(self):
-        """Write any queued plaintext lines now (timer/close path)."""
-        try:
-            self._flush_plainq_locked()
-        except Exception:              # noqa: BLE001 — never break a caller
-            pass
+        """Every line is written encrypted immediately; nothing to flush."""
+        return None
 
     def has_pending_lines(self):
-        """True when the batched sink still holds unencrypted lines."""
-        with self._lock:
-            return bool(getattr(self, "_plainq", None))
+        """There is never a plaintext line queue holding log history."""
+        return False
 
     def info(self, msg):
         self.write("info", msg)

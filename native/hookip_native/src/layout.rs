@@ -27,9 +27,13 @@
 //!
 //! `out_widths` receives [check, result, width] and `out_fits` 1 when the
 //! columns fit the pane. Returns 1, or 0 when refused (a null pointer, a
-//! zero/absurd `avail`, or any argument above HOOKIP_LAYOUT_MAX_DIM - a
-//! negative Python int arrives as a huge u32 through ctypes): the caller
-//! then keeps its Python widths. Never allocates, never panics.
+//! zero/absurd `avail`, or any argument EXCEPT `details_want` above
+//! HOOKIP_LAYOUT_MAX_DIM - a negative Python int arrives as a huge u32
+//! through ctypes). `details_want` is a measured text width with NO upper
+//! bound: `details_cap` clips it inside the formula, so a huge value is
+//! capped, not refused. The caller then keeps its Python widths
+//! (`native._layout_args` applies the same domain to the helper and to the
+//! Python fallback). Never allocates, never panics.
 
 /// Mirror of `HOOKIP_LAYOUT_MAX_DIM` in `native/hookip_native.h`: the largest
 /// pane/column dimension the fit accepts (1 048 576 px - far beyond any

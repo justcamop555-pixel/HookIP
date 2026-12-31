@@ -290,6 +290,27 @@ for strat in ("smart", "chunk", "random"):
           parts == [rec_nosni] and len(parts_t) == 2 and parts_t[1] == b"trailer",
           f"{[len(p) for p in parts_t]}")
 
+# The no-split rule reads the parse already made for the site label; it
+# must agree with what fragment() would produce, without doing a second plan.
+_nosni_info = tf.parse_client_hello(rec_nosni)
+check("no_hidden_hostname: complete no-SNI hello is recognised",
+      tf.no_hidden_hostname(rec_nosni, _nosni_info) is True, str(_nosni_info))
+check("no_hidden_hostname: no-SNI hello with a trailer still has no split",
+      tf.no_hidden_hostname(rec_nosni + b"trailer",
+                            tf.parse_client_hello(rec_nosni + b"trailer"))
+      is True, "")
+check("no_hidden_hostname: a real hostname needs splitting",
+      tf.no_hidden_hostname(rec, tf.parse_client_hello(rec)) is False, "")
+check("no_hidden_hostname: non-TLS data has no hostname",
+      tf.no_hidden_hostname(b"GET / HTTP/1.1\r\n\r\n") is True, "")
+_nosni_cut = rec_nosni[:40]
+check("no_hidden_hostname: a truncated TLS record is not treated as no-SNI",
+      tf.no_hidden_hostname(
+          _nosni_cut,
+          tf.parse_client_hello(_nosni_cut, allow_partial=True)) is False, "")
+check("no_hidden_hostname: zero-length host_name sentinel is no-split",
+      tf.no_hidden_hostname(rec, {"sni_start": 0, "sni_end": 0}) is True, "")
+
 # ---- 4: truncated / non-TLS / empty / reclen 0 / oversized -----------
 for label, blob in (("truncated hello", build_hello("example.com")[:40]),
                     ("non-TLS data", b"GET / HTTP/1.1\r\n\r\n"),
@@ -653,6 +674,80 @@ def test_chunk_strategy_pq_bound():
           and not [p for p in parts_smart if host.encode() in p], "")
 
 test_chunk_strategy_pq_bound()
+
+
+# ---- 9: the SAME fixtures against the native parsers (Rust + C++) -------
+# The suite above exercises the pure-Python parser. Every fixture here must
+# parse IDENTICALLY in the shipped Rust helper and in the C++ reference: a
+# disagreement is the "one path fragments, the other sends it whole" bug.
+_nat_corpus = [rec, tagged, _zero, _ctl, _skip, rec_wrong_type, rec_list0,
+               rec_two_sni, rec_big, hello, build_hello(None),
+               build_hello("a" * 200 + ".example.com")]
+_nat_corpus += [b[:k] for b in (rec, rec_big, rec_two_sni)
+                for k in (0, 1, 4, 5, 6, 20, 44, len(b) - 1)]
+
+if not tf._native.available():
+    print("SKIP native parser agreement: HookIPNative.dll not built",
+          flush=True)
+else:
+    _nat_py_bad = []
+    for _blob in _nat_corpus:
+        for _partial in (False, True):
+            _p = tf._parse_client_hello_py(_blob, _partial)
+            _n = tf._native.parse_client_hello(_blob, _partial)
+            if _p != _n:
+                _nat_py_bad.append((len(_blob), _partial, _p, _n))
+    check("native: every fixture parses identically in Python and Rust",
+          not _nat_py_bad, str(_nat_py_bad[:1]))
+
+# ...and in the C++ reference DLL, driven directly.
+_cpp_path = os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), "native", "build", "HookIPNativeCpp.dll")
+if not os.path.isfile(_cpp_path):
+    print("SKIP native cpp parser agreement: HookIPNativeCpp.dll not built",
+          flush=True)
+else:
+    import ctypes as _ct
+    try:
+        _cppdll = _ct.CDLL(_cpp_path)
+
+        class _CInf(_ct.Structure):
+            _fields_ = [("total", _ct.c_uint32),
+                        ("sni_start", _ct.c_uint32),
+                        ("sni_end", _ct.c_uint32),
+                        ("has_sni", _ct.c_int32)]
+
+        _cp = _cppdll.hookip_parse_client_hello
+        _cp.argtypes = [_ct.c_char_p, _ct.c_uint32, _ct.c_int,
+                        _ct.POINTER(_CInf)]
+        _cp.restype = _ct.c_int
+        _cpp_bad = []
+        for _blob in _nat_corpus:
+            for _partial in (False, True):
+                _p = tf._parse_client_hello_py(_blob, _partial)
+                _inf = _CInf()
+                _rc = int(_cp(_blob, len(_blob),
+                              1 if _partial else 0, _ct.byref(_inf)))
+                _nv = None
+                if _rc == 1:
+                    _nv = {"total": int(_inf.total),
+                           "sni_start": (int(_inf.sni_start)
+                                         if _inf.has_sni else None),
+                           "sni_end": (int(_inf.sni_end)
+                                       if _inf.has_sni else None)}
+                if _p is None:
+                    if _nv is not None:
+                        _cpp_bad.append((len(_blob), _partial, "native-only"))
+                elif _nv is None:
+                    _cpp_bad.append((len(_blob), _partial, "py-only"))
+                elif (_p["total"] != _nv["total"]
+                        or _p["sni_start"] != _nv["sni_start"]
+                        or _p["sni_end"] != _nv["sni_end"]):
+                    _cpp_bad.append((len(_blob), _partial, _p, _nv))
+        check("native cpp: every fixture parses identically in Python and C++",
+              not _cpp_bad, str(_cpp_bad[:1]))
+    except OSError as _exc:
+        check("native cpp: HookIPNativeCpp.dll loads", False, str(_exc))
 
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")

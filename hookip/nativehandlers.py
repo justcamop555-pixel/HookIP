@@ -81,7 +81,11 @@ def handlers_now() -> dict:
 
 def native_handler() -> dict:
     """The native handler's description right now."""
-    return dict(handlers_now().get("native") or {})
+    try:
+        return dict(handlers_now().get("native") or {})
+    except Exception:      # noqa: BLE001 - a description never raises
+        return dict(nativeinfo.handlers(None, usable=False).get("native")
+                    or {})
 
 
 def python_handler() -> dict:
@@ -106,8 +110,32 @@ def is_lossless(data: bytes, parts: Sequence[bytes]) -> bool:
         if total != len(data):
             return False
         return b"".join(parts) == data
-    except (TypeError, AttributeError):
+    except Exception:      # noqa: BLE001 - the contract says never raises
+        # (an object whose len() raises, a piece that is not bytes-like,
+        # a `data` that cannot be compared - all mean "not lossless").
         return False
+
+
+def _pieces_carry_hostname(pieces: Sequence[bytes], info: Any) -> bool:
+    """The no-whole-hostname rule (hotpath), shared by both handlers.
+
+    ONE implementation: the native validator and the Python planner both
+    call this, so a change to the rule can only ever land in one place.
+    A parse without a usable hostname range has nothing to hide. When the
+    rule cannot be evaluated - the parse is not even a dict, or the range or
+    piece sizes are unusable - the answer is True (refuse the plan): a check
+    that cannot run cannot vouch for the plan."""
+    if not isinstance(info, dict):
+        return True
+    s, e = info.get("sni_start"), info.get("sni_end")
+    if s is None or e is None:
+        return False
+    try:
+        from . import hotpath
+        return bool(hotpath.pieces_carry_hostname([len(p) for p in pieces],
+                                                  int(s), int(e)))
+    except Exception:      # noqa: BLE001 - the contract says never raises
+        return True
 
 
 def _validate_native_plan(data: bytes, info: Any,
@@ -128,25 +156,30 @@ def _validate_native_plan(data: bytes, info: Any,
         # the handler parsed the record and declined to plan it: that is a
         # legitimate "Python plans this" answer, carrying its parse.
         return {"info": info, "parts": None}
+    # BYTES-LIKE ONLY, CHECKED BEFORE ANY CONVERSION: bytes(3) is three
+    # ZERO bytes, so an answer holding an int piece used to pass as a
+    # (zero-filled) plan - or allocate gigabytes for a large int before the
+    # lossless check ran. The Python handler's plan_python already requires
+    # bytes-like pieces; both handlers now obey the same rule.
     try:
-        pieces = [bytes(p) for p in parts]
-    except (TypeError, ValueError):
+        raw_parts = list(parts)
+    except Exception:      # noqa: BLE001 - a hostile iterable is invalid, not fatal
         return None
-    if any(len(p) <= 0 for p in pieces):
+    if any(not isinstance(p, (bytes, bytearray, memoryview))
+           for p in raw_parts):
+        return None
+    try:
+        pieces = [bytes(p) for p in raw_parts]
+    except Exception:      # noqa: BLE001 - a bad piece is invalid, not fatal
+        return None
+    if not pieces or any(len(p) <= 0 for p in pieces):
         return None
     if len(pieces) > MAX_PLAN_PARTS:
         return None
     if not is_lossless(data, pieces):
         return None
-    s, e = info.get("sni_start"), info.get("sni_end")
-    if s is not None and e is not None:
-        try:
-            from . import hotpath
-            if hotpath.pieces_carry_hostname([len(p) for p in pieces],
-                                             int(s), int(e)):
-                return None
-        except Exception:      # noqa: BLE001
-            return None
+    if _pieces_carry_hostname(pieces, info):
+        return None
     return {"info": info, "parts": pieces}
 
 
@@ -166,7 +199,16 @@ def plan_native(data: bytes, strategy: str, chunk_size: int = 2,
     answered ``None`` - "the Python handler plans this" - so this function
     and ``handler_for()`` cannot disagree about which handler serves a
     request."""
-    if not nativeinfo.routes_native(strategy, chunk_size):
+    if chunk_size is None:
+        # handler_for()/route_for() accept None as "no size constraint" (the
+        # strategy-only best case); plan_native() is a planner, so it uses
+        # the router's default size instead of handing None to the bridge
+        # (which rejects it without a plan) - the two answers must agree.
+        chunk_size = 2
+    try:
+        if not nativeinfo.routes_native(strategy, chunk_size):
+            return None
+    except Exception:      # noqa: BLE001 - the contract says never raises
         return None
     sid = STRATEGY_IDS.get(str(strategy or "").strip().lower())
     if sid is None or not data:
@@ -207,33 +249,27 @@ def plan_python(data: bytes, strategy: str, info: Any,
         return None
     try:
         pieces = list(plan)
-    except TypeError:
+    except Exception:      # noqa: BLE001 - a hostile iterable is invalid, not fatal
         return None
-    if not pieces or any(not isinstance(p, (bytes, bytearray))
+    if not pieces or any(not isinstance(p, (bytes, bytearray, memoryview))
                          for p in pieces):
         return None
     if len(pieces) > MAX_PLAN_PARTS:
         return None
-    if not is_lossless(data, [bytes(p) for p in pieces]):
+    try:
+        out = [bytes(p) for p in pieces]
+    except Exception:      # noqa: BLE001 - a bad piece is invalid, not fatal
         return None
-    # THE SAME NO-WHOLE-HOSTNAME RULE THE NATIVE ANSWER IS HELD TO. The
-    # module's contract says every handler returns a plan with no piece
-    # carrying the whole hostname, but only the NATIVE answer was checked
-    # (`_validate_native_plan`); a Python plan with the hostname in one
-    # piece would have been returned here while the bridge would refuse the
-    # identical shape from the helper. Checked only when the parse carries
-    # a usable range - a missing/None range means "nothing to hide".
-    if isinstance(info, dict):
-        _s, _e = info.get("sni_start"), info.get("sni_end")
-        if _s is not None and _e is not None:
-            try:
-                from . import hotpath
-                if hotpath.pieces_carry_hostname([len(p) for p in pieces],
-                                                 int(_s), int(_e)):
-                    return None
-            except (TypeError, ValueError):
-                pass
-    return [bytes(p) for p in pieces]
+    if any(len(p) <= 0 for p in out):
+        return None
+    if not is_lossless(data, out):
+        return None
+    # THE SAME NO-WHOLE-HOSTNAME RULE THE NATIVE ANSWER IS HELD TO, via
+    # the one shared helper (a rule check that cannot run refuses the
+    # plan, exactly as _validate_native_plan does).
+    if _pieces_carry_hostname(out, info):
+        return None
+    return out
 
 
 def both_agree() -> dict:
@@ -243,7 +279,10 @@ def both_agree() -> dict:
     a compact fact sheet for a diagnostics row or a test. It deliberately
     does NOT plan a record (that would be work on the hot path); it asks
     only what the handler table says. Never raises."""
-    table = handlers_now()
+    try:
+        table = handlers_now()
+    except Exception:      # noqa: BLE001 - a fact sheet never raises
+        table = nativeinfo.handlers(None, usable=False)
     native = table.get("native") or {}
     python = table.get("python") or {}
     return {

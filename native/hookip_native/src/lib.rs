@@ -30,6 +30,18 @@ mod spark;
 mod layout;
 use layout::hookip_layout_cols;
 
+// THE SMOOTH-RESIZE PREVIEW (see resize.rs): the Direct2D pre-redraw + the
+// DirectWrite size badge shown while the OS runs its modal size/move loop,
+// so the Tk relayout happens ONCE at the end of the gesture instead of
+// 30-60 times during it.
+mod resize;
+#[allow(unused_imports)]
+use resize::{
+    hookip_resize_arm, hookip_resize_available, hookip_resize_end, hookip_resize_install,
+    hookip_resize_phase, hookip_resize_release, hookip_resize_step, hookip_resize_uninstall,
+    hookip_resize_warm,
+};
+
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 // --- ABI struct --------------------------------------------------------------
@@ -82,8 +94,8 @@ static HW_TIER: AtomicI32 = AtomicI32::new(1);
 
 /// The default value of HW_TIER is "mid" (1), matching what an older helper
 /// behaves as: no tier set means no scaling, which is the mid rung's
-/// behaviour exactly.
-const TIER_MID: i32 = 1;
+/// behavior exactly. The self-test saves and restores the stored value
+/// instead of resetting it to a constant, so a live caller's tier survives.
 
 /// The cost-first piece size for each tier (see COARSE_PIECE for the mid
 /// default). A weak machine writes coarser pieces (fewer syscalls); a strong
@@ -142,14 +154,13 @@ fn thread_seed() -> u32 {
     // the clock and a counter gives every worker its own stream without a
     // syscall.
     let tid = {
-        // `ThreadId` is opaque; its Debug form is the only stable way to
-        // read it, and this runs once per thread.
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in format!("{:?}", std::thread::current().id()).bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100_0000_01b3);
-        }
-        h
+        // `ThreadId` is opaque but implements Hash; hashing it avoids the
+        // per-thread `format!("{:?}", ...)` String allocation this used to
+        // make (once per worker thread, up to 512 threads).
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::thread::current().id().hash(&mut h);
+        h.finish()
     };
     let tick = COUNTER.fetch_add(1, Ordering::Relaxed);
     splitmix64(now ^ splitmix64(tid ^ tick.wrapping_mul(0x2545_F491_4F6C_DD1D))) as u32
@@ -201,8 +212,17 @@ impl Rng {
     #[inline]
     fn below(&mut self, n: u32) -> u32 {
         debug_assert!(n > 0);
-        // Debiased modulo: reject the top `2^32 % n` values.
-        let limit = u32::MAX - (u32::MAX % n);
+        // Debiased modulo: reject the top `2^32 % n` values so the accepted
+        // range is an EXACT multiple of n. The old bound used
+        // `u32::MAX % n` instead of `2^32 % n`: that is off by one (it
+        // accepted one extra value, biasing residue 0 by 1/2^32, and kept
+        // all 2^32 values when n divides 2^32 - which is NOT a multiple of
+        // n), so the draw was never quite the "exactly uniform" the planner
+        // comment promised. `span = 2^32` as u64; accept v <= limit, which
+        // gives `span - rem` values = floor(2^32 / n) * n.
+        let span = (u32::MAX as u64) + 1;
+        let rem = (span % n as u64) as u32;
+        let limit = u32::MAX - rem;
         loop {
             let v = (self.next_u64() >> 32) as u32;
             if v <= limit {
@@ -597,7 +617,16 @@ pub unsafe extern "C" fn hookip_fragment_chunk(
         return 0;
     }
     let mut plan = Plan::new(len as u32, offsets, lengths);
-    if !plan_chunk_pieces(&info, len as u32, chunk_size, &mut plan) {
+    // THE TIER FLOOR BELONGS TO EVERY CHUNK ENTRY POINT: hookip_plan(1) and
+    // hookip_plan_strategy(1) widen a tiny chunk to 4 bytes on a weak
+    // machine; this compatibility entry point is the same "chunk" strategy
+    // and must produce the same plan.
+    if !plan_chunk_pieces(
+        &info,
+        len as u32,
+        tier_chunk_floor(clamp_chunk(chunk_size)),
+        &mut plan,
+    ) {
         return 0;
     }
     // THE TRAILING BYTES ARE PART OF *THIS* ENTRY POINT'S CONTRACT: it
@@ -1220,6 +1249,60 @@ pub extern "C" fn hookip_shade_clear() {
     SHADE_NEXT.store(2, Ordering::Release);
 }
 
+/// A copy of the warm shade ring, taken before the self-test and restored
+/// afterwards. The ring is caller-visible state: a warmed table must still
+/// be warm after a self-test, and the self-test's own test keys must not be
+/// left behind in the live process.
+struct ShadeRingSnapshot {
+    slots: [(u32, u32, u32, u32, [u32; SHADE_MAX_STEPS as usize]); SHADE_SLOTS],
+    next: u32,
+}
+
+fn shade_ring_snapshot() -> ShadeRingSnapshot {
+    let mut slots =
+        [(0u32, 0u32, 0u32, 0u32, [0u32; SHADE_MAX_STEPS as usize]); SHADE_SLOTS];
+    for (i, s) in SHADE_SLOTS_TABLE.iter().enumerate() {
+        let stamp = s.stamp.load(Ordering::Acquire);
+        if stamp == 0 || (stamp & 1) != 0 {
+            continue; // empty or mid-rewrite: restore it as empty
+        }
+        let from = s.from_rgb.load(Ordering::Relaxed);
+        let to = s.to_rgb.load(Ordering::Relaxed);
+        let steps = s.steps.load(Ordering::Relaxed);
+        let mut words = [0u32; SHADE_MAX_STEPS as usize];
+        for k in 0..SHADE_MAX_STEPS as usize {
+            words[k] = s.words[k].load(Ordering::Relaxed);
+        }
+        if s.stamp.load(Ordering::Acquire) != stamp {
+            continue; // torn snapshot: restore it as empty, never a mixed table
+        }
+        slots[i] = (from, to, steps, stamp, words);
+    }
+    ShadeRingSnapshot {
+        slots,
+        next: SHADE_NEXT.load(Ordering::Acquire),
+    }
+}
+
+fn shade_ring_restore(snap: &ShadeRingSnapshot) {
+    for (slot, entry) in SHADE_SLOTS_TABLE.iter().zip(snap.slots.iter()) {
+        let (from, to, steps, stamp, words) = *entry;
+        slot.stamp.fetch_or(1, Ordering::AcqRel); // hide while rewriting
+        if stamp == 0 {
+            slot.stamp.store(0, Ordering::Release);
+            continue;
+        }
+        slot.from_rgb.store(from, Ordering::Relaxed);
+        slot.to_rgb.store(to, Ordering::Relaxed);
+        slot.steps.store(steps, Ordering::Relaxed);
+        for (k, word) in words.iter().enumerate() {
+            slot.words[k].store(*word, Ordering::Relaxed);
+        }
+        slot.stamp.store(stamp, Ordering::Release);
+    }
+    SHADE_NEXT.store(snap.next, Ordering::Release);
+}
+
 /// Build and keep one gradient table for `(from, to, steps)`.
 ///
 /// Returns the number of steps (== the clamped step count) on success, 0
@@ -1506,6 +1589,14 @@ pub extern "C" fn hookip_selftest() -> i32 {
     // From here on every FFI call is on buffers owned by this function, so
     // the unsafe contract is satisfied by construction.
     unsafe {
+        // The app calls selfcheck() AGAIN from Diagnostics while it is LIVE:
+        // its hardware tier is set and its resize subclass is installed.
+        // Caller-visible state must survive the self-test unchanged, so save
+        // the tier and the warm shade ring before any check mutates them and
+        // restore them at the end.
+        let saved_tier = hookip_tier();
+        let shade_snapshot = shade_ring_snapshot();
+        let spark_snapshot = spark::snapshot();
         // THE IMPLEMENTATION ID MUST BE THIS BUILD'S OWN VALUE: a DLL built
         // from the other implementation (or a stitched-together one) reports
         // the wrong id, and the bridge would name the helper wrongly.
@@ -2005,9 +2096,181 @@ pub extern "C" fn hookip_selftest() -> i32 {
                     return 86;
                 }
             }
-            hookip_set_tier(TIER_MID);
-            hookip_shade_clear();
         }
+        // THE RESIZE PREVIEW: both builds must REFUSE the same bad asks (a
+        // null window, a 1x1 client) without touching any resource, and the
+        // phase must start idle. The preview itself is optional per machine
+        // (a machine without d2d1.dll answers 0 on availability), so the
+        // self-test checks the refusal contract, not the availability bit.
+        //
+        // THE LIVE HOOK: the app installs its REAL window subclass after
+        // startup and Diagnostics can run this self-test at any later
+        // moment. The destructive refusal contract below calls
+        // hookip_resize_uninstall(), which would remove that live subclass
+        // and answer 1 - a healthy helper then returned code 94, the bridge
+        // retired it for the session, and the native resize preview was
+        // lost. Run the destructive checks only on a pristine helper; with a
+        // live subclass or gesture, verify only the read-only availability
+        // contract and leave the app's hook/phase alone.
+        let resize_live = resize::selftest_live_state();
+        if !resize_live {
+            if hookip_resize_phase() != 0 {
+                return 87;
+            }
+            if hookip_resize_arm(std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                return 88;
+            }
+            if hookip_resize_step(0, 0) != 0 {
+                return 89;
+            }
+            if hookip_resize_step(-1, 10) != 0 {
+                return 90;
+            }
+            hookip_resize_release();
+            if hookip_resize_phase() != 0 {
+                return 91;
+            }
+            // The subclass entry points refuse a null / non-window handle
+            // too, and uninstall answers 0 when nothing was installed.
+            if hookip_resize_install(std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                return 92;
+            }
+            if hookip_resize_install(0x1234 as *mut std::ffi::c_void, std::ptr::null_mut()) != 0 {
+                return 93;
+            }
+            if hookip_resize_uninstall() != 0 {
+                return 94;
+            }
+            if hookip_resize_phase() != 0 {
+                return 95;
+            }
+        }
+        // The availability bit is a bool answer and constant for the life of
+        // the process; end on an idle pristine helper answers 0 (the C++
+        // reference self-test asserts the exact same codes 96..98 for parity).
+        {
+            let avail = hookip_resize_available();
+            if avail != 0 && avail != 1 {
+                return 96;
+            }
+            if hookip_resize_available() != avail {
+                return 97;
+            }
+        }
+        if !resize_live && (hookip_resize_end() != 0 || hookip_resize_phase() != 0) {
+            return 98;
+        }
+        // THE SPARKLINE RING: push/clear/info/peak/sig/frame must agree with
+        // the flat entry point for the same pushes, keep finite samples
+        // only, and stop at the 720 cap. Codes 99..114 are asserted by the
+        // C++ reference self-test too (parity). The snapshot above restores
+        // the live app's ring at the end.
+        {
+            spark::hookip_spark_clear();
+            if spark::hookip_spark_push(1.0, 0.5) != 1 {
+                return 99;
+            }
+            if spark::hookip_spark_push(2.0, 4.0) != 2 {
+                return 100;
+            }
+            let mut rc = 0u32;
+            let mut rrev = 0u32;
+            if spark::hookip_spark_ring_info(&mut rc, &mut rrev) != 1 || rc != 2 || rrev == 0 {
+                return 101;
+            }
+            if spark::hookip_spark_ring_peak() != 4.0 {
+                return 102;
+            }
+            if spark::hookip_spark_ring_sig(4) == 0 {
+                return 103;
+            }
+            let flat = [1.0f32, 0.5, 2.0, 4.0];
+            let mut fu = [0.0f64; 8];
+            let mut fd = [0.0f64; 8];
+            let mut ru = [0.0f64; 8];
+            let mut rd = [0.0f64; 8];
+            let a = spark::hookip_spark_frame(
+                flat.as_ptr(),
+                2,
+                2,
+                100.0,
+                50.0,
+                4.0,
+                fu.as_mut_ptr(),
+                fd.as_mut_ptr(),
+                4,
+            );
+            let b = spark::hookip_spark_ring_frame(
+                2,
+                100.0,
+                50.0,
+                4.0,
+                ru.as_mut_ptr(),
+                rd.as_mut_ptr(),
+                4,
+            );
+            if a != 2 || b != a {
+                return 104;
+            }
+            for i in 0..(a as usize) * 2 {
+                if fu[i] != ru[i] || fd[i] != rd[i] {
+                    return 105;
+                }
+            }
+            if spark::hookip_spark_ring_info(std::ptr::null_mut(), &mut rrev) != 0 {
+                return 106;
+            }
+            if spark::hookip_spark_ring_frame(
+                2,
+                100.0,
+                50.0,
+                4.0,
+                std::ptr::null_mut(),
+                rd.as_mut_ptr(),
+                4,
+            ) != 0
+            {
+                return 107;
+            }
+            if spark::hookip_spark_clear() == rrev {
+                return 108;
+            }
+            if spark::hookip_spark_push(0.0, 0.0) != 1 {
+                return 109;
+            }
+            if spark::hookip_spark_ring_sig(8) != 0 {
+                return 110;
+            }
+            if spark::hookip_spark_ring_frame(
+                2,
+                100.0,
+                50.0,
+                4.0,
+                ru.as_mut_ptr(),
+                rd.as_mut_ptr(),
+                4,
+            ) != 0
+            {
+                return 111;
+            }
+            spark::hookip_spark_push(f32::NAN, -5.0);
+            if spark::hookip_spark_ring_peak() != 0.0 {
+                return 112;
+            }
+            spark::hookip_spark_clear();
+            for _ in 0..720 {
+                spark::hookip_spark_push(0.0, 0.0);
+            }
+            if spark::hookip_spark_push(9.0, 9.0) != 720 {
+                return 113;
+            }
+            if spark::hookip_spark_ring_peak() != 9.0 {
+                return 114;
+            }
+        }
+        hookip_set_tier(saved_tier);
+        shade_ring_restore(&shade_snapshot);
+        spark::restore(spark_snapshot);
     }
     0
 }
@@ -2141,5 +2404,39 @@ mod tests {
         assert_eq!(hookip_shade_at(0x112233, 0x445566, 0.0), 0x112233);
         assert_eq!(hookip_shade_at(0x112233, 0x445566, 1.0), 0x445566);
         assert_eq!(hookip_shade_at(0x112233, 0x445566, f64::NAN), 0x112233);
+    }
+
+    #[test]
+    fn rng_below_stays_in_range_and_is_uniform() {
+        // Fixed state so the check is deterministic (no system entropy).
+        let mut rng = Rng { s: [0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321, 7, 11] };
+        for n in [1u32, 2, 3, 4, 5, 7, 16, 64, 255] {
+            let draws = 60_000u32;
+            let mut counts = vec![0u32; n as usize];
+            for _ in 0..draws {
+                let v = rng.below(n);
+                assert!(v < n, "below({n}) returned {v}");
+                counts[v as usize] += 1;
+            }
+            // Chi-square uniformity: the expected statistic is n-1 with a
+            // standard deviation of sqrt(2*(n-1)); the bound below is > 6
+            // sigma for every n here. The old off-by-one rejection bound
+            // biased residue 0 by only ~1/2^32, so this test guards range +
+            // gross bias; the exact bound is the span/rem formula above.
+            let expected = draws as f64 / n as f64;
+            let chi2: f64 = counts
+                .iter()
+                .map(|&c| {
+                    let d = c as f64 - expected;
+                    d * d / expected
+                })
+                .sum();
+            let df = (n - 1) as f64;
+            let limit = df + 6.0 * (2.0 * df).sqrt() + 10.0;
+            assert!(
+                chi2 <= limit,
+                "below({n}) chi-square {chi2:.2} > {limit:.2} (counts {counts:?})"
+            );
+        }
     }
 }

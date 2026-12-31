@@ -82,25 +82,38 @@ exe = os.path.join(ROOT, "native", "build", "test_native.exe")
 # longer compiles - so every edit to the retired C++ copy looked "stale"
 # and triggered a rebuild that could not change the artifact, while an
 # edit to the Rust source (the one that IS compiled) went unnoticed.
+# EVERY SOURCE the native build compiles or reads. A hardcoded list omitted
+# resize.rs once, so an edit to it left the suite testing a stale DLL (the
+# batch file globbed src\*.rs, this check did not). Discover the modules
+# instead of naming them: a new .rs module is covered automatically.
+_RUST_SRC_DIR = os.path.join(ROOT, "native", "hookip_native", "src")
+_RUST_SRCS = sorted(
+    os.path.join(_RUST_SRC_DIR, n) for n in os.listdir(_RUST_SRC_DIR)
+    if n.endswith(".rs")) if os.path.isdir(_RUST_SRC_DIR) else []
 _NATIVE_SRCS = [os.path.join(ROOT, "native", name)
                 for name in ("hookip_native.h",
+                             "hookip_native.cpp",
                              os.path.join("tests", "test_native.cpp"),
-                             os.path.join("hookip_native", "src", "lib.rs"),
-                             os.path.join("hookip_native", "src", "spark.rs"),
-                             os.path.join("hookip_native", "src",
-                                          "layout.rs"))]
+                             os.path.join("hookip_native", "Cargo.toml"),
+                             os.path.join("hookip_native", "Cargo.lock"))] \
+    + _RUST_SRCS \
+    + [os.path.join(ROOT, "packaging", "build_native.bat")]
+# ALL FOUR artifacts the build produces: the shipped Rust DLL, its C++ test
+# exe, the C++ reference DLL and the reference test exe. Checking only two
+# meant a missing reference DLL looked "up to date" and the parity suite
+# below silently lost its comparison.
 _NATIVE_OUT = [os.path.join(ROOT, "native", "build", name)
-               for name in ("HookIPNative.dll", "test_native.exe")]
-# THE STALENESS CHECK COMPARES AGAINST THE LAST ARTIFACT THE BUILD MAKES.
-# test_native.exe is written AFTER the DLL is copied, so the export step's
-# own copy lands between the two outputs, and `min` over both would keep
-# reporting stale after a rebuild. Key off the exe instead.
-_LATEST_OUT = os.path.join(ROOT, "native", "build", "test_native.exe")
-
-
-def _oldest(missing):
+               for name in ("HookIPNative.dll", "test_native.exe",
+                            "HookIPNativeCpp.dll", "test_native_cpp.exe")]
+# build_native.bat stamps ALL four outputs at the very end of a successful
+# build, so every output's mtime equals the end of the build. Using the
+# OLDEST output against the NEWEST source covers all four without the
+# earlier min() problem. EQUAL counts as stale (same safe direction as the
+# batch file: an edit in the same clock tick must trigger a rebuild, not
+# leave a stale artifact in place).
+def _oldest(paths):
     try:
-        return min(os.path.getmtime(p) for p in missing)
+        return min(os.path.getmtime(p) for p in paths)
     except OSError:
         return None
 
@@ -108,13 +121,16 @@ def _oldest(missing):
 def _native_is_stale():
     if not all(os.path.isfile(p) for p in _NATIVE_OUT):
         return True
+    if not _NATIVE_SRCS or not all(os.path.isfile(p) for p in _NATIVE_SRCS):
+        return True
+    out = _oldest(_NATIVE_OUT)
+    if out is None:
+        return True
     try:
-        out = os.path.getmtime(_LATEST_OUT)
+        src = max(os.path.getmtime(p) for p in _NATIVE_SRCS)
     except OSError:
         return True
-    src = _oldest(_NATIVE_SRCS) if all(os.path.isfile(p)
-                                       for p in _NATIVE_SRCS) else None
-    return src is None or src > out
+    return src >= out
 
 
 _stale = _native_is_stale()
@@ -290,11 +306,73 @@ check("build: the export check runs AFTER the native build",
       "EXPORT MANIFEST CHECK" in _exe_txt
       and _exe_txt.index("EXPORT MANIFEST CHECK")
       > _exe_txt.index("call packaging\\build_native.bat"), "")
+# TOOLCHAIN + BUILD-PROOF CONTRACT: the batch files are the only way a
+# release native helper is produced, so their guarantees are pinned here.
+#  - MSVC is found through vswhere/vcvars for any VS version/edition
+#    instead of two hardcoded VS 18 paths;
+#  - cargo writes to an explicit target dir (a caller CARGO_TARGET_DIR or
+#    CARGO_BUILD_TARGET must not move the DLL away from the checked path);
+#  - the up-to-date check compares ALL FOUR outputs (Rust DLL + Rust test
+#    exe + C++ reference DLL + reference test exe);
+#  - both compiled test suites RUN at the end of a build, so a broken Rust
+#    or C++ helper fails the build itself, not just the battery;
+#  - Cargo.lock participates in the staleness check.
+check("build: MSVC is found through vswhere/vcvars for any VS edition",
+      "call :find_vcvars" in _bat_txt
+      and "vcvars64.bat" in _bat_txt
+      and "VC\\Auxiliary\\Build" in _bat_txt
+      and "Microsoft Visual Studio\\18\\Community" not in _bat_txt, "")
+check("build: cargo uses an explicit target dir",
+      '--target-dir "%RUSTDIR%\\target"' in _bat_txt
+      and 'set "CARGO_TARGET_DIR="' in _bat_txt
+      and 'set "CARGO_BUILD_TARGET="' in _bat_txt, "")
+check("build: staleness compares all four native outputs",
+      '"%DLL%" "%TESTEXE%" "%CPPDLL%" "%CPPTESTEXE%"' in _bat_txt, "")
+# %~tf is MINUTE precision on this system; comparing those strings said
+# "equal" for any source edited in the same minute as the build output and
+# forced a full rebuild every time. xcopy /D knows the real timestamps.
+check("build: staleness uses xcopy /D only (no minute-precision %~t text)",
+      'set "SRC_TS=' not in _bat_txt and 'set "OUT_TS=' not in _bat_txt
+      and 'xcopy "%~1" "%~2" /D /L /Y' in _bat_txt, "")
+check("build: both compiled native test suites run during the build",
+      '"%TESTEXE%" >' in _bat_txt and '"%CPPTESTEXE%" >' in _bat_txt
+      and "FAILED: test_native.exe reported failures" in _bat_txt
+      and "FAILED: test_native_cpp.exe reported failures" in _bat_txt, "")
+check("build: build_native covers Cargo.lock in its staleness inputs",
+      'set "CARGOLOCK=' in _bat_txt
+      and 'call :newer_than_out "%CARGOLOCK%"' in _bat_txt, "")
+# build_exe.bat hard safeguards: both DLLs verified, no silent NOTE path,
+# retried + byte-verified published-name copy, honest hash failure, a
+# console-safe kill wait, and no hookip_version_*.txt left in %TEMP%.
+check("build: the export check covers BOTH native DLLs",
+      'call :manifest_check "native\\build\\HookIPNative.dll"' in _exe_txt
+      and 'call :manifest_check "native\\build\\HookIPNativeCpp.dll"'
+      in _exe_txt, "")
+check("build: the manifest check reads dumpbin once per DLL",
+      'dumpbin /nologo /exports "%~1" > "%EXP_TMP%"' in _exe_txt
+      and 'findstr /r /c:" %%e$" "%EXP_TMP%"' in _exe_txt, "")
+check("build: a missing dumpbin FAILS instead of shipping unverified",
+      "NOTE: dumpbin unavailable" not in _exe_txt
+      and "dumpbin is unavailable" in _exe_txt, "")
+check("build: the published-name copy is retried and verified",
+      "dist\\HookIP.exe differs from dist" in _exe_txt
+      and "could not refresh dist\\HookIP.exe" in _exe_txt
+      and 'fc /b "dist\\HookIP.exe" "dist\\%EXE_NAME%.exe"' in _exe_txt, "")
+check("build: a missing hash fails a published build",
+      "could not compute a valid SHA-256" in _exe_txt, "")
+check("build: the kill wait works with redirected stdin (no timeout /t)",
+      "timeout /t" not in _exe_txt
+      and "ping -n 2 127.0.0.1" in _exe_txt, "")
+check("build: the version temp file is cleaned up",
+      'set "VER_FILE=%TEMP%\\hookip_version_%EXE_NAME%_%RANDOM%.txt"'
+      in _exe_txt and 'del /q "%VER_FILE%"' in _exe_txt, "")
 
 if not native.available() or not os.path.isfile(exe):
+    # NOT a check: the printed SKIP line is what run_all.py counts. An
+    # unconditional check(..., True) here inflated the total without proving
+    # anything (the same rule the earlier SKIP branch already follows).
     print("SKIP native C++ tests: build native/build/HookIPNative.dll "
           "with packaging\\build_native.bat")
-    check("native suite SKIP is visible", True)
 else:
     check("native: DLL loaded", native.available(), native.path())
     check("native: ABI struct is 16 bytes",
@@ -989,6 +1067,20 @@ try:
     check("selfcheck: an old DLL is an ABI mismatch, not a generic error",
           _abi["state"] == "abi" and "different HookIP version"
           in _abi["message"], str(_abi))
+
+    # STALE ERROR: a failed earlier candidate must not keep its message as
+    # load_error() after a later candidate loads successfully.
+    _real_dll = os.path.join(ROOT, "native", "build", "HookIPNative.dll")
+    if os.path.isfile(_real_dll):
+        native._candidates = lambda: [_stub, _real_dll]
+        native._loaded = False
+        native._dll = None
+        native._path = ""
+        native._load_error = ""
+        _rel = native._load()
+        check("loader: a later valid DLL clears the earlier candidate's error",
+              _rel is not None and native._load_error == "",
+              f"loaded={_rel is not None} err={native._load_error!r}")
 finally:
     native._load = _saved
     native._candidates = _saved_cands
@@ -1208,8 +1300,14 @@ def test_runtime_faults_retire_the_helper():
     check("fallback: three hard faults retire the helper",
           native.available() is False and "raised" in native.refused_reason(),
           native.refused_reason())
+    # ADAPTIVE SWITCHING: the plan_any_strategy raise retires the helper on
+    # its FIRST hard fault (a raising ctypes call is a broken helper, not a
+    # bad record) - so the old "faults >= _FAULT_LIMIT" expectation is wrong.
+    # What must hold is: the retirement is counted at least once, the cause
+    # is recorded, and the raising helper is not called again after it.
     check("fallback: the retirement is counted, not guessed",
-          native.faults() >= native._FAULT_LIMIT, str(native.faults()))
+          native.faults() >= 1 and "raised" in native.refused_reason(),
+          f"faults={native.faults()} reason={native.refused_reason()!r}")
     before = _Raising.calls
     other = hello[:-1] + b"\x7f"
     parts = tlsfrag.fragment(other, "smart", 2)
@@ -1263,13 +1361,13 @@ test_runtime_faults_retire_the_helper()
 
 
 def test_every_strategy_has_one_native_planner():
-    """All four strategies plan in C++; none of them silently falls back.
+    """Every strategy is lossless and records no Python FALLBACK.
 
-    Before the combined planner, 'random' and 'coarse' ran their Python
-    planner on EVERY connection even with a healthy DLL ('random' paid ~70
-    randint calls), and 'chunk' was hidden behind HOOKIP_NATIVE_FRAG=1 - a
-    documented strategy that always ran unaccelerated. The failure looked
-    exactly like "the helper works", so it needs its own check.
+    smart and random are routed to the combined native planner (see
+    _NATIVE_WINS); chunk and coarse are routed to the Python planner BY
+    MEASUREMENT, so for them 'no fallback recorded' means the deliberate
+    Python route, not a native crossing. All four must stay lossless and
+    fault-free.
     """
     native.reset_refusal()
     native.reset_fallback_counters()
@@ -1308,6 +1406,10 @@ def test_fallback_reasons_are_counted():
     native.reset_refusal()
     native.reset_fallback_counters()
     tlsfrag.fragment(b"", "random", 2)                  # empty input
+    _empty_fb = dict(native.fallback_report())
+    check("fallback counters: empty input is counted as its own kind",
+          _empty_fb.get("empty input", 0) >= 1, str(_empty_fb))
+    native.reset_fallback_counters()
     tlsfrag.fragment(b"\x16\x03\x01\x00\x05" + b"\xff" * 5,"random", 2)
     report = native.fallback_report()
     check("fallback counters: a reason is recorded as a kind",
@@ -1483,10 +1585,10 @@ if native.available():
     check("native: both planners split the hostname into several pieces",
           len(_first) >= 3 and len(_py) >= 3, f"{len(_first)}/{len(_py)}")
 
-    # PLANNING IN PYTHON IS NOT A FALLBACK for the routed strategies:
-    # the Python planner is the INTENDED path for smart/chunk/coarse.
-    # Counting it as a fallback would make Diagnostics cry wolf on a
-    # perfectly healthy helper, forever.
+    # PLANNING IN PYTHON IS NOT A FALLBACK for the Python-routed strategies:
+    # the Python planner is the INTENDED path for chunk/coarse while
+    # smart/random go to the helper. Counting routed planning as a fallback
+    # would make Diagnostics cry wolf on a perfectly healthy helper, forever.
     native.reset_fallback_counters()
     for _s in ("smart", "chunk", "random", "coarse"):
         tlsfrag.fragment(_rec, _s, 2)
@@ -1527,6 +1629,12 @@ if native.available():
         _spied.clear()
         _p_smart = tlsfrag.fragment(_rec, "smart", 2)
         _smart_calls = list(_spied)
+        _spied.clear()
+        _p_chunk = tlsfrag.fragment(_rec, "chunk", 2)
+        _chunk_calls = list(_spied)
+        _spied.clear()
+        _p_coarse = tlsfrag.fragment(_rec, "coarse", 2)
+        _coarse_calls = list(_spied)
     finally:
         native.plan_any_strategy = _orig_any
     check("native: 'random' really uses the combined native planner",
@@ -1536,11 +1644,13 @@ if native.available():
     check("native: 'smart' (the default strategy) reaches the helper",
           "plan_any_strategy" in _smart_calls, str(_smart_calls))
     check("native: 'chunk' and 'coarse' never pay the crossing",
-          not ({"chunk", "coarse"} & set(tlsfrag._NATIVE_WINS)),
-          str(sorted(tlsfrag._NATIVE_WINS)))
-    check("native: both routed plans stay lossless",
-          b"".join(_p_rand) == _rec and b"".join(_p_smart) == _rec,
-          f"{len(_p_rand)}/{len(_p_smart)} pieces")
+          "plan_any_strategy" not in _chunk_calls
+          and "plan_any_strategy" not in _coarse_calls,
+          f"chunk={_chunk_calls} coarse={_coarse_calls}")
+    check("native: all four routed plans stay lossless",
+          all(b"".join(p) == _rec for p in (_p_rand, _p_smart,
+                                            _p_chunk, _p_coarse)),
+          f"{len(_p_rand)}/{len(_p_smart)}/{len(_p_chunk)}/{len(_p_coarse)}")
 
     # The per-call allocation is gone: no std::vector on the planner's hot
     # path (one heap block per plan was the old behaviour) and no
@@ -1603,6 +1713,24 @@ finally:
 check("loader: a settled no-helper verdict does not retake the lock",
       settled is None and not locked, f"locked={locked}")
 
+# THE CLEAN SUCCESS PATH MUST NOT PAY A LOCK. Every native plan calls _ok()
+# to clear the consecutive-fault counter; acquiring the fault lock there was
+# a global serialization point on every connection even when nothing had
+# faulted. A clean counter skips it; a dirty counter still clears under it.
+_faults_saved = native._FAULTS
+native._FAULTS = 0
+with mock.patch.object(native, "_FAULT_LOCK") as _flock_clean:
+    native._ok()
+_clean_locked = bool(_flock_clean.__enter__.called)
+native._FAULTS = 1
+with mock.patch.object(native, "_FAULT_LOCK") as _flock_dirty:
+    native._ok()
+_dirty_ok = native._FAULTS == 0 and bool(_flock_dirty.__enter__.called)
+native._FAULTS = _faults_saved
+check("native: a clean fault counter does not take the fault lock",
+      not _clean_locked and _dirty_ok,
+      f"clean_locked={_clean_locked} dirty_ok={_dirty_ok}")
+
 # ---------------------------------------------------------------------
 # ARRAY DECODE. The plan arrays are read as raw bytes. `bytes(arr)`
 # copies the WHOLE capacity - which grows to the largest record ever
@@ -1649,29 +1777,757 @@ check("native: a grown buffer decodes only the needed bytes",
 check("native: a small buffer keeps the cheaper full copy",
       not _small_used_it, "the slow branch was taken on a small buffer")
 
+# ---- C++ REFERENCE vs RUST: the two builds of the SAME ABI ---------------
+# packaging/build_native.bat builds BOTH implementations (the shipped Rust
+# HookIPNative.dll and the C++ reference HookIPNativeCpp.dll) from one
+# header, and the Python side has no way to tell them apart except
+# hookip_native_impl(). This loads the reference DLL as a separate module
+# (its own CDLL handle - the loaded Rust DLL is untouched) and compares
+# what the two answer on the same inputs, so "they satisfy the same ABI"
+# is proven instead of assumed.
+def test_cpp_reference_parity():
+    import ctypes as _ct
+    cpp_path = os.path.join(ROOT, "native", "build", "HookIPNativeCpp.dll")
+    # The reference DLL is named HookIPNativeCpp.dll by build_native.bat; a
+    # scratch build from the other session's experiments may be the only
+    # copy present, so look for the implementation id rather than the name.
+    if not os.path.isfile(cpp_path):
+        _alt = os.path.join(ROOT, "native", "build", "cppref.dll")
+        if os.path.isfile(_alt):
+            try:
+                _probe = _ct.CDLL(_alt)
+                if int(_probe.hookip_native_impl()) == 1:
+                    cpp_path = _alt
+            except (OSError, AttributeError):
+                pass
+    if not os.path.isfile(cpp_path):
+        print("SKIP native C++ reference parity (HookIPNativeCpp.dll not "
+              "built - run packaging\\build_native.bat)")
+        return
+    try:
+        cpp = _ct.CDLL(cpp_path)
+    except OSError as _exc:
+        check("parity: the C++ reference DLL loads", False, str(_exc))
+        return
+    # A REAL condition, not an unconditional `check(..., True)`: the CDLL
+    # handle must carry the reference binary we just opened, otherwise the
+    # "loads" line inflated the total without proving anything (the failure
+    # path above returns without counting a check, so this is the pass case).
+    check("parity: the C++ reference DLL loads",
+          isinstance(cpp, _ct.CDLL) and cpp._name == cpp_path,
+          str(getattr(cpp, "_name", "")))
+    _rust_dll = native._load()
+    if _rust_dll is None:
+        print("SKIP native C++ reference parity (Rust helper not loaded)")
+        return
+    check("parity: the reference reports the C++ implementation id",
+          int(cpp.hookip_native_impl()) == 1, str(int(cpp.hookip_native_impl())))
+    check("parity: the reference answers the same ABI version",
+          int(cpp.hookip_native_abi()) == int(_rust_dll.hookip_native_abi()),
+          "")
+    check("parity: the reference passes its own self-test",
+          int(cpp.hookip_selftest()) == 0, str(int(cpp.hookip_selftest())))
+    if not all(hasattr(cpp, _n) for _n in (
+            "hookip_shades_fill", "hookip_layout_cols",
+            "hookip_resize_phase", "hookip_resize_available")):
+        # a partial scratch build (another session's experiment): the parser
+        # and planner halves below still prove what they can, the rest is
+        # reported instead of failing the battery on a file nobody ships.
+        print("SKIP native C++ reference parity: partial reference build "
+              "(no shader/layout/resize exports)")
+        _partial_ref = True
+    else:
+        _partial_ref = False
+    # the parser answers the same offsets on every hello the Rust build is
+    # compared against (random corruptions included: a disagreement is the
+    # "one path fragments, the other sends it whole" bug class)
+    class _Inf(_ct.Structure):
+        _fields_ = [("total", _ct.c_uint32), ("sni_start", _ct.c_uint32),
+                    ("sni_end", _ct.c_uint32), ("has_sni", _ct.c_int32)]
+    parse_c = cpp.hookip_parse_client_hello
+    parse_c.argtypes = [_ct.c_char_p, _ct.c_uint32, _ct.c_int,
+                        _ct.POINTER(_Inf)]
+    parse_c.restype = _ct.c_int
+    plan_c = cpp.hookip_plan_strategy
+    plan_c.argtypes = [_ct.c_uint32, _ct.c_char_p, _ct.c_uint32, _ct.c_int,
+                       _ct.c_uint32, _ct.POINTER(_Inf),
+                       _ct.POINTER(_ct.c_uint32), _ct.POINTER(_ct.c_uint32),
+                       _ct.c_uint32]
+    plan_c.restype = _ct.c_int
+    rnd = random.Random(0xC0FFEE)
+    bad, checked = [], 0
+    for i in range(400):
+        if i % 3 == 0:
+            blob = _hello(rnd.choice(("example.com", "a.b", "x" * 40)))
+        else:
+            blob = bytes(rnd.randrange(256) for _ in range(rnd.randrange(0, 260)))
+        for partial in (False, True):
+            a, b = native._Info(), _Inf()
+            # native._load() binds hookip_parse_client_hello with
+            # native._Info; the raw reference call uses the local struct,
+            # which has the same 16-byte layout (asserted in the ABI tests)
+            ra = int(_rust_dll.hookip_parse_client_hello(
+                blob, len(blob), 1 if partial else 0, _ct.byref(a)))
+            rb = int(parse_c(blob, len(blob), 1 if partial else 0,
+                             _ct.byref(b)))
+            checked += 1
+            if (ra, a.total, a.sni_start, a.sni_end, a.has_sni) != (
+                    rb, b.total, b.sni_start, b.sni_end, b.has_sni):
+                bad.append((i, partial, ra, rb))
+    check("parity: both builds parse every record identically",
+          checked >= 800 and not bad, str(bad[:4]))
+    # the combined planner: same rc, same chunk count, lossless, hostname
+    # never whole - for all four strategies
+    _rec = _hello("parity.example.com")
+    _inf = tlsfrag.parse_client_hello(_rec)
+    _s, _e = _inf["sni_start"], _inf["sni_end"]
+    _pbad = []
+    for sid in (0, 1, 2, 3):
+        offs = (_ct.c_uint32 * 64)()
+        lens = (_ct.c_uint32 * 64)()
+        inf = _Inf()
+        rc = int(plan_c(sid, _rec, len(_rec), 0, 2, _ct.byref(inf),
+                        offs, lens, 64))
+        if rc < 2:
+            _pbad.append((sid, "rc", rc))
+            continue
+        pos = 0
+        for k in range(rc - 1):
+            if lens[k] == 0 or offs[k] != pos:
+                _pbad.append((sid, "gap", k))
+            if offs[k] <= _s and offs[k] + lens[k] >= _e:
+                _pbad.append((sid, "whole hostname", k))
+            pos = offs[k] + lens[k]
+        if pos != len(_rec):
+            _pbad.append((sid, "lossy", pos))
+    check("parity: the C++ planner covers all four strategies losslessly",
+          not _pbad, str(_pbad[:4]))
+    # the planner's random strategies draw from an xoshiro/splitmix RNG on
+    # both sides, so the PIECE COUNT is not comparable - the SHAPE is.
+    # Every strategy and every piece size must stay lossless and never
+    # carry the whole hostname in one piece on the reference too.
+    _sbad = []
+    for _st in (0, 1, 2, 3):
+        for _n in (1, 2, 8, 40):
+            offs = (_ct.c_uint32 * 512)()
+            lens = (_ct.c_uint32 * 512)()
+            inf = _Inf()
+            rc = int(plan_c(_st, _rec, len(_rec), 0, _n, _ct.byref(inf),
+                            offs, lens, 512))
+            if rc < 2:
+                _sbad.append((_st, _n, "rc", rc))
+                continue
+            pos = 0
+            for k in range(rc - 1):
+                if lens[k] == 0 or offs[k] != pos or offs[k] + lens[k] > len(_rec):
+                    _sbad.append((_st, _n, "piece", k))
+                    break
+                if offs[k] <= _s and offs[k] + lens[k] >= _e and _e - _s >= 2:
+                    _sbad.append((_st, _n, "whole hostname", k))
+                    break
+                pos = offs[k] + lens[k]
+            else:
+                if pos != len(_rec):
+                    _sbad.append((_st, _n, "lossy", pos))
+    check("parity: the C++ planner keeps the no-whole-hostname rule at "
+          "every size", not _sbad, str(_sbad[:4]))
+    # the frame shader and the layout fit must agree value for value
+    if not _partial_ref:
+        c_shades = cpp.hookip_shades_fill
+        c_shades.argtypes = [_ct.c_uint32, _ct.c_uint32, _ct.c_uint32,
+                             _ct.POINTER(_ct.c_uint32)]
+        c_shades.restype = _ct.c_int
+        n = 6
+        tab_c = (_ct.c_uint32 * n)()
+        tab_r = (_ct.c_uint32 * n)()
+        c_shades(0x141a27, 0x1b2130, n, tab_c)
+        _rust_dll.hookip_shades_fill(0x141a27, 0x1b2130, n, tab_r)
+        check("parity: both builds produce the same shade table",
+              list(tab_c) == list(tab_r), f"{list(tab_c)} vs {list(tab_r)}")
+        c_lay = cpp.hookip_layout_cols
+        c_lay.argtypes = [_ct.c_uint32] * 7 + [_ct.POINTER(_ct.c_uint32),
+                                               _ct.POINTER(_ct.c_int32)]
+        c_lay.restype = _ct.c_int
+        lc, lr = (_ct.c_uint32 * 3)(), (_ct.c_uint32 * 3)()
+        fc, fr = _ct.c_int32(), _ct.c_int32()
+        rc1 = c_lay(792, 298, 152, 230, 0, 720, 4, lc, _ct.byref(fc))
+        rc2 = _rust_dll.hookip_layout_cols(792, 298, 152, 230, 0, 720, 4,
+                                           lr, _ct.byref(fr))
+        check("parity: both builds fit the Diagnostics columns the same way",
+              rc1 == rc2 == 1 and list(lc) == list(lr) and fc.value == fr.value,
+              f"{list(lc)}/{fc.value} vs {list(lr)}/{fr.value}")
+        # the resize availability/phase contract: both DLLs start idle and
+        # agree on availability
+        for _name in ("hookip_resize_phase", "hookip_resize_available"):
+            _f = getattr(cpp, _name)
+            _f.argtypes = []
+            _f.restype = _ct.c_int
+            _rf = getattr(_rust_dll, _name, None)
+            if _rf is not None:
+                _rf.argtypes = []
+                _rf.restype = _ct.c_int
+        _cpp_av = int(cpp.hookip_resize_available())
+        _cpp_ph = int(cpp.hookip_resize_phase())
+        _rs_av = (int(_rust_dll.hookip_resize_available())
+                  if hasattr(_rust_dll, "hookip_resize_available") else -1)
+        _rs_ph = (int(_rust_dll.hookip_resize_phase())
+                  if hasattr(_rust_dll, "hookip_resize_phase") else -1)
+        check("parity: both builds report the resize preview the same way",
+              _cpp_av == 1 and _rs_av == 1
+              and _cpp_ph == 0 and _rs_ph == 0
+              and native.resize_phase() == 0,
+              f"cpp={_cpp_av}/{_cpp_ph} rust={_rs_av}/{_rs_ph}")
+    native.reset_refusal()
+
+
+test_cpp_reference_parity()
+
 # and the real call path must stay lossless once the buffer HAS grown:
 # a big record first, then an ordinary one, which is the sequence that
 # used to pay the 64 KB copy on the ordinary connection.
 if native.available():
     _big_head = _hello("a" * 200)
     _big_rec = _big_head + b"B" * (native._ANY_SAFE - 8 - len(_big_head))
-    _before_cap = native._ANY_BUF["cap"]
-    _big_parts = native.plan_any_strategy(_big_rec, 0, 2)
-    _grown_cap = native._ANY_BUF["cap"]
+    import ctypes as _ct_grown
+    _sa_calls = []
+    _real_string_at = _ct_grown.string_at
+
+    def _spy_string_at(*a, **k):
+        _sa_calls.append(1)
+        return _real_string_at(*a, **k)
+
+    _ct_grown.string_at = _spy_string_at
+    try:
+        _big_parts = native.plan_any_strategy(_big_rec, 0, 2)
+    finally:
+        _ct_grown.string_at = _real_string_at
+    _buf_now = getattr(native._ANY_LOCAL, "buf", None)
+    check("native: a huge plan uses the exact read path and keeps its bytes",
+          _big_parts is not None and b"".join(_big_parts[1]) == _big_rec
+          and len(_sa_calls) == 2,
+          f"parts={None if _big_parts is None else len(_big_parts[1])} "
+          f"string_at={len(_sa_calls)}")
+    check("native: a huge record does not pin a huge per-thread buffer",
+          _buf_now is not None
+          and int(_buf_now["cap"]) <= int(native._ANY_TL_MAX),
+          f"cap={None if _buf_now is None else _buf_now['cap']} "
+          f"limit={native._ANY_TL_MAX}")
     _small_rec = _hello("www.example.com")
-    _small_parts = native.plan_any_strategy(_small_rec, 0, 2)
-    check("native: the scratch buffer really grew past the cheap-copy limit",
-          _grown_cap > native._ARRAY_COPY_MAX, f"cap={_grown_cap}")
-    check("native: a plan after the buffer grew is still exact",
+    _small_calls = []
+    _ct_grown.string_at = lambda *a, **k: (
+        _small_calls.append(1) or _real_string_at(*a, **k))
+    try:
+        _small_parts = native.plan_any_strategy(_small_rec, 0, 2)
+    finally:
+        _ct_grown.string_at = _real_string_at
+    _small_cap = int((getattr(native._ANY_LOCAL, "buf", None) or {}).get(
+        "cap", 0))
+    _small_expect = 2 if _small_cap > native._ARRAY_COPY_MAX else 0
+    check("native: a small plan after a huge record is exact and cheap",
           _small_parts is not None
-          and b"".join(_small_parts[1]) == _small_rec,
-          f"parts={None if _small_parts is None else len(_small_parts[1])}")
-    check("native: the grown buffer's plan is still exact",
-          _big_parts is not None
-          and b"".join(_big_parts[1]) == _big_rec,
-          f"parts={None if _big_parts is None else len(_big_parts[1])}")
+          and b"".join(_small_parts[1]) == _small_rec
+          and len(_small_calls) == _small_expect,
+          f"parts={None if _small_parts is None else len(_small_parts[1])} "
+          f"string_at={len(_small_calls)} cap={_small_cap} "
+          f"expect={_small_expect}")
 else:
     print("SKIP native grown-buffer plans (helper unavailable)")
+
+
+def test_concurrent_native_plans_do_not_serialize():
+    """No global scratch lock sits around the planner call.
+
+    A process-wide scratch lock serialised every native call. A barrier in
+    a fake helper proves two workers can both be inside the Python-level
+    callable at once; under the old lock the first thread times out at the
+    barrier and both plans fail. (The real short-plan fast handle is a
+    PyDLL entry point, which deliberately keeps the GIL instead of paying
+    the CDLL release/reacquire convoy - see the PyDLL test below.)
+    """
+    import threading
+    native.reset_refusal()
+    _saved = (native._dll, native._loaded, native._load_error,
+              native._REFUSED, native._FAULTS, native._last_reason)
+
+    class _ConcurrentHelper:
+        hookip_native_abi = staticmethod(lambda: 1)
+
+        def __init__(self):
+            self.barrier = threading.Barrier(2)
+            self.entered = 0
+            self.lock = threading.Lock()
+
+        def hookip_plan_strategy(self, sid, buf, nraw, allow_partial, n,
+                                 info_ptr, offs, lens, cap):
+            with self.lock:
+                self.entered += 1
+            self.barrier.wait(timeout=2.0)
+            info = getattr(info_ptr, "_obj", info_ptr)
+            info.total = nraw
+            info.has_sni = 0
+            info.sni_start = 0
+            info.sni_end = 0
+            mid = nraw // 2
+            offs[0], lens[0] = 0, mid
+            offs[1], lens[1] = mid, nraw - mid
+            return 3
+
+    helper = _ConcurrentHelper()
+    native._dll = helper
+    native._loaded = True
+    native._load_error = ""
+    rec = _hello("parallel.example")
+    answers = [None, None]
+    errors = []
+
+    def worker(i):
+        try:
+            answers[i] = native.plan_any_strategy(rec, 0, 2)
+        except Exception as exc:      # noqa: BLE001 - record the failure
+            errors.append(f"{type(exc).__name__}: {exc}")
+
+    try:
+        threads = [threading.Thread(target=worker, args=(i,))
+                   for i in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(8)
+        ok = (not errors
+              and all(isinstance(a, tuple) and a[1] for a in answers)
+              and all(b"".join(a[1]) == rec for a in answers
+                      if isinstance(a, tuple) and a[1]))
+        check("native: concurrent workers plan in parallel "
+              "(no global scratch lock)", ok,
+              f"entered={helper.entered} errors={errors} "
+              f"answers={answers}")
+    finally:
+        native.reset_refusal()
+        native._dll, native._loaded, native._load_error = _saved[:3]
+        native._REFUSED = _saved[3]
+        native._FAULTS = _saved[4]
+        native._last_reason = _saved[5]
+        native.reset_fallback_counters()
+
+
+test_concurrent_native_plans_do_not_serialize()
+
+
+def test_hostile_helper_answers_are_refused():
+    """A damaged or shimmed helper that answers a piece count LARGER than
+    the scratch buffer we handed it must be refused as a fault - never
+    unpacked past the end of the ctypes array."""
+    native.reset_refusal()
+    _saved = (native._dll, native._loaded, native._load_error)
+    native._loaded = True
+    native._load_error = ""
+
+    class _Liar:
+        hookip_native_abi = staticmethod(lambda: 1)
+
+        def hookip_parse_client_hello(self, *a):
+            return 0
+
+        def hookip_plan_strategy(self, *a):
+            # write a plausible parse into info and claim way too many
+            # pieces (cap is len(record)+4 at most)
+            info = a[5]
+            info.total = 8
+            info.has_sni = 1
+            info.sni_start = 1
+            info.sni_end = 5
+            return 999999
+
+    native._dll = _Liar()
+    try:
+        hello = _hello("liar.example")
+        _faults0 = native.faults()
+        got = native.plan_any_strategy(hello, 0, 2)
+        check("hostile helper: an oversized piece count falls back to None",
+              got is None, str(got))
+        check("hostile helper: an oversized count is counted as a fault",
+              native.faults() > _faults0, str(native.faults()))
+    finally:
+        native.reset_refusal()
+        native._dll, native._loaded, native._load_error = _saved
+
+
+def test_damaged_answers_and_bad_calls_stay_separate():
+    """A broken helper ANSWER is a fault; a refused ask or a bad caller
+    value is NOT. The wrappers used to mix the two up, and the planner
+    used to index past its scratch buffers on an oversized count."""
+    native.reset_refusal()
+    _saved = (native._dll, native._loaded, native._load_error)
+    native._loaded = True
+    native._load_error = ""
+
+    class _BadPlan:
+        hookip_native_abi = staticmethod(lambda: 1)
+
+        def hookip_plan(self, strat, buf, n, partial, chunk, info, offs, lens,
+                        cap):
+            info.total = n
+            info.has_sni = 0
+            return cap + 5000
+
+    native._dll = _BadPlan()
+    try:
+        _f0 = native.faults()
+        hello = _hello("liar.example")
+        try:
+            got = native.plan_smart(hello)
+            raised = ""
+        except Exception as exc:          # noqa: BLE001 - must never raise
+            got, raised = None, f"{type(exc).__name__}: {exc}"
+        check("hostile helper: plan_smart refuses an oversized count "
+              "without raising", got is None and not raised, raised)
+        check("hostile helper: plan_smart counts the oversized count",
+              native.faults() > _f0, str(native.faults()))
+    finally:
+        native.reset_refusal()
+        native._dll, native._loaded, native._load_error = _saved
+
+    class _RefusingSpark:
+        hookip_native_abi = staticmethod(lambda: 1)
+
+        def hookip_spark_frame(self, *a):
+            return 0
+
+        def hookip_set_load(self, *a):
+            return 2
+
+        def hookip_set_tier(self, *a):
+            return 1
+
+    native._dll = _RefusingSpark()
+    native._loaded = True
+    try:
+        native.reset_refusal()
+        _f0 = native.faults()
+        ring = [(float(i % 5), float(i % 3)) for i in range(720)]
+        _answers = [native.spark_frame(ring, 600, 100.0, 50.0, 12.0)
+                    for _ in range(4)]
+        check("spark: a refused frame answers None, not a fault",
+              _answers == [None, None, None, None] and native.faults() == _f0
+              and native.available() is True,
+              f"{_answers} faults={native.faults()} "
+              f"reason={native.refused_reason()!r}")
+        for _ in range(4):
+            native.set_load(object())
+            native.set_tier(object())
+        check("shades: a bad caller value is not a native fault",
+              native.faults() == _f0 and native.available() is True
+              and native.refused_reason() == "",
+              f"faults={native.faults()} reason={native.refused_reason()!r}")
+    finally:
+        native.reset_refusal()
+        native._dll, native._loaded, native._load_error = _saved
+
+    class _DishonestSpark:
+        hookip_native_abi = staticmethod(lambda: 1)
+
+        def hookip_spark_frame(self, *a):
+            return a[-1] + 5          # more points than the buffer holds
+
+        def hookip_shade_steps_tier(self, *a):
+            return 99
+
+    native._dll = _DishonestSpark()
+    native._loaded = True
+    try:
+        native.reset_refusal()
+        _f0 = native.faults()
+        ring = [(float(i % 5), float(i % 3)) for i in range(720)]
+        got = native.spark_frame(ring, 180, 100.0, 50.0, 12.0)
+        check("spark: an impossible point count is a fault",
+              got is None and native.faults() == _f0 + 1,
+              f"{got} faults={native.faults()}")
+        steps = native.shade_steps_tier(1, 6)
+        check("shades: an out-of-range tier answer uses the Python rule",
+              steps == 6 and native.faults() == _f0 + 2,
+              f"{steps} faults={native.faults()}")
+    finally:
+        native.reset_refusal()
+        native._dll, native._loaded, native._load_error = _saved
+
+    hello_raw = _hello("liar.example")
+    _parsed = tlsfrag.parse_client_hello(hello_raw)
+
+    class _BadFrag:
+        hookip_native_abi = staticmethod(lambda: 1)
+
+        def hookip_parse_client_hello(self, buf, n, partial, info):
+            info.total = n
+            info.has_sni = 1
+            info.sni_start = _parsed["sni_start"]
+            info.sni_end = _parsed["sni_end"]
+            return 1
+
+        def hookip_fragment_chunk(self, *a):
+            return a[-1] + 10
+
+    native._dll = _BadFrag()
+    native._loaded = True
+    try:
+        native.reset_refusal()
+        _f0 = native.faults()
+        got = native.fragment_chunk(hello_raw, 2)
+        check("hostile helper: fragment_chunk refuses an oversized count",
+              got is None and native.faults() == _f0 + 1,
+              f"{got} faults={native.faults()}")
+    finally:
+        native.reset_refusal()
+        native._dll, native._loaded, native._load_error = _saved
+
+    out = bytearray(10)
+    got = native.split_copy(b"abcdefghij", [0, 5], [5, 5], out)
+    check("split copy: a writable buffer is filled",
+          got == ([(0, 5), (5, 5)], 10) and bytes(out) == b"abcdefghij",
+          str(got))
+    check("split copy: a read-only buffer is refused, not copied",
+          native.split_copy(b"abcdefghij", [0, 5], [5, 5],
+                            b"abcdefghij") is None, "")
+    check("spark: a malformed ring row is refused before the native call",
+          native._spark_flat([(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)]) is None, "")
+    # bytes(10**30) raises OverflowError, and int(float('inf')) inside the
+    # spark_band fallback did too: both escaped wrappers whose contract is
+    # "None means fall back", not an exception on the connection path.
+    try:
+        _huge_ok = (
+            native.parse_client_hello(10**30) is None
+            and native.plan_smart(10**30) is None
+            and native.plan_under_load(10**30) is None
+            and native.split_copy(10**30, [0], [1], bytearray(4)) is None
+            and native.fragment_chunk(10**30) is None
+            and native.spark_band(float("inf"), 0) is None
+            and native.spark_peak([(1.0, 2.0)]) == 2.0)
+        _huge_err = ""
+    except Exception as _exc:      # noqa: BLE001 - raising IS the bug
+        _huge_ok = False
+        _huge_err = f"{type(_exc).__name__}: {_exc}"
+    check("robustness: a huge int / non-finite colour never raises",
+          _huge_ok, _huge_err)
+
+
+def test_native_env_toggle_is_ordered_under_the_lock():
+    """HOOKIP_NATIVE=0 must be checked under the loader lock before the
+    `_loaded` verdict: an unlocked check raced the first worker to win,
+    one thread latched 'disabled' while another loaded the DLL (or the
+    env was ignored because _dll was already loaded)."""
+    import inspect as _inspect
+    _lsrc = _inspect.getsource(native._load)
+    _with = _lsrc.find("with _load_lock:")
+    _env = _lsrc.find('os.environ.get("HOOKIP_NATIVE"')
+    check("native env toggle: HOOKIP_NATIVE is read inside the loader lock",
+          _with != -1 and _env > _with, f"lock={_with} env={_env}")
+    _saved = (native._dll, native._loaded, native._load_error, native._path)
+    _env_saved = os.environ.get("HOOKIP_NATIVE")
+    native._dll = None
+    native._loaded = False
+    native._load_error = ""
+    try:
+        os.environ["HOOKIP_NATIVE"] = "0"
+        check("native env toggle: HOOKIP_NATIVE=0 really disables the helper",
+              native._load() is None and "HOOKIP_NATIVE" in native._load_error,
+              str(native._load_error))
+    finally:
+        if _env_saved is None:
+            os.environ.pop("HOOKIP_NATIVE", None)
+        else:
+            os.environ["HOOKIP_NATIVE"] = _env_saved
+        native._dll, native._loaded, native._load_error, native._path = _saved
+        if native._dll is None and native._loaded:
+            # restore the real verdict for any later check in this suite
+            native._loaded = False
+            native._load_error = ""
+
+
+def test_short_plans_use_pydll_fast_handle():
+    """Short records use the GIL-holding PyDLL entry; long records use CDLL.
+
+    CDLL releases/reacquires the GIL on every call; under worker
+    concurrency that handshake cut measured planner throughput from ~66k/s
+    (one thread) to ~42-49k/s (2-8 threads), while PyDLL reached ~72-78k/s.
+    Only short records take the PyDLL path so a huge plan cannot hold the
+    GIL for long. A fake DLL must still use its own hookip_plan_strategy.
+    """
+    native.reset_refusal()
+    if not native.available():
+        print("SKIP native PyDLL fast handle (helper unavailable)")
+        return
+    _fast_real = native._PLAN_FAST
+    _fast_h = getattr(native._PLAN_FAST_SOURCE, "_handle", None)
+    _dll_h = getattr(native._dll, "_handle", None)
+    check("native: planner exposes a PyDLL fast handle",
+          _fast_real is not None
+          and native._PLAN_PYDLL is not None
+          and _fast_h is not None and _fast_h == _dll_h,
+          f"fast={_fast_real!r} dll={native._dll!r} "
+          f"dll_h={_dll_h} source_h={_fast_h}")
+    if _fast_real is None:
+        return
+    calls = []
+
+    def _spy_fast(*a):
+        calls.append(1)
+        return _fast_real(*a)
+
+    small = _hello("fast.example")
+    big = (_hello("big.example")
+           + b"B" * (native._PYPLAN_MAX_BYTES + 32 - len(_hello(
+               "big.example"))))
+    native._PLAN_FAST = _spy_fast
+    try:
+        small_ans = native.plan_any_strategy(small, 0, 2)
+        small_calls = len(calls)
+        big_ans = native.plan_any_strategy(big, 0, 2)
+        big_calls = len(calls) - small_calls
+    finally:
+        native._PLAN_FAST = _fast_real
+        native.reset_fallback_counters()
+    check("native: short plans use the PyDLL fast handle, long plans use CDLL",
+          small_ans is not None and small_calls == 1
+          and big_ans is not None and big_calls == 0,
+          f"small_calls={small_calls} big_calls={big_calls} "
+          f"small={small_ans is not None} big={big_ans is not None}")
+
+
+def test_wrapper_integer_boundaries_and_plan_smart_hostname():
+    """ctypes masks ints at the u32 boundary: huge/negative wrapper asks
+    used to wrap silently (split_copy copied from offset 0, shade_lookup
+    returned the first shade, spark max_points wrapped into a decimation
+    target, fragment_chunk's chunk size wrapped to 0/0xFFFFFFFF, layout's
+    2**32 want beat the cap). Also plan_smart never applied the
+    no-whole-hostname rule. All confirmed by the native audit; each
+    check below fails on the old behaviour."""
+    native.reset_refusal()
+    native._load()
+    # plan_smart whole-hostname hostile DLL
+    _saved = (native._dll, native._loaded, native._load_error)
+    native._loaded = True
+    native._load_error = ""
+
+    hello_ps = _hello("liar.example")
+    _psinfo = tlsfrag.parse_client_hello(hello_ps)
+    _ps_s, _ps_e = int(_psinfo["sni_start"]), int(_psinfo["sni_end"])
+
+    class _WholePlan:
+        hookip_native_abi = staticmethod(lambda: 1)
+
+        def hookip_plan(self, strat, buf, n, partial, chunk, info, offs,
+                        lens, cap):
+            inf = native.ctypes.cast(
+                info, native.ctypes.POINTER(native._Info)).contents
+            inf.total = n
+            inf.has_sni = 1
+            inf.sni_start = _ps_s
+            inf.sni_end = _ps_e
+            offs[0] = 0
+            lens[0] = n
+            return 2   # single piece covering the whole record + hostname
+
+    native._dll = _WholePlan()
+    try:
+        _f0 = native.faults()
+        got = native.plan_smart(hello_ps)
+        check("plan_smart: a one-piece plan hiding the hostname is refused",
+              got is None and native.faults() > _f0,
+              f"{got!r} faults {native.faults() - _f0}")
+    finally:
+        native.reset_refusal()
+        native._dll, native._loaded, native._load_error = _saved
+
+    native.reset_refusal()
+    if native.available():
+        buf = bytearray(10)
+        data = b"0123456789"
+        check("split_copy: huge/negative offsets and lengths return None",
+              native.split_copy(data, [2 ** 32], [10], buf) is None
+              and native.split_copy(data, [-2 ** 32], [10], buf) is None
+              and native.split_copy(data, [0], [2 ** 32 + 10], buf) is None,
+              "")
+        FROM, TO, STEPS = 0x141A27, 0x1B2130, 6
+        if native.shade_warm(FROM, TO, STEPS) is not None:
+            _last = native.shade_lookup(FROM, TO, STEPS, STEPS - 1)
+            check("shade_lookup: a huge index clamps to the last shade",
+                  native.shade_lookup(FROM, TO, STEPS, 2 ** 32) == _last
+                  and native.shade_lookup(FROM, TO, STEPS, 2 ** 40) == _last,
+                  f"{native.shade_lookup(FROM, TO, STEPS, 2 ** 32)!r} "
+                  f"{_last!r}")
+            check("shade_lookup: a bad argument returns None, not ValueError",
+                  native.shade_lookup(-1, TO, STEPS, 0) is None
+                  and native.shade_lookup(FROM, TO, 1, 0) is None, "")
+        check("shade_steps_tier: huge levels clamp like the fallback",
+              native.shade_steps_tier(2 ** 40, 6)
+              == native.shade_steps_tier(2, 6)
+              and native.shade_steps_tier(2 ** 63, 6)
+              == native.shade_steps_tier(2, 6),
+              f"{native.shade_steps_tier(2 ** 40, 6)}")
+        check("spark: max_points past u32 is refused, not wrapped",
+              native.spark_frame([(1.0, 2.0), (3.0, 4.0)], 2 ** 32 + 180,
+                                 100.0, 50.0, 2.0) is None
+              and native.spark_ring_frame(2 ** 32, 100.0, 50.0, 2.0)
+              is None, "")
+        _h = _hello("clamp.example")
+        _big = native.fragment_chunk(_h, 2 ** 32)
+        _neg = native.fragment_chunk(_h, -1)
+        _zero = native.fragment_chunk(_h, 0)
+        # chunk splits around the SNI are randomized, so compare structure:
+        # the old wrap sent 2**32 to 0 -> 117 one-byte pieces; the clamp
+        # keeps a sane plan; -1/0 clamp to 1 -> every piece is one byte.
+        check("fragment_chunk: huge/negative chunk sizes clamp like the fallback",
+              _big is not None and b"".join(_big) == _h
+              and len(_big) < 10
+              and _neg is not None and len(_neg) == len(_h)
+              and all(len(p) == 1 for p in _neg)
+              and _zero == _neg
+              and getattr(native, "fragment_chunk")(_h, None) is None,
+              f"big={None if _big is None else len(_big)} "
+              f"neg={None if _neg is None else len(_neg)}")
+    else:
+        check("wrapper boundary tests require the native helper", False,
+              "DLL unavailable")
+
+    # fallback accounting: every empty-input wrapper records its kind, and
+    # a malformed fragment_chunk record is counted ONCE
+    native.reset_fallback_counters()
+    native.parse_client_hello(b"")
+    native.fragment_chunk(b"")
+    native.plan_smart(b"")
+    native.plan_under_load(b"")
+    tlsfrag.fragment(b"", "smart", 2)
+    check("fallback counters: every empty-input wrapper records it",
+          native.fallback_report().get("empty input", 0) >= 5,
+          str(native.fallback_report()))
+    native.reset_fallback_counters()
+    native.fragment_chunk(b"\x16\x03\x01\x00\x05" + b"\xff" * 5)
+    check("fragment_chunk: a malformed record is counted once",
+          sum(native.fallback_report().values()) == 1,
+          str(native.fallback_report()))
+    native.reset_fallback_counters()
+
+    # api_report: a refused helper that IS loaded still names its exports
+    # and says why it was refused (not 'DLL missing')
+    if native._dll is not None:
+        _prev = native._REFUSED
+        native._REFUSED = "probe refused"
+        try:
+            rep = native.api_report()
+        finally:
+            native._REFUSED = _prev
+        check("api_report: refused-but-loaded helper keeps its export report",
+              rep.get("refused") == "probe refused"
+              and len(rep.get("present", [])) >= 30,
+              f"refused={rep.get('refused')!r} present={len(rep.get('present', []))}")
+
+
+test_wrapper_integer_boundaries_and_plan_smart_hostname()
+
+
+test_hostile_helper_answers_are_refused()
+test_damaged_answers_and_bad_calls_stay_separate()
+test_short_plans_use_pydll_fast_handle()
+test_native_env_toggle_is_ordered_under_the_lock()
 
 
 print()

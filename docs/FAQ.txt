@@ -7,8 +7,9 @@ WHAT IS HookIP?
   that interfere with encrypted connections (DPI / SNI filtering).
   It does two things:
     1. It splits the TLS ClientHello (the first packet of an HTTPS
-       connection) into small fragments, so filters that read the
-       server name inside that packet cannot see it.
+       connection) into small fragments, so filters that inspect one
+       TCP segment at a time without reassembling the stream cannot
+       read the whole server name inside that packet.
     2. It resolves domain names over DNS-over-HTTPS (DoH, "Secure DNS"),
        so the network cannot read or forge your lookups.
   It works as a local system proxy on 127.0.0.1 - no drivers, no admin
@@ -16,24 +17,39 @@ WHAT IS HookIP?
 
 DO I NEED PYTHON INSTALLED?
   No. HookIP.exe is a single self-contained file (one-file build): its
-  Python runtime is packed INSIDE the exe and unpacked to a temporary
-  folder every launch. Nothing needs to be installed - no Python, no
-  pip, no Visual C++ runtime, no installer.
+  Python runtime is packed INSIDE the exe and unpacked to a private
+  per-user folder every launch:
+      %LOCALAPPDATA%\HookIP\rt\_MEIxxxx
+  (older builds unpacked to %TEMP%\_MEIxxxx). Nothing needs to be
+  installed - no Python, no pip, no Visual C++ runtime, no installer.
+  The per-user folder is always writable without admin and is not the
+  temp directory that cleaners wipe while HookIP is starting.
 
   If Windows ever shows "Failed to load Python DLL ... python315.dll"
-  (the path runs through %TEMP%\_MEIxxxx), that is NOT a missing Python.
-  It means the antivirus/firewall removed or locked the runtime file
-  from the freshly unpacked folder, or the machine has no writable
-  %TEMP%. Fix it in this order:
-    1. If you updated, HookIP already rolled back to the previous exe
-       and told you so - keep using it.
+  (the path runs through ...\HookIP\rt\_MEIxxxx, or in an older build
+  through %TEMP%\_MEIxxxx), that is NOT a missing Python. It means the
+  antivirus/firewall removed or locked the runtime file from the freshly
+  unpacked folder, or that folder could not be written. HookIP now:
+    - extracts outside %TEMP% (so a temp cleaner cannot delete the
+      runtime mid-launch);
+    - holds a lock in its live extraction folder, so the stale-folder
+      sweep can never delete a running copy;
+    - sweeps abandoned _MEI* folders after 15 minutes (killed instances
+      and dead watchdog children used to pile up forever).
+  Fix a launch failure in this order:
+    1. If you updated, HookIP already retried the new exe and, if it
+       still could not start, rolled back to the previous version and
+       told you so. If the folder has HookIP.exe.old and HookIP.exe does
+       not open, delete the broken HookIP.exe and rename HookIP.exe.old
+       to HookIP.exe.
     2. Add the HookIP.exe folder as an antivirus exclusion
-       (Settings > Virus & threat protection > Exclusions) and start
-       HookIP again.
+       (Settings > Virus & threat protection > Exclusions), and if your
+       antivirus names the extracted python315.dll also allow
+       %LOCALAPPDATA%\HookIP\rt, then start HookIP again.
     3. Free space on C: (the unpacked copy needs a few hundred MB of
-       free temporary space) or clear %TEMP% and retry.
-    4. Delete leftover %TEMP%\_MEI* folders (a killed instance cannot
-       clean up after itself).
+       free space) and retry.
+    4. Delete leftover _MEI* folders under %LOCALAPPDATA%\HookIP\rt and
+       %TEMP% (a killed instance cannot clean up after itself).
   Diagnostics > "App runtime" reports whether the running copy is the
   self-contained exe or a source run.
 
@@ -103,22 +119,24 @@ CAN HookIP START WITH WINDOWS?
   the checkbox stays honest even if the key is edited externally.
 
 WHAT HAPPENS IF HookIP CRASHES OR FREEZES?
-  Two identical watchdog child processes watch HookIP. The moment it dies,
-  they restore your original internet settings automatically (well under
-  a second). If the app freezes without dying, the watchdog detects the
-  missing heartbeat after ~40 s and restores too. If the proxy listener
-  itself dies while Windows still points at it, HookIP performs an
-  emergency restore and tells you what happened. A RunOnce entry covers
-  the case "app deleted, PC rebooted". There is also a "Restore internet"
-  button in the app.
+  Two identical watchdog child processes watch HookIP. The moment it dies
+  or is force-killed, they restore your original internet settings
+  automatically (typically within milliseconds). If its window freezes
+  without the process dying, the watchdogs probe the window and restore
+  within a second; if no window answers (or the whole process is wedged),
+  the missing heartbeat is caught after ~40 s and restores too. If the
+  proxy listener itself dies while Windows still points at it, HookIP
+  performs an emergency restore and tells you what happened. A RunOnce
+  entry covers the case "app deleted, PC rebooted". There is also a
+  "Restore internet" button in the app.
 
   SLEEP IS NOT A CRASH: the watchdog's waits are suspension-aware, so
   closing the laptop lid while the proxy is running can never fire a
   restore under the live app (older versions could make internet
   "disconnect by itself" on wake - fixed). On top of that, HookIP
-  re-verifies every ~60 s that the system proxy still points at itself;
+  re-verifies every ~15 s that the system proxy still points at itself;
   if anything took it away (a sleep/resume restore, a policy push,
-  another tool), it repairs it automatically within a minute and logs
+  another tool), it repairs it automatically within about 15 s and logs
   exactly what happened. The repair is careful: the healthy watchdogs
   stay when the encrypted backup is intact, a deleted recovery script is
   rebuilt from that backup, and a tool that keeps rewriting the proxy
@@ -184,6 +202,12 @@ WHAT DOES "Secure DNS (DoH)" DO, AND WHAT IF A SITE DOESN'T RESOLVE?
   for 15 minutes (listed in Diagnostics -> "DoH bypassed domains") so
   they resolve fast through the fallback instead of re-trying DoH on
   every connection.
+  HookIP resolves the names an app sends to the proxy (browsers and
+  every app that follows the Windows system proxy send the site name).
+  An app that resolves names with its own DNS and then connects to the
+  proxy by ADDRESS is dialled at that address - the client asked for
+  exactly that destination, so HookIP does not swap it for a DoH answer;
+  a hosts-file pin or a split-horizon name keeps working that way.
 
   Managed/filtered networks (a school or work laptop running a DNS
   filter like Cisco Umbrella) often block the WELL-KNOWN resolver IPs
@@ -228,7 +252,9 @@ WHAT DOES "Secure DNS (DoH)" DO, AND WHAT IF A SITE DOESN'T RESOLVE?
       range identifies them - and no standard-user setting can change
       what the network decides to return. HookIP's honest part is to
       show the block page as a block page, keep secure DNS (DoH)
-      encrypted, and offer "Exclude this site (goes direct)".
+      encrypted, and offer "Exclude this site (goes direct)" when no
+      upstream proxy is configured (with an upstream, DIRECT is blocked
+      and exclusions are paused).
     - A Name Resolution Policy Table (NRPT) rule, or Windows' own DoH
       policy, is a GROUP POLICY: it decides DNS for whatever uses the OS
       resolver (apps, the Store, Edge). Nothing a standard account does
@@ -256,6 +282,16 @@ WHAT DOES "Secure DNS (DoH)" DO, AND WHAT IF A SITE DOESN'T RESOLVE?
     - the machine-wide WinHTTP proxy (services, some updaters):
       "netsh winhttp set proxy" is refused (access denied). HookIP only
       reports such a proxy: those apps do not follow WinINET.
+    - a MACHINE proxy policy (group policy "Make proxy settings
+      per-machine", ProxySettingsPerUser=0, or a policy AutoConfigURL /
+      ProxyServer under the Internet Settings policy key): Windows then
+      reads HKLM instead of the per-user proxy HookIP writes, for every
+      app, and HKLM is not writable by a standard user. HookIP cannot
+      repair it: the Activity log warns "BYPASSED BY A WINDOWS POLICY ..."
+      at Start and again if the policy shows up while running, and
+      Diagnostics has a "Machine proxy policy" row naming the effective
+      value. The per-user setting works again as soon as the policy is
+      removed by whoever manages the PC.
     - Windows Firewall rules (and WFP filters): not readable/writable.
       When a program is blocked, Windows refuses the socket (error
       10013) and HookIP names that port in one line.
@@ -320,8 +356,8 @@ WHAT DOES "Secure DNS (DoH)" DO, AND WHAT IF A SITE DOESN'T RESOLVE?
 
 WHAT IS THE THROUGHPUT GRAPH ON THE DASHBOARD?
   It is the real traffic through HookIP for the last 3 minutes, split
-  into download (blue) and upload (teal) with a marker on the newest
-  point. The headline numbers are the PEAK of that window ("peak .../s"),
+  into upload (blue) and download (green) with a matching marker on the
+  newest point. The headline numbers are the PEAK of that window ("peak .../s"),
   the window length, and the session total - a peak is not a speed test,
   and it decays over time instead of staying pinned on one old burst.
   If the graph looks empty, it says why: "stopped - press Start" while
@@ -350,8 +386,17 @@ WHAT ARE "EXCLUDED DOMAINS"?
   Domains HookIP leaves alone completely - the browser goes to them
   directly, HookIP never touches them. Useful for sites that break behind
   any proxy, or for services on your own LAN. Enter one domain per line;
-  "example.com" covers the domain and all its subdomains; "*.example.com"
-  covers only the subdomains.
+  "example.com" covers the domain and all its subdomains; "*.example.com",
+  ".example.com" and "https://example.com/path" normalize to the same
+  entry, so every form covers the domain AND its subdomains on all three
+  sides (tunnel, PAC, Windows bypass list, CLI NO_PROXY).
+  Exception: while an upstream proxy is configured (detected on a
+  restricted network, or entered in Settings), DIRECT is blocked there,
+  so exclusions are PAUSED - the tunnel, PAC, Windows bypass list and
+  CLI NO_PROXY all leave them out and traffic chains through the
+  upstream instead. Remove the upstream proxy (or move to a network with
+  no upstream) and saved exclusions apply again. The app says this
+  explicitly when you exclude a site in that mode.
 
 WHY DOES DIAGNOSTICS MENTION AN "UPSTREAM PROXY"?
   Some networks (offices, hotels, campuses) block direct internet and
@@ -364,42 +409,76 @@ WHY DOES DIAGNOSTICS MENTION AN "UPSTREAM PROXY"?
   with credentials "http://user:pass@host:port", IPv6 in brackets
   "[::1]:8080". HTTP CONNECT only - SOCKS is not spoken (a VPN's SOCKS
   proxy mode therefore cannot be chained; use its full-tunnel mode).
-  When you leave that network, HookIP notices the proxy is gone and
-  stops chaining (a proxy you entered yourself stays - remove it in
-  Settings).
+  When Windows stores different proxies for the two schemes
+  ("http=proxy-a:8080;https=proxy-b:8443"), HookIP uses the HTTPS entry
+  as its single upstream (the HTTPS server normally accepts plain-HTTP
+  proxy requests too) and ignores socks= entries. WPAD ("Automatically
+  detect settings") is resolved through WinHTTP on the background
+  detection pass, not on the UI thread.
+  When you leave that network, detection runs again on the next network
+  change, but Windows keeps ONE global per-user proxy setting - which
+  HookIP is holding while it runs - so a detected proxy that is gone (or
+  a brand-new network's proxy) may not be visible mid-session. If sites
+  fail after a move, clear or enter the proxy in Settings and press Stop
+  then Start. A proxy you entered yourself is kept until you remove it.
   Two switches on that row cover the awkward cases:
     - "dead proxy -> try direct" (on by default) - when the network's
       proxy stops answering (3 dead attempts in a row) HookIP connects
-      directly for 20 s per request instead of killing the session. A proxy that REFUSES (auth/filter) never triggers
-      it: it is alive, and a restricted network still requires it.
-    - "Follow a moving proxy" (Settings -> Restricted networks) - a
-      captive portal or campus Wi-Fi can swap the proxy or re-address
-      you mid-session; with this on HookIP re-applies its proxy and
-      rebinds the listener instead of silently going dead.
+      directly for 20 s per request instead of killing the session. A
+      proxy that REFUSES (auth/filter) never triggers it: it is alive,
+      and a restricted network still requires it. An upstream URL with
+      credentials (user:pass@host:port) is treated as REQUIRED and never
+      fails over to direct even with the box ticked; HookIP keeps trying
+      it and logs one warning when it stops answering.
+    - "Follow a moving proxy" (Settings -> Restricted networks) - on a
+      network change HookIP re-runs proxy detection from the pre-HookIP
+      snapshot in its backup (or a foreign live proxy if one appeared)
+      and re-applies its settings. Because Windows keeps one global
+      per-user proxy setting (which HookIP is holding while it runs), a
+      brand-new network's manually configured proxy - or a detected one
+      that vanished - cannot always be discovered mid-session: if the
+      site still fails after a move, clear or enter the proxy in
+      Settings and press Stop then Start. The local listener is already
+      on 127.0.0.1 and does not need to move with the network.
 
 HOW DO UPDATES WORK?
   ONE QUIET CHECK, AND NOTHING ELSE WITHOUT YOU. Six seconds after launch
-  HookIP reads the published version number once, and repeats that check
+  HookIP reads the published release metadata once, and repeats that check
   every 30 minutes while there is nothing new (the repeat stops once a
-  release is found). A check is a version-number read: it
-  never downloads and never installs. When it finds a newer release it
+  release is found). A check reads only the release metadata (tag,
+  pre-release flag, notes and asset names): it never downloads an asset
+  or checksum and never installs. When it finds a newer release it
   says so in Settings (and the header pill), so you are not left on an
   old build without knowing. You can also press "Check for updates"
   (Settings) or the tray-menu item at any time. It then talks to GitHub
   Releases (the same place you downloaded it), shows an honest stamped
-  verdict ("update available vX.Y.Z", "up to date", "pre-release ignored",
+  verdict ("update available vX.Y.Z", "up to date",
+  "pre-release vX.Y.Z exists — stable stays installed",
   "build ahead of GitHub" for a locally built newer build). A pre-release
   is only offered when YOU ask, never by the automatic check.
   The new exe is downloaded only when you click Download, and verified
-  against the published SHA-256 checksum (from the release asset, a
-  pre-check fetch, or the release notes - and it refuses to install when
-  no checksum can be obtained). On a packaged build the verified download
+  against the published SHA-256 checksum (fetched at download time from
+  the release's .sha256 asset or the release notes - the check itself
+  never downloads a checksum, and the download refuses to install when no
+  checksum can be obtained). On a packaged build the verified download
   then INSTALLS ITSELF: the old exe is renamed .old, the new one takes the
   same name and folder, HookIP closes cleanly, restores your internet
   settings and relaunches. Running from source you get an "Install now"
   button instead (a source run must never rename python.exe). Nothing is
   installed system-wide; the exe replaces itself in its own folder (if
-  that folder is not writable, the download lands in Downloads instead).
+  that folder is not writable, e.g. Program Files, the download lands in
+  Downloads and starts from there; the old copy stays untouched, so your
+  shortcut still opens the old version until you replace it). A failed
+  swap or relaunch restores the old exe, shows "install failed — why" in
+  Settings and re-enables the Install/Download button so you can retry.
+  The check and the download use the Windows proxy settings as they are
+  AT THAT MOMENT (so a proxy you start or HookIP's own tunnel is picked
+  up even if the earlier check ran without it).
+  If Windows DNS cannot resolve GitHub, the check (and download) falls back
+  to HookIP's DNS-over-HTTPS resolver; if the GitHub API is blocked or
+  rate-limited, it reads the public release list through the read-only
+  relays gh-proxy.com / hk.gh-proxy.com. A relay can only name the tag;
+  the exe and its .sha256 always come from github.com over HTTPS.
 
 WHY DID A TOOLTIP NOT APPEAR, OR STAY ON SCREEN?
   Tooltips follow the real mouse: a tip appears only while the pointer is
@@ -466,7 +545,9 @@ SOMETHING DOESN'T WORK - WHAT SHOULD I CHECK FIRST?
   4. If a specific site fails: HookIP already tries several handshake
      shapes before giving up (fragmented -> unfragmented -> coarse
      1400-byte segments for anti-bot hosts). If it still fails, add the
-     site to Excluded domains (the site then sees a normal connection).
+     site to Excluded domains (the site then sees a normal connection -
+     unless an upstream proxy is configured, in which case exclusions are
+     paused because direct is blocked there).
   5. If updates fail: retry later - GitHub rate limits and transient
      blocks are the usual cause, and the error message says so.
 
@@ -492,11 +573,12 @@ WHY DOES MICROSOFT TEAMS SAY IT CANNOT CONNECT (OR HANG ON "SIGNING IN...")?
   in place as the fallback for a network that kills the ordinary one too.
   Ordinary sites are unchanged - they still open fragmented.
   If Teams still fails:
-    - Run HookIP's Diagnostics and check the "Native parser" and WinHTTP
-      rows. Microsoft 365/Teams sign-in and update helpers use the
-      SERVICE-level proxy; when one is set (often an old school or VPN
-      proxy) they never reach HookIP. Clear it in an admin terminal with
-      'netsh winhttp reset proxy' (HookIP warns with the exact value).
+    - Run HookIP's Diagnostics and check the "Native parser" and
+      "WinHTTP proxy" rows. Microsoft 365/Teams sign-in and update
+      helpers use the SERVICE-level proxy; when one is set (often an old
+      school or VPN proxy) they never reach HookIP. Clear it in an admin
+      terminal with 'netsh winhttp reset proxy' (HookIP names the exact
+      value in the Start log and in Diagnostics).
     - Check the Log for login.microsoftonline.com: "tunnel up via raw"
       means the school filter is not the problem; a repeated "DPI reset"
       means it is blocking even the standard handshake (exclude the host
@@ -512,32 +594,65 @@ WHAT IS "ROUTE COMMAND-LINE TOOLS TOO" (Settings → CLI tools)?
   and friends follow the HTTP_PROXY / HTTPS_PROXY environment variables
   instead. On restricted networks where direct traffic is refused, they
   'refuse to connect' no matter what HookIP does - unless you enable
-  this setting. While HookIP runs it sets those variables (plus
-  NO_PROXY=localhost,127.0.0.1) to 127.0.0.1:<port> in your user
-  environment, so command-line tools connect through HookIP too.
+  this setting. While HookIP runs it sets HTTP_PROXY and HTTPS_PROXY to
+  http://127.0.0.1:<port> and a matching NO_PROXY in your user environment,
+  so command-line tools connect through HookIP too.
   Honest limits: only processes STARTED AFTER the change pick it up
   (an already-open terminal keeps its old environment until restarted),
   and Windows services / Store downloads still bypass HookIP (they
   never read user proxy settings), and tools that hard-code their own
   proxy (some installers, Electron apps with a bundled setting, anything
   using WinHTTP - the log names a stale WinHTTP proxy when it finds one).
-  NO_PROXY carries everything the DIRECT side already sends direct:
-  loopback in every form (localhost, 127.0.0.1, ::1 - with and without
-  subdomain matching), your excluded sites, the network's own bypass
-  list (the ProxyOverride your Wi-Fi/corporate setup had before HookIP),
-  every single-label intranet name (<local>), and the built-in direct
-  hosts last. Order matters and is deliberate: curl - and git, npm and
-  pip, which copy its NO_PROXY parser - scan the list backwards, so the
-  built-in hosts sit at the END where they cannot swallow your
-  exclusions.
+  NO_PROXY carries what most parsers agree on, with honest limits:
+  - base DIRECT forms matching the PAC/Windows bypass: localhost,
+    .localhost, 127.0.0.1, 127.0.0.0/8, ::1, 10.0.0.0/8, 172.16.0.0/12,
+    192.168.0.0/16, 169.254.0.0/16. CIDR ranges are understood by curl,
+    Go, Node and requests (for IP-literal URLs), but CPython's urllib
+    NO_PROXY parser treats CIDR tokens literally (verified on CPython
+    3.15.2), so Python CLI tools may still route an IP-literal private
+    address through HookIP;
+  - your excluded sites and the built-in direct hosts, each named host
+    written TWICE (bare and leading-dot): curl/CPython/Go bare entries
+    match the domain and subdomains, while .NET HttpClient and Node's
+    built-in client need the leading-dot form for subdomains. Asterisk
+    entries ("*.example.com") are NOT emitted: curl, .NET, Go and CPython
+    do not expand '*' there except for a full-string "*";
+  - the network's own bypass list (the ProxyOverride your
+    Wi-Fi/corporate setup had before HookIP), converted where portable:
+    "*.corp.com" -> corp.com + .corp.com, plain single-label names such
+    as "corp" become NO_PROXY suffixes too, and trailing-star IPv4 ranges
+    ("192.168.*", "10.*") -> CIDR ("192.168.0.0/16", "10.0.0.0/8").
+  Windows "<local>" cannot be expressed in NO_PROXY: a dot-only entry "."
+  matches nothing in curl/.NET/Go/CPython (verified against curl 8.23 and
+  CPython 3.15), so it is NOT faked; ProxyOverride still carries <local>
+  for WinINET apps. A single-label ProxyOverride name such as "corp" IS
+  transferred as a NO_PROXY suffix. If your CLI tool treats NO_PROXY
+  entries literally, or you exclude a `?` glob or a non-`*.domain` `*`
+  glob (NO_PROXY cannot express either; HookIP warns at Start), add the
+  exact domain to Excluded domains.
+  On a restricted network with an upstream proxy, your exclusions, the
+  network's bypass list and the built-in direct hosts are left OUT of
+  NO_PROXY (DIRECT is blocked there; everything chains through the
+  upstream). Loopback/private/link-local base forms stay direct there,
+  exactly as HookIP's own PAC and Windows LOCAL_PROXY_OVERRIDE already
+  keep them direct.
+  Order is fixed (loopback, your existing NO_PROXY entries, exclusions,
+  built-in hosts), but correctness does not rely on a backward scan:
+  modern curl's lib/noproxy.c scans entries forward and does not treat a
+  trailing dot as a catch-all. Every named host gets both portable forms
+  so parser differences cannot silently tunnel an excluded site.
   Safety: nothing you set yourself is overwritten. A variable another
   tool already set is kept (the free one is still routed, and the log
   names what was left alone). NO_PROXY values that switch routing off -
   NO_PROXY=*, or a top-level domain like 'com' that makes every .com
   site bypass HookIP - are never changed for you, but the log and
   Diagnostics say so plainly. What HookIP writes is removed again on
-  Stop, exit, crash (watchdog restore, recovery script) and at the next
-  launch - a stale entry never points at a dead port.
+  Stop, exit, crash (watchdog restore) and at the next launch - a stale
+  entry never points at a dead port. The plaintext recovery script is
+  the last-resort exception: it removes HTTP_PROXY/HTTPS_PROXY (with
+  exact-value guards) but leaves HookIP's NO_PROXY entry behind; a
+  NO_PROXY-only entry is harmless without the proxy variables and the
+  next launch removes it.
 
 DOES RESTORE PUT BACK EXACTLY THE SETTINGS I HAD?
   Yes - Restore (and Stop, exit, the crash recovery script) writes back
@@ -577,17 +692,19 @@ WHY IS THE LOG FULL OF LINES I DIDN'T EXPECT?
   summary counters in the dashboard show what actually failed.
 
 HOW DO I SCROLL A LONG PAGE (DASHBOARD, LOG, FAQ)?
-  The mouse wheel scrolls every page up and down - anywhere over it, not
-  only on the text: labels, buttons, tick boxes, dropdowns and text boxes
-  all move the page, so the Settings form scrolls even when the pointer is
-  on one of its controls. A dropdown keeps its saved value and a text box
-  keeps what you typed - the wheel never changes a control. Shift+wheel
-  (or Alt+wheel) scrolls LEFT and RIGHT for
-  long log lines and wide diagnostics rows, and Ctrl+wheel is three times
-  faster. A notch over a scrollbar's arrow follows the arrow; over the rest
-  of the bar it follows the wheel. While you scroll, the Activity log stops
-  auto-following new lines, so you can read without being dragged back;
-  pressing the '↓ latest' button resumes the follow at any time.
+  The mouse wheel and a laptop touchpad scroll every page up and down -
+  anywhere over it, not only on the text: labels, buttons, tick boxes,
+  dropdowns and text boxes all move the page, so the Settings form scrolls
+  even when the pointer is on one of its controls. A dropdown keeps its
+  saved value and a text box keeps what you typed - the wheel never changes
+  a control. On a laptop touchpad a two-finger swipe moves BOTH axes at
+  once, and the same distance at 100%, 125% or 150% Windows scaling.
+  Shift+wheel (or Alt+wheel) scrolls LEFT and RIGHT for long log lines and
+  wide diagnostics rows, and Ctrl+wheel is three times faster. A notch
+  over a scrollbar's arrow follows the arrow; over the rest of the bar it
+  follows the wheel. While you scroll, the Activity log stops auto-following
+  new lines, so you can read without being dragged back; pressing the
+  '↓ latest' button resumes the follow at any time.
 
 WHAT HAPPENS TO AN ERROR REPORT IF I AM OFFLINE?
   It stays on this PC and nothing is lost. Press "Send now" while the
@@ -600,29 +717,42 @@ WHAT HAPPENS TO AN ERROR REPORT IF I AM OFFLINE?
   and are deleted from the server 24 hours after they arrive.
 
 IS MY BROWSING HISTORY STORED ANYWHERE?
-  Only in the encrypted session log, only while the log feature is on,
-  and only readable on the same Windows account that created it. Old
-  session logs are purged by age (default 14 days; 0 = keep forever,
-  set log_retention_days in settings.json). Nothing is ever sent
-  anywhere by HookIP itself.
+  The session log is encrypted line by line (each line its own DPAPI
+  blob) and is readable only on the same Windows account that created it.
+  Old session logs are purged by age (default 14 days; 0 = keep forever,
+  set log_retention_days in settings.json). Automatic crash bundles are
+  local-only and replace hostnames/IPs/URLs/tokens with salted tokens.
+  A manual report bundle or log export is written only when you ask for
+  it; it is redacted for identity but keeps hostnames (and salted tokens)
+  for diagnosis, so store it carefully. Nothing from the session log is
+  ever sent anywhere by HookIP itself; the only network calls are the
+  update check, a download you click, and an error report you explicitly
+  opt into (redacted before it leaves the machine).
 
 HOW IS MY DATA PROTECTED AGAINST STEALING (INFOSTEALERS)?
   Everything HookIP writes to disk is DPAPI-encrypted with a per-install
-  key that is SPLIT in two: half A (DPAPI-wrapped) lives in the registry,
-  half B (DPAPI-wrapped) lives next to the data (keystore3.bin), plus a
-  DPAPI-wrapped full-key recovery fallback in the registry. A stolen
-  folder alone decrypts to nothing; a registry dump alone yields wrapped
-  blobs that do not combine without both locations. Every blob is also
+  key that is SPLIT in exactly two: half A (DPAPI-wrapped) lives in the
+  registry, half B (DPAPI-wrapped) lives next to the data
+  (keystore3.bin). No whole-key copy is stored anywhere; losing either
+  half loses the key by design (an older build's full-key value is
+  deleted on load after migration). A stolen folder alone decrypts to
+  nothing; a registry dump alone yields one wrapped half and a one-way
+  verifier that cannot reconstruct the key. Every blob is also
   LENGTH-PADDED (1-64 random bytes) so the sizes of stolen files do not
   fingerprint the hostnames inside. The data folder AND the key registry
-  are ACL-locked to your account + SYSTEM, the key never sits whole in
-  one memory buffer (XOR halves, zeroed after each encryption call), and
-  a debugger attached to HookIP (x64dbg-class) or a reverse-engineering
-  tool running on the machine is detected and loudly warned about
-  (log + tray toast + Diagnostics -> Anti-tamper). Honest limits: malware
-  running as YOUR account with both halves can still win - that is
-  antivirus territory; and the registry fallback unwraps with standard
-  DPAPI for a targeted dumper that decodes the wrapper.
+  are ACL-locked to your account + SYSTEM (NULL DACLs, inherited ACEs and
+  extra principals are rejected by the verification). In steady state
+  the key lives in two XOR halves in separate buffers; each DPAPI call
+  builds a throwaway entropy buffer directly from the halves and zeroes
+  it afterwards. Honest limits: key creation/migration and the Windows
+  DPAPI call still materialize the whole key transiently (CPython may
+  keep copies), so a live debugger attached to HookIP can read them or
+  watch the call; malware running as YOUR account with both stored halves
+  can still win - that is antivirus territory. A debugger attached to
+  HookIP's own process or a known reverse-engineering tool running on
+  the machine is detected and warned about (log + tray toast +
+  Diagnostics -> Anti-tamper); see the next question for what is a hard
+  block versus advisory.
 
 WHAT DOES "DEAD PROXY -> TRY DIRECT" DO?
   If the network's own proxy (the one HookIP chains through on
@@ -630,42 +760,65 @@ WHAT DOES "DEAD PROXY -> TRY DIRECT" DO?
   attempts in a row it tries DIRECT for 20 seconds at a time, retrying
   the proxy afterwards - so one dead box does not kill the whole
   session. A proxy that REFUSES (auth/filter, e.g. 407) never triggers
-  this: it is alive, and a restricted network still requires it. Off =
-  fail closed: traffic only ever goes through the upstream.
+  this: it is alive, and a restricted network still requires it. An
+  upstream with credentials (user:pass@host:port) never fails over
+  either: the credentials mark it as required, so HookIP keeps trying
+  it and logs one warning after it stops answering. Off = fail closed:
+  traffic only ever goes through the upstream.
 
 WHY DOES HookIP WARN ABOUT DEBUGGERS OR x64dbg?
   Tools like x32dbg/x64dbg can attach to a program and read its memory -
-  which is the one place an encryption key must briefly exist. HookIP
-  cannot stop an OS-granted debugger (no user-space app can), but it
-  DETECTS it: a debugger attached to HookIP's process, or a known RE
-  tool running on the machine, raises a throttled log warning + tray
-  toast + a Diagnostics -> Anti-tamper row. Warn-only: HookIP keeps
-  working - a false positive must not break a working proxy.
+  which is where an encryption key must exist during a DPAPI call. HookIP
+  cannot stop an OS-granted debugger (no user-space app can), but it has
+  two different responses. A debugger on HookIP's OWN process is a HARD
+  BLOCK: startup is refused, and a running proxy is stopped (restoring
+  your internet) and Start is refused until HookIP restarts without the
+  debugger. Set HOOKIP_ALLOW_DEBUG=1 for a deliberate debugging run. A
+  debugger on a watchdog child or a known RE tool BASENAME found by the
+  Toolhelp process snapshot (x64dbg, IDA, dnSpy, Cheat Engine, Process
+  Hacker/System Informer, Frida, Scylla, ProcDump, ...) is ADVISORY: a
+  throttled log warning + tray toast + Diagnostics -> Anti-tamper row;
+  the proxy keeps running, because a process-name collision can be a
+  false positive and does not change behavior. Limits: all these checks
+  are user-mode and can be patched/hooked; a kernel debugger, renamed or
+  injected tool, stealth plugin, or memory-only dweller can evade them.
+  The own-process checks run at startup and on the 5 s anti-tamper tick;
+  a failed process sweep is shown as stale/WARN, never green.
 
 HOW FAST DOES HookIP NOTICE ITS PROXY SETTINGS BEING CHANGED?
-  Immediately, not "within a second". Windows is asked to NOTIFY HookIP
-  the moment its proxy registry key changes (RegNotifyChangeKeyValue) -
-  the OS wakes a waiting thread, so a change is classified in about
-  20 ms and costs no CPU while nothing happens. That matters for a
-  change that is written and reverted quickly: an earlier version only
-  CHECKED the settings on a timer, and a flip reverted inside roughly a
-  second was never seen at all. Measured: a write reverted 1 ms later is
-  now caught. HookIP's own writes are recognised as its own, so it never
-  fights itself, and repeated flips are coalesced instead of causing a
-  repair storm.
+  Windows is asked to NOTIFY HookIP when its proxy registry key changes
+  (RegNotifyChangeKeyValue): the OS wakes the waiting watcher thread, which
+  waits only in 250 ms slices so it can notice Stop. After a 20 ms settle
+  the watcher reads the FINAL value and classifies it. A persistent change
+  is therefore handled about 20 ms after the OS notification (measured
+  20 ms), and idle CPU is negligible (not literally zero: one wake-up per
+  250 ms while stopping is not requested). A flip that is written and
+  REVERTED before that read leaves HookIP's own values in place and is not
+  treated as tamper - it is not a forensic log, and nothing was wrong in
+  the final state. HookIP's own writes are recognised by reading back the
+  values (not by a time window, which could mask a foreign overwrite), and
+  repeated foreign flips are coalesced to one repair per second with a
+  pending event consumed on the next guard tick, on top of the repair
+  budget.
 
 HOW DOES HookIP KNOW THE LISTENER IS STILL ITS OWN?
   By asking it a question only this session can answer. The registry can
   say "127.0.0.1:8890" while a DIFFERENT program has taken that port, so
   a tool could kill HookIP's listener, start its own on the same port and
   leave every setting looking correct - HookIP would still say "Running".
-  Every 20 seconds HookIP asks its own port for a token generated at
-  start; only HookIP answers it. Anything else on that port is reported
-  as an ERROR ("the program listening on 127.0.0.1:port is NOT HookIP").
-  HookIP cannot remove that program (that needs administrator rights) -
-  press Stop, choose another port in Settings, then Start: the new
-  session binds a free port and the impostor has nothing left to
-  intercept.
+  About every second HookIP sends a random nonce to its own port; HookIP
+  answers with an HMAC-SHA256 using a per-session alive token that is kept
+  in memory only (it is NOT the PAC token written to the registry in pac
+  mode). The token is never sent on the wire, so an impostor that returns
+  a constant body (such as the old "hookip") fails. Anything else on that
+  port is reported as an ERROR ("the program listening on 127.0.0.1:port
+  is NOT HookIP"). Honest limit: a same-user process/debugger that can
+  read HookIP's memory or hook the listener can mimic the reply; this
+  catches a replaced listener, not a debugger, and a failed probe is
+  treated as unknown rather than a verdict. HookIP cannot remove an
+  impostor (that needs administrator rights) - press Stop, choose another
+  port in Settings, then Start: the new session binds a free port and the
+  impostor has nothing left to intercept.
 
 HOW DO I UNSELECT TEXT IN THE LOG OR THE FAQ?
   Press Esc (or Ctrl+Shift+A) - no button needed. The Activity log
@@ -697,10 +850,36 @@ WHY DOES THE START NOTIFICATION NOT PLAY A SOUND ANYMORE?
 WHY DOES THE FRAGMENT SIZE SETTING NOT SEND THE WHOLE HOSTNAME?
   Fragment size is a compatibility knob (bigger pieces for middleboxes
   that choke on tiny segments). But the SNI hostname is the one thing
-  being hidden, so HookIP guarantees - on every strategy - that no
+  being hidden, so HookIP guarantees - on every fragmentation strategy
+  (smart, chunk, random and the automatic coarse fallback) - that no
   single TCP segment ever carries the WHOLE hostname, even when your
   configured size is larger than it. You may see coarser fragments
-  elsewhere; the hostname itself is always split.
+  elsewhere; the hostname itself is always split. Deliberately
+  unfragmented raw attempts (anti-bot hosts and excluded domains) are
+  the exception, by design.
+
+WHAT IF A FILTER REASSEMBLES THE TCP STREAM?
+  Then fragmentation alone cannot hide the SNI. The split works because
+  many DPI filters inspect one TCP segment at a time; a stateful DPI
+  middlebox, a NAT, or an antivirus HTTPS scanner that reassembles the
+  stream can put the ClientHello back together and read the hostname.
+  HookIP cannot defeat that reassembly. Its diagnostics name antivirus
+  HTTPS scanning when found; turn off only that product's SSL scanning
+  or exclude HookIP/the site (see TROUBLESHOOTING.md). NAT and network
+  reassembly are outside the PC and cannot be changed from HookIP.
+
+DOES WINDOWS SMART MULTI-HOMED NAME RESOLUTION (SMHNR) LEAK DNS?
+  Windows enables SMHNR by default: on a multi-homed PC (for example
+  Wi-Fi plus Ethernet, or an active VPN) the DNS client can send name
+  queries, LLMNR and NetBIOS lookups out of more than one connected
+  interface. HookIP resolves proxied names over DNS-over-HTTPS and never
+  needs LLMNR/NetBIOS for them. When HookIP deliberately falls back to
+  the system resolver for a LAN/split-horizon name (or Secure DNS is
+  off), that lookup is handled by Windows and is subject to SMHNR.
+  Turning SMHNR, LLMNR or NetBIOS off, or adding a Name Resolution
+  Policy Table (NRPT) rule, is an ADMIN policy change (Group Policy or
+  HKLM) - HookIP stays zero-admin and does not change it. HookIP does
+  read existing NRPT rules and names them in its DNS/filter detection.
 
 WHY DOES ROBLOX (OR ANOTHER SITE) REPEAT 'PLEASE TRY AGAIN'?
   That press-and-hold check is an anti-bot engine (Arkose Labs) that
@@ -708,9 +887,14 @@ WHY DOES ROBLOX (OR ANOTHER SITE) REPEAT 'PLEASE TRY AGAIN'?
   fragments to hide the hostname from filters - and a fragmented
   handshake is exactly what such an engine reads as tampering, so the
   server quietly rejects every attempt even though the tunnel works.
-  HookIP now opens known human-verification hosts (roblox.com,
-  arkoselabs.com, funcaptcha.com, hcaptcha.com, challenges.cloudflare.com)
-  with an UNFRAGMENTED handshake first, so the challenge sees a normal
+  HookIP opens the dedicated challenge-engine hosts (arkoselabs.com,
+  funcaptcha.com, hcaptcha.com, challenges.cloudflare.com and the
+  reCAPTCHA hosts) with an UNFRAGMENTED handshake first, always, so the
+  challenge sees a normal connection. The wider platform list
+  (roblox.com and its CDNs) opens unfragmented on a fresh host and keeps
+  raw as the fallback; if a fragmented strategy has already proved
+  better for that host on this network, that split opens and raw stays
+  second so gameplay does not pay a full raw timeout on every
   connection. If your network kills unfragmented handshakes, the usual
   fragmented strategies still follow so the site stays reachable.
 
@@ -749,16 +933,26 @@ CAN A MICROSOFT STORE (UWP) APP GO THROUGH HookIP?
   HookIP NEVER ASKS FOR ELEVATION and cannot grant this itself. What it
   does instead is stop guessing: Diagnostics -> System has two rows -
   "UWP/Store apps" lists the packages that ARE exempted (so they can use
-  HookIP), and "UWP/Store apps (not exempted)" counts the installed ones
-  that will BYPASS HookIP and names them, with the exact command above.
-  On a stock Windows 11 install that second row is typically all
-  system/runtime packages (GUID-named, no consumer app), which HookIP says
-  plainly instead of alarming you about Store apps that do not exist.
+  HookIP), and "UWP/Store apps (not exempted)" names the installed
+  third-party Store apps that are really AppContainer-sandboxed and not
+  exempted, with the exact command above. Full-trust (desktop-bridge) MSIX
+  packages - Teams, Claude, Codex, Notepad++, Unity Hub and most modern
+  Store apps - declare runFullTrust: Windows does not isolate them, they
+  can reach loopback and they read the system proxy like any desktop app,
+  so HookIP reads their manifest and leaves them OUT of that row. A
+  package that declares no network capability at all (a theme pack, a
+  font pack) is left out too: it can never use a proxy. On a
+  stock Windows 11 install that second row is typically all system/runtime
+  packages (GUID-named, no consumer app), which HookIP says plainly
+  instead of alarming you about Store apps that do not exist.
 
-  HONEST LIMITS: HookIP can see which packages are exempted, but NOT which
-  of them read the Windows system proxy and which have their own private
-  network stack (some Store builds do). If an exempted app still bypasses
-  HookIP, that is the app's own stack, not the sandbox rule. And a
-  packaged app you never exempt is guaranteed to bypass HookIP - that is
-  Windows, not a HookIP failure.
+  HONEST LIMITS: HookIP can see which packages are exempted and which
+  declare runFullTrust, but NOT which exempted app reads the Windows
+  system proxy and which has its own private network stack (some Store
+  builds do). If an exempted app still skips HookIP, that is the app's own
+  stack, not the sandbox rule. An AppContainer app you never exempt cannot
+  reach HookIP's loopback proxy at all: Windows blocks the 127.0.0.1
+  connection, so that app either fails to connect or (if it ignores the
+  system proxy) goes direct unprotected - Windows, not a HookIP failure.
+  If its manifest cannot be read, the row says so instead of guessing.
 

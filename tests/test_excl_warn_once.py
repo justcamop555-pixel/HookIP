@@ -81,6 +81,15 @@ check("the shipped default exclusions are quiet",
 # the advice must still reach the user the FIRST time, verbatim useful
 check("the warning still explains the fix",
       w1 and "full domain" in w1[0], (w1[0][:60] if w1 else ""))
+# globs that CLI NO_PROXY / ProxyOverride cannot express must warn too
+_globs = launch(["example.*", "exa?ple", "a*.com"])
+check("unrepresentable '*'/'?' exclusion globs warn",
+      len(_globs) == 3
+      and any("CLI NO_PROXY" in w and "'*'" in w for w in _globs)
+      and any("'?'" in w and "CLI NO_PROXY" in w for w in _globs),
+      str(_globs))
+check("a clean '*.domain' exclusion is portable and does not warn",
+      not launch(["*.example.com"]), str(launch(["*.example.com"])))
 
 print(f"Summary: {_pass}/{_pass + _fail} passed")
 sys.exit(1 if _fail else 0)

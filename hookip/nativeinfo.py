@@ -81,7 +81,22 @@ CAPABILITIES = {
     "hookip_shade_clear": "drop the warm gradient tables",
     "hookip_spark_frame": "decimate and map a sparkline frame in one call",
     "hookip_spark_peak": "scan a sparkline ring for its scale peak",
+    "hookip_spark_push": "mirror one traffic sample into the helper's sparkline ring",
+    "hookip_spark_clear": "empty the helper's sparkline ring on reset",
+    "hookip_spark_ring_info": "read the helper's ring count and revision",
+    "hookip_spark_ring_peak": "read the graph scale from the helper's ring",
+    "hookip_spark_ring_sig": "fingerprint the helper's ring activity for frame skipping",
+    "hookip_spark_ring_frame": "draw the sparkline from the helper's ring in one call",
     "hookip_layout_cols": "fit the Diagnostics columns and the sideways-bar verdict",
+    "hookip_resize_warm": "warm the Direct2D preview at app start",
+    "hookip_resize_arm": "arm the Direct2D preview for a live drag",
+    "hookip_resize_step": "draw one preview frame for the new client size",
+    "hookip_resize_end": "replay the final geometry to Tk once",
+    "hookip_resize_phase": "report where the resize preview is",
+    "hookip_resize_available": "report whether this machine can preview a drag",
+    "hookip_resize_release": "drop the cached preview resources",
+    "hookip_resize_install": "subclass the toplevel with the native resize proc",
+    "hookip_resize_uninstall": "restore the toplevel's original window proc",
     "hookip_selftest": "verify the helper against a built-in ClientHello",
     "hookip_native_abi": "report the ABI version",
     "hookip_native_impl": "report which implementation this helper is",
@@ -112,7 +127,7 @@ def impl_name(impl_value: int) -> str:
     """The canonical name for an implementation id ("cpp", "rust", "unknown")."""
     try:
         return IMPL_NAMES.get(int(impl_value), "unknown")
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return "unknown"
 
 
@@ -134,7 +149,7 @@ def tier_name(tier_level_value: int) -> str:
     """The perf profile's tier name for the helper's number ("unknown" for -1)."""
     try:
         return TIER_NAMES.get(int(tier_level_value), "unknown")
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return "unknown"
 
 
@@ -346,7 +361,10 @@ def handlers(dll: Optional[Any], *, usable: Optional[bool] = None,
     if chunk_size is not None:
         try:
             small_enough = int(chunk_size) <= NATIVE_MAX_CHUNK
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError is the non-finite value (float("inf")): a bad
+            # chunk size is "not small enough", never an exception out of
+            # a description that promises never to raise.
             small_enough = False
     native = {
         "available": available,
@@ -402,7 +420,10 @@ def routes_native(strategy: str, chunk_size: Optional[int] = None) -> bool:
         try:
             if int(chunk_size) > NATIVE_MAX_CHUNK:
                 return False
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # A non-finite size (float("inf")) raised OverflowError out of
+            # this eligibility check, so nativehandlers.plan_native - which
+            # calls it unguarded - broke its "never raises" contract.
             return False
     return True
 

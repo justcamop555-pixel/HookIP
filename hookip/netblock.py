@@ -7,16 +7,33 @@ a school, office or hotel network puts a machine in, where the adapter is
 up and an IP exists but nothing is allowed out.
 
 WHAT IS MEASURED (standard user, none of it needs admin - rule 7):
+  - `GetNetworkConnectivityHint` ........ ~0.03 ms (Windows 10 2004+):
+    the aggregate level/cost hint the taskbar network icon uses.
+    InternetAccess (3) -> FINE and ConstrainedInternetAccess (4) ->
+    CAPTIVE are answered without spawning anything. Older Windows (or
+    any failure) falls back to the two probes below.
   - `netsh wlan show interfaces` ........ ~100 ms: SSID, State,
-    "Radio status: ... Software Off" (airplane mode is Software Off)
-  - `Get-NetConnectionProfile` ........... ~600 ms: InterfaceAlias,
+    "Radio status: ... Software Off" (airplane mode is Software Off).
+    The WLAN API is NOT used: since the fall-2024 privacy change
+    WlanQueryInterface returns ERROR_ACCESS_DENIED without location
+    consent (and would show a permission prompt); netsh is exempt.
+  - `Get-NetConnectionProfile` ........... ~1 s: InterfaceAlias,
     NetworkCategory (0 Public / 1 Private / 2 Domain), and per-family
-    connectivity (0 none, 1 Subnet, 2 LocalNetwork, 3 Internet)
+    connectivity on Windows' REAL 0..4 scale: 0 Disconnected,
+    1 NoTraffic, 2 Subnet, 3 LocalNetwork, 4 Internet. Only 4 is
+    internet access; 3 is "connected, no internet" (LocalNetwork).
   - `InternetGetConnectedState` .......... useless here: it answered True
     with flags=18 while the Wi-Fi radio reported "Software Off", so it
     tests SQM/proxy policy, not reachability. Deliberately NOT used.
   - HNetCfg.NetworkListManager COM is NOT REGISTERED on this machine
     (0x80040154), so the NLM API is not a dependency.
+  - `NotifyNetworkConnectivityHintChange` / `NotifyIpInterfaceChange` /
+    `NotifyRouteChange2` (NetworkChangeWatcher below) wake the app's
+    watcher the moment Windows reports a change instead of waiting for
+    the 15 s poll; cancellation always happens from another thread
+    (documented deadlock rule), never inside a callback. The route
+    notification catches VPN connect/disconnect that changes the default
+    route without bringing an interface up or down.
 
 A previous round already added reach.classify() for the TRANSPORT failure.
 This module answers the layer ABOVE it: before blaming a firewall rule,
@@ -43,6 +60,96 @@ _LOCK = threading.Lock()
 _CACHE = {"at": 0.0, "value": None}
 _TTL = 60.0     # cheap enough to re-read every minute, not every tick
 _LAST = {"at": 0.0}   # throttle for hot paths (the status bar tick)
+_GEN = 0        # bumped by invalidate(); stale probes must not repopulate
+
+# Get-NetConnectionProfile connectivity scale (live enum values).
+_CONN_INTERNET = 4        # Internet
+_CONN_LOCAL_NETWORK = 3   # LocalNetwork ("connected, no internet")
+
+# NL_NETWORK_CONNECTIVITY_LEVEL_HINT (nldef.h, Windows 10 2004+).
+_HINT_INTERNET = 3        # InternetAccess
+_HINT_CONSTRAINED = 4     # ConstrainedInternetAccess (captive portal)
+_HINT_TYPE = None         # ctypes NL_NETWORK_CONNECTIVITY_HINT, built once
+
+
+def _hint_type():
+    """The 12-byte NL_NETWORK_CONNECTIVITY_HINT, defined ONCE per process."""
+    global _HINT_TYPE
+    if _HINT_TYPE is None:
+        import ctypes
+
+        class _NLHint(ctypes.Structure):
+            _fields_ = [
+                ("ConnectivityLevel", ctypes.c_int),
+                ("ConnectivityCost", ctypes.c_int),
+                ("ApproachingDataLimit", ctypes.c_ubyte),
+                ("OverDataLimit", ctypes.c_ubyte),
+                ("Roaming", ctypes.c_ubyte),
+            ]
+
+        _HINT_TYPE = _NLHint
+    return _HINT_TYPE
+
+
+def _read_hint():
+    """The OS aggregate connectivity hint, or None.
+
+    GetNetworkConnectivityHint (iphlpapi, Windows 10 2004+) returns the
+    same level/cost hint the taskbar network icon uses. Standard user,
+    local call, measured ~0.03 ms against ~1 s for the PowerShell pair.
+    Returns None on older Windows or any failure so the detailed probe
+    below stays the fallback."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        iphlp = ctypes.WinDLL("iphlpapi", use_last_error=True)
+        fn = getattr(iphlp, "GetNetworkConnectivityHint", None)
+        if fn is None:
+            return None
+        hint_t = _hint_type()
+        fn.argtypes = [ctypes.POINTER(hint_t)]
+        fn.restype = wt.DWORD
+        hint = hint_t()
+        rc = int(fn(ctypes.byref(hint)))
+        if rc != 0:
+            return None
+        return {"level": int(hint.ConnectivityLevel),
+                "cost": int(hint.ConnectivityCost),
+                "approaching_data_limit": bool(hint.ApproachingDataLimit),
+                "over_data_limit": bool(hint.OverDataLimit),
+                "roaming": bool(hint.Roaming)}
+    except Exception:      # noqa: BLE001 - a probe must never raise
+        return None
+
+
+def _hint_verdict(hint):
+    """Fast verdict for the two decisive hint levels, else None.
+
+    Only InternetAccess and ConstrainedInternetAccess skip the detailed
+    probe: the other levels (None / LocalAccess / Unknown / Hidden) need
+    netsh to tell airplane mode from an unplugged cable, or the profile
+    list for the interface name."""
+    if not isinstance(hint, dict):
+        return None
+    try:
+        level = int(hint.get("level", -1))
+    except (TypeError, ValueError):
+        return None
+    if level == _HINT_INTERNET:
+        return {"kind": FINE, "why": "the network reports internet access",
+                "action": ""}
+    if level == _HINT_CONSTRAINED:
+        return {
+            "kind": CAPTIVE,
+            "why": ("Windows reports a constrained internet connection "
+                    "(a sign-in page or a filter is in front of the "
+                    "internet)"),
+            "action": ("open any browser and finish the network's sign-in "
+                       "page, or use a phone hotspot"),
+        }
+    return None
 
 
 def probe(timeout=25.0, use_cache=True):
@@ -57,10 +164,14 @@ def probe(timeout=25.0, use_cache=True):
         if use_cache and cached is not None and \
                 time.monotonic() - _CACHE["at"] < _TTL:
             return dict(cached)
-    value = _interpret(_read_network(timeout), _read_wlan(timeout))
+        gen = _GEN
+    value = _hint_verdict(_read_hint())
+    if value is None:
+        value = _interpret(_read_network(timeout), _read_wlan(timeout))
     with _LOCK:
-        _CACHE["at"] = time.monotonic()
-        _CACHE["value"] = value
+        if gen == _GEN:
+            _CACHE["at"] = time.monotonic()
+            _CACHE["value"] = value
     return dict(value)
 
 
@@ -71,9 +182,12 @@ def verdict(timeout=25.0, use_cache=True):
 
 
 def invalidate():
+    global _GEN
     with _LOCK:
+        _GEN += 1
         _CACHE["value"] = None
         _CACHE["at"] = 0.0
+        _LAST["at"] = 0.0
 
 
 def blocked(timeout=25.0):
@@ -85,12 +199,13 @@ def blocked(timeout=25.0):
     where the cache is empty, because `v` is then simply None.
     """
     now = time.monotonic()
-    if now - _LAST["at"] < _TTL:
-        with _LOCK:
+    with _LOCK:
+        if now - _LAST["at"] < _TTL:
             v = _CACHE["value"]
-        return bool(v and v["kind"] in (NO_INTERNET, CAPTIVE, RADIO_OFF,
-                                         NO_LINK))
-    _LAST["at"] = now
+            return bool(v and v["kind"] in (NO_INTERNET, CAPTIVE,
+                                             RADIO_OFF, NO_LINK))
+        # atomic claim: only one hot-path caller pays for the probe
+        _LAST["at"] = now
     v = probe(timeout)
     return v["kind"] in (NO_INTERNET, CAPTIVE, RADIO_OFF, NO_LINK)
 
@@ -133,19 +248,8 @@ def _read_network(timeout):
     return None
 
 
-def _read_wlan(timeout):
-    """{"state": ..., "radio": ...} or None when there is no wlan.
-
-    "Radio status" WRAPS ONTO A SECOND, COLON-LESS LINE:
-        Radio status           : Hardware On
-                                 Software Off
-    so a per-line "key: value" parse sees only "Hardware On" and would
-    report airplane mode as a working radio. The continuation lines that
-    belong to Radio status are therefore collected explicitly, and any
-    later line that DOES carry a key ends the block.
-    """
-    text = _run(["netsh", "wlan", "show", "interfaces"], timeout)
-    if "State" not in text:
+def _parse_wlan_py(text):
+    if "state" not in str(text or "").lower():
         return None
     state = ""
     radio_parts = []
@@ -174,12 +278,37 @@ def _read_wlan(timeout):
     return {"state": state, "radio": " ".join(p for p in radio_parts if p)}
 
 
+def _read_wlan(timeout):
+    """{"state": ..., "radio": ...} or None when there is no wlan.
+
+    "Radio status" WRAPS ONTO A SECOND, COLON-LESS LINE:
+        Radio status           : Hardware On
+                                 Software Off
+    so a per-line "key: value" parse sees only "Hardware On" and would
+    report airplane mode as a working radio. The continuation lines that
+    belong to Radio status are therefore collected explicitly, and any
+    later line that DOES carry a key ends the block.
+    Rust serves the parsing when available; the Python parser stays."""
+    text = _run(["netsh", "wlan", "show", "interfaces"], timeout)
+    try:
+        from . import rustcore
+        if rustcore.available():
+            got = rustcore.netblock_parse_wlan(text)
+            if isinstance(got, dict):
+                return got
+    except Exception:      # noqa: BLE001 - Rust core is optional
+        pass
+    return _parse_wlan_py(text)
+
+
 def _connectivity(p):
     """The best connectivity level Windows reports for ONE profile.
 
     Get-NetConnectionProfile gives IPv4Connectivity and IPv6Connectivity on
-    the same scale, where 4 is the strongest "Internet" state and 3 is
-    "Internet". Reading only the v4 line made an IPv6-only link look dead.
+    the same scale (live enum values): Disconnected=0, NoTraffic=1,
+    Subnet=2, LocalNetwork=3, Internet=4. Only 4 is internet access; 3 is
+    "connected, no internet" (LocalNetwork). Reading only the v4 line made
+    an IPv6-only link look dead.
     """
     try:
         return max(int(p.get("ipv4") or 0), int(p.get("ipv6") or 0))
@@ -188,7 +317,7 @@ def _connectivity(p):
 
 
 def _any_online(profiles) -> bool:
-    """True when some interface reports real internet (v4 or v6 >= 3).
+    """True when some interface reports real internet (v4 or v6 >= 4).
 
     `profiles` None means "could not read" - not "offline" - so it is NOT
     treated as online, and the caller decides what else it knows.
@@ -196,19 +325,27 @@ def _any_online(profiles) -> bool:
     # BOTH FAMILIES COUNT. Reading only IPv4 told a machine whose Wi-Fi is
     # IPv6-only (or a tunnel that carries only v6) that it has no internet:
     # the verdict then said "no internet" while the browser worked. Windows
-    # reports 3/4 for Internet on the v6 line of Get-NetConnectionProfile,
-    # which is the same scale as the v4 one.
-    return any(_connectivity(p) >= 3 for p in profiles or [])
+    # reports 4 (Internet) for real internet on either family's line of
+    # Get-NetConnectionProfile; 3 (LocalNetwork) is still local-only.
+    return any(_connectivity(p) >= _CONN_INTERNET for p in profiles or [])
 
 
 def _interpret(profiles, wlan):
+    # A malformed profile entry (non-dict JSON) is ignored instead of
+    # raising AttributeError out of the never-raises probe.
+    if profiles is not None:
+        profiles = [p for p in profiles if isinstance(p, dict)]
+    if not isinstance(wlan, dict):
+        wlan = {}
+    radio = str(wlan.get("radio") or "").lower()
+    state = str(wlan.get("state") or "").lower()
     # A RADIO THAT IS OFF IS A FACT EVEN WHEN THE PROFILE LIST IS NOT
     # READABLE. Returning "unknown" first (the old order) meant a machine
     # where Get-NetConnectionProfile failed could never report airplane
     # mode - the one case where the user most needs to be told. The radio
     # still only WINS when nothing is online, which `profiles is not None`
     # plus highest_connectivity < 3 guarantees.
-    if wlan and "software off" in (wlan.get("radio") or "") and \
+    if wlan and "software off" in radio and \
             not _any_online(profiles):
         return {
             "kind": RADIO_OFF,
@@ -229,14 +366,16 @@ def _interpret(profiles, wlan):
     # exists to remove. The radio only decides the outcome when nothing
     # else reaches the internet.
     best = max((_connectivity(p) for p in profiles), default=0)
-    if best >= 3:
+    if best >= _CONN_INTERNET:
         return {"kind": FINE, "why": "the network reports internet access",
                 "action": ""}
     # ---- the OS says LOCAL NETWORK ONLY: a portal or a filter ---------
     # Checked BEFORE the radio: a captive portal run over ETHERNET exists,
-    # and "turn Wi-Fi on" would be useless advice for it. IPv4Connectivity
-    # 2 = LocalNetwork, which is Windows' "connected, no internet".
-    if best == 2:
+    # and "turn Wi-Fi on" would be useless advice for it. The real enum is
+    # 3 = LocalNetwork ("connected, no internet"); the old code read this
+    # scale as 0..3, called 3 Internet, and so reported a portal-only
+    # network as FINE. 2 = Subnet is local-subnet-only, handled below.
+    if best == _CONN_LOCAL_NETWORK:
         name = ""
         alias = ""
         for p in profiles:
@@ -253,7 +392,7 @@ def _interpret(profiles, wlan):
         }
     # (the radio-off case is decided ABOVE, before the profile check)
     if not profiles:
-        if wlan and wlan.get("state") in ("disconnected", "disconnecting"):
+        if wlan and state in ("disconnected", "disconnecting"):
             return {
                 "kind": NO_LINK,
                 "why": "no network connection is established",
@@ -265,8 +404,8 @@ def _interpret(profiles, wlan):
                 "action": "connect to Wi-Fi or plug in the cable"}
 
     # ---- the OS itself says there is NO internet ----------------------
-    # best is already < 2 here (3 returned fine, 2 returned the portal
-    # verdict above), so this is IPv4Connectivity 0/1: nothing usable.
+    # best is already < 3 here (4 returned FINE, 3 returned the portal
+    # verdict above), so this is connectivity 0/1/2: nothing usable.
     name = ""
     alias = ""
     for p in profiles:
@@ -279,3 +418,128 @@ def _interpret(profiles, wlan):
         "action": ("if the browser opens sites, press Restore internet; "
                    "otherwise reconnect to Wi-Fi or use a phone hotspot"),
     }
+
+
+class NetworkChangeWatcher:
+    """Event that wakes when Windows reports a network change.
+
+    Registers NotifyNetworkConnectivityHintChange (Windows 10 2004+),
+    NotifyIpInterfaceChange (Windows Vista+) and NotifyRouteChange2
+    (Windows Vista+) on iphlpapi. All callbacks run on system threads and
+    ONLY set a threading.Event: the documented rule is that
+    CancelMibChangeNotify2 must not be called from the callback thread
+    (deadlock), so stop() cancels the handles from the caller's thread.
+    Failures are silent: callers keep their timed poll as the fallback on
+    older Windows."""
+
+    def __init__(self):
+        self.event = threading.Event()
+        self._handles = []
+        self._callbacks = []
+        self._cancel = None
+        self._started = False
+
+    def start(self):
+        if self._started:
+            return bool(self._handles)
+        if os.name != "nt":
+            return False
+        self._started = True
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+            iphlp = ctypes.WinDLL("iphlpapi", use_last_error=True)
+            cancel = getattr(iphlp, "CancelMibChangeNotify2", None)
+            if cancel is None:
+                return False
+            cancel.argtypes = [wt.HANDLE]
+            cancel.restype = wt.DWORD
+            self._cancel = cancel
+            hint_fn = getattr(iphlp, "NotifyNetworkConnectivityHintChange",
+                              None)
+            if hint_fn is not None:
+                hint_t = _hint_type()
+                cb_t = ctypes.WINFUNCTYPE(None, ctypes.c_void_p, hint_t)
+
+                @cb_t
+                def _on_hint(_ctx, _hint):
+                    try:
+                        self.event.set()
+                    except Exception:      # noqa: BLE001
+                        pass
+
+                self._callbacks.append(_on_hint)
+                hint_fn.argtypes = [cb_t, ctypes.c_void_p, wt.BOOL,
+                                    ctypes.POINTER(wt.HANDLE)]
+                hint_fn.restype = wt.DWORD
+                handle = wt.HANDLE()
+                rc = int(hint_fn(_on_hint, None, False, ctypes.byref(handle)))
+                if rc == 0 and handle.value:
+                    self._handles.append(handle)
+            iface_fn = getattr(iphlp, "NotifyIpInterfaceChange", None)
+            if iface_fn is not None:
+                cb_if_t = ctypes.WINFUNCTYPE(None, ctypes.c_void_p,
+                                             ctypes.c_void_p, ctypes.c_int)
+
+                @cb_if_t
+                def _on_iface(_ctx, _row, _kind):
+                    try:
+                        self.event.set()
+                    except Exception:      # noqa: BLE001
+                        pass
+
+                self._callbacks.append(_on_iface)
+                iface_fn.argtypes = [ctypes.c_ushort, cb_if_t,
+                                     ctypes.c_void_p, wt.BOOL,
+                                     ctypes.POINTER(wt.HANDLE)]
+                iface_fn.restype = wt.DWORD
+                handle2 = wt.HANDLE()
+                rc2 = int(iface_fn(0, _on_iface, None, False,
+                                   ctypes.byref(handle2)))
+                if rc2 == 0 and handle2.value:
+                    self._handles.append(handle2)
+            route_fn = getattr(iphlp, "NotifyRouteChange2", None)
+            if route_fn is not None:
+                cb_route_t = ctypes.WINFUNCTYPE(None, ctypes.c_void_p,
+                                                ctypes.c_void_p, ctypes.c_int)
+
+                @cb_route_t
+                def _on_route(_ctx, _row, _kind):
+                    try:
+                        self.event.set()
+                    except Exception:      # noqa: BLE001
+                        pass
+
+                self._callbacks.append(_on_route)
+                route_fn.argtypes = [ctypes.c_ushort, cb_route_t,
+                                     ctypes.c_void_p, wt.BOOL,
+                                     ctypes.POINTER(wt.HANDLE)]
+                route_fn.restype = wt.DWORD
+                handle3 = wt.HANDLE()
+                rc3 = int(route_fn(0, _on_route, None, False,
+                                   ctypes.byref(handle3)))
+                if rc3 == 0 and handle3.value:
+                    self._handles.append(handle3)
+        except Exception:      # noqa: BLE001 - watcher is an optimization
+            return False
+        return bool(self._handles)
+
+    def wait(self, timeout):
+        """Wait up to timeout s for a change; clears the flag if set."""
+        woke = self.event.wait(timeout)
+        if woke:
+            self.event.clear()
+        return bool(woke)
+
+    def stop(self):
+        """Deregister from the caller's thread (never from a callback)."""
+        handles, self._handles = self._handles, []
+        cancel = self._cancel
+        self._cancel = None
+        for handle in handles:
+            try:
+                if cancel is not None:
+                    cancel(handle)
+            except Exception:      # noqa: BLE001 - closing must never raise
+                pass
+        self._started = False

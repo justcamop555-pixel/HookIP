@@ -86,9 +86,16 @@ release, so it works where `raw.githubusercontent.com` is blocked.
    - **Start with Windows** — per-user autostart (HKCU `Run` key, no admin).
    - **Start again after sleep** — on by default; resume re-applies protection
      unless you pressed Stop while the machine slept.
-   - **CLI tools** — sets `HTTP_PROXY`/`HTTPS_PROXY` while HookIP runs, for git,
-     curl, pip and npm (they ignore the Windows system proxy).
-   - **Excluded domains** — sites that should bypass HookIP in every mode.
+   - **CLI tools** — sets `HTTP_PROXY`/`HTTPS_PROXY` (plus a portable
+     `NO_PROXY`) while HookIP runs, for git, curl, pip and npm (they ignore
+     the Windows system proxy). Windows `<local>` has no portable `NO_PROXY`
+     form; single-label names from ProxyOverride are transferred as suffixes,
+     and a `?`/non-`*.domain` `*` glob needs an explicit exact exclusion if
+     CLI tools must bypass HookIP. CPython's urllib ignores CIDR tokens in
+     `NO_PROXY` (see the FAQ for parser limits).
+   - **Excluded domains** — sites that should bypass HookIP in every mode
+     (paused while an upstream proxy is configured, because direct connections
+     are blocked on such a network).
 4. **Stop.** Press **Stop** when you are done. Your original proxy settings are
    restored instantly.
 
@@ -116,9 +123,10 @@ Useful switches:
 | Command | What it does |
 |---|---|
 | `python run_hookip.py` | Start the desktop app |
-| `python run_hookip.py --native-check` | Exit code 0 if the native helper DLL loads; prints why when it does not |
+| `python run_hookip.py --native-check` | Exit code 0 if the native helper DLL loads; prints why when it does not, and also reports whether the Rust core DLL loaded (`core rust` / `core unavailable: ...`) |
 | `python run_hookip.py --hookip-watchdog <backup> <ppid> <stop_event>` | Internal: the crash-safety watchdog HookIP spawns for itself |
 | `HOOKIP_NATIVE=0` (environment) | Force the pure-Python parser, even when the DLL is present |
+| `HOOKIP_ALLOW_DEBUG=1` (environment) | Developer opt-out of the own-process debugger hard block/Start refusal (watchdog-child and RE-tool warnings stay advisory) |
 
 ---
 
@@ -148,7 +156,7 @@ silently move its data. Caveats (from the FAQ):
 | Encrypted proxy backup | `%LOCALAPPDATA%\HookIP\proxy_backup.json` | `<exe folder>\` |
 | Last-resort recovery script | `restore.cmd` (deleted as soon as any restore succeeds) | same folder |
 | Key half B | `keystore3.bin` in the data folder | same |
-| Key half A + DPAPI recovery fallback | `HKCU\Software\HookIP` | same (always) |
+| Key half A (no whole-key fallback) | `HKCU\Software\HookIP` | same (always) |
 
 Logs are DPAPI-encrypted line by line, settings whole, and both storage
 locations are ACL-hardened to your account plus SYSTEM. Purging happens by
@@ -160,29 +168,35 @@ retention (14 days by default).
 
 HookIP updates **only after you ask it to**. One quiet check runs 6 seconds
 after the first paint and repeats every 30 minutes while there is nothing new,
-so a new version is noticed without you watching — but a check only reads a
-version number. It never downloads and never installs anything by itself, and
+so a new version is noticed without you watching — but a check reads only
+release metadata (tag, pre-release flag, notes and asset names). It never
+downloads and never installs anything by itself, and
 the repeat stops once a release is found (you already have the answer).
 
-**Settings → Updates → Check for updates** (or the tray menu) also checks on
-demand; the header pill does the same and opens the release page when a
-newer version is known.
+**Settings → Maintenance → Check for updates** (or the tray menu) also checks
+on demand; a manual check lists the recent releases, so a newer pre-release
+is offered too. The header pill opens the release page when a newer version
+is known, and otherwise checks on demand.
 
 | Result | Meaning |
 |---|---|
 | *update available: vX.Y.Z* | Newer release published |
 | *up to date* | You are on the latest stable tag |
-| *pre-release ignored* | An automatic check ignores pre-releases; a manual check still offers one |
+| *pre-release vX.Y.Z exists — stable stays installed* | An automatic check ignores pre-releases; a manual check still offers one |
 | *build ahead of GitHub* | A local build is newer than any published tag — no downgrade is ever offered |
 
-Download → checksum verified against the release's `.sha256` (mismatch deletes
-the file; if no checksum can be obtained the download is refused) → on a
-**packaged build the verified download installs itself**: the old exe is
-renamed `.old`, the new one takes the same name and folder, HookIP closes
-cleanly, restores your internet settings, and relaunches. Running **from
-source** you get an **▶ Install now** button instead, because a source run
-must not rename `python.exe`. Update bytes come from GitHub only, over https,
-with every redirect checked; an untrusted redirect aborts the download.
+Download → checksum verified against the release's `.sha256` asset or the
+digest in the release notes (mismatch deletes the file; if no checksum can be
+obtained the download is refused) → on a **packaged build the verified
+download installs itself**: the old exe is renamed `.old`, the new one takes
+the same name and folder, HookIP closes cleanly, restores your internet
+settings, and relaunches. If the folder is not writable (e.g. Program Files),
+the new version starts from `Downloads` instead and the old copy stays. A
+failed swap or relaunch restores the old exe, shows *install failed — …* in
+Settings and re-enables the button for a retry. Running **from source** you
+get an **▶ Install now** button instead, because a source run must not
+rename `python.exe`. Update bytes come from GitHub only, over https, with
+every redirect checked; an untrusted redirect aborts the download.
 
 To upgrade by hand instead: download the new exe, close HookIP, replace the
 old file.
@@ -214,15 +228,19 @@ packaging\build_exe.bat fast        :: skip --clean and the pip check (developer
 packaging\build_exe.bat test fast   :: arguments in any order
 ```
 
-- Requires 64-bit Python and PyInstaller (the script installs PyInstaller if it
-  is missing). A 32-bit interpreter is refused outright: the published name must
-  describe the binary.
-- x64 builds also compile the native helper first (Rust `cargo` for the
-  shipping DLL, MSVC for the import library and the C++ test exe, see
+- Requires 64-bit Python and PyInstaller as an optional **build** tool. The
+  script never runs pip or reaches the network itself: if PyInstaller is
+  missing it stops and prints the exact command (`python -m pip install
+  pyinstaller`). HookIP itself has no pip dependencies. A 32-bit interpreter is
+  refused outright: the published name must describe the binary.
+- x64 builds also compile the native helpers first (Rust `cargo` for the
+  shipping DLLs, MSVC for the import library and the C++ test exe, see
   [`native/README.md`](../native/README.md)); if that fails, the exe is **not**
-  built, because shipping without it would silently fall back to the slow parser.
-  The script then verifies with `dumpbin` that the DLL exports all 24 symbols
-  the Python bridge calls.
+  built, because shipping without it would silently fall back to the slow parser
+  and Python update path. The script then verifies with `dumpbin` that the
+  parser DLL exports all 39 symbols the Python bridge calls and
+  `HookIPCore.dll` exports all 62 pure-logic/updater/proxy/firewall/diagnostic
+  symbols.
 - The version resource is generated from `hookip/__init__.py::__version__` on
   every build — the checked-in `packaging/version_info.txt` is only a template.
 - A failed build restores the previous exe instead of leaving a half-written one.
@@ -245,7 +263,8 @@ HookIP/
 │   ├── proxy.py                the local HTTP CONNECT proxy
 │   ├── tlsfrag.py              ClientHello parsing, planning and fragmentation
 │   ├── hotpath.py              the shared native/Python plan contract
-│   ├── native.py               the native helper bridge (24 exports, fallback)
+│   ├── native.py               the native parser bridge (39 exports, fallback)
+│   ├── rustcore.py  updatecheck.py   core bridge + Rust update engine (fallback)
 │   ├── nativeinfo.py  nativehandlers.py   per-strategy native/Python routing
 │   ├── doh.py                  SNI-less DNS-over-HTTPS + fallbacks
 │   ├── dnsmsg.py               DNS wire format
@@ -257,15 +276,19 @@ HookIP/
 │   ├── vpn.py  netif.py  uwp.py      environment awareness
 │   ├── notify.py  tray.py  tooltips.py  faq.py  ...   UI support
 │   └── __init__.py             __version__ / __build_id__
-├── native/                     optional native helper (x64)
-│   ├── hookip_native/src/      the shipping Rust crate (lib.rs, spark.rs, layout.rs)
+├── native/                     optional native helpers (x64)
+│   ├── hookip_native/src/      the shipping Rust parser crate (lib.rs, spark.rs, layout.rs)
+│   ├── hookip_core/src/        the zero-dep pure-logic + update Rust crate
+│   │                           (incl. update.rs, reach.rs, notify.rs, perf.rs)
 │   ├── hookip_native.cpp/.h    the C++ reference implementation + the ABI header
 │   ├── tests/test_native.cpp   standalone C++ suite (drives the Rust DLL)
 │   └── README.md               the developer notes for this folder
 ├── packaging/
 │   ├── build_exe.bat           PyInstaller build (published / test / fast)
-│   ├── build_native.bat        Rust + MSVC build of the helper and its C++ suite
+│   ├── build_native.bat        Rust + MSVC build of the parser helper and its C++ suite
+│   ├── build_core.bat          offline Rust build + tests of HookIPCore.dll
 │   ├── gen_version_info.py     generates the PE version resource
+│   ├── gen_aero_assets.py      regenerates the Aero logos, icons and button face sheets
 │   ├── version_info.txt        template only
 │   └── supabase_diagnostics.sql  server-side schema + self-verifying repair
 ├── tests/                      the battery — `python tests\run_all.py`
@@ -281,8 +304,9 @@ HookIP/
 │   ├── CONTRIBUTING.md         tests, conventions, release procedure
 │   └── README.miuix.md         the MIUI-style README edition
 ├── assets/
-│   ├── hookip*.ico / *.png     published (blue) + test (orange) icons
-│   ├── screenshot.png          window screenshot
+│   ├── hookip*.ico / *.png     published (blue) + test (orange) Aero orb icons
+│   ├── aero/                   generated logo masters + glossy button face sheets
+│   ├── screenshot.png          window screenshot (Aero theme)
 │   └── certs/                  pinned CA roots for the bundled DoH resolvers
 ├── run_hookip.py               source entry point + internal switches
 ├── install.ps1                 one-line installer (attached to each release)

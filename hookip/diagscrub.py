@@ -26,14 +26,19 @@ import re
 # A per-install salt: the same host hashes the same on ONE machine (so a
 # repeated failure groups), but a leaked dataset cannot be reversed or
 # cross-referenced with another user's.
-_TOKEN = re.compile(r"[0-9a-f]{12}")
+_MAX_MSG = 500
+# Tokens this module itself introduces; anything else with angle brackets
+# came from the input and must not survive scrub_line().
+_SAFE_TOKEN = re.compile(r"<host:[0-9a-f]{12}>|<redacted>")
 
 # Things that must never survive, whatever they look like.
 # \w covers non-ASCII letters, so an IDN ("b\u00fccher.de") is caught
 _HOST = re.compile(
     r"(?<![\w.-])((?:[\w](?:[\w-]*[\w])?\.)+[a-z\u00a1-\uffff]{2,63})(?![\w-])",
     re.IGNORECASE)
-_IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
+# A sentence-ending period is a delimiter, not part of an identifier; a
+# fifth dot-octet (1.2.3.4.5) or a following word is still rejected.
+_IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?!\w|\.\d)")
 # IPv6 NEEDS HEAVY ANCHORING: a loose "groups of 0-4 hex separated by colons"
 # matched the PORT COLON in "host:443: error" (":443:" looked like a
 # compressed address), so the scrubber deleted the port and the message
@@ -43,9 +48,14 @@ _IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])")
 # "::" (1-7 groups around it). A bare ":443:" satisfies neither.
 # It must also never start on a bare ":" - nothing precedes a compressed
 # prefix - and a trailing group may hold an embedded IPv4 tail.
+_IPV4_TAIL = r"(?:\d{1,3}\.){3}\d{1,3}"
 _IPV6 = re.compile(
     r"(?<![\w:])(?:"
     r"(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}"                  # full, 8 groups
+    r"|(?:[0-9a-f]{1,4}:){6}" + _IPV4_TAIL +               # full, IPv4 tail
+    r"|(?:[0-9a-f]{1,4}:){1,5}:(?:[0-9a-f]{1,4}:){0,4}"
+    + _IPV4_TAIL +                                          # compressed + IPv4
+    r"|::(?:[0-9a-f]{1,4}:){0,4}" + _IPV4_TAIL +           # ::ffff:1.2.3.4
     r"|[0-9a-f]{1,4}(?::[0-9a-f]{0,4})*::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?"
     r"|::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?"           # ::1, ::
     r")(?![\w:])"
@@ -54,14 +64,29 @@ _IPV6 = re.compile(
     # scrubbed on its own rather than left in plaintext.
     r"|(?<![\w]):::\d{1,5}(?![\w:])",
     re.IGNORECASE)
-_URL = re.compile(r"[a-z][a-z0-9+.-]*://[^\s'\"<>]+", re.IGNORECASE)
-# C:\Users\<someone>\... and \\server\share
-_PATH = re.compile(r"(?:[a-z]:\\|\\\\)[^\s'\"<>]*", re.IGNORECASE)
+# Placeholders that identity redaction inserts before this scrubber runs:
+# a URL/path around them must still be consumed WHOLE, or its suffix and
+# query survive in plaintext after the '<' stops the character class.
+_PLACE = (r"(?:<host:[0-9a-f]{12}>|<user>|<host>|<redacted>"
+          r"|<email>|<sid>)")
+_URL = re.compile(r"[a-z][a-z0-9+.-]*://(?:" + _PLACE + r"|[^\s'\"<>])+",
+                  re.IGNORECASE)
+# A scheme-less host followed by a path/query ("www.example.com/secret?
+# token=...") is a URL too: tokenising only the host left the path and
+# credentials in plaintext.
+_BARE_URL = re.compile(
+    r"(?<![\w.-])(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|localhost|"
+    + _PLACE + r")(?::\d{1,5})?/(?:" + _PLACE + r"|[^\s'\"<>])+",
+    re.IGNORECASE)
+# C:\Users\<someone>\... and \\server\share; forward-slash Windows paths
+# (C:/Users/...) were missed and leaked in the automatic crash bundle.
+_PATH = re.compile(r"(?:[a-z]:[\\/]|\\\\)(?:" + _PLACE + r"|[^\s'\"<>])*",
+                   re.IGNORECASE)
 # POSIX paths: /home/carol/project. A Windows path was covered, a Unix home
 # directory was NOT - "signed in as carol on /home/carol" kept the account
 # name in plaintext.
 _POSIX_PATH = re.compile(r"(?<![\w:/])/(?:home|Users|tmp|var|opt|root)"
-                          r"/[^\s'\"<>]*")
+                          r"/(?:" + _PLACE + r"|[^\s'\"<>])*")
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 # AN IDENTITY NOUN IS ALWAYS AN IDENTITY: "signed in as bob", "user bob",
 # "account: bob". Without this, an account name with no e-mail address and
@@ -80,6 +105,12 @@ _IDENTITY = re.compile(
     re.IGNORECASE)
 # a proxy CONNECT target: host:port
 _ENDPOINT = re.compile(r"(?<![\w.])([\w.-]+):(\d{1,5})(?![\w.])")
+# SINGLE-LABEL INTERNAL HOSTNAMES have no dot for _HOST to match:
+# "intranet-node7", "build-agent-02". Require a hyphen AND a digit AND a
+# letter so ordinary single words and ISO dates are not mis-scrubbed.
+_SINGLE_HOST = re.compile(
+    r"(?<![\w.-])((?=[A-Za-z0-9-]*[A-Za-z])(?=[A-Za-z0-9-]*[0-9])"
+    r"(?=[A-Za-z0-9-]*-)[A-Za-z0-9][A-Za-z0-9-]{2,62})(?![\w-])")
 # LONG HEX IS NEVER DIAGNOSTIC: a 20+ char hex run is a session id, a token,
 # a certificate thumbprint or a payload dump - never something worth
 # uploading. Short runs (a 6-char hash prefix) are kept so a repeated bug
@@ -93,9 +124,6 @@ _HEXBLOB = re.compile(r"(?<![\w-])[0-9a-f]{20,}(?![\w-])", re.IGNORECASE)
 # one field the upload exists to carry.
 _B64BLOB = re.compile(
     r"(?<![\w-])(?:[A-Za-z0-9+/_-]{40,}|(?=[A-Za-z0-9+/_-]*[0-9])(?=[A-Za-z0-9+/_-]*[a-z])(?=[A-Za-z0-9+/_-]*[A-Z])[A-Za-z0-9+/_-]{16,})(?:[.-][A-Za-z0-9+/_-]{8,})*(?![\w-])")
-# a JWT / base64url token: no dots needed, mixed case + digits, long
-_JWT = re.compile(r"(?<![\w-])[A-Za-z0-9_-]*eyJ[A-Za-z0-9_.-]{16,}")
-
 # Things that are already safe and must keep their meaning.
 _SAFE_CLASSES = (
     "TimeoutError", "ConnectionRefusedError", "ConnectionResetError",
@@ -144,13 +172,17 @@ def scrub_message(msg, salt):
         sep = ":" if ":" in m.group(0) or "=" in m.group(0) else ""
         return (word + sep if sep else word) + " <redacted>"
 
-    s = str(msg or "")
+    try:
+        s = str(msg or "")
+    except Exception:      # noqa: BLE001 - Never raises on odd input
+        s = ""
     # control bytes would corrupt a JSON payload or a log viewer, and
     # nothing diagnostic needs them
     s = _CTRL.sub("", s)
     # ORDER MATTERS: URLs and paths first (they contain hosts and \),
     # then addresses, then bare hostnames.
     s = _URL.sub(_sub_generic, s)
+    s = _BARE_URL.sub(_sub_generic, s)
     s = _PATH.sub(_sub_generic, s)
     s = _POSIX_PATH.sub(_sub_generic, s)
     s = _EMAIL.sub(_sub_generic, s)
@@ -165,18 +197,29 @@ def scrub_message(msg, salt):
         # keep the PORT (diagnostic) and hash only the host
         return "<host:" + _token(m.group(1), salt) + ">:" + m.group(2)
 
-    s = _ENDPOINT.sub(_sub_ep, s)
-    # IPv4 BEFORE IPv6: an address in an endpoint ("1.2.3.4:443") leaves a
-    # bare "4:443:" once the first three groups are tokenised, and that
-    # fragment used to be eaten as a compressed IPv6 address.
-    s = _IPV4.sub(lambda m: "<host:" + _token(m.group(0), salt) + ">", s)
+    # IPv6 BEFORE endpoint: an IPv6 address contains hex groups such as
+    # "85a3:0" and "8a2e:370" that the host:port pattern otherwise eats as
+    # endpoints, leaving most of the address in plaintext. IPv4 dotted
+    # addresses cannot match this pattern, so an IPv4:port endpoint below
+    # still keeps its diagnostic port.
     s = _IPV6.sub(_sub_generic, s)
+    s = _ENDPOINT.sub(_sub_ep, s)
+    def _sub_ipv4(m):
+        nonlocal n
+        n += 1
+        return "<host:" + _token(m.group(0), salt) + ">"
+
+    s = _IPV4.sub(_sub_ipv4, s)
     s = _HOST.sub(_sub_host, s)
+    s = _SINGLE_HOST.sub(_sub_host, s)
     # LAST: an identity noun swallows whatever name follows it, whatever
     # that name looks like. Running it earlier would have eaten the
     # diagnostics themselves ("account permission denied", "user agent").
     s = _IDENTITY.sub(_sub_identity, s)
-    return s, n
+    # BOUNDED OUTPUT: a wall of punctuation has no diagnostic value and
+    # could bloat every row (the uploader also caps fields, but the
+    # scrubber's own contract is bounded).
+    return s[:_MAX_MSG], n
 
 
 def scrub_line(level, msg, salt, ts=None):
@@ -193,9 +236,10 @@ def scrub_line(level, msg, salt, ts=None):
         if cls in clean:
             exc = cls
             break
-    # a line that still contains a token-like hex blob of unknown origin,
-    # or any '<' we did not introduce, is not confidently safe
-    if clean.count("<") != clean.count(">") and "<host:" not in clean:
+    # a line that still contains angle brackets we did not introduce is
+    # not confidently safe (balanced or not; '<host:' must not bypass it)
+    leftover_brackets = _SAFE_TOKEN.sub("", clean)
+    if "<" in leftover_brackets or ">" in leftover_brackets:
         return None
     return {
         "level": lvl,

@@ -58,6 +58,13 @@ if (-not $Destination) {
     Write-Host "! Desktop folder not available - installing to $Destination" -ForegroundColor Yellow
 }
 $dest = Join-Path $Destination "HookIP.exe"
+# NEVER download straight over the installed exe: the old script wrote the
+# download to $dest BEFORE validating it, so a truncated download, an HTML
+# captive-portal page or a checksum mismatch DELETED the user's working
+# install (and a failed download left nothing behind). Everything is
+# downloaded to $dest.new, verified there, and only then swapped in.
+$tmp = "$dest.new"
+Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
 if (-not (Test-Path $Destination)) {
     New-Item -ItemType Directory -Path $Destination -Force | Out-Null
 }
@@ -101,10 +108,11 @@ function Get-Asset($url, $out, $minBytes = 1KB) {
 
 # 1) gh CLI (works even while the repo is private)
 $done = $false
+$why = ""
 if (Get-Command gh -ErrorAction SilentlyContinue) {
     try {
-        gh release download -R $repo -p "HookIP.exe" -O $dest --clobber 2>$null
-        if ((Test-Path $dest) -and ((Get-Item $dest).Length -gt 1MB)) { $done = $true }
+        gh release download -R $repo -p "HookIP.exe" -O $tmp --clobber 2>$null
+        if ((Test-Path $tmp) -and ((Get-Item $tmp).Length -gt 1MB)) { $done = $true }
     } catch { }
 }
 # 2) plain GitHub API (for public repos)
@@ -114,33 +122,34 @@ if (-not $done) {
         $release = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -UserAgent $UA
         $asset = $release.assets | Where-Object name -eq "HookIP.exe"
         if (-not $asset) { throw "HookIP.exe asset not found in latest release." }
-        if (Get-Asset $asset.browser_download_url $dest) { $done = $true }
+        if (Get-Asset $asset.browser_download_url $tmp) { $done = $true }
     } catch {
         $why = $_.Exception.Message
     }
     # 3) redirect form - for users where the API is blocked but
     #    github.com still answers
     if (-not $done -and $asset) {
-        if (Get-Asset $asset.browser_download_url $dest) { $done = $true }
+        if (Get-Asset $asset.browser_download_url $tmp) { $done = $true }
     }
     if (-not $done) {
         try {
             $r = Invoke-WebRequest -Uri "https://github.com/$repo/releases/latest/download/HookIP.exe" `
-                 -OutFile $dest -UseBasicParsing -UserAgent $UA -PassThru
-            if ((Test-Path $dest) -and ((Get-Item $dest).Length -gt 1MB)) { $done = $true }
+                 -OutFile $tmp -UseBasicParsing -UserAgent $UA -PassThru
+            if ((Test-Path $tmp) -and ((Get-Item $tmp).Length -gt 1MB)) { $done = $true }
         } catch {
             $why = $_.Exception.Message
         }
     }
 }
 if (-not $done) {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     if ($why -match 'being used by another process|in use') {
         $why = "HookIP.exe is already running from this folder - stop it (right-click its tray icon > Exit) and run the installer again."
     }
     throw @"
 
 Download failed. ($why)
-Tried: GitHub API and the release-redirect URL.
+Tried: GitHub CLI, GitHub API and the release-redirect URL.
 Fix either way:
   * check your internet / proxy (some networks block github.com), or
   * log in the GitHub CLI once:  gh auth login
@@ -153,24 +162,28 @@ Fix either way:
 # previously installed unverified when the checksum asset was missing.
 # Require a real Windows PE image (MZ header) first.
 try {
-    $fs = [IO.File]::OpenRead($dest)
+    $fs = [IO.File]::OpenRead($tmp)
     $sig = New-Object byte[] 2
     $n = $fs.Read($sig, 0, 2)
     $fs.Close()
     if ($n -ne 2 -or $sig[0] -ne 0x4D -or $sig[1] -ne 0x5A) {
-        Remove-Item $dest -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
         throw "Downloaded HookIP.exe is not a Windows executable (missing MZ header)."
     }
 } catch {
     if ($_.Exception.Message -like "*not a Windows executable*") { throw }
-    Remove-Item $dest -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     throw "Downloaded HookIP.exe could not be validated as a Windows executable."
 }
 
 # 4) verify SHA-256 checksum published alongside the exe (supply-chain
-#    safety). Sources: the GitHub .sha256 asset, then the sha256 printed
-#    in the release notes. No third-party source is ever trusted.
-$hashFile = Join-Path $Destination "HookIP.exe.sha256"
+#    safety). Sources: the GitHub .sha256 asset, the release-redirect form
+#    of that asset, then the sha256 printed in the release notes. No
+#    third-party source is ever trusted. FAIL CLOSED: without a published
+#    digest the download is refused (the old script installed it anyway
+#    with a yellow "no checksum" warning).
+$hashFile = Join-Path $env:TEMP "HookIP.exe.sha256.$PID"
+Remove-Item -LiteralPath $hashFile -Force -ErrorAction SilentlyContinue
 $expected = $null
 try {
     if (Get-Command gh -ErrorAction SilentlyContinue) {
@@ -185,6 +198,12 @@ try {
             if ($chkAsset) {
                 if (Get-Asset $chkAsset.browser_download_url $hashFile 16) { } else { Remove-Item $hashFile -ErrorAction SilentlyContinue }
             }
+        } catch { }
+    }
+    if (-not (Test-Path $hashFile)) {
+        # redirect form of the checksum asset: works where the API is blocked
+        try {
+            if (Get-Asset "https://github.com/$repo/releases/latest/download/HookIP.exe.sha256" $hashFile 16) { } else { Remove-Item $hashFile -ErrorAction SilentlyContinue }
         } catch { }
     }
     if (-not (Test-Path $hashFile)) {
@@ -206,22 +225,41 @@ try {
         $expected = (Get-Content $hashFile -TotalCount 1).Split(" ")[0].Trim().ToLower()
     }
 } catch { }
-if ($expected) {
-    $actual = (Get-FileHash $dest -Algorithm SHA256).Hash.ToLower()
-    Remove-Item $hashFile -ErrorAction SilentlyContinue
-    # $expected is a LIST when it came from the release notes: the exe has
-    # to match ONE of them, not the first one on the page.
-    if ($actual -notin @($expected)) {
-        Remove-Item $dest -Force -ErrorAction SilentlyContinue
-        throw "SHA-256 MISMATCH for HookIP.exe! Download deleted. ($actual not in $($expected -join ', '))"
-    }
-    Write-Host "OK SHA-256 verified ($actual)" -ForegroundColor Green
-} else {
-    Write-Host "! checksum file not available - skipping verification" -ForegroundColor Yellow
+Remove-Item -LiteralPath $hashFile -Force -ErrorAction SilentlyContinue
+if (-not $expected) {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    throw "No SHA-256 checksum could be obtained for this release - the download was refused and nothing was changed. Check your internet/proxy and run the installer again, or download HookIP.exe from the Releases page."
 }
+$actual = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
+# $expected is a LIST when it came from the release notes: the exe has
+# to match ONE of them, not the first one on the page.
+if ($actual -notin @($expected)) {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    throw "SHA-256 MISMATCH for HookIP.exe! Download deleted; the existing install was left untouched. ($actual not in $($expected -join ', '))"
+}
+Write-Host "OK SHA-256 verified ($actual)" -ForegroundColor Green
+
+# 5) swap the verified download into place; the old exe is restored if
+#    the swap fails (never leave the user with no HookIP.exe)
+$old = "$dest.old"
+Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+$movedOld = $false
+try {
+    if (Test-Path -LiteralPath $dest) {
+        Move-Item -LiteralPath $dest -Destination $old -Force
+        $movedOld = $true
+    }
+    Move-Item -LiteralPath $tmp -Destination $dest -Force
+} catch {
+    if ($movedOld -and -not (Test-Path -LiteralPath $dest) -and (Test-Path -LiteralPath $old)) {
+        try { Move-Item -LiteralPath $old -Destination $dest -Force } catch { }
+    }
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    throw "Could not replace HookIP.exe in $Destination - close any running copy and run the installer again. ($($_.Exception.Message))"
+}
+Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
 
 Unblock-File $dest -ErrorAction SilentlyContinue
-
 # Flush the Windows icon cache. The exe always carries its own blue
 # icon, but Explorer caches file icons BY PATH: anyone who first
 # installed v1.0.x (which shipped a wrong icon) keeps seeing that stale

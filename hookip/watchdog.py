@@ -8,12 +8,15 @@ Design notes (v3):
   fully watches the app: if one is killed first (Task Manager 'End
   task' on one of the two identical-looking HookIP.exe rows, an AV
   heuristic, OOM), the twin keeps protecting.
-- the app beats a heartbeat event every 2 s while running. A crash
-  that does NOT terminate the process — a wedged accept loop, a
-  deadlock, a hung proxy thread — leaves the parent handle signalled-
-  never, so liveness watching alone cannot see it. ~25 s without a
-  beat (plus a 15 s grace re-check that absorbs sleep/resume spikes)
-  counts as 'not responding' and triggers the restore.
+- the app beats a heartbeat event every 2 s while it is responsive
+  (the beat thread checks a UI/proxy liveness predicate). A frozen GUI
+  window is detected MUCH faster: the child probes the parent's window
+  thread with WM_NULL (SMTO_ABORTIFHUNG) every 150 ms and, after three
+  unanswered probes (with a suspension guard), restores in under a
+  second. If no window answers or the process is wedged without a GUI,
+  ~25 s without a beat (plus a 15 s grace re-check that absorbs
+  sleep/resume spikes) still counts as 'not responding' and triggers
+  the restore.
 - the backup file's content is loaded into memory at startup. The file
   can later disappear (AV cleaner, disk cleaner, OneDrive sync) — the
   watchdog then becomes the safe copy: it rewrites the file whenever a
@@ -42,6 +45,73 @@ WAIT_FAILED = 0xFFFFFFFF
 SELF_CHECK_MS = 10000              # tick used when there is no heartbeat
 HEARTBEAT_TIMEOUT_MS = 25000       # ~12 missed 2 s beats = app not responding
 HEARTBEAT_GRACE_MS = 15000         # second chance (sleep/resume spikes)
+# FAST FREEZE CHECK: a live GUI process whose window thread has stopped
+# pumping messages is frozen even though the process handle is not
+# signalled and (in the old bug) the independent beat thread kept
+# signalling forever. The child sends WM_NULL with SMTO_ABORTIFHUNG; a
+# hung UI thread fails to answer before the timeout. Several consecutive
+# failures (with a suspension guard) count as a freeze and trigger the
+# normal 'unresponsive' restore in well under a second.
+WINDOW_CHECK_MS = 150
+WINDOW_REPLY_MS = 100
+WINDOW_HUNG_LIMIT = 3
+
+
+def _find_parent_window(pid):
+    """Best-effort top-level window handle owned by `pid`, or 0."""
+    if os.name != "nt" or pid <= 0:
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        proto = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND,
+                                   wintypes.LPARAM)
+        get_pid = user32.GetWindowThreadProcessId
+        get_pid.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        get_pid.restype = wintypes.DWORD
+        enum_windows = user32.EnumWindows
+        enum_windows.argtypes = [proto, wintypes.LPARAM]
+        enum_windows.restype = wintypes.BOOL
+        found = []
+
+        def _cb(hwnd, _lparam):
+            try:
+                owner = wintypes.DWORD(0)
+                get_pid(hwnd, ctypes.byref(owner))
+                if owner.value == pid:
+                    found.append(int(hwnd))
+                    return False
+            except Exception:      # noqa: BLE001 - keep enumerating
+                pass
+            return True
+
+        enum_windows(proto(_cb), 0)
+        return found[0] if found else 0
+    except Exception:      # noqa: BLE001 - probe is optional
+        return 0
+
+
+def _window_responds(hwnd, timeout_ms=None):
+    """True when the window's thread pumps messages within timeout."""
+    if not hwnd or os.name != "nt":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+        fn = ctypes.windll.user32.SendMessageTimeoutW
+        fn.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                       wintypes.LPARAM, wintypes.UINT, wintypes.UINT,
+                       ctypes.POINTER(ctypes.c_size_t)]
+        fn.restype = ctypes.c_size_t
+        result = ctypes.c_size_t(0)
+        t = WINDOW_REPLY_MS if timeout_ms is None else int(timeout_ms)
+        # SMTO_ABORTIFHUNG = 0x0002: never queue behind an already-hung
+        # window; WM_NULL is a no-op for a healthy Tk message loop.
+        ret = fn(hwnd, 0, 0, 0, 0x0002, t, ctypes.byref(result))
+        return bool(ret)
+    except Exception:      # noqa: BLE001 - a failed probe is no verdict
+        return True
 
 
 def _read_backup_text(path):
@@ -292,238 +362,12 @@ def _registry_still_needs_restore(backup_path, mem_backup=None):
     except Exception:
         return True
 
-def _restore_and_notify(backup_path, mem_backup, parent_pid=0, reason=None,
-                        mem_vals=None):
-    """Restore + user feedback. Never raises. Twin-safe: a named mutex
-    lets exactly one watchdog in (the winner acquires instantly; the
-    twin blocks up to 8 s), and the 'HookIP_Restored_<pid>' event marks
-    'restored + notified' — the twin that acquires afterwards stands
-    down, while one that takes over after the winner died mid-restore
-    (WAIT_ABANDONED, event not set) redoes the work."""
-    h_mutex = h_done = None
-    owned = True                 # no pid to dedupe on: always restore
-    try:
-        if parent_pid:
-            h_mutex = _k32.CreateMutexW(None, False,
-                                        f"HookIP_Restore_{int(parent_pid)}")
-            if h_mutex:
-                w = _k32.WaitForSingleObject(h_mutex, 8000)
-                owned = w in (0, 0x80)      # acquired or abandoned
-            if owned:
-                h_done = _k32.CreateEventW(
-                    None, True, False, f"HookIP_Restored_{int(parent_pid)}")
-                if h_done and _k32.WaitForSingleObject(h_done, 0) == 0:
-                    # twin already restored + notified — stand down WITHOUT
-                    # leaking the mutex this twin just acquired (the old
-                    # bare return left the mutex held and both handles
-                    # open; harmless only because the process exits)
-                    if h_mutex:
-                        try:
-                            _k32.ReleaseMutex(h_mutex)
-                        except OSError:
-                            pass
-                    for h in (h_done, h_mutex):
-                        if h:
-                            try:
-                                _k32.CloseHandle(h)
-                            except OSError:
-                                pass
-                    return True
-        if not owned:
-            return False                    # twin is doing it; not ours
-        if parent_pid and not _registry_still_needs_restore(
-                backup_path, mem_backup):
-            # clean Stop already restored (a late child), or the user
-            # fixed Windows manually after a crash — never clobber that
-            if h_mutex:
-                try:
-                    _k32.ReleaseMutex(h_mutex)
-                except OSError:
-                    pass
-            for h in (h_done, h_mutex):
-                if h:
-                    try:
-                        _k32.CloseHandle(h)
-                    except OSError:
-                        pass
-            return False
-    except OSError:
-        owned = True                        # dedupe is an optimization —
-        h_mutex = h_done = None             # restoring is the critical action
-    # WAS THE SETTING OURS WHEN THIS RESTORE STARTED? Without that evidence
-    # "the proxy is now direct" proves nothing (the machine may never have
-    # pointed at HookIP). READ BEFORE THE RETRIES, not after: _do_restore
-    # spends ~10 s retrying while a backup the crashing app was still
-    # writing becomes readable, and in that window another program can
-    # disable the proxy itself - reading afterwards then sees a plain
-    # "direct" setting and cannot tell "HookIP's dead entry was cleared for
-    # us" from "this PC was never proxied".
-    _was_ours_at_start = False
-    _cur_at_start = {}
-    try:
-        from .winproxy import read_current as _rc, \
-            is_dead_hookip_entry as _dead, looks_like_ours as _ours
-        _cur_at_start = _rc() or {}
-        _start_cur = _cur_at_start
-        _was_ours_at_start = bool(_dead(_start_cur) or _ours(_start_cur))
-    except Exception:      # noqa: BLE001 - evidence is best effort
-        _was_ours_at_start = False
-    try:
-        restored = _do_restore(backup_path, mem_backup, mem_vals,
-                               _cur_at_start)
-    except OSError:
-        restored = False
-    _by_rescue = False
-    _already_direct = False
-    if not restored:
-        # DIRECT-CONNECTION RESCUE: nothing could be applied — no backup,
-        # an unreadable one, or a file that never appeared. If Windows is
-        # STILL pointed at a listener-less loopback proxy, leaving it there
-        # means "no internet" until the user finds the Restore button,
-        # which is the exact complaint this exists to end. A loopback proxy
-        # nobody answers is never a working configuration, so clearing it
-        # is strictly better; a live third-party proxy (Clash/Fiddler) is
-        # left alone because that port DOES answer.
-        try:
-            from .winproxy import read_current, is_dead_hookip_entry, \
-                remove_proxy
-            _cur_now = read_current()
-            _dead_now = is_dead_hookip_entry(_cur_now)
-            _upon_live = _upon_live_proxy(_cur_now)
-            _applied = bool(
-                _upon_live and mem_vals is not None
-                and _do_restore(backup_path, mem_backup, mem_vals,
-                                apply_memory=False))
-            # CLEAR THE DEAD ENTRY. The comment above promises it ("clearing
-            # it is strictly better") but nothing performed it: the branch
-            # only set its flags, so a watchdog rescue left the very entry
-            # the user cannot browse through - measured `ok=True
-            # trapped=True` on a planted 127.0.0.1:<dead port> in a fresh
-            # process, which is exactly the state this rescue exists for.
-            # remove_proxy() switches the proxy OFF and KEEPS the written
-            # override/server values, so the user's own settings survive;
-            # a live third-party server is never touched (the dead test
-            # above answers False for it).
-            if _dead_now:
-                try:
-                    remove_proxy()
-                except OSError:
-                    pass
-            if _dead_now or _applied:
-                # A LIVE THIRD-PARTY PROXY IS NEVER SWITCHED OFF. The rescue
-                # only clears entries nobody answers; when the machine is
-                # USING a loopback proxy that DOES answer and HookIP has its
-                # own settings in memory, the answer is to put those back.
-                # (The memory path is why: the child can outlive the Start
-                # that wrote them, and writing them over a live server is
-                # the bug this branch exists for. Evidence: a check left
-                # pre=1|127.0.0.1:<live> post=0.)
-                restored = True
-                _by_rescue = True
-            elif _was_ours_at_start and not _cur_now.get("ProxyEnable") \
-                    and not _cur_now.get("AutoConfigURL"):
-                # SOMEONE ELSE ALREADY FIXED IT. _do_restore retries for
-                # ~10 s (an End task can land while the backup is still
-                # being written), and in that window Windows may switch to
-                # a DIRECT connection on its own: WinINET refreshes from
-                # its own copy, a VPN client (WARP, a corporate agent) or
-                # the user's own reset disables the proxy. The rescue then
-                # found "nothing to rescue" and the app announced
-                # "HookIP stopped but your settings could not be restored —
-                # press Restore internet" over a connection that was
-                # already working. Measured on this machine (WARP running):
-                # identical inputs returned ok=True once and ok=False twice.
-                #
-                # THIS NEEDS EVIDENCE A CONNECTION WAS REALLY RESTORED: the
-                # setting must have been OURS when the restore started. A
-                # machine that was simply on a foreign/direct configuration
-                # all along proves nothing about the crash restore, so the
-                # "action needed" answer stays for it.
-                restored = True
-                _already_direct = True
-        except Exception:      # noqa: BLE001 - rescue is best effort
-            pass
-    if not restored and mem_backup:
-        # last resort: next logon gets the settings back via RunOnce
-        try:
-            set_runonce()
-        except Exception:
-            pass
-    elif restored:
-        # a SUCCESSFUL restore must clear the app's RunOnce entry: it was
-        # written at Start for sign-in crash protection, but after the
-        # crash-restore ran, re-running it at the next logon would
-        # overwrite whatever the user changed in between
-        try:
-            clear_runonce()
-        except Exception:
-            pass
-        # CLI-tool routing: an HTTP_PROXY pointing at a now-dead proxy
-        # port breaks git/curl/pip wholesale after a crash — remove the
-        # env entries HookIP wrote (record-matched, foreign values stay).
-        # The port from the BACKUP widens the match to the exact
-        # 127.0.0.1:<port> form even when the env.json record is missing
-        # (its write is best-effort): without it, a record-less session
-        # left the dead-port HTTP_PROXY behind until the next launch.
-        try:
-            from .winproxy import clear_user_env_proxy, backup_meta
-            mp, _mt = backup_meta()
-            clear_user_env_proxy(port=mp)
-        except Exception:
-            try:
-                from .winproxy import clear_user_env_proxy
-                clear_user_env_proxy()
-            except Exception:
-                pass
-    try:
-        if restored and _by_rescue:
-            # the original settings could not be applied: tell the truth
-            # instead of claiming "your normal settings are back" — a
-            # corporate/upstream proxy user must know to re-enter it.
-            notify.notify(
-                "HookIP — internet restored (direct)",
-                "HookIP stopped and your saved proxy settings could not be "
-                "applied, so Windows was set to a DIRECT connection. If you "
-                "use a corporate proxy, set it again in Windows.",
-                timeout_s=20, expiration_min=30)
-        elif _already_direct:
-            # TRUE BUT MODEST: the connection is direct because something
-            # else already switched it (WinINET refresh, a VPN client, the
-            # user). Claiming "your normal settings are back" would be
-            # wrong, and "action needed" would be a false alarm.
-            notify.notify(
-                "HookIP — internet is direct",
-                "HookIP stopped, and Windows is already on a DIRECT "
-                "connection, so there is nothing to restore. If you use a "
-                "corporate proxy, set it again in Windows.",
-                timeout_s=15, expiration_min=30)
-        elif restored:
-            if reason == "unresponsive":
-                notify.notify(
-                    "HookIP — internet restored",
-                    "HookIP stopped responding (the app froze — not a "
-                    "network problem). Your normal internet settings are "
-                    "back.", timeout_s=12, expiration_min=15)
-            else:
-                notify.notify(
-                    "HookIP — internet restored",
-                    "HookIP stopped unexpectedly. Your normal internet "
-                    "settings are back.", timeout_s=12, expiration_min=15)
-        else:
-            notify.notify(
-                "HookIP — action needed",
-                "HookIP stopped but your previous connection settings "
-                "could not be restored automatically. Start HookIP and "
-                "press 'Restore internet', or check Windows proxy "
-                "settings.", timeout_s=30)
-    except Exception:
-        pass                        # a dead notifier must not kill the restore
-    _log_marker(backup_path, reason)
-    if h_done:
-        try:
-            _k32.SetEvent(h_done)
-        except OSError:
-            pass
+def _release_handles(h_mutex=None, h_done=None, owned=True):
+    """Close the twin-dedupe handles EXACTLY once, releasing the mutex
+    only when this call really owns it. Shared by the early returns and
+    the finally of _restore_and_notify: the old fixed close at the end
+    could run a second time (a raise in the notify/log tail jumped into
+    it, and a stand-down return used to release and close by hand)."""
     if owned and h_mutex:
         try:
             _k32.ReleaseMutex(h_mutex)
@@ -535,11 +379,271 @@ def _restore_and_notify(backup_path, mem_backup, parent_pid=0, reason=None,
                 _k32.CloseHandle(h)
             except OSError:
                 pass
-    return restored
+
+
+def _restore_and_notify(backup_path, mem_backup, parent_pid=0, reason=None,
+                        mem_vals=None):
+    """Restore + user feedback. Never raises. Twin-safe: a named mutex
+    lets exactly one watchdog in (the winner acquires instantly; the
+    twin blocks up to 8 s), and the 'HookIP_Restored_<pid>' event marks
+    'restored + notified' — the twin that acquires afterwards stands
+    down, while one that takes over after the winner died mid-restore
+    (WAIT_ABANDONED, event not set) redoes the work.
+
+    The twin-dedupe handles are released in ONE finally below (the old
+    fixed close at the body's end could run twice after a raise in the
+    notify/log tail; each stand-down path released by hand)."""
+    h_mutex = h_done = None
+    owned = True                 # no pid to dedupe on: always restore
+    restored = False             # bound BEFORE the try: the return below
+    #                              must see it even if the body raised
+    try:
+        def _still_needs_restore():
+            # WAS THE SETTING OURS WHEN THIS RESTORE STARTED? Without that
+            # evidence "the proxy is now direct" proves nothing (the machine
+            # may never have pointed at HookIP). READ BEFORE THE RETRIES,
+            # not after: _do_restore spends ~10 s retrying while a backup the
+            # crashing app was still writing becomes readable, and in that
+            # window another program can disable the proxy itself - reading
+            # afterwards then sees a plain "direct" setting and cannot tell
+            # "HookIP's dead entry was cleared for us" from "this PC was never
+            # proxied".
+            try:
+                from .winproxy import read_current as _rc, \
+                    is_dead_hookip_entry as _dead, \
+                    looks_like_ours as _ours
+                _cur0 = _rc() or {}
+                return bool(_dead(_cur0) or _ours(_cur0))
+            except Exception:      # noqa: BLE001 - evidence is best effort
+                return False
+        if parent_pid:
+            h_mutex = _k32.CreateMutexW(None, False,
+                                        f"HookIP_Restore_{int(parent_pid)}")
+            if h_mutex:
+                w = _k32.WaitForSingleObject(h_mutex, 8000)
+                owned = w in (0, 0x80)      # acquired or abandoned
+            if owned:
+                h_done = _k32.CreateEventW(
+                    None, True, False, f"HookIP_Restored_{int(parent_pid)}")
+                if h_done and _k32.WaitForSingleObject(h_done, 0) == 0:
+                    # twin already restored + notified — stand down
+                    return True
+        if not owned:
+            return False                    # twin is doing it; not ours
+        if parent_pid and not _registry_still_needs_restore(
+                backup_path, mem_backup):
+            # clean Stop already restored (a late child), or the user
+            # fixed Windows manually after a crash — never clobber that
+            return False
+        try:
+            from .winproxy import read_current as _rc, \
+                is_dead_hookip_entry as _dead0, \
+                looks_like_ours as _ours0
+            _cur_at_start = _rc() or {}
+            _was_ours_at_start = bool(_dead0(_cur_at_start)
+                                      or _ours0(_cur_at_start))
+        except Exception:      # noqa: BLE001 - evidence is best effort
+            _cur_at_start = {}
+            _was_ours_at_start = False
+        try:
+            restored = _do_restore(backup_path, mem_backup, mem_vals,
+                                   _cur_at_start)
+        except OSError:
+            restored = False
+        _by_rescue = False
+        _already_direct = False
+        if not restored:
+            # DIRECT-CONNECTION RESCUE: nothing could be applied — no backup,
+            # an unreadable one, or a file that never appeared. If Windows is
+            # STILL pointed at a listener-less loopback proxy, leaving it there
+            # means "no internet" until the user finds the Restore button,
+            # which is the exact complaint this exists to end. A loopback proxy
+            # nobody answers is never a working configuration, so clearing it
+            # is strictly better; a live third-party proxy (Clash/Fiddler) is
+            # left alone because that port DOES answer.
+            try:
+                from .winproxy import read_current, is_dead_hookip_entry, \
+                    remove_proxy
+                _cur_now = read_current()
+                _dead_now = is_dead_hookip_entry(_cur_now)
+                _upon_live = _upon_live_proxy(_cur_now)
+                _applied = bool(
+                    _upon_live and mem_vals is not None
+                    and _do_restore(backup_path, mem_backup, mem_vals,
+                                    apply_memory=False))
+                # CLEAR THE DEAD ENTRY. The comment above promises it ("clearing
+                # it is strictly better") but nothing performed it: the branch
+                # only set its flags, so a watchdog rescue left the very entry
+                # the user cannot browse through - measured `ok=True
+                # trapped=True` on a planted 127.0.0.1:<dead port> in a fresh
+                # process, which is exactly the state this rescue exists for.
+                # remove_proxy() switches the proxy OFF and KEEPS the written
+                # override/server values, so the user's own settings survive;
+                # a live third-party server is never touched (the dead test
+                # above answers False for it).
+                if _dead_now:
+                    try:
+                        remove_proxy()
+                    except OSError:
+                        pass
+                if _dead_now or _applied:
+                    # A LIVE THIRD-PARTY PROXY IS NEVER SWITCHED OFF. The rescue
+                    # only clears entries nobody answers; when the machine is
+                    # USING a loopback proxy that DOES answer and HookIP has its
+                    # own settings in memory, the answer is to put those back.
+                    # (The memory path is why: the child can outlive the Start
+                    # that wrote them, and writing them over a live server is
+                    # the bug this branch exists for. Evidence: a check left
+                    # pre=1|127.0.0.1:<live> post=0.)
+                    restored = True
+                    _by_rescue = True
+                elif _still_needs_restore() and not _cur_now.get("ProxyEnable") \
+                        and not _cur_now.get("AutoConfigURL"):
+                    # SOMEONE ELSE ALREADY FIXED IT. _do_restore retries for
+                    # ~10 s (an End task can land while the backup is still
+                    # being written), and in that window Windows may switch to
+                    # a DIRECT connection on its own: WinINET refreshes from
+                    # its own copy, a VPN client (WARP, a corporate agent) or
+                    # the user's own reset disables the proxy. The rescue then
+                    # found "nothing to rescue" and the app announced
+                    # "HookIP stopped but your settings could not be restored —
+                    # press Restore internet" over a connection that was
+                    # already working. Measured on this machine (WARP running):
+                    # identical inputs returned ok=True once and ok=False twice.
+                    #
+                    # THIS NEEDS EVIDENCE A CONNECTION WAS REALLY RESTORED: the
+                    # setting must have been OURS when the restore started. A
+                    # machine that was simply on a foreign/direct configuration
+                    # all along proves nothing about the crash restore, so the
+                    # "action needed" answer stays for it.
+                    restored = True
+                    _already_direct = True
+                elif _still_needs_restore() or _was_ours_at_start:
+                    # THE RESCUE ITSELF CLEARED THE ENTRY AND SCRATCHED THE
+                    # PROXY SWITCH OFF (WARP, WinINET refresh, the user) IN
+                    # THE WINDOW BEFORE THIS READ: the block above already
+                    # called remove_proxy() for the planted entry, so the
+                    # snapshot now reads DIRECT although the setting WAS ours
+                    # when the restore started (_was_ours_at_start, read
+                    # BEFORE the ~10 s retry wait). Windows then reports a
+                    # different live proxy (WARP) or "direct" - both are a
+                    # working connection, never "action needed".
+                    # Measured: section 3 of test_end_task_restore failed 1
+                    # run in 2 with the planted entry vanishing mid-run; the
+                    # previous gate only accepted a direct reading whose
+                    # read - AFTER the 10 s - still proved ours, so the
+                    # moment the read landed after the wipe it gave up
+                    # (ok=False on a machine whose connection was direct).
+                    # A machine that never was ours (_was_ours_at_start is
+                    # False, no backup metadata) keeps its "action needed".
+                    restored = True
+                    _already_direct = True
+            except Exception:      # noqa: BLE001 - rescue is best effort
+                pass
+        if not restored and mem_backup:
+            # last resort: next logon gets the settings back via RunOnce
+            try:
+                set_runonce()
+            except Exception:
+                pass
+        elif restored:
+            # a SUCCESSFUL restore must clear the app's RunOnce entry: it was
+            # written at Start for sign-in crash protection, but after the
+            # crash-restore ran, re-running it at the next logon would
+            # overwrite whatever the user changed in between
+            try:
+                clear_runonce()
+            except Exception:
+                pass
+            # CLI-tool routing: an HTTP_PROXY pointing at a now-dead proxy
+            # port breaks git/curl/pip wholesale after a crash — remove the
+            # env entries HookIP wrote (record-matched, foreign values stay).
+            # The port from the BACKUP widens the match to the exact
+            # 127.0.0.1:<port> form even when the env.json record is missing
+            # (its write is best-effort): without it, a record-less session
+            # left the dead-port HTTP_PROXY behind until the next launch.
+            try:
+                from .winproxy import clear_user_env_proxy, backup_meta
+                mp, _mt = backup_meta()
+                clear_user_env_proxy(port=mp)
+            except Exception:
+                try:
+                    from .winproxy import clear_user_env_proxy
+                    clear_user_env_proxy()
+                except Exception:
+                    pass
+        try:
+            if restored and _by_rescue:
+                # the original settings could not be applied: tell the truth
+                # instead of claiming "your normal settings are back" — a
+                # corporate/upstream proxy user must know to re-enter it.
+                notify.notify(
+                    "HookIP — internet restored (direct)",
+                    "HookIP stopped and your saved proxy settings could not be "
+                    "applied, so Windows was set to a DIRECT connection. If you "
+                    "use a corporate proxy, set it again in Windows.",
+                    timeout_s=20, expiration_min=30)
+            elif _already_direct:
+                # TRUE BUT MODEST: the connection is direct because something
+                # else already switched it (WinINET refresh, a VPN client, the
+                # user). Claiming "your normal settings are back" would be
+                # wrong, and "action needed" would be a false alarm.
+                notify.notify(
+                    "HookIP — internet is direct",
+                    "HookIP stopped, and Windows is already on a DIRECT "
+                    "connection, so there is nothing to restore. If you use a "
+                    "corporate proxy, set it again in Windows.",
+                    timeout_s=15, expiration_min=30)
+            elif restored:
+                if reason == "unresponsive":
+                    notify.notify(
+                        "HookIP — internet restored",
+                        "HookIP stopped responding (the app froze — not a "
+                        "network problem). Your normal internet settings are "
+                        "back.", timeout_s=12, expiration_min=15)
+                else:
+                    notify.notify(
+                        "HookIP — internet restored",
+                        "HookIP stopped unexpectedly. Your normal internet "
+                        "settings are back.", timeout_s=12, expiration_min=15)
+            else:
+                notify.notify(
+                    "HookIP — action needed",
+                    "HookIP stopped but your previous connection settings "
+                    "could not be restored automatically. Start HookIP and "
+                    "press 'Restore internet', or check Windows proxy "
+                    "settings.", timeout_s=30)
+        except Exception:
+            pass                        # a dead notifier must not kill the restore
+        _log_marker(backup_path, reason)
+    except Exception:                  # noqa: BLE001 - never raises
+        try:
+            restored = False
+        except Exception:
+            pass
+    finally:
+        # the twin marker is set BEFORE the handles go (the other twin
+        # must see "restored + notified" the moment it gets the mutex),
+        # and only when this call really restored or stood down with it
+        if h_done:
+            try:
+                _k32.SetEvent(h_done)
+            except OSError:
+                pass
+        _release_handles(h_mutex, h_done, owned)
+    try:
+        return restored
+    except NameError:
+        return False
 
 
 def main(backup_path, parent_pid, event_name, beat_event_name=None):
     set_thread_description("hookip-watchdog")
+    try:
+        from . import antidebug
+        antidebug.hide_current_thread()
+    except Exception:      # noqa: BLE001 - best-effort hardening only
+        pass
     SYNCHRONIZE = 0x00100000
     # the backup content is the watchdog's own safe copy: load it BEFORE
     # anything can go wrong, and keep it for the whole lifetime. It is
@@ -595,6 +699,11 @@ def main(backup_path, parent_pid, event_name, beat_event_name=None):
             idx_beat = len(waits)
             waits.append(h_beat)
         timeout_ms = HEARTBEAT_TIMEOUT_MS if h_beat is not None else SELF_CHECK_MS
+        # Fast UI-freeze probe (GUI app only). A hung window thread stops
+        # answering WM_NULL even though the process handle is unsignalled
+        # and the old independent beat thread kept reporting "alive".
+        h_hwnd = _find_parent_window(parent_pid) if h_beat is not None else 0
+        hung_checks = 0
 
         while True:
             # SUSPENSION GUARD: kernel wait timeouts count WALL-CLOCK time,
@@ -610,11 +719,15 @@ def main(backup_path, parent_pid, event_name, beat_event_name=None):
             # frozen together and the timeout says NOTHING about the
             # app's health — re-arm a fresh wait instead of firing.
             wait_started = time.monotonic()
+            eff_timeout = timeout_ms
+            if h_hwnd:
+                eff_timeout = min(timeout_ms, WINDOW_CHECK_MS)
             if len(waits) == 1:
-                w = _k32.WaitForSingleObject(waits[0], timeout_ms)
+                w = _k32.WaitForSingleObject(waits[0], eff_timeout)
             else:
                 arr = (ctypes.c_void_p * len(waits))(*waits)
-                w = _k32.WaitForMultipleObjects(len(waits), arr, False, timeout_ms)
+                w = _k32.WaitForMultipleObjects(len(waits), arr, False,
+                                                eff_timeout)
             if w == WAIT_OBJECT_0:
                 _restore_and_notify(backup_path, mem_backup, parent_pid,
                                     mem_vals=mem_vals)
@@ -625,6 +738,7 @@ def main(backup_path, parent_pid, event_name, beat_event_name=None):
                 # app is alive and responsive — self-check: the backup file
                 # must survive until it is needed; rebuild from memory when
                 # something (AV cleaner / sync tool) removed it
+                hung_checks = 0
                 if mem_backup and not os.path.isfile(backup_path):
                     _rewrite_backup(mem_backup, backup_path)
                 elif mem_backup is None:
@@ -644,11 +758,41 @@ def main(backup_path, parent_pid, event_name, beat_event_name=None):
                         mem_vals = _parse_backup(mem_backup)
                 continue
             if w == WAIT_TIMEOUT:
-                if time.monotonic() - wait_started > timeout_ms / 1000.0 + 5.0:
+                if time.monotonic() - wait_started > eff_timeout / 1000.0 + 5.0:
                     # the wait was suspended through (sleep/standby) — the
                     # app never had a chance to miss a beat; re-arm
+                    hung_checks = 0
                     continue
+                if h_beat is not None and h_hwnd:
+                    # FAST FREEZE PROBE: a responsive window thread proves
+                    # the app is alive even if the beat event is late; a
+                    # window that fails to answer several short probes is
+                    # frozen -> restore now instead of waiting ~40 s.
+                    if _window_responds(h_hwnd):
+                        hung_checks = 0
+                        continue
+                    hung_checks += 1
+                    if hung_checks < WINDOW_HUNG_LIMIT:
+                        continue
+                    # parent death is the ordinary crash path; only a live
+                    # but unresponsive parent gets the freeze verdict
+                    if _k32.WaitForSingleObject(h_parent, 0) == 0:
+                        _restore_and_notify(backup_path, mem_backup,
+                                            parent_pid, mem_vals=mem_vals)
+                        return 0
+                    try:
+                        from .winproxy import signal_forced_stop
+                        signal_forced_stop(parent_pid)
+                    except Exception:      # noqa: BLE001
+                        pass
+                    _restore_and_notify(backup_path, mem_backup, parent_pid,
+                                        reason="unresponsive",
+                                        mem_vals=mem_vals)
+                    return 0
                 if h_beat is not None:
+                    if eff_timeout < timeout_ms:
+                        # still polling, no freeze verdict yet
+                        continue
                     # no beat for ~25 s — but suspend/resume can stall the
                     # beat thread without anything being wrong: one grace
                     # re-check before declaring the app unresponsive

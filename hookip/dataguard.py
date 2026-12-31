@@ -46,20 +46,22 @@ anything that greps embedded strings out of the binary — could decrypt
 every HookIP file at rest. The key is now random per install.
 
 v3 storage (theft-resistant split): the key never sits in one place.
-It is split into two halves (key = A XOR B) stored in DIFFERENT
-locations, each DPAPI-wrapped, plus a DPAPI-wrapped full-key recovery
-fallback in the registry:
+It is split into exactly TWO halves (key = A XOR B) stored in DIFFERENT
+locations, each DPAPI-wrapped:
 
-  HKCU\Software\HookIP\DataKey       = DPAPI(A)
-  HKCU\Software\HookIP\DataKeyFull  = DPAPI(full key)
-  <data folder>\keystore3.bin        = DPAPI(B)
+  HKCU\Software\HookIP\DataKey       = DPAPI(A + key-check)
+  <data folder>\keystore3.bin        = DPAPI(B + key-check)
 
 A bulk copy of the %LOCALAPPDATA%\HookIP folder alone decrypts to
 nothing (half B, useless alone), and a registry dump alone yields only
-DPAPI blobs that do not combine without HookIP-specific knowledge.
-Recovering the key requires BOTH locations AND the recombination step:
-infostealer-class tools must become targeted ones. The plaintext
-pre-upgrade key value is overwritten during migration (blocked).
+a DPAPI blob that does not combine without the other location. There is
+NO full-key copy in either location: a stolen registry alone cannot
+reconstruct the key, even with a DPAPI-aware dumper. The key-check is a
+one-way verifier (it cannot recover the key) that catches a mismatched
+or half-written pair instead of silently deriving a wrong key. Losing
+either half therefore loses the key BY DESIGN. The plaintext pre-upgrade
+key value is overwritten during migration (blocked), and a legacy
+full-key value written by an older build is removed after migration.
 Every file ever written stays decryptable — the key BYTES never
 changed, only the storage. The legacy static entropy remains a READ
 fallback for pre-upgrade blobs, and upgrade_entropy() re-encrypts them
@@ -116,37 +118,42 @@ _LEGACY_ENTROPY = b"HookIP-dataguard-v1"   # read fallback for pre-upgrade
 # infostealer that dumps HKCU AND grabs the data folder could decrypt
 # everything with ZERO HookIP-specific work. v3 keeps the key BYTES the
 # same (every file ever written stays decryptable — no re-encryption)
-# but changes the STORAGE into two separated, individually useless
-# halves plus a DPAPI-wrapped full-key recovery fallback:
+# but changes the STORAGE into exactly TWO separated, individually
+# useless halves:
 #
-#   HKCU\...\DataKey       = b"HKKEY3:" + b64(DPAPI(A, entA))   registry
-#   HKCU\...\DataKeyFull   = b"HKKEY3:" + b64(DPAPI(key, entF)) registry
-#   <data folder>\keystore3.bin = b"HKKEY3:" + b64(DPAPI(B, entB))
+#   HKCU\...\DataKey       = b"HKKEY3:" + b64(DPAPI(A || check, entA))
+#   <data folder>\keystore3.bin = b"HKKEY3:" + b64(DPAPI(B || check, entB))
 #
 #   key = A XOR B
 #
 # - folder-theft alone (the classic infostealer grab): no key.
-# - registry dump alone: wrapped blobs — useless to a strings-style
-#   grepper. HONEST CAVEAT: DataKeyFull unwraps to the FULL key with
-#   standard DPAPI, so a DPAPI-aware registry dumper that also decodes
-#   the HKKEY3/b64 wrapper CAN recover the key from the registry alone.
-#   It is the recovery path of record (folder loss must be recoverable
-#   from somewhere) and it is wrapped + prefixed precisely so generic
-#   tools miss it. Registry-only theft is therefore NOT fully covered;
-#   folder-only theft is.
-# - both halves, no recovery shortcut: needs the folder half AND the
-#   registry AND the recombination step.
+# - registry dump alone: one wrapped half + a one-way key-check; the
+#   full key is NOT stored there (an older build's DataKeyFull value is
+#   removed on load). Reconstructing the key needs BOTH locations.
+# - both halves: the shared check verifies they describe the same key
+#   (a partial write is rejected instead of deriving a garbage key).
 # The plaintext v2 value is DELETED after a successful migration
-# (blocked). DataKeyFull keeps recovery possible when the data folder
-# is lost/moved (e.g. portable-mode switches) without ever storing the
-# key in plaintext.
+# (blocked). Losing either half loses the key by design: that is what
+# "split between two DPAPI-wrapped halves" means.
 _KEY3_MAGIC = b"HKKEY3:"
-_KEY_FULL_VALUE = "DataKeyFull"
+_KEY_FULL_VALUE = "DataKeyFull"   # legacy only: removed on load, never written
 _KEYSTORE_NAME = "keystore3.bin"
 _WRAP_ENT_A = b"HookIP-keywrap-v3-half-A"
 _WRAP_ENT_B = b"HookIP-keywrap-v3-half-B"
-_WRAP_ENT_FULL = b"HookIP-keywrap-v3-full"
+_WRAP_ENT_FULL = b"HookIP-keywrap-v3-full"   # legacy only
+_KEY_CHECK_LEN = 16
 _KEYSTORE_PATH = None       # set at first use (needs config.APP_DIR)
+
+
+def _key_check(key: bytes) -> bytes:
+    """One-way 16-byte verifier for a recombined key.
+
+    It is derived from the full key, so it can check that the two wrapped
+    halves belong together WITHOUT giving a registry-only thief enough
+    information to recover the missing half (the key is 32 random bytes).
+    """
+    return hashlib.sha256(b"HookIP-key-check-v3:" + key).digest()[
+        :_KEY_CHECK_LEN]
 
 
 def _keystore_path():
@@ -212,12 +219,21 @@ def _reg_get(value_name, reg_path=None):
         return None
 
 
-def _load_key_v3():
-    """Recombine the split key. Returns the 32-byte key, or None when v3
-    storage is not present/usable (the caller falls back and may
-    migrate). Registry errors PROPAGATE: the caller must treat an
-    unreachable registry as 'unreachable' (degrade, never re-create) —
-    only a PROVEN absence may trigger a fresh key. Never writes."""
+def _load_key_v3_detail():
+    """Recombine the split key and report what the storage looked like.
+
+    Returns (key, state):
+      "ok"      a valid pair was loaded and key is the 32-byte key;
+      "missing" neither v3 half exists (safe first-run creation);
+      "legacy"  a raw v2 32-byte key with no v3 keystore (safe migration);
+      "broken"  one half exists without the other, or the pair is
+                malformed, undecryptable or mismatched.
+
+    Registry errors PROPAGATE: an unreachable registry is never a reason
+    to touch the stored key. "broken" is deliberately distinct from
+    "missing": overwriting a half-present or corrupt pair would destroy
+    the surviving half, so the caller must degrade instead of rotating.
+    Never writes."""
     raw_a = _reg_get(_KEY_REGISTRY_VALUE)
     raw_b = None
     try:
@@ -225,21 +241,53 @@ def _load_key_v3():
             raw_b = f.read()
     except OSError:
         pass
-    if not (isinstance(raw_a, bytes) and raw_a.startswith(_KEY3_MAGIC)
-            and isinstance(raw_b, bytes) and raw_b.startswith(_KEY3_MAGIC)):
-        return None
-    a = _dpapi_unwrap(_unwrap3(raw_a), _WRAP_ENT_A)
-    b = _dpapi_unwrap(_unwrap3(raw_b), _WRAP_ENT_B)
-    if not (a and b and len(a) == _KEY_LEN and len(b) == _KEY_LEN):
-        return None
-    return bytes(x ^ y for x, y in zip(a, b))
+    a_ok = isinstance(raw_a, bytes) and raw_a.startswith(_KEY3_MAGIC)
+    b_ok = isinstance(raw_b, bytes) and raw_b.startswith(_KEY3_MAGIC)
+    if a_ok and b_ok:
+        pa = _dpapi_unwrap(_unwrap3(raw_a), _WRAP_ENT_A)
+        pb = _dpapi_unwrap(_unwrap3(raw_b), _WRAP_ENT_B)
+        if pa and pb:
+            if len(pa) == _KEY_LEN and len(pb) == _KEY_LEN:
+                return bytes(x ^ y for x, y in zip(pa, pb)), "ok"
+            if (len(pa) == _KEY_LEN + _KEY_CHECK_LEN
+                    and len(pb) == _KEY_LEN + _KEY_CHECK_LEN):
+                a = pa[:_KEY_LEN]
+                b = pb[:_KEY_LEN]
+                key = bytes(x ^ y for x, y in zip(a, b))
+                if pa[_KEY_LEN:] == pb[_KEY_LEN:] == _key_check(key):
+                    return key, "ok"
+        return None, "broken"
+    if a_ok or b_ok:
+        return None, "broken"
+    if raw_a is None and raw_b is None:
+        return None, "missing"
+    if (isinstance(raw_a, bytes) and len(raw_a) == _KEY_LEN
+            and raw_b is None):
+        return None, "legacy"
+    return None, "broken"
+
+
+def _load_key_v3():
+    """Recombine the split key. Returns the 32-byte key, or None when v3
+    storage is not present/usable (the caller falls back and may
+    migrate). Registry errors PROPAGATE: the caller must treat an
+    unreachable registry as 'unreachable' (degrade, never re-create) —
+    only a PROVEN absence may trigger a fresh key. Never writes.
+
+    Accepts the older 32-byte half payloads (pre-check builds) and the
+    current 32-byte half + 16-byte key-check payloads; a checked pair
+    whose verifier mismatches is rejected, never turned into a wrong
+    key."""
+    return _load_key_v3_detail()[0]
 
 
 def _load_key_full_fallback():
-    """Recovery path: the DPAPI-wrapped FULL key in the registry (used
-    when the data folder moved/lost its keystore3.bin). Returns the key
-    or None. Registry errors PROPAGATE (see _load_key_v3). Never
-    writes."""
+    """LEGACY MIGRATION ONLY: the DPAPI-wrapped FULL key an older build
+    wrote to the registry. It is never written by this version; when it
+    is the only way to recover pre-existing data it is consumed once and
+    then deleted from the registry so no whole-key copy survives.
+    Returns the key or None. Registry errors PROPAGATE (see
+    _load_key_v3). Never writes."""
     raw = _reg_get(_KEY_FULL_VALUE)
     if not (isinstance(raw, bytes) and raw.startswith(_KEY3_MAGIC)):
         return None
@@ -249,18 +297,93 @@ def _load_key_full_fallback():
     return None
 
 
+def _delete_full_fallback():
+    """Remove a legacy full-key recovery value (best effort). The key
+    promise is two DPAPI-wrapped halves; no full-key copy may remain."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            _KEY_REGISTRY_PATH, 0,
+                            winreg.KEY_SET_VALUE) as k:
+            winreg.DeleteValue(k, _KEY_FULL_VALUE)
+    except OSError:
+        pass
+
+
+def _restore_key_storage(old_a, old_b):
+    """Best-effort rollback of the two key locations after a partial
+    _write_key_v3. Never raises: a failed rollback still leaves the
+    loader refusing to rotate a broken pair (see _load_key)."""
+    path = _keystore_path()
+    tmp = None
+    try:
+        if old_b is None:
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+        else:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + f".{os.getpid()}.{threading.get_ident()}.rollback.tmp"
+            with open(tmp, "wb") as f:
+                f.write(old_b)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            tmp = None
+    except OSError:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    try:
+        if old_a is None:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                _KEY_REGISTRY_PATH, 0,
+                                winreg.KEY_SET_VALUE) as k:
+                try:
+                    winreg.DeleteValue(k, _KEY_REGISTRY_VALUE)
+                except FileNotFoundError:
+                    pass
+        else:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
+                                  _KEY_REGISTRY_PATH) as k:
+                winreg.SetValueEx(k, _KEY_REGISTRY_VALUE, 0,
+                                  winreg.REG_BINARY, old_a)
+    except OSError:
+        pass
+
+
 def _write_key_v3(key: bytes) -> bool:
-    """Write the split storage for `key` (migration or fresh creation).
-    Returns True when BOTH halves AND the full-key fallback are in
-    place; False when any write failed (caller keeps the old storage)."""
-    assert isinstance(key, (bytes, bytearray)), "key must be bytes"
+    """Write the two split halves for `key` (migration or fresh creation).
+    Returns True when BOTH halves are in place; False when any write
+    failed (caller keeps the old storage). A failed second write rolls
+    the first location back so a mismatched pair is not left behind.
+    A legacy full-key value is deleted only after both halves succeed:
+    it is the last recovery copy when a write fails."""
+    # Explicit, not an assert: `python -O` strips asserts and a non-bytes
+    # key would reach the XOR/DPAPI path below.
+    if not isinstance(key, (bytes, bytearray)):
+        raise TypeError("key must be bytes")
+    key = bytes(key)
+    check = _key_check(key)
     a = secrets.token_bytes(_KEY_LEN)
     b = bytes(x ^ y for x, y in zip(a, key))
-    wa = _dpapi_wrap(a, _WRAP_ENT_A)
-    wb = _dpapi_wrap(b, _WRAP_ENT_B)
-    wf = _dpapi_wrap(key, _WRAP_ENT_FULL)
-    if not (wa and wb and wf):
+    wa = _dpapi_wrap(a + check, _WRAP_ENT_A)
+    wb = _dpapi_wrap(b + check, _WRAP_ENT_B)
+    if not (wa and wb):
         return False
+    try:
+        old_a = _reg_get(_KEY_REGISTRY_VALUE)
+    except OSError:
+        return False
+    old_b = None
+    try:
+        with open(_keystore_path(), "rb") as f:
+            old_b = f.read()
+    except OSError:
+        old_b = None
+    tmp = None
     try:
         os.makedirs(os.path.dirname(_keystore_path()), exist_ok=True)
         tmp = _keystore_path() + f".{os.getpid()}.{threading.get_ident()}.tmp"
@@ -269,29 +392,38 @@ def _write_key_v3(key: bytes) -> bool:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, _keystore_path())
+        tmp = None
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER,
                               _KEY_REGISTRY_PATH) as k:
             winreg.SetValueEx(k, _KEY_REGISTRY_VALUE, 0,
                               winreg.REG_BINARY, _wrap3(wa))
-            winreg.SetValueEx(k, _KEY_FULL_VALUE, 0,
-                              winreg.REG_BINARY, _wrap3(wf))
     except OSError:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        _restore_key_storage(old_a, old_b)
         return False
+    _delete_full_fallback()
     return True
 
 # (the whole-key bytes are no longer kept in a module global at all —
 # they exist transiently inside _key_material/_make_key_entropy only)
 _legacy_fallback = False   # registry unusable -> degraded to static entropy
 _key_lock = threading.Lock()
-# ---- anti-debug (anti-x64dbg): the key NEVER rests in one buffer -----
+# ---- anti-debug hardening: split halves, honest limits ---------------
 # x64dbg/x32dbg-class tools attach to a PID and scan memory: a
 # long-lived buffer holding the whole 32-byte key (the pre-v4 design)
-# hands the key to any memory dump. Now the key is stored as two XOR
-# halves in SEPARATE buffers; the whole key exists only in a throwaway
-# buffer that is ZEROED after each DPAPI call. A memory scan must find
-# both halves AND know to XOR them — targeted work instead of a
-# one-click dump. (Honest limit: a debugger can watch the DPAPI call
-# itself; antivirus/EPP is the wall there.)
+# handed the key to any memory dump. The steady-state in-memory store is
+# two XOR halves in SEPARATE buffers; each DPAPI call builds a throwaway
+# entropy buffer directly from the halves (no Python whole-key bytes in
+# _make_key_entropy) and ZEROES that buffer after the call. Honest limits:
+# key creation/migration and the diagnostic helper _key_material() do
+# materialize full key bytes transiently, CPython/DPAPI may keep copies,
+# and any debugger attached to this process can read the buffers or watch
+# the DPAPI call itself. This raises the cost of a generic memory scan; it
+# is not a defense against a live debugger (antivirus/EPP is the wall).
 _KEY_H1 = None             # first half: secrets.token_bytes at init
 _KEY_H2 = None             # second half: H1 XOR key
 _KEY_LOADED = False        # replaces the _ENTROPY_BLOB-is-not-None sentinel
@@ -306,11 +438,12 @@ def _read_key_value():
 
 def _probe_key():
     """Registry probe. Returns (status, key):
-    'ok' (key loaded), 'missing' (value absent — safe to create),
-    'invalid' (present but wrong type/len — can never decrypt anything),
+    'ok' (legacy v2 key loaded), 'missing' (value absent — safe to
+    create on a proven first run), 'invalid' (present but wrong
+    type/len — treated as broken storage, never overwritten),
     'unreachable' (transient registry failure — we do NOT know whether
-    the value exists). Only 'missing'/'invalid' may be answered with a
-    NEW key."""
+    the value exists). Only 'missing' with no v3 storage may be
+    answered with a NEW key."""
     for attempt in (0, 1):
         try:
             raw = _read_key_value()
@@ -379,66 +512,60 @@ def _load_key():
         except Exception:  # noqa: BLE001 — mutex trouble must not break crypto
             held = None
         try:
+          try:
             # v3 split storage first (A from the registry, B from the
             # data folder; both DPAPI-wrapped, individually useless)
             try:
-                key = _load_key_v3()
+                key, v3_state = _load_key_v3_detail()
                 v3_err = None
             except OSError as exc:
-                key, v3_err = None, exc
+                key, v3_state, v3_err = None, "unreachable", exc
             if key is not None:
-                # CONSISTENCY CHECK: _write_key_v3 writes three stores
-                # (keystore B, registry A, registry full) — a crash or
-                # transient registry error between them can leave A/B
-                # of one key with the FULL fallback of another. The full
-                # fallback is authoritative (it is only written together
-                # with A); on mismatch re-split from it.
-                try:
-                    kfull = _load_key_full_fallback()
-                except OSError:
-                    kfull = None
-                if kfull is not None and kfull != key:
-                    key = kfull
-                    _write_key_v3(key)
-                elif kfull is None:
-                    # MISSING fallback (a partial migration could leave
-                    # halves without DataKeyFull): backfill it NOW —
-                    # without it, losing the data folder later would
-                    # lose the key (and every encrypted file) forever
-                    _write_key_v3(key)
+                # A legacy build may have left a full-key value in the
+                # registry; the promise is two DPAPI-wrapped halves only,
+                # so remove it as soon as the real halves loaded.
+                _delete_full_fallback()
             elif v3_err is None:
-                # recovery fallback: the DPAPI-wrapped FULL key (used
-                # when the data folder lost keystore3.bin, e.g. a
-                # portable-mode move). Rebuilds the split halves.
+                # LEGACY MIGRATION: an older build's full-key value can
+                # recover data whose keystore3.bin was lost; re-split it
+                # into the two halves and delete the full-key copy only
+                # if that write succeeds (the copy is the recovery path).
                 try:
                     key = _load_key_full_fallback()
                 except OSError:
                     key = None
                 if key is not None:
-                    _write_key_v3(key)   # self-heal; best effort
+                    _write_key_v3(key)
                 else:
                     # legacy v2 PLAINTEXT key (pre-upgrade installs):
                     # use it, migrate to v3 (overwriting the plaintext
-                    # value IS the blocking step) — but only when every
-                    # v3 write succeeds; a failed write leaves the old
-                    # storage untouched and retries on the next run
+                    # value IS the blocking step) — a failed write rolls
+                    # back and retries on the next run
                     status, k2 = _probe_key()
                     if k2 is not None:
                         key = k2
                         _write_key_v3(key)
-                    elif status in ("missing", "invalid"):
-                        # absent or provably garbage: create a fresh
-                        # per-install key — under the mutex when we hold
-                        # it
+                    elif v3_state == "missing" and status == "missing":
+                        # PROVEN first run (no v3 storage and no legacy
+                        # value): create a fresh per-install key under
+                        # the mutex when we hold it
                         key = _create_key()
-                    # else: 'unreachable' — do NOT write anything; the
-                    # stored key (if any) stays untouched, old files
-                    # remain readable on the next run; this session
-                    # degrades to the legacy entropy
+                    # A half-present, mismatched, corrupt or unreadable
+                    # storage is NEVER rotated here: the surviving half
+                    # may still be restorable from backup, and creating
+                    # a new key would overwrite it and destroy that
+                    # recovery path. This session degrades to the legacy
+                    # entropy; the stored files stay untouched.
             # v3_err set: registry unreachable — do NOT write anything;
             # the stored key (if any) stays untouched, old files remain
             # readable on the next run; this session degrades
-        finally:
+          finally:
+            # ONE release point: the key path used to raise on an unexpected
+            # error (e.g. the key-material ACL step) with the mutex still
+            # held and never closed - every later process then waited the
+            # full 5 s and continued unguarded. This runs even when the
+            # inner block raised, and the `except` right after turns the
+            # error into the legacy-entropy fallback explicitly.
             if held is not None:
                 try:
                     _kernel32.ReleaseMutex(held)
@@ -448,15 +575,21 @@ def _load_key():
                     _kernel32.CloseHandle(held)
                 except Exception:
                     pass
-        if key is None:
-            # no usable registry access: degrade to the legacy static
-            # entropy (old behavior) rather than failing every write
+        except Exception:      # noqa: BLE001 — an unexpected error in the
+            # key path (not OSError) used to escape with the mutex held;
+            # degrade to the legacy entropy (key stays None) as before
+            key = None
+        if not isinstance(key, (bytes, bytearray)):
+            # no usable registry access (None) - or any non-bytes answer
+            # from a broken key path: degrade to the legacy static entropy
+            # (old behavior) rather than failing every write or feeding the
+            # split below a value it cannot XOR. An assert here vanished
+            # under `python -O`.
             key = _LEGACY_ENTROPY
             _legacy_fallback = True
-        assert isinstance(key, (bytes, bytearray)), \
-            "the key path must yield bytes before the split"
-        # split-key-in-memory: no single buffer in this process ever
-        # holds the whole key between calls
+        # split-key-in-memory: steady state keeps only the two XOR halves;
+        # `key` is a transient local during init/migration and is deleted
+        # after the split (CPython may retain unreferenced copies).
         n = len(key)
         h1 = secrets.token_bytes(n)
         h2 = bytes(x ^ y for x, y in zip(h1, key))
@@ -483,23 +616,30 @@ def _key_material():
 
 
 def _make_key_entropy():
-    """Fresh (DATA_BLOB, buffer, length) over the materialized key.
-    The buffer is a THROWAWAY: pass it to one DPAPI call, then hand it
-    to _drop_key_entropy — nothing long-lived in this process contains
-    the whole key."""
-    key = _key_material()
-    if key is None:
+    """Fresh (DATA_BLOB, buffer, length) built directly from the two halves.
+
+    The buffer is a THROWAWAY: pass it to one DPAPI call, then hand it to
+    _drop_key_entropy. Building it byte-by-byte XOR avoids creating a
+    Python bytes object holding the whole key in the steady crypto path.
+    Honest limit: a single contiguous buffer must exist for the duration
+    of the DPAPI call (Windows requires one; it is zeroed afterwards), and
+    key init/migration still uses transient whole-key bytes."""
+    if _KEY_H1 is None or _KEY_H2 is None:
         raise OSError("dataguard: per-install key unavailable")
-    buf = ctypes.create_string_buffer(key, len(key))
-    del key
-    blob = _DATA_BLOB(len(buf),
-                      ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
-    return blob, buf, len(buf)
+    n = min(len(_KEY_H1), len(_KEY_H2))
+    if n <= 0:
+        raise OSError("dataguard: per-install key unavailable")
+    buf = ctypes.create_string_buffer(n)
+    _p = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte))
+    for _i in range(n):
+        _p[_i] = int(_KEY_H1[_i]) ^ int(_KEY_H2[_i])
+    blob = _DATA_BLOB(n, ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    return blob, buf, n
 
 
 def _drop_key_entropy(buf, n):
-    """Zero the throwaway key buffer (best effort — Python may have
-    transient copies, but the steady-state buffer is wiped)."""
+    """Zero the throwaway key buffer (best effort — CPython may have
+    transient copies of the plaintext or key, but this buffer is wiped)."""
     try:
         ctypes.memset(buf, 0, n)
     except Exception:          # noqa: BLE001 — never break the crypto call
@@ -945,17 +1085,19 @@ def harden_dir(path):
         # because children keep inheriting from that folder. That is the
         # same reason _repair_grant uses the per-file form exclusively:
         # the recursive code path is neutralised by a filter driver here.
-        subprocess.run(["icacls", path, "/reset", "/T"],
-                       capture_output=True, text=True,
-                       errors="replace", timeout=20,
-                       creationflags=0x08000000 if os.name == "nt" else 0)
+        reset_r = subprocess.run(
+            ["icacls", path, "/reset", "/T"],
+            capture_output=True, text=True, errors="replace", timeout=20,
+            creationflags=0x08000000 if os.name == "nt" else 0)
         cmd = ["icacls", path, "/inheritance:r",
                "/grant:r", f"*{sid}:(OI)(CI)F",
                "/grant:r", "*S-1-5-18:(OI)(CI)F"]
         r = subprocess.run(cmd, capture_output=True, text=True,
                            errors="replace", timeout=20,
                            creationflags=0x08000000 if os.name == "nt" else 0)
-        return r.returncode == 0
+        # BOTH calls must succeed: a failed /reset can leave an explicit
+        # foreign ACE in place and the old code ignored its return code.
+        return reset_r.returncode == 0 and r.returncode == 0
     except Exception:
         return False
 
@@ -1153,6 +1295,77 @@ def repair_inherited_dacls(app_dir, paths=None):
     return fixed
 
 
+def _dacl_security_audit(path, object_type=1):
+    """Read the real DACL and return its principals/flags, or None.
+
+    Uses GetNamedSecurityInfoW + the ACL struct, and ConvertSidToStringSidW
+    for each standard allow/deny ACE. Returns a dict:
+      null (NULL DACL = Everyone full control), count, sids, inherited,
+      unknown (non-standard ACE types), corrupt.
+    None means the API could not read/parse the descriptor (do not treat
+    that as proof of hardening). Never raises."""
+    try:
+        import struct as _s
+        psd = ctypes.c_void_p()
+        pdacl = ctypes.c_void_p()
+        rc = _advapi32.GetNamedSecurityInfoW(
+            str(os.fspath(path)), int(object_type),
+            _DACL_SECURITY_INFORMATION, None, None,
+            ctypes.byref(pdacl), None, ctypes.byref(psd))
+        if rc != 0:
+            return None
+        try:
+            out = {"null": False, "count": 0, "sids": [],
+                   "inherited": False, "unknown": [], "corrupt": False}
+            if not pdacl.value:
+                out["null"] = True
+                return out
+            acl = ctypes.cast(pdacl, ctypes.POINTER(_ACLHDR))[0]
+            if acl.AclSize < ctypes.sizeof(_ACLHDR):
+                out["corrupt"] = True
+                return out
+            raw = ctypes.string_at(pdacl.value, int(acl.AclSize))
+            out["count"] = int(acl.AceCount)
+            off = ctypes.sizeof(_ACLHDR)
+            for _ in range(int(acl.AceCount)):
+                if off + 8 > len(raw):
+                    out["corrupt"] = True
+                    break
+                ace_type = raw[off]
+                ace_flags = raw[off + 1]
+                ace_size = _s.unpack_from("<H", raw, off + 2)[0]
+                if ace_size < 8 or off + ace_size > len(raw):
+                    out["corrupt"] = True
+                    break
+                if ace_flags & 0x10:          # INHERITED_ACE
+                    out["inherited"] = True
+                if ace_type in (0, 1):        # ACCESS_ALLOWED / DENIED
+                    sid_ptr = ctypes.c_void_p(
+                        pdacl.value + off + 8)
+                    sptr = wintypes.LPWSTR()
+                    if _advapi32.ConvertSidToStringSidW(
+                            sid_ptr, ctypes.byref(sptr)):
+                        out["sids"].append(str(sptr.value))
+                        try:
+                            _kernel32.LocalFree(
+                                ctypes.cast(sptr, ctypes.c_void_p))
+                        except Exception:  # noqa: BLE001
+                            pass
+                    else:
+                        out["unknown"].append(f"sid-err-{ace_type}")
+                else:
+                    out["unknown"].append(str(ace_type))
+                off += ace_size
+            return out
+        finally:
+            try:
+                _kernel32.LocalFree(ctypes.cast(psd, ctypes.c_void_p))
+            except Exception:      # noqa: BLE001
+                pass
+    except Exception:
+        return None
+
+
 def _dacl_has_aces(path):
     """(has_dacl, ace_count) via GetNamedSecurityInfoW - the AUTHORITATIVE
     answer when the text tools disagree (icacls mapping, localization, a
@@ -1193,8 +1406,9 @@ def _dacl_has_aces(path):
             return None, 0
         try:
             if not pdacl.value:
-                # a NULL DACL grants EVERYONE full control
-                return True, 0
+                # a NULL DACL grants EVERYONE full control - NOT an empty
+                # (locked) DACL. Returning (True, 0) called this hardened.
+                return None, 0
             acl = ctypes.cast(pdacl, ctypes.POINTER(_ACL))[0]
             return True, int(acl.AceCount)
         finally:
@@ -1207,22 +1421,17 @@ def _dacl_has_aces(path):
 
 
 def acl_is_hardened(path):
-    """True when the directory has no inherited ACEs.
+    """True when the real DACL is protected and contains ONLY allow/deny
+    ACEs for the current user SID and SYSTEM (no inherited ACEs, no NULL
+    DACL, no extra principals, no unknown ACE types, at least one ACE).
 
-    Checks EVERY icacls output line — including the first, because
-    icacls prints the first ACE on the same line as the path — for
-    ':(I)': icacls's inheritance marker, which always follows the
-    account and a colon and is not localized.
-
-    Limitations: this is a report-parse heuristic (icacls exposes no
-    structured API without admin), and a path whose own text contains
-    ':(I)' (e.g. a folder named 'x.(I)y') reads as a false 'not
-    hardened' — a warning only, hardening itself is unaffected. It also
-    proves only
-    that no ACEs are INHERITED: an explicit ACE for another principal
-    still reads as hardened, and harden_dir's /grant:r does not remove
-    such entries — acceptable for a freshly created data folder, whose
-    ACL starts empty apart from what harden_dir grants.
+    On a readable path the structured API audit is authoritative (locale
+    independent). If the API cannot read it (for example a synthetic path
+    in a unit test), the icacls output is parsed strictly as a fallback:
+    every ACE line's principal must be SYSTEM or the current user, and no
+    ':(I)' may appear. A failed API read alone is never proof; a fake path
+    with valid-looking icacls output is accepted by the fallback by design
+    and is documented as a limitation of that fallback.
     """
     try:
         r = subprocess.run(["icacls", path], capture_output=True, text=True,
@@ -1231,24 +1440,58 @@ def acl_is_hardened(path):
         if r.returncode != 0:
             return False
         lines = (r.stdout or "").splitlines()
-        # EVERY line, INCLUDING line 0: icacls prints the first ACE on the
-        # SAME line as the path ("C:\\dir NT AUTHORITY\\SYSTEM:(I)(F)"), so
-        # lines[1:] (the old code) skipped a real ACE. ':(I)' always
-        # follows the account name and a colon and is not localized.
         if any(":(I)" in ln for ln in lines):
             return False
-        # FAIL CLOSED ON UNPARSEABLE OUTPUT: "no (I) found" is NOT proof of
-        # hardening when icacls printed nothing ACE-shaped (empty stdout, a
-        # locale quirk, a wrapper intercepting icacls). The verification
-        # exists to catch a hardening that did not take; returning True for
-        # junk turns it into a rubber stamp.
-        if not any("(" in ln and ")" in ln for ln in lines):
-            # A DACL with NO ACEs grants nobody anything - and `icacls`
-            # prints no ACE lines for it, which reads as "unparseable" (a
-            # FALSE failure that then warned on every start). Ask the API:
-            # a real, empty DACL IS hardened.
+        audit = _dacl_security_audit(path, 1)   # SE_FILE_OBJECT
+        if audit is not None:
+            if (audit["null"] or audit["corrupt"] or audit["inherited"]
+                    or audit["unknown"] or audit["count"] < 1):
+                return False
+            allowed = {"S-1-5-18"}
+            _sid = _current_user_sid()
+            if _sid:
+                allowed.add(_sid)
+            elif not audit["sids"]:
+                return False
+            return bool(audit["sids"]) and set(audit["sids"]) <= allowed
+        # Fallback for calls the API cannot read (synthetic paths/tests).
+        ace_lines = [ln for ln in lines if "(" in ln and ")" in ln]
+        if not ace_lines:
             has_dacl, n_aces = _dacl_has_aces(path)
             return has_dacl is True and n_aces == 0
+        try:
+            import getpass
+            _user = (getpass.getuser() or "").lower()
+        except Exception:
+            _user = (os.environ.get("USERNAME") or "").lower()
+        _dom = (os.environ.get("USERDOMAIN") or "").lower()
+        _sid_now = (_current_user_sid() or "").lower()
+        allowed_names = {"system", "nt authority\\system"}
+        if _user:
+            allowed_names.add(_user)
+            if _dom:
+                allowed_names.add(_dom + "\\" + _user)
+        for ln in ace_lines:
+            stripped = ln.strip()
+            if not stripped:
+                continue
+            rest = stripped
+            if stripped.startswith(str(path)):
+                rest = stripped[len(str(path)):].strip()
+            if ":" not in rest:
+                return False
+            principal, flags = rest.rsplit(":", 1)
+            principal = principal.strip().lower()
+            if not principal or "(" not in flags or ")" not in flags:
+                return False
+            if principal not in allowed_names and principal not in (
+                    "s-1-5-18", "*s-1-5-18"):
+                if principal.startswith("*s-1-") and _sid_now \
+                        and principal[1:] == _sid_now:
+                    continue
+                if _user and principal.endswith("\\" + _user):
+                    continue
+                return False
         return True
     except Exception:
         return False
@@ -1484,37 +1727,25 @@ def harden_key_reg_acl(record=None):
 
 
 def key_acl_is_hardened():
-    """True when the key DACL has no INHERITED ACEs (the
-    same criterion acl_is_hardened uses for folders). Reports only;
-    never writes."""
+    """True when the key registry DACL is protected, has no inherited or
+    unknown ACEs, no NULL DACL, and consists of EXACTLY the current user
+    SID + S-1-5-18 (SYSTEM) allow/deny ACEs. Reports only; never writes."""
     full = _key_reg_full_path()
     if not full:
         return None            # not applicable (e.g. tests) — not False
-    sd = ctypes.c_void_p()
-    dacl = ctypes.c_void_p()
     try:
-        err = _advapi32.GetNamedSecurityInfoW(
-            full, _SE_REGISTRY_KEY, _DACL_SECURITY_INFORMATION,
-            None, None, ctypes.byref(dacl), None, ctypes.byref(sd))
-        if err != 0 or not dacl:
+        audit = _dacl_security_audit(full, _SE_REGISTRY_KEY)
+        if audit is None:
             return False
-        hdr = ctypes.cast(dacl, ctypes.POINTER(_ACLHDR)).contents
-        raw = ctypes.string_at(dacl, hdr.AclSize)
-        import struct as _s
-        offset = ctypes.sizeof(_ACLHDR)
-        for _ in range(hdr.AceCount):
-            # ACE_HEADER: AceType BYTE, AceFlags BYTE, AceSize WORD
-            ace_flags = raw[offset + 1]
-            ace_size = _s.unpack_from("<H", raw, offset + 2)[0]
-            if ace_flags & 0x10:   # INHERITED_ACE
-                return False
-            offset += ace_size
-        return True
+        if (audit["null"] or audit["corrupt"] or audit["inherited"]
+                or audit["unknown"] or audit["count"] != 2):
+            return False
+        sid = _current_user_sid()
+        if not sid:
+            return False
+        return (sorted(audit["sids"]) == sorted({sid, "S-1-5-18"}))
     except Exception:
         return False
-    finally:
-        if sd:
-            _kernel32.LocalFree(ctypes.cast(sd, ctypes.c_void_p))
 
 
 _key_acl_attempted = False

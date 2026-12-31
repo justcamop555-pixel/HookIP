@@ -192,6 +192,20 @@ def test_squatter_and_v6_twin():
         s.close()
     check("portfree: after release the squatter is gone",
           not pf.squatter(port))
+    check("portfree: invalid squatter input is False, not ValueError",
+          pf.squatter("abc") is False and pf.squatter(None) is False
+          and pf.squatter(70000) is False and
+          pf.squatter(float("inf")) is False, "")
+    check("portfree: invalid v6 port is False, not a false twin",
+          pf.v6_listener("abc") is False and pf.v6_listener(None) is False
+          and pf.v6_listener(0) is False and
+          pf.v6_listener(float("inf")) is False, "")
+    check("portfree: non-finite ports never raise OverflowError",
+          pf.probe(float("inf"))[0] is False
+          and pf.in_reserved(float("inf")) is False
+          and pf.first_free(float("inf"), 9000) is None
+          and pf.first_free(8890, 9000, prefer=float("inf")) is not None,
+          "")
 
     # The port NUMBER is not exclusive across address families: a v6
     # listener can share the number with our v4 one. The UI must be able to

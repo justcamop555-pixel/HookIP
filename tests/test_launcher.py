@@ -87,6 +87,9 @@ def test_native_check_still_prints_on_a_working_stdout():
           repr(text[:80]))
     check("launcher: the exit code matches the printed verdict",
           (rc == 0) == ("native-check: ok" in text), f"rc={rc} text={text!r}")
+    check("launcher: --native-check reports the Rust core DLL state",
+          "core rust" in text or "core unavailable" in text,
+          repr(text[:140]))
 
 
 def test_native_check_on_a_real_broken_pipe():
@@ -123,10 +126,110 @@ def test_native_check_on_a_real_broken_pipe():
             pass
 
 
+def test_mei_lock_marks_a_live_extraction_dir():
+    """A frozen process holds an exclusive lock byte in its _MEI dir so a
+    stale-dir sweeper can skip a live extraction; once the process dies or
+    closes the handle the same file is no longer locked and is safe to
+    delete."""
+    import shutil
+    import tempfile
+    if os.name != "nt":
+        check("mei lock: Windows-only lock is a no-op elsewhere",
+              run_hookip._hold_mei_lock("/nonexistent-dir") is None, "")
+        return
+    d = tempfile.mkdtemp(prefix="_hktest_mei_")
+    old_lock = run_hookip._MEI_LOCK
+    run_hookip._MEI_LOCK = None
+    fh = None
+    try:
+        fh = run_hookip._hold_mei_lock(d)
+        lock_path = os.path.join(d, ".hookip_mei_lock")
+        check("mei lock: frozen process creates and holds the lock file",
+              fh is not None and os.path.isfile(lock_path), repr(fh))
+        import msvcrt
+        blocked = False
+        try:
+            with open(lock_path, "r+b") as probe:
+                probe.seek(0)
+                try:
+                    msvcrt.locking(probe.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    blocked = True
+                else:
+                    msvcrt.locking(probe.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            blocked = True
+        check("mei lock: a second attempt sees the directory as live",
+              blocked, "the lock byte was free")
+        run_hookip._hold_mei_lock(d)   # idempotent, same handle
+        check("mei lock: holding twice keeps the same handle",
+              run_hookip._MEI_LOCK is fh, repr(run_hookip._MEI_LOCK))
+        if fh is not None:
+            fh.close()
+        run_hookip._MEI_LOCK = None
+        fh = None
+        free = False
+        with open(lock_path, "r+b") as probe:
+            probe.seek(0)
+            try:
+                msvcrt.locking(probe.fileno(), msvcrt.LK_NBLCK, 1)
+                free = True
+                msvcrt.locking(probe.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                free = False
+        check("mei lock: after close the lock is released for cleanup",
+              free, "lock still held")
+        check("mei lock: a non-frozen launch is a no-op",
+              run_hookip._hold_mei_lock(os.path.join(d, "missing"))
+              is None, "")
+    finally:
+        try:
+            if fh is not None:
+                fh.close()
+        except Exception:
+            pass
+        run_hookip._MEI_LOCK = old_lock
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def test_packaging_extracts_outside_temp():
+    """The onefile runtime must unpack under %LOCALAPPDATA% (per-user,
+    writable, not the temp directory cleaners/AV policies target), and the
+    batch file must pass the percent signs ESCAPED so the LITERAL variable
+    is baked into the bootloader and expands on the user's machine."""
+    bat_path = os.path.join(ROOT, "packaging", "build_exe.bat")
+    try:
+        with open(bat_path, encoding="utf-8", errors="replace") as fh:
+            bat = fh.read()
+    except OSError:
+        bat = ""
+    check("packaging: build passes --runtime-tmpdir with escaped percent",
+          '--runtime-tmpdir "%%LOCALAPPDATA%%\\HookIP\\rt"' in bat
+          and "--runtime-tmpdir \"%LOCALAPPDATA%\\" not in bat.replace(
+              "%%LOCALAPPDATA%%", ""), "")
+    spec_path = os.path.join(ROOT, "HookIP_x64.spec")
+    try:
+        with open(spec_path, encoding="utf-8", errors="replace") as fh:
+            spec = fh.read()
+    except OSError:
+        spec = ""
+    # PyInstaller writes the spec back with forward slashes even when the
+    # CLI received backslashes; accept either separator after normalising.
+    spec_norm = spec.replace("\\\\", "/")
+    check("packaging: checked-in spec uses the per-user runtime dir",
+          "runtime_tmpdir='%LOCALAPPDATA%/HookIP/rt'" in spec_norm
+          and "runtime_tmpdir=None" not in spec, "")
+    check("packaging: --noupx keeps UPX (an AV false-positive trigger) off",
+          "--noupx" in bat and "upx=False" in spec and "upx=True" not in spec,
+          "")
+
+
 def main():
     test_native_check_survives_a_broken_stdout()
     test_native_check_still_prints_on_a_working_stdout()
     test_native_check_on_a_real_broken_pipe()
+    test_mei_lock_marks_a_live_extraction_dir()
+    test_packaging_extracts_outside_temp()
     print()
     print(f"Summary: {PASSED}/{PASSED + FAILED} passed")
     return 0 if FAILED == 0 else 1

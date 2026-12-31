@@ -174,8 +174,8 @@ def parse_client_hello(data, allow_partial=False):
     pure-Python parser, so a missing DLL never disables fragmentation.
     """
     # PARSE IN PYTHON BY DEFAULT (see _NATIVE_PARSES): measured faster
-    # than the DLL at every hello size, because the ~1.1 us ctypes
-    # crossing dwarfs a ClientHello-sized parse.
+    # than (or equal to) the DLL across hello sizes, because the ~1.1 us
+    # ctypes crossing dwarfs a ClientHello-sized parse.
     if _NATIVE_PARSES and _native.available():
         try:
             got = _native.parse_client_hello(data, allow_partial)
@@ -240,6 +240,42 @@ def hello_needed(data):
     return max(0, total - len(data))
 
 
+def no_hidden_hostname(data, info=None):
+    """True when the first flight has no hostname to hide.
+
+    The proxy used to answer this by planning the whole record with
+    ``fragment(data, "smart", size)`` and checking ``len(parts) <= 1`` -
+    a full parse/plan on every connection just to learn that every
+    strategy would send the same bytes, followed by the real plan in
+    ``_tunnel_once``. The site label already parsed the record; this rule
+    reads that parse instead, so the probe costs no second plan.
+
+    A complete ClientHello without SNI (IP-literal, ECH-only), the
+    zero-length host_name sentinel, and non-TLS data all send the same
+    bytes under every strategy. A truncated TLS record takes the random
+    emergency split and a real hostname is split differently per strategy,
+    so both answer False. Never raises on a malformed parse dict."""
+    if not data:
+        return True
+    if data[:1] != b"\x16":
+        return True
+    if not isinstance(info, dict):
+        return False
+    s = info.get("sni_start")
+    e = info.get("sni_end")
+    if s is None or e is None:
+        return hello_needed(data) == 0
+    # A real serialized ClientHello carrying a ZERO-LENGTH host_name entry
+    # parses with sni_start == sni_end == 61 (not 0,0): there is no
+    # hostname to hide, so any EMPTY RANGE means no-SNI. An EMPTY host
+    # string with a NON-EMPTY range (a control-character SNI that the
+    # parser blanked for display) still has hostname bytes on the wire to
+    # split, so `host == ""` must NOT be treated as "nothing to hide".
+    if s == e:
+        return True
+    return False
+
+
 def _ensure_sni_split(parts, head, info):
     """Post-pass guarantee: no single TCP segment may carry the whole
     SNI hostname.
@@ -251,9 +287,18 @@ def _ensure_sni_split(parts, head, info):
     reads passively (no reset needed to LOG the hostname). Every part
     that spans [sni_start, sni_end) whole is split at the hostname's
     midpoint. Never makes anything coarser — only finer — so the
-    'never coarser than the configured size' contract holds."""
+    'never coarser than the configured size' contract holds.
+
+    A range that starts at offset 0 (no prefix piece before it) is the
+    ZERO-LENGTH host_name sentinel (sni_start == sni_end == 0) or a range
+    that cannot belong to a real host_name entry: nothing to split there.
+    The old condition matched the sentinel (0 <= 0 and 0 <= b) and called
+    randint(1, -1) - an empty range, ValueError straight out of the
+    FALLBACK planner for a record the parsers deliberately accept. The
+    helper's own planners never treat offset 0 as a hostname (`plan_usable`
+    refuses `s == 0`), so the Python planner now refuses it the same way."""
     s, e = info["sni_start"], info["sni_end"]
-    if s is None or e is None or e - s < 2:
+    if s is None or e is None or s <= 0 or e - s < 2:
         return parts
     out = []
     pos = 0                     # absolute offset of parts[0] in head
@@ -357,6 +402,17 @@ def _cost_first(data, strategy, planned, info=None):
         return planned
     if len(cheap) > hotpath.MAX_PLAN_PARTS or b"".join(cheap) != data:
         return planned
+    # THE ONE NO-WHOLE-HOSTNAME RULE AGAIN, ON THE FINAL ANSWER. The bridge
+    # checked the cost-first plan only when the caller passed `sni`, and
+    # `_cost_first` passes None when `info` has no usable range (the
+    # cross-check dropped it, or a strategy path ran without one). A
+    # cost-first plan is then returned with no no-whole-hostname proof at
+    # all, and it REPLACES `planned`, which had passed one. This makes the
+    # router the last line for the rule the whole bypass rests on, whatever
+    # the bridge or the helper answered.
+    if sni is not None and hotpath.pieces_carry_hostname(
+            [len(p) for p in cheap], sni[0], sni[1]):
+        return planned
     return cheap
 
 
@@ -378,10 +434,11 @@ _NATIVE_STRATEGIES = nativeinfo.STRATEGY_IDS
 # It used to sit in Python: the C++ planner mirrored smart by cutting the
 # hostname into 1..n pieces through the same add_uniform loop, and the old
 # measurement found a tie, so the table kept the path with no crossing.
-# Re-measured 2026-12-14 (median of 5 interleaved rounds, small hello and
-# a 6 KB padded one): the helper now wins by ~1.6 us small / ~0.9 us
-# padded - a ~19 % cut on the default path - while 'chunk' (+1.7 us) and
-# 'coarse' (+1.3 us) still lose and stay in Python.
+# Re-measured 2026-12 (median of interleaved rounds, small hello and a
+# 6 KB padded one): the helper is a small win for 'smart' (~5-8 %; ratio
+# ~0.92-0.95x) and a clear ~2.1-2.2x win for 'random', while 'chunk' and
+# 'coarse' still lose and stay in Python. Numbers are machine-specific;
+# re-measure before changing the table.
 #
 # A strategy listed here is STILL fully guarded: plan_any_strategy
 # validates the plan and native_plan_strategy falls back to Python on
@@ -414,8 +471,29 @@ def native_plan_strategy(data, strategy, chunk_size):
     native parse is still returned with parts=None, so the caller can plan
     in Python without paying a second parse. None means "plan in Python
     from scratch"."""
+    # NORMALIZED STRATEGY: "smart" / "SMART" / " smart " are the same
+    # strategy to a user, a settings file or the handler report (which
+    # lower-cases it) - but the table lookup below was case-sensitive, so
+    # a capitalised setting silently SKIPPED the native fast path on every
+    # connection while the report said "native". Lower-case once, here.
+    # Covers any object with a .strip() returning a string; a non-string
+    # strategy is not a strategy at all (None -> Python plans it).
+    try:
+        strategy = strategy.strip().lower()
+    except AttributeError:
+        return None
     sid = _NATIVE_STRATEGIES.get(strategy)
-    if sid is None or not data:
+    if sid is None:
+        return None
+    if not data:
+        # Count the empty-input fallback HERE too: the early return used to
+        # skip plan_any_strategy, so the Diagnostics fallback row stayed
+        # empty for empty first flights.
+        try:
+            _native._last_reason = "empty input"
+            _native._note_fallback("empty input")
+        except Exception:      # noqa: BLE001 - accounting must not raise
+            pass
         return None
     # ONE DECISION: whether this request is ELIGIBLE for the native handler
     # (the strategy table AND the piece-size rule) is answered by nativeinfo
@@ -459,6 +537,15 @@ def fragment(data, strategy="smart", chunk_size=2):
 
     Returns a list of byte chunks to sendall() in order.
     """
+    # NORMALIZE THE STRATEGY ONCE: "SMART" / " Smart " is the same strategy
+    # to the planner and to the handler report (nativeinfo.route_for
+    # lower-cases it) - the native router below now does the same, and the
+    # Python planner compares lower-case names too, so the two paths can
+    # never disagree about what a capitalised setting means.
+    try:
+        strategy = strategy.strip().lower()
+    except AttributeError:
+        strategy = "smart"
     try:
         n = min(255, max(1, int(chunk_size)))   # 255 = config ceiling: an
         # unbounded size (hand-edited settings, a buggy caller) would send
@@ -533,6 +620,13 @@ def fragment(data, strategy="smart", chunk_size=2):
             # below rather than paying a second parse for the same record.
             parts_n = None
         else:
+            if (isinstance(info, dict)
+                    and info.get("sni_start") is not None
+                    and info.get("sni_start") == info.get("sni_end")):
+                # zero-length host_name: there is nothing to hide, so
+                # every strategy must send the record whole (the Python
+                # planner and no_hidden_hostname make the same rule)
+                return [data] if data else [b""]
             parts_n = _cost_first(data, strategy, parts_n, info)
             return parts_n
     # COST-FIRST UNDER LOAD: when the app's own CPU/RAM verdict says the
@@ -584,6 +678,13 @@ def fragment(data, strategy="smart", chunk_size=2):
         # 4096-byte relay split — there is no SNI to hide in it
         return [data[i:i + 4096] for i in range(0, len(data), 4096)] or [b""]
 
+    if (isinstance(info, dict)
+            and info.get("sni_start") is not None
+            and info.get("sni_start") == info.get("sni_end")):
+        # zero-length host_name sentinel: no hostname bytes to hide, so no
+        # strategy should split the record (previously smart/chunk/random
+        # each produced a different split of a record with nothing to hide)
+        return [data] if data else [b""]
     plan = python_fragment_plan(data, strategy, info, n)
     if plan is not None:
         return plan
@@ -617,6 +718,13 @@ def python_fragment_plan(data, strategy, info, chunk_size=2):
     """
     if not data or not isinstance(info, dict):
         return None
+    # Same normalization as fragment()/native_plan_strategy(): the
+    # strategies below are compared lower-case, so a capitalised name must
+    # not fall through to the "smart" else-branch.
+    try:
+        strategy = strategy.strip().lower()
+    except AttributeError:
+        strategy = "smart"
     total = info.get("total")
     if not isinstance(total, int) or total <= 0 or total > len(data):
         return None
@@ -645,13 +753,28 @@ def python_fragment_plan(data, strategy, info, chunk_size=2):
             return None
         try:
             s, e = int(s_raw), int(e_raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError is a non-finite float (inf) in a caller-built
+            # dict: this planner promises NEVER to raise on a bad argument
+            # and it is called unguarded from fragment() on the connection
+            # path.
             return None
         if s < 0 or e < s or e > total:
             return None
+        if s == 0 and e > 0:
+            # A hostname range that starts at offset 0 has no room for the
+            # 5-byte record header, the 4-byte handshake header and the
+            # client random before it (the earliest a host_name can sit is
+            # byte 50-odd): it is a corrupt range, not a hostname. Refused
+            # like a reversed range, so _ensure_sni_split can never be
+            # handed a zero/negative start.
+            return None
         has_sni = True
-        # downstream branches read the dict; hand them the validated ints
-        info = {**info, "sni_start": s, "sni_end": e}
+        # Downstream branches read the dict. Parser results already carry
+        # plain ints, so only a caller-built dict with floats/strings pays
+        # for a normalized copy (the hot chunk/coarse path skips it).
+        if type(s_raw) is not int or type(e_raw) is not int:
+            info = {**info, "sni_start": s, "sni_end": e}
     head = data[:info["total"]]
     rest = data[info["total"]:]
     if not has_sni and data[:1] == b"\x16" and hello_needed(data) != 0:

@@ -33,6 +33,7 @@ THE DISTINCTIONS MATTER, because the remedy differs:
   - an HTML page answers     -> a captive portal or a filter login page
   - the name does not resolve-> DNS filtering (or genuinely offline)
 """
+import re
 import socket
 import ssl
 import threading
@@ -51,12 +52,33 @@ TLS_EGRESS = "tls_egress"     # TLS refused outright: egress filtered
 UNKNOWN = "unknown"           # genuinely not understood: say so honestly
 
 
-def _to_self(low: str) -> bool:
+# A LOOPBACK TOKEN MUST BE A WHOLE ADDRESS/HOST, NOT A SUBSTRING:
+# "2001:db8::1" contains "::1" and "10.0.0.0" contains "0.0.0.0",
+# which used to misclassify a remote firewall timeout as a dead local proxy.
+_TO_SELF_RE = re.compile(
+    r"(?<![a-z0-9.-])localhost(?![a-z0-9.-])"
+    r"|(?<![0-9.])127\.0\.0\.1(?![0-9.])"
+    r"|(?<![0-9.])0\.0\.0\.0(?![0-9.])"
+    r"|(?<![0-9a-f:])::1(?![0-9a-f:])"
+)
+
+
+def _to_self_py(low: str) -> bool:
     """Does this failure concern a connection to this very machine?"""
-    for needle in ("127.0.0.1", "localhost", "[::1]", "::1", "0.0.0.0"):
-        if needle in low:
-            return True
-    return False
+    return bool(_TO_SELF_RE.search(str(low or "")))
+
+
+def _to_self(low: str) -> bool:
+    text = str(low or "")
+    try:
+        from . import rustcore
+        if rustcore.available():
+            got = rustcore.reach_to_self(text)
+            if isinstance(got, bool):
+                return got
+    except Exception:          # noqa: BLE001 - Rust core is optional
+        pass
+    return _to_self_py(text)
 
 
 def _status_of(exc) -> int:
@@ -100,8 +122,8 @@ def _winerr(exc) -> int:
     return 0
 
 
-def classify(exc=None, *, stage="connect", http_status=0, body_head="",
-             host_is_local=False, target=""):
+def _classify_py(exc=None, *, stage="connect", http_status=0, body_head="",
+                 host_is_local=False, target=""):
     """(kind, sentence, action) for a failed reach to a service host.
 
     `http_status` may come from the caller OR from `exc` itself. An
@@ -237,7 +259,7 @@ def classify(exc=None, *, stage="connect", http_status=0, body_head="",
     # wrong remedy for a filter that cut the stream.
     if (isinstance(exc, (ConnectionResetError, ConnectionAbortedError,
                           BrokenPipeError))
-            or wn in (10054, 10060) or "reset by peer" in low
+            or wn == 10054 or "reset by peer" in low
             or "connection reset" in low or "connection aborted" in low
             or "forcibly closed" in low or "unexpected eof" in low
             or "broken pipe" in low or "eof occurred" in low):
@@ -279,8 +301,9 @@ def classify(exc=None, *, stage="connect", http_status=0, body_head="",
     # (a big POST, a slow answer), stage is "send"/"read": blaming a
     # firewall there would be a false positive. Only a handshake that never
     # completed ("connect") is the firewall signature.
-    if (stage == "connect" or "timed out" in low or "timeout" in low
-            or wn == 10060):
+    _timeout_evidence = (isinstance(exc, TimeoutError) or wn == 10060
+                         or "timed out" in low or "timeout" in low)
+    if _timeout_evidence:
         if local_ip_available() and stage == "connect":
             return (TIMEOUT,
                     "no answer came back in time although this PC has a "
@@ -311,29 +334,110 @@ def classify(exc=None, *, stage="connect", http_status=0, body_head="",
                 "this PC has no working connection right now",
                 "connect to Wi-Fi or plug the cable back in")
 
-    if _looks_html(body_head):
-        return (PORTAL,
-                "a login or filter page answered instead of the service",
-                "this network intercepts the request - sign in to the "
-                "network's portal, or use a phone hotspot")
-
     # ---- HONEST: a failure it cannot explain must SAY SO -------------------
     # The old code turned this into a confident "offline", which sent users
     # to restart a router that was working. Naming it is what makes the
     # next report diagnosable.
-    detail = f"{type(exc).__name__}: {exc}" if exc is not None else "no detail"
+    if exc is not None:
+        try:
+            detail = f"{type(exc).__name__}: {exc}"
+        except Exception:      # noqa: BLE001 - a broken __str__ is not fatal
+            detail = type(exc).__name__
+    else:
+        detail = "no detail"
     return (UNKNOWN,
             f"an unexpected network error ({detail[:120]})",
             "nothing on this PC to fix - this is retried automatically and "
             "the detail is in the activity log")
 
 
-def _looks_html(head) -> bool:
+# Exception-class bits shared with native/hookip_core/src/reach.rs.
+_REACH_REFUSED = 1 << 0
+_REACH_RESET = 1 << 1
+_REACH_SSL = 1 << 2
+_REACH_TIMEOUT = 1 << 3
+
+
+def _head_text(head) -> str:
+    if isinstance(head, (bytes, bytearray)):
+        return bytes(head[:200]).decode("latin-1", "replace")
+    return str(head or "")
+
+
+def classify(exc=None, *, stage="connect", http_status=0, body_head="",
+             host_is_local=False, target=""):
+    """See _classify_py; Rust serves the verdict when the core is loaded."""
+    try:
+        from . import rustcore
+        if rustcore.available() and isinstance(stage, str):
+            status = http_status if http_status else _status_of(exc)
+            if type(status) is int:
+                low = _low(exc)
+                if target:
+                    low += " " + str(target).lower()
+                wn = _winerr(exc) if isinstance(exc, OSError) else 0
+                flags = 0
+                if isinstance(exc, ConnectionRefusedError):
+                    flags |= _REACH_REFUSED
+                if isinstance(exc, (ConnectionResetError,
+                                    ConnectionAbortedError,
+                                    BrokenPipeError)):
+                    flags |= _REACH_RESET
+                if isinstance(exc, (ssl.SSLError, ssl.CertificateError)):
+                    flags |= _REACH_SSL
+                if isinstance(exc, TimeoutError):
+                    flags |= _REACH_TIMEOUT
+                if exc is not None:
+                    try:
+                        detail = f"{type(exc).__name__}: {exc}"
+                    except Exception:      # noqa: BLE001 - broken __str__
+                        detail = type(exc).__name__
+                else:
+                    detail = ""
+                def _verdict(part):
+                    return (isinstance(part, tuple) and len(part) == 3
+                            and all(isinstance(x, str) for x in part))
+
+                args = (low, stage, _head_text(body_head), detail,
+                        status, int(wn), flags, exc is not None,
+                        bool(host_is_local))
+                # Link state only changes the DNS, timeout and route branches.
+                # Ask Rust both ways first and probe the interface table only
+                # when the two answers differ - same laziness as _classify_py.
+                without_link = rustcore.reach_classify(*args, False)
+                if _verdict(without_link):
+                    with_link = rustcore.reach_classify(*args, True)
+                    if _verdict(with_link):
+                        if without_link == with_link:
+                            return without_link
+                        return (with_link if local_ip_available()
+                                else without_link)
+    except Exception:          # noqa: BLE001 - Rust core is optional
+        pass
+    return _classify_py(exc, stage=stage, http_status=http_status,
+                        body_head=body_head, host_is_local=host_is_local,
+                        target=target)
+
+
+def _looks_html_py(head) -> bool:
     if isinstance(head, (bytes, bytearray)):
         head = bytes(head[:200]).decode("latin-1", "replace")
     h = str(head or "").lstrip()[:200].lower()
     return h.startswith("<!doctype") or h.startswith("<html") \
         or "<html" in h or "<head" in h or "<body" in h
+
+
+def _looks_html(head) -> bool:
+    text = _head_text(head)
+    try:
+        from . import rustcore
+        if rustcore.available():
+            got = rustcore.reach_looks_html(text)
+            if isinstance(got, bool):
+                return got
+    except Exception:          # noqa: BLE001 - Rust core is optional
+        pass
+    return _looks_html_py(head)
 
 
 def local_ip_available() -> bool:
@@ -380,6 +484,53 @@ def resolve_over_https(host, cfg, log=None, chunk=2, timeout_s=6.0):
     than what urllib just did. Never raises; bounded by `timeout_s`."""
     if not host:
         return {}
+    # A MISSING CONFIG MUST NOT TURN THE FALLBACK INTO A NO-OP. The
+    # resolver reads `cfg.doh_enabled` in its lookup path, so a caller that
+    # passes None (the direct-fetch retry has no config in hand - it is a
+    # @staticmethod, and the uploader has no cfg attribute at all) raised
+    # AttributeError inside resolve() and this function returned {} - the
+    # secure-DNS rescue was dead code on exactly the filtered networks it
+    # was written for. A neutral config restores the documented contract:
+    # the resolver uses its own system/TCP fallbacks when DoH is off.
+    if cfg is None:
+        try:
+            from .config import Config
+            cfg = Config()
+        except Exception:      # noqa: BLE001 - a fallback must never raise
+            class _Cfg:
+                doh_enabled = False
+                chunk_size = 2
+                excluded = ()
+                upstream_proxy = ""
+                port = 0
+            cfg = _Cfg()
+    # A MISSING LOGGER IS THE SAME TRAP, ONE LINE LATER. Resolver.resolve()
+    # logs its result with self.log.debug(...) - with log=None that raised
+    # AttributeError AFTER the answer was already stored, so the caller got
+    # {} for a lookup that had succeeded. A sink with the five log methods
+    # the resolver calls keeps the fallback silent instead of dead.
+    if log is None:
+        class _Silent:
+            verbose = False
+
+            def debug(self, *a, **k):
+                return None
+
+            def info(self, *a, **k):
+                return None
+
+            def ok(self, *a, **k):
+                return None
+
+            def warn(self, *a, **k):
+                return None
+
+            def error(self, *a, **k):
+                return None
+
+            def verbose_msg(self, *a, **k):
+                return None
+        log = _Silent()
     deadline = time.monotonic() + max(1.0, float(timeout_s))
     try:
         from . import doh as _doh

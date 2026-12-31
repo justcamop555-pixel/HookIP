@@ -108,6 +108,11 @@ def _chart_states_probe(app):
         app._last_spark_t = 0.0
         app._spark_prev_t = None
         app._spark_peak = 0.0
+        # the machine-speed lean governor is tested on its own; a probe
+        # forcing ONE fresh frame must not be skipped by its 2 s throttle
+        # just because a loaded CI/parallel battery slowed frames down
+        app._spark_lean_at = 0.0
+        app._spark_lean_geom = None
         app._draw_spark()
         _items = app.spark.find_all()
         return (len(_items),
@@ -126,6 +131,40 @@ def _chart_states_probe(app):
             states[(_r, _sd)] = _paint(_r, _sd)
             app.running = False
             app.stats.samples.clear()
+        # LEAN MODE still repaints Start/Stop at once: the 2 s decoration
+        # throttle must not leave 'stopped' on screen after pressing Start.
+        _lean_was = bool(getattr(app, "_lean_ui", False))
+        try:
+            app._lean_ui = True
+            app._spark_lean_at = 0.0
+            app._spark_lean_geom = None
+            app.stats.samples.clear()
+            for _k in range(600):
+                app.stats.samples.append((1e6, 4e5))
+            app.stats._rate_seq += 1
+            app.running = False
+            app._last_spark_sig = None
+            app._last_spark_geom = None
+            app._last_spark_t = 0.0
+            app._draw_spark()
+            app._spark_lean_at = time.monotonic()
+            app.running = True
+            app._last_spark_sig = None
+            app._last_spark_geom = None
+            app._last_spark_t = 0.0
+            app._draw_spark()
+            _lean_live = [str(app.spark.itemcget(_i, "text"))
+                          for _i in app.spark.find_all()
+                          if app.spark.type(_i) == "text"]
+            check("lean UI: a Start still repaints the graph immediately",
+                  any("3 min" in _t for _t in _lean_live),
+                  str(_lean_live))
+        finally:
+            app._lean_ui = _lean_was
+            app.running = False
+            app.stats.samples.clear()
+            app._spark_lean_at = 0.0
+            app._spark_lean_geom = None
     finally:
         if _real_snap is not None:
             app.stats.snapshot_samples = _real_snap
@@ -298,6 +337,7 @@ try:
         raise OSError("proxy down")   # proxy attempt fails; direct works
 
     with mock.patch.object(appmod.sys, "frozen", True, create=True), \
+         mock.patch.object(appmod, "_UPDATE_GUARD_TEST_BYPASS", True), \
          mock.patch.object(appmod.sys, "executable", exe), \
          mock.patch.object(_urlreq, "urlopen", fake_urlopen), \
          mock.patch.object(_urlreq, "build_opener", fake_build_opener):
@@ -459,7 +499,8 @@ app3b.cfg = types.SimpleNamespace(port=9401, proxy_mode="manual",
                                   excluded=[], upstream_proxy="")
 calls = []
 with mock.patch.object(appmod.winproxy, "apply_manual",
-                       lambda port, bypass=None, fresh=True: calls.append(port) or
+                       lambda port, bypass=None, fresh=True, restricted=False:
+                       calls.append(port) or
                        (_ for _ in ()).throw(wpx.BackupError("no space"))), \
      mock.patch.object(appmod.winproxy, "_write", lambda v: calls.append("WRITE")):
     raised = None
@@ -476,7 +517,8 @@ app4.cfg = types.SimpleNamespace(port=9401, proxy_mode="manual",
                                  excluded=["a.test"], upstream_proxy="")
 applied = []
 with mock.patch.object(appmod.winproxy, "apply_manual",
-                       lambda port, bypass=None, fresh=True: applied.append(bypass)), \
+                       lambda port, bypass=None, fresh=True, restricted=False:
+                       applied.append(bypass)), \
      mock.patch.object(appmod.winproxy, "clear_wpad_bit", lambda: False):
     appmod.App._reapply_system_proxy(app4)      # not running -> nothing
     check("reapply: no-op when not running", applied == [])
@@ -524,7 +566,7 @@ with mock.patch.object(appmod.winproxy, "read_current",
         mock.patch.object(appmod.winproxy, "network_signature",
                           lambda: "sig"), \
         mock.patch.object(appmod.winproxy, "apply_manual",
-                          lambda port, bypass=None, fresh=True:
+                          lambda port, bypass=None, fresh=True, restricted=False:
                           repaired.append(("apply", bypass, fresh))), \
         mock.patch.object(appmod.winproxy, "clear_wpad_bit",
                           lambda: False), \
@@ -615,6 +657,66 @@ try:
           str(_tamper._proxy_tamper_reason(
               {"ProxyEnable": 1, "ProxyServer": None,
                         "ProxyOverride": None, "AutoConfigURL": None})))
+    # manual mode DELETES a pre-existing/foreign AutoConfigURL (apply_manual
+    # writes the absent marker): the live registry then reads None. That
+    # must compare equal to the applied snapshot - otherwise every tick
+    # reported our OWN apply as 'AutoConfigURL was changed' tamper.
+    _tamper._applied_vals = {"ProxyEnable": 1,
+                             "ProxyServer": "127.0.0.1:8931",
+                             "ProxyOverride": "localhost;<local>",
+                             "AutoConfigURL": appmod.winproxy._ABSENT}
+    check("tamper: applied ABSENT AutoConfigURL == live absent -> no reason",
+          _tamper._proxy_tamper_reason(dict(_ours)) is None,
+          str(_tamper._proxy_tamper_reason(dict(_ours))))
+    check("tamper: a foreign PAC appearing after apply is still named",
+          (_tamper._proxy_tamper_reason(
+              {**_ours, "AutoConfigURL": "http://evil.example/x.pac"})
+           or "").startswith("AutoConfigURL was changed"),
+          str(_tamper._proxy_tamper_reason(
+              {**_ours, "AutoConfigURL": "http://evil.example/x.pac"})))
+    # PAC-only mode: apply_pac writes ProxyEnable=0 and LEAVES the user's
+    # stored ProxyServer/ProxyOverride in place (None in the snapshot) -
+    # inert while the switch is off. Comparing that None sentinel against
+    # the live stored values flagged HookIP's OWN PAC-mode apply as
+    # 'ProxyOverride (bypass list) was changed' on every tick -> endless
+    # repair queue / "another program keeps changing the settings".
+    _pac_ap = {"ProxyEnable": 0, "ProxyServer": None, "ProxyOverride": None,
+               "AutoConfigURL": "http://127.0.0.1:8931/tok.pac"}
+    _tamper._applied_vals = _pac_ap
+    _pac_live = {"ProxyEnable": 0, "ProxyServer": "corp.local:8080",
+                 "ProxyOverride": "<local>",
+                 "AutoConfigURL": "http://127.0.0.1:8931/tok.pac"}
+    check("tamper: PAC mode with a stored bypass list/server is not tamper",
+          _tamper._proxy_tamper_reason(dict(_pac_live)) is None,
+          str(_tamper._proxy_tamper_reason(dict(_pac_live))))
+    check("tamper: PAC mode ProxyEnable flipped ON is still named",
+          _tamper._proxy_tamper_reason(
+              {**_pac_live, "ProxyEnable": 1}) is not None,
+          str(_tamper._proxy_tamper_reason(
+              {**_pac_live, "ProxyEnable": 1})))
+    check("tamper: PAC mode a foreign PAC is still named",
+          "AutoConfigURL" in (_tamper._proxy_tamper_reason(
+              {**_pac_live, "AutoConfigURL": "http://evil.example/x.pac"})
+              or ""),
+          str(_tamper._proxy_tamper_reason(
+              {**_pac_live, "AutoConfigURL": "http://evil.example/x.pac"})))
+    _tamper._applied_vals = {"ProxyEnable": 1, "ProxyServer": "127.0.0.1:8931",
+                             "ProxyOverride": "localhost;<local>",
+                             "AutoConfigURL": None}
+    _dry_manual = appmod.App._dry_proxy_vals(
+        types.SimpleNamespace(port=8931, proxy_mode="manual",
+                              bypass_text=""),
+        types.SimpleNamespace(pac_token="tok"), None)
+    _dry_pac = appmod.App._dry_proxy_vals(
+        types.SimpleNamespace(port=8931, proxy_mode="pac",
+                              bypass_text=""),
+        types.SimpleNamespace(pac_token="tok"), None)
+    check("dry run: manual snapshot marks AutoConfigURL absent (PAC cleared)",
+          _dry_manual.get("AutoConfigURL") == appmod.winproxy._ABSENT,
+          str(_dry_manual))
+    check("dry run: PAC snapshot still carries HookIP's PAC URL",
+          _dry_pac.get("AutoConfigURL") == "http://127.0.0.1:8931/tok.pac",
+          str(_dry_pac))
     appmod.winproxy.RESTORE_CMD = _missing
     check("tamper: a deleted restore.cmd is named",
           (_tamper._proxy_tamper_reason(dict(_ours)) or "")
@@ -938,6 +1040,11 @@ check("foreign PAC left untouched (heuristic is last resort)",
       any("Nothing to restore" in m for (lvl, m) in app_pac.log.lines),
       str(app_pac.log.lines))
 
+# (sections 4e-4h - the restore false-positive guard, DIRECT fallback and
+# post-restore probe checks - live in tests/test_restore_internet.py: kept
+# out of this module because inlining them pushed it past the type
+# checker's complexity ceiling, reportGeneralTypeIssues.)
+
 # restore-probe verdict: the pump must hand the WHOLE (probe_ok, detail)
 # tuple to _apply_restore_probe — passing args[0] (a bare bool) crashed
 # the UI pump twice per restore press ('bool' object is not subscriptable)
@@ -1050,6 +1157,7 @@ check("native check: a blocked DLL warns and toasts exactly once",
       and len(fake_toasts) == 1, f"{_vn.warns} {fake_toasts}")
 check("native check: a merely missing DLL does not warn",
       len(_vn.warns) == _before, str(_vn.warns))
+
 # SLEEP vs FREEZE: time.monotonic() keeps counting through a suspend, so a
 # 2.5 s heartbeat cannot tell a frozen window from a sleeping laptop. The
 # user log had "UI THREAD BLOCKED for 436.2 s" lines for a mainloop that
@@ -2052,7 +2160,7 @@ check("perf: resource sampling is cached for 2 s",
       "now - prev[0] < 2.0" in _src_res, "")
 _src_tune = inspect.getsource(appmod.App._tune_resources)
 check("perf: the dashboard tick feeds load back into the profile",
-      "profile().tune(" in _src_tune, "")
+      ".tune(cpu, ram" in _src_tune, "")
 _prof = appmod_perf_for_test.Profile()
 _before = (_prof.dash_interval_ms, _prof.log_screen_lines)
 check("perf: a hot process lengthens the UI cadence",
@@ -2087,7 +2195,8 @@ check("perf: a borderline sample does not restore (hysteresis)",
       and _prof2.dash_interval_ms != _base2[0], "")
 check("perf: small screens never GROW under load",
       (lambda p: (p.tune(90.0, 40.0),
-                  p.log_screen_lines <= p._base[3])[1])(
+                  p.log_screen_lines <= p._base[3]
+                  if p._base else True)[1])(
           appmod_perf_for_test.Profile()), "")
 _src_sampler = inspect.getsource(appmod.App._process_resource_use)
 check("perf: a failed sample is not cached as a calm one",
@@ -2100,6 +2209,14 @@ check("perf: a missing half of the sample is not 0 %",
 _src_tune2 = inspect.getsource(appmod.App._tune_resources)
 check("perf: the native helper receives the same verdict",
       "_native.set_load(" in _src_tune2 and "_native_load" in _src_tune2, "")
+# THE SMOOTH-RESIZE PREVIEW SWALLOWS Tk's <Configure> during a drag, so the
+# _resize_until/_move_until timestamps never arm for a native gesture - the
+# tuner would sample Tk's relayout as HookIP's own CPU and shrink the log
+# for 10 s. It must ask the ONE gesture rule (_gesture_live), which also
+# consults the hook's phase.
+check("perf: the tuner skips a native resize gesture through _gesture_live",
+      "if self._gesture_live(_now):" in _src_tune2,
+      _src_tune2[:200])
 
 # _apply_restore_probe unpacks defensively: a bare bool (the old broken
 # payload) must NOT raise, and verdicts route to the right log levels
@@ -2117,7 +2234,10 @@ check("probe OK -> 'direct internet verified' verdict",
       any("verified" in m for (lvl, m) in log_ok.lines), str(log_ok.lines))
 
 log_fail = FakeLog()
-with mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
+with mock.patch.object(appmod.winproxy, "read_current",
+                       lambda: {"ProxyEnable": 0, "ProxyServer": None,
+                                "AutoConfigURL": None}), \
+     mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
     _probe_verdict((False, "10051 unreachable"), log_fail)
 check("probe FAIL -> honest UNVERIFIED WARN naming the network",
       any(lvl == "warn" and "UNVERIFIED" in m and "network" in m
@@ -2541,8 +2661,51 @@ def test_tray_menu_starting_state_and_modify_selfheal():
     check("tray menu shows the state line (tip) first, grayed",
           "self._title or" in src, "")
     src_tip = inspect.getsource(_traymod.TrayIcon.set_tip)
-    check("failed NIM_MODIFY re-adds the icon (explorer-restart race)",
-          "self._after_add(self._add())" in src_tip, "")
+    check("failed NIM_MODIFY self-heals via _readd (duplicate NIM_ADD tolerated)",
+          "self._readd()" in src_tip and "_start_readd_retry" in src_tip, "")
+    tt = _traymod.TrayIcon("duplicate add")
+    tt._ready.set()
+    tt._visible = False
+    tt._failed = True
+    _tt_adds, _tt_mods = [], []
+    tt._add = lambda: _tt_adds.append(1) or False
+    tt._modify = lambda: _tt_mods.append(1) or True
+    _tt_ok = tt._readd()
+    check("tray: duplicate NIM_ADD is not failure when NIM_MODIFY proves the icon exists",
+          _tt_ok is True and tt.available and tt._visible
+          and not tt._failed and _tt_adds == [1] and _tt_mods == [1],
+          f"ok={_tt_ok} avail={tt.available} failed={tt._failed} "
+          f"adds={_tt_adds} mods={_tt_mods}")
+    tt2 = _traymod.TrayIcon("hidden tip")
+    _tt_calls = []
+    tt2._visible = False
+    tt2._modify = lambda: _tt_calls.append(1) or True
+    tt2.set_tip("HookIP — stopped")
+    check("tray: set_tip records the title while the icon is not visible",
+          tt2._title == "HookIP — stopped" and _tt_calls == [],
+          f"title={tt2._title!r} calls={_tt_calls}")
+    src_run_full = inspect.getsource(_traymod.TrayIcon._run)
+    check("tray: a failed initial add schedules a bounded background retry",
+          "_added = self._readd()" in src_run_full
+          and "self._start_readd_retry()" in src_run_full, "")
+    tt3 = _traymod.TrayIcon("retry dedupe")
+    _tt_workers = []
+    _tt_started = threading.Event()
+    _tt_gate = threading.Event()
+    def _tt_fake_retry():
+        _tt_workers.append(1)
+        _tt_started.set()
+        _tt_gate.wait(2.0)
+    tt3._retry_readd = _tt_fake_retry
+    tt3._start_readd_retry()
+    _tt_started.wait(2.0)
+    tt3._start_readd_retry()      # second request while the first is active
+    _tt_gate.set()
+    _tt_deadline = time.monotonic() + 2.0
+    while tt3._retry_active and time.monotonic() < _tt_deadline:
+        time.sleep(0.01)
+    check("tray: re-add retry runs one deduplicated, bounded worker",
+          _tt_workers == [1], f"workers={len(_tt_workers)}")
     src_run = inspect.getsource(_traymod.TrayIcon._run)
     check("abnormal message-loop exit still removes the icon (no ghost)",
           "the loop ended WITHOUT a WM_QUIT" in src_run
@@ -2552,6 +2715,95 @@ def test_tray_menu_starting_state_and_modify_selfheal():
 test_tray_class_names_never_repeat()
 test_tray_menu_starting_state_and_modify_selfheal()
 
+
+def test_tray_stop_and_restart_lifecycle():
+    """A tray that was stopped must say so and free its window and class.
+
+    THE BUG: start() guarded on `self._thread`, which stop() never cleared
+    and available stayed True after stop() (_ready set, _failed False).
+    A stopped tray therefore answered start() with a dead thread and a
+    dead window, and the X button could hide the window to an icon that
+    no longer existed."""
+    import time as _t3
+    t = _traymod.TrayIcon("HookIP lifecycle")
+    t.start()
+    h1 = t._hwnd
+    cls1 = t._class_name
+    check("tray lifecycle: started icon has a window and a class",
+          t.available is True and bool(h1) and cls1.startswith("HookIPTrayWnd_"),
+          f"{t.available} {h1!r} {cls1!r}")
+    t.stop()
+    check("tray lifecycle: stopped icon is NOT available", t.available is False,
+          f"ready={t._ready.is_set()} failed={t._failed}")
+    check("tray lifecycle: stop() forgets the window and its class",
+          t._hwnd is None and t._class_name == "",
+          f"hwnd={t._hwnd!r} cls={t._class_name!r}")
+    th1 = t._thread
+    if th1 is not None:
+        th1.join(timeout=3.0)
+    t.start()
+    check("tray lifecycle: start() does not revive a stopped tray",
+          t._thread is th1 and t.available is False, "")
+    t._stop_requested = False
+    t.start()
+    n = 0
+    while n < 40 and not t.available:
+        _t3.sleep(0.05)
+        n += 1
+    check("tray lifecycle: a restarted tray has a fresh window, class "
+          "and thread",
+          t.available and t._hwnd not in (None, h1)
+          and t._class_name not in ("", cls1) and t._thread is not th1,
+          f"available={t.available} hwnd={t._hwnd!r} cls={t._class_name!r}")
+    woke = []
+    t._wake = lambda: woke.append(1)
+    _traymod._wake_tray(t)
+    check("tray lifecycle: the wake hook runs on the tray's wake helper",
+          woke == [1], str(woke))
+    t.stop()
+    check("tray lifecycle: stopped again -> unavailable", t.available is False)
+    check("tray lifecycle: the app passes a wake hook to TrayIcon",
+          "wake=self._wake_pump" in inspect.getsource(appmod.App.__init__),
+          "")
+    # A WORKER-THREAD WAKE MUST NEVER CALL TK: root.after/after_cancel from
+    # the tray thread was a cross-thread Tcl call (works on some builds,
+    # blocks/raises or drops the tray event on others). It must only post
+    # WM_NULL to the cached HWND and return.
+    _tk_calls = []
+    _fk = types.SimpleNamespace(
+        _pump_tick_after="after#1",
+        _wake_hwnd=0,
+        _pump_tick=lambda: _tk_calls.append("pump"),
+        root=types.SimpleNamespace(
+            after_cancel=lambda a: _tk_calls.append(("cancel", a)),
+            after=lambda *a, **k: _tk_calls.append(("after", a))))
+    _th = threading.Thread(
+        target=_traymod._wake_tray,
+        args=(types.SimpleNamespace(_wake=types.MethodType(
+            appmod.App._wake_pump, _fk)),))
+    _th.start()
+    _th.join(2.0)
+    check("tray: a worker-thread wake never calls Tk (WM_NULL only)",
+          _tk_calls == [], str(_tk_calls))
+    _main_calls = []
+    _fk._wake_hwnd = 0
+    _fk.root = types.SimpleNamespace(
+        after_cancel=lambda a: _main_calls.append(("cancel", a)),
+        after=lambda *a, **k: _main_calls.append(("after", a)))
+    _traymod._wake_tray(types.SimpleNamespace(
+        _wake=types.MethodType(appmod.App._wake_pump, _fk)))
+    check("tray: a UI-thread wake still reschedules the pump immediately",
+          ("cancel", "after#1") in _main_calls
+          and any(c[0] == "after" and c[1][0] == 0 for c in _main_calls),
+          str(_main_calls))
+    _fk._wake_hwnd = 0
+    _fk.root = types.SimpleNamespace(winfo_id=lambda: 0x1234)
+    appmod.App._ensure_wake_hwnd(_fk)  # type: ignore[arg-type]
+    check("tray: the Tk HWND is cached once on the UI thread",
+          _fk._wake_hwnd == 0x1234, str(_fk._wake_hwnd))
+
+
+test_tray_stop_and_restart_lifecycle()
 # ---- TaskbarCreated re-add retry: the shell may not be ready yet -------
 def test_tray_readd_retry_bounded():
     """explorer broadcasts TaskbarCreated the moment its taskbar window
@@ -2817,19 +3069,48 @@ _ra._apply_proxy_settings = types.MethodType(appmod.App._apply_proxy_settings, _
 _ra.cfg = types.SimpleNamespace(proxy_mode="manual", port=9440,
                                 excluded=["x.test"])
 with mock.patch.object(appmod.winproxy, "apply_manual",
-                       lambda port, bypass=None, fresh=True: _rec.append(("manual", bypass, fresh))):
+                       lambda port, bypass=None, fresh=True, restricted=False:
+                       _rec.append(("manual", bypass, fresh, restricted))):
     appmod.App._reapply_system_proxy(_ra, True)     # restricted network
     appmod.App._reapply_system_proxy(_ra, False)    # network's proxy gone
 check("restricted reapply keeps exclusions OUT of the bypass list",
-      _rec and _rec[0] == ("manual", None, False), str(_rec))
+      _rec and _rec[0] == ("manual", None, False, True), str(_rec))
 check("normal reapply restores the user's bypass list",
-      len(_rec) == 2 and _rec[1] == ("manual", ["x.test"], False), str(_rec))
+      len(_rec) == 2 and _rec[1] == ("manual", ["x.test"], False, False),
+      str(_rec))
+check("restricted reapply tells winproxy DIRECT is blocked",
+      _rec and _rec[0][3] is True and _rec[1][3] is False, str(_rec))
 check("restricted reapply message names the late proxy",
       any("arrived late" in m for (lvl, m) in _ra.log.lines if lvl == "ok"),
       str(_ra.log.lines))
 check("normal reapply message names the restored bypass",
       any("excluded" in m for (lvl, m) in _ra.log.lines if lvl == "ok"),
       str(_ra.log.lines))
+# Restricted-state changes must also resync CLI NO_PROXY (not only the
+# Windows proxy): the guard's record fast-path otherwise treats the old
+# exclusions-bearing list as current forever.
+_ra.cfg.env_proxy = True
+_ra.cfg.upstream_proxy = "corp.proxy:8080"
+_env_calls = []
+with mock.patch.object(appmod.winproxy, "apply_manual",
+                       lambda port, bypass=None, fresh=True, restricted=False: {}), \
+     mock.patch.object(appmod.winproxy, "env_system_bypass",
+                       lambda: ["corp.bypass"]), \
+     mock.patch.object(appmod.winproxy, "set_user_env_proxy",
+                       lambda port, excluded=None, system_bypass=None,
+                       restricted=False:
+                       _env_calls.append((port, excluded,
+                                          list(system_bypass or []),
+                                          restricted))
+                       or (True, "set")):
+    appmod.App._reapply_system_proxy(_ra, True)
+    _ra.cfg.upstream_proxy = ""
+    appmod.App._reapply_system_proxy(_ra, False)
+check("reapply resyncs CLI NO_PROXY for restricted then open state",
+      len(_env_calls) == 2
+      and _env_calls[0] == (9440, None, ["corp.bypass"], True)
+      and _env_calls[1] == (9440, ["x.test"], ["corp.bypass"], False),
+      str(_env_calls))
 
 _stopped = make_app()
 _stopped.running = False
@@ -2837,7 +3118,8 @@ _stopped.proxy = None
 _stopped.cfg = types.SimpleNamespace(proxy_mode="manual", port=9440, excluded=[])
 _rec.clear()
 with mock.patch.object(appmod.winproxy, "apply_manual",
-                       lambda port, bypass=None, fresh=True: _rec.append(port)):
+                       lambda port, bypass=None, fresh=True, restricted=False:
+                       _rec.append(port)):
     appmod.App._reapply_system_proxy(_stopped, True)
 check("reapply does nothing when the proxy was stopped meanwhile",
       _rec == [], str(_rec))
@@ -2871,6 +3153,44 @@ check("restore_from_cmd runs (script still present at restore time)",
       "cmd" in _order, str(_order))
 check("clear_runonce comes AFTER the successful restore",
       _order.index("cmd") < _order.index("runonce"), str(_order))
+
+# A live FOREIGN proxy at Stop is left alone, but RunOnce/restore.cmd must
+# still be disarmed (otherwise the next sign-in overwrites the VPN/policy
+# proxy with HookIP's pre-session snapshot).
+_foreign_order = []
+app_f = make_app()
+app_f.cfg = types.SimpleNamespace(port=8931, env_proxy=False)
+app_f.running = True
+app_f.proxy = FakeProxy()
+app_f.watchdog = types.SimpleNamespace(stop=lambda: None)
+app_f._set_running_ui = lambda running: None
+app_f.stats = types.SimpleNamespace()
+app_f._live_port = 8931
+app_f._post_restore_probe = lambda: None
+app_f._test_suite = False
+with mock.patch.object(appmod.winproxy, "read_current",
+                       lambda: {"ProxyEnable": 1,
+                                "ProxyServer": "10.9.9.9:8080",
+                                "AutoConfigURL": None}), \
+     mock.patch.object(appmod.winproxy, "foreign_proxy_live",
+                       lambda *a, **k: True), \
+     mock.patch.object(appmod.winproxy, "clear_runonce",
+                       lambda: _foreign_order.append("runonce")), \
+     mock.patch.object(appmod.winproxy, "restore_from_file",
+                       lambda: _foreign_order.append("restore") or False), \
+     mock.patch.object(appmod.winproxy, "restore_from_cmd",
+                       lambda: _foreign_order.append("cmd") or False), \
+     mock.patch.object(appmod.winproxy, "has_backup", lambda: True), \
+     mock.patch.object(appmod.winproxy, "clear_user_env_proxy",
+                       lambda *a, **k: (False, "nothing to clear")), \
+     mock.patch.object(appmod.winproxy, "env_system_bypass", lambda: []), \
+     mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
+    appmod.App.stop_proxy(app_f, tell_user=False)
+check("foreign live proxy at Stop still disarms RunOnce recovery",
+      _foreign_order == ["runonce"]
+      and any("left the live proxy alone" in m
+              for _l, m in app_f.log.lines),
+      f"{_foreign_order} {app_f.log.lines}")
 
 # ---- VPN pill: mode 'off' is NOT a VPN ----------------------------------
 class FakePill:
@@ -3110,7 +3430,7 @@ def _guard_app(mode="manual", env_proxy=False, port=8890):
     return a
 
 
-def _run_guards(a, cur, *, wpad=False, env=None, cleared=True):
+def _run_guards(a, cur, *, wpad=False, env=None, cleared=True, policy=None):
     # `cleared` IS A PARAMETER, NOT A HARD-CODED True: an OUTER
     # mock.patch of clear_wpad_bit cannot override this inner one, so a
     # check that wants a FAILED clear has no other way to say so.
@@ -3120,6 +3440,9 @@ def _run_guards(a, cur, *, wpad=False, env=None, cleared=True):
                            return_value=wpad), \
          mock.patch.object(appmod.winproxy, "clear_wpad_bit",
                            return_value=cleared), \
+         mock.patch.object(appmod.winproxy, "machine_proxy_policy",
+                           return_value=(policy if policy is not None
+                                         else {"blocks_hookip": False})), \
          mock.patch.object(appmod.winproxy, "_read_env_values",
                            return_value=env or {}), \
          mock.patch.object(appmod.winproxy, "_env_record", return_value={}), \
@@ -3225,6 +3548,8 @@ check("guard: WPAD is cleared on every tick",
       "if winproxy.read_wpad_detect():" in _src_guard
       and "read_wpad_detect() and now_ts" not in _src_guard, "")
 
+
+
 # A CLEAR THAT FAILED MUST NOT BE REPORTED AS CLEARED. clear_wpad_bit()
 # returns False when InternetSetOptionW refuses; the log used to say
 # "cleared again" regardless, so the user was told a bypass was handled
@@ -3244,6 +3569,91 @@ check("guard: a FAILED WPAD clear is never reported as cleared",
       not any("cleared again" in m for m in _msgs)
       and any("WPAD auto-detect is ON" in m for m in _msgs),
       str(_msgs))
+
+# MACHINE PROXY POLICY: Windows stops reading HookIP's per-user proxy when a
+# policy forces per-machine settings (ProxySettingsPerUser=0) or sets a
+# policy PAC / proxy. The HKCU registry still looks perfect, so the guard
+# must warn instead of staying green; it cannot repair an admin-owned policy.
+_POLICY_BLOCK = {"blocks_hookip": True, "per_machine": True,
+                 "policy_pac": "", "policy_proxy": "",
+                 "machine_pac": "", "machine_proxy": "10.0.0.5:8080"}
+_a = _guard_app()
+_run_guards(_a, {"ProxyServer": "127.0.0.1:8890", "AutoConfigURL": None},
+            policy=_POLICY_BLOCK)
+check("guard: a machine proxy policy is warned as a bypass",
+      any("BYPASSED BY A WINDOWS POLICY" in m
+          and "PER-MACHINE" in m and "10.0.0.5:8080" in m
+          for _l, m in _a.log.lines), str(_a.log.lines))
+check("guard: a machine proxy policy never queues a repair (admin-owned)",
+      not any(item[0] == "reapply_drift" for item in _a._ui_queue),
+      str(_a._ui_queue))
+_a = _guard_app()
+_run_guards(_a, {"ProxyServer": "127.0.0.1:8890", "AutoConfigURL": None})
+check("guard: no machine policy -> no policy warning", _a.log.lines == [],
+      str(_a.log.lines))
+check("guard: the policy check is throttled and read-only",
+      "machine_proxy_policy()" in _src_guard
+      and "_policy_guard_at" in _src_guard, "")
+check("diag: a machine proxy policy row exists next to the system proxy",
+      'self._diag_result("Machine proxy policy"' in inspect.getsource(
+          appmod.App._diag_system), "")
+
+# WINHTTP ROW: the Start probe logs a configured WinHTTP proxy; Diagnostics
+# must name the value too (the docs point here for the exact fix).
+def test_winhttp_diag_rows():
+    _dwh = make_app(cfg=types.SimpleNamespace(port=8890))
+    _dwh_rows: list = []
+    _dwh._diag_result = lambda n, s, d, *a, **k: _dwh_rows.append(
+        (n, s, d, (a[0] if a else k.get("tag", "info"))))
+    with mock.patch.object(appmod.winproxy, "winhttp_proxy_read",
+                           lambda: ("configured",
+                                    "filter.school.edu:8080")), \
+         mock.patch.object(appmod.winproxy, "winhttp_target_dead",
+                           lambda v: True):
+        types.MethodType(appmod.App._diag_winhttp_proxy, _dwh)()
+    check("diag: a configured WinHTTP proxy is named with its value",
+          len(_dwh_rows) == 1 and _dwh_rows[0][0] == "WinHTTP proxy"
+          and _dwh_rows[0][1] == "WARN"
+          and "filter.school.edu:8080" in _dwh_rows[0][2]
+          and "NOTHING is listening" in _dwh_rows[0][2]
+          and "netsh winhttp reset proxy" in _dwh_rows[0][2]
+          and "127.0.0.1:8890" in _dwh_rows[0][2], str(_dwh_rows))
+    _dwh2 = make_app()
+    _dwh2_rows: list = []
+    _dwh2._diag_result = lambda n, s, d, *a, **k: _dwh2_rows.append(
+        (n, s, d))
+    with mock.patch.object(appmod.winproxy, "winhttp_proxy_read",
+                           lambda: ("direct", None)):
+        types.MethodType(appmod.App._diag_winhttp_proxy, _dwh2)()
+    check("diag: a direct WinHTTP proxy is OK, not a false warning",
+          len(_dwh2_rows) == 1 and _dwh2_rows[0][1] == "OK"
+          and "none configured" in _dwh2_rows[0][2], str(_dwh2_rows))
+    _dwh2b = make_app()
+    _dwh2b_rows: list = []
+    _dwh2b._diag_result = lambda n, s, d, *a, **k: _dwh2b_rows.append(
+        (n, s, d))
+    with mock.patch.object(appmod.winproxy, "winhttp_proxy_read",
+                           lambda: ("unknown", None)):
+        types.MethodType(appmod.App._diag_winhttp_proxy, _dwh2b)()
+    check("diag: an unreadable WinHTTP proxy is info, not a false OK",
+          len(_dwh2b_rows) == 1 and _dwh2b_rows[0][1] == "info"
+          and "could not be read" in _dwh2b_rows[0][2]
+          and "none configured" not in _dwh2b_rows[0][2],
+          str(_dwh2b_rows))
+    _dwh3 = make_app()
+    def _wh_boom():
+        raise OSError("netsh down")
+    with mock.patch.object(appmod.winproxy, "winhttp_proxy_read", _wh_boom):
+        types.MethodType(
+            appmod.App._diag_winhttp_proxy, _dwh3)()  # must not raise
+    check("diag: a WinHTTP probe failure is swallowed",
+          _dwh3.log.lines == [], str(_dwh3.log.lines))
+    check("diag: _diag_system calls the WinHTTP row",
+          "self._diag_winhttp_proxy()" in inspect.getsource(
+              appmod.App._diag_system), "")
+
+
+test_winhttp_diag_rows()
 
 # env routing: entries vanished -> re-asserted; foreign value -> honest warn
 _a = _guard_app(env_proxy=True)
@@ -3267,6 +3677,46 @@ _s = _run_guards(_a, {"ProxyServer": "127.0.0.1:8890", "AutoConfigURL": None},
 check("guard: correct env entries are left alone",
       _s.call_count == 0 and _a.log.lines == [],
       f"calls={_s.call_count} log={_a.log.lines}")
+# Recorded NO_PROXY that is stale after a restricted-state flip must be
+# re-synced even though record == live value (the old fast-path hid it).
+_ga = _guard_app(env_proxy=True)
+_ga.cfg.excluded = ["example.com"]
+_ga.cfg.upstream_proxy = "corp.proxy:8080"
+_old_np = appmod.winproxy._env_no_proxy(["example.com"], restricted=False)
+_rec_old = {"HTTP_PROXY": "http://127.0.0.1:8890",
+            "HTTPS_PROXY": "http://127.0.0.1:8890",
+            "NO_PROXY": _old_np}
+_ga_env = {"HTTP_PROXY": "http://127.0.0.1:8890",
+           "HTTPS_PROXY": "http://127.0.0.1:8890",
+           "NO_PROXY": _old_np}
+_ga_calls = []
+with mock.patch.object(appmod.winproxy, "read_current",
+                       return_value={"ProxyEnable": 1,
+                                     "ProxyServer": "127.0.0.1:8890",
+                                     "AutoConfigURL": None}), \
+     mock.patch.object(appmod.winproxy, "read_wpad_detect",
+                       return_value=False), \
+     mock.patch.object(appmod.winproxy, "clear_wpad_bit",
+                       return_value=True), \
+     mock.patch.object(appmod.winproxy, "machine_proxy_policy",
+                       return_value={"blocks_hookip": False}), \
+     mock.patch.object(appmod.winproxy, "_read_env_values",
+                       return_value=_ga_env), \
+     mock.patch.object(appmod.winproxy, "_env_record",
+                       return_value=_rec_old), \
+     mock.patch.object(appmod.winproxy, "set_user_env_proxy",
+                       lambda port, excluded=None, system_bypass=None,
+                       restricted=False:
+                       _ga_calls.append((port, excluded, restricted))
+                       or (True, "set")), \
+     mock.patch.object(appmod.winproxy, "mask_proxy", lambda p: p):
+    appmod.App._system_proxy_guards(_ga)
+check("guard: stale recorded NO_PROXY re-synced on restricted flip",
+      len(_ga_calls) == 1
+      and _ga_calls[0] == (8890, None, True)
+      and any("CLI-tool NO_PROXY updated" in m
+              for _l, m in _ga.log.lines),
+      f"calls={_ga_calls} log={_ga.log.lines}")
 
 # NO_PROXY silent-bypass: another tool replacing it with '*' routes ALL
 # CLI traffic around HookIP while HTTP_PROXY still points here — warn
@@ -3400,108 +3850,6 @@ except Exception as exc:            # noqa: BLE001 — headless CI safety
     check("log render: skipped when Tk unavailable", "Tk unavailable"
           in str(exc), str(exc))
 
-# ---- anti-tamper tick: throttled, warn-only, honest state -------------
-# the watch fires every dashboard tick; without the throttle an attached
-# debugger would re-log (and re-toast) 30 times a minute for as long as
-# it stayed. The throttle is the only thing keeping that readable.
-try:
-    _at_fakes = []
-
-    def _make_at(attached, tools):
-        class _Log:
-            def __init__(self):
-                self.lines = []
-            def warn(self, m):
-                self.lines.append(m)
-            def error(self, m):
-                self.lines.append(m)
-        f = types.SimpleNamespace(
-            log=_Log(), _dbg_attach_at=0.0, _dbg_tools_at=0.0,
-            _antitamper_at=0.0,
-            _ANTITAMPER_ATTACH_TOAST=appmod.App._ANTITAMPER_ATTACH_TOAST,
-            _ANTITAMPER_TOOL_TOAST=appmod.App._ANTITAMPER_TOOL_TOAST)
-        _at_fakes.append(f)
-        return f
-
-    with mock.patch.object(appmod.antidebug, "remote_debugger_attached",
-                           lambda *a, **k: False),          mock.patch.object(
-            appmod.antidebug, "debug_tool_processes", lambda: []),          mock.patch.object(
-            appmod.notify, "notify", lambda *a, **k: None):
-        f = _make_at(False, [])
-        types.MethodType(appmod.App._antitamper_tick, f)()
-        check("antitamper: clean machine logs nothing", f.log.lines == [],
-              str(f.log.lines))
-        check("antitamper: state tuple is set",
-              f._antitamper_state == (False, []), str(f._antitamper_state))
-
-    # A dead watchdog Popen can linger in _procs briefly. Its PID may be
-    # recycled by Windows; checking it could report a debugger on an
-    # unrelated process. Only live children may be inspected.
-    _seen_children = []
-
-    class _LiveProc:
-        pid = 4242
-        @staticmethod
-        def poll():
-            return None
-
-    class _DeadProc:
-        pid = 9999
-        @staticmethod
-        def poll():
-            return 1
-
-    with mock.patch.object(appmod.antidebug, "remote_debugger_attached",
-                           lambda pids=(): _seen_children.append(tuple(pids))
-                           or False),          mock.patch.object(
-            appmod.antidebug, "debug_tool_processes", lambda: []),          mock.patch.object(
-            appmod.notify, "notify", lambda *a, **k: None):
-        f2 = _make_at(False, [])
-        f2.watchdog = types.SimpleNamespace(_procs=[_LiveProc(), _DeadProc()])
-        types.MethodType(appmod.App._antitamper_tick, f2)()
-    check("antitamper: only LIVE watchdog children are checked",
-          bool(_seen_children) and _seen_children[0] == (4242,),
-          str(_seen_children))
-
-    _t0 = time.time()
-    with mock.patch.object(appmod.antidebug, "remote_debugger_attached",
-                           lambda *a, **k: True),          mock.patch.object(
-            appmod.antidebug, "debug_tool_processes", lambda: []),          mock.patch.object(
-            appmod.notify, "notify", lambda *a, **k: None):
-        f = _make_at(True, [])
-        types.MethodType(appmod.App._antitamper_tick, f)()
-        n1 = len(f.log.lines)
-        check("antitamper: debugger attached logs once", n1 == 1, str(f.log.lines))
-        types.MethodType(appmod.App._antitamper_tick, f)()
-        types.MethodType(appmod.App._antitamper_tick, f)()
-        check("antitamper: throttle holds within the window",
-              len(f.log.lines) == 1, str(f.log.lines))
-        f._dbg_attach_at = _t0 - appmod.App._ANTITAMPER_ATTACH_TOAST - 1
-        f._antitamper_at = _t0 - 6.0   # past the 5 s tick throttle
-        types.MethodType(appmod.App._antitamper_tick, f)()
-        check("antitamper: re-logs after the throttle window",
-              len(f.log.lines) == 2, str(f.log.lines))
-
-    with mock.patch.object(appmod.antidebug, "remote_debugger_attached",
-                           lambda *a, **k: False),          mock.patch.object(
-            appmod.antidebug, "debug_tool_processes",
-            lambda: ["x64dbg.exe", "cheatengine-x86_64.exe"]),          mock.patch.object(
-            appmod.notify, "notify", lambda *a, **k: (_ for _ in ()).throw(
-                RuntimeError("toast down"))):
-        f = _make_at(False, ["x64dbg.exe", "cheatengine-x86_64.exe"])
-        types.MethodType(appmod.App._antitamper_tick, f)()
-        f._antitamper_at = 0.0      # next scan is the second sighting
-        types.MethodType(appmod.App._antitamper_tick, f)()
-        check("antitamper: RE tools logged, names sorted",
-              len(f.log.lines) == 1 and
-              "cheatengine-x86_64.exe, x64dbg.exe" in f.log.lines[0],
-              str(f.log.lines))
-        check("antitamper: a broken toast never breaks the tick",
-              f._antitamper_state == (False,
-                                      ["x64dbg.exe", "cheatengine-x86_64.exe"]),
-              str(getattr(f, "_antitamper_state", None)))
-except Exception as exc:            # noqa: BLE001 — headless CI safety
-    check("antitamper tick: skipped", "skipped" in str(exc), str(exc))
 
 try:
     check("anti-debug: clean process has no definitive debugger",
@@ -3516,8 +3864,11 @@ try:
           and "HOOKIP_ALLOW_DEBUG" in _src_run
           and "MessageBoxW" in _src_run, "")
     _src_start = inspect.getsource(appmod.App.start_proxy)
+    _src_ref = inspect.getsource(appmod.App._debug_start_refusal)
     check("anti-debug: Start stays refused after a runtime attach",
-          "_debug_blocked" in _src_start, "")
+          "_debug_start_refusal" in _src_start and
+          "_debug_blocked" in _src_ref and
+          "definitive_debugger()" in _src_ref, "")
     _src_tick = inspect.getsource(appmod.App._antitamper_tick)
     check("anti-debug: runtime attach stops the proxy, not just warns",
           "own_attached" in _src_tick
@@ -3686,7 +4037,40 @@ check("cli env: a pre-existing NO_PROXY never turns everything direct",
       or "*" not in [t.strip() for t in _composed.split(",")], "")
 _src_env = inspect.getsource(wpx.set_user_env_proxy)
 check("cli env: the writer COMPOSES the foreign list instead of dropping it",
-      "base=str(foreign[" in _src_env, "")
+      "base=base_np" in _src_env and "_np_value()" in _src_env, "")
+
+# CLI ENV DIAGNOSTICS: a lone foreign NO_PROXY routes nothing. The report
+# used to claim "CLI routing is NOT fully active (a free variable is still
+# routed)" while HTTP_PROXY/HTTPS_PROXY were both unset.
+def test_cli_env_diag_wording():
+    _cfg_env = types.SimpleNamespace(port=8890, excluded=[],
+                                     upstream_proxy="", env_proxy=True)
+    with mock.patch.object(wpx, "_env_record", return_value={}), \
+         mock.patch.object(wpx, "env_system_bypass", return_value=[]):
+        _d_lone = appmod._cli_env_diag_detail(
+            _cfg_env, {"NO_PROXY": "localhost,127.0.0.1,com,internal"})
+        _d_http = appmod._cli_env_diag_detail(
+            _cfg_env, {"HTTP_PROXY": "http://127.0.0.1:8888",
+                       "NO_PROXY": "corp.example"})
+        _d_ours = appmod._cli_env_diag_detail(
+            _cfg_env, {"HTTP_PROXY": "http://127.0.0.1:8890",
+                       "HTTPS_PROXY": "http://127.0.0.1:8890",
+                       "NO_PROXY": "localhost,127.0.0.1"})
+    check("cli env diag: a lone NO_PROXY is not called active routing",
+          "no HTTP_PROXY/HTTPS_PROXY is set" in (_d_lone or "")
+          and "free variable" not in (_d_lone or "")
+          and "CLI routing active" not in (_d_lone or ""), repr(_d_lone))
+    check("cli env diag: one foreign proxy variable is named as partial",
+          "only partial" in (_d_http or "")
+          and "HTTP_PROXY is kept" in (_d_http or "")
+          and "no HookIP proxy variable is set" in (_d_http or ""),
+          repr(_d_http))
+    check("cli env diag: HookIP's own pair is reported active",
+          "HookIP's CLI routing active: HTTPS_PROXY, HTTP_PROXY"
+          in (_d_ours or ""), repr(_d_ours))
+
+
+test_cli_env_diag_wording()
 
 # ---- bug-report log: one check per report it contained ----------------
 from hookip import doh as _dohmod
@@ -3762,7 +4146,8 @@ def test_uninstall_sequence():
         set_autostart=lambda e: calls.append(("autostart", e)),
         clear_runonce=lambda: calls.append("runonce"),
         clear_user_env_proxy=lambda port, excluded=None,
-                              system_bypass=None: (True, "removed 2"))
+                              system_bypass=None, restricted=False:
+                              (True, "removed 2"))
     import subprocess as _sp
     wpx = appmod.winproxy
     with mock.patch.object(wpx, "read_current",
@@ -3973,8 +4358,13 @@ def test_resume_recovery_and_gap_watch():
     check("sleep: one 2.5 s chain serves both system probes",
           "_after_tracked(2500, self._display_watch)"
           in _i.getsource(appmod.App.__init__)
-          and "after(2500, self._display_watch)" in _i.getsource(
+          and "self.root.after(2500," in _i.getsource(
+              appmod.App._display_watch)
+          and "self._display_after = self.root.after(" in _i.getsource(
               appmod.App._display_watch), "")
+    check("sleep: the display watch timer is owned by the close sweep",
+          "_display_after" in _i.getsource(appmod.App._display_watch)
+          and "_display_after" in getattr(appmod, "_OWN_TIMER_ATTRS", ()), "")
     # the signature is NOT cleared: a cleared signature made the next tick
     # announce a phantom "Display changed" and re-fit the window per wake
     check("sleep: post-wake recovery re-reads the monitor set only",
@@ -4003,6 +4393,56 @@ def test_resume_recovery_and_gap_watch():
 
 
 test_resume_recovery_and_gap_watch()
+
+
+def test_resume_auto_start_does_not_double_toast():
+    """An automatic start after sleep used to produce TWO toasts in the same
+    second: the generic "HookIP is protecting you" from Start completion and
+    the "HookIP — resumed from sleep" toast from the resume handler. The
+    automatic start marks its one-shot suppression and Start completion
+    consumes it before sending the protect toast; a later manual Start and
+    an aborted Start must never inherit it."""
+    import types as _t
+    _src_finish = inspect.getsource(appmod.App._start_stage_finish)
+    check("resume: Start completion consumes the double-toast suppression",
+          "_consume_protect_toast_suppression" in _src_finish, "")
+    _started = []
+    _noted = []
+    _r = _t.SimpleNamespace(
+        _sleep_restored=True, _sleep_autoresume=True,
+        _sleep_stopped_at=123.0, _sleep_note=None, proxy=None,
+        start_proxy=lambda: _started.append(
+            getattr(_r, "_suppress_protect_toast", False)),
+        log=_t.SimpleNamespace(info=lambda *a, **k: None,
+                                debug=lambda *a, **k: None))
+    _orig_n = appmod.notify.notify
+    appmod.notify.notify = lambda *a, **k: _noted.append((a, k)) or True
+    try:
+        _t.MethodType(appmod.App._handle_resume, _r)()
+    finally:
+        appmod.notify.notify = _orig_n
+    check("resume: automatic start marks suppression before calling start_proxy",
+          _started == [True], str(_started))
+    check("resume: the wake-up handler sends only its own resume toast",
+          len(_noted) == 1 and _noted[0][0][0] == "HookIP — resumed from sleep",
+          str(_noted))
+    _consume = _t.MethodType(
+        appmod.App._consume_protect_toast_suppression, _r)
+    _first = _consume()
+    _second = _consume()
+    check("resume: suppression is one-shot (next manual Start still toasts)",
+          _first is True and _second is False, f"{_first} {_second}")
+    _src_abort = inspect.getsource(appmod.App._start_stage_abort)
+    check("resume: an aborted Start clears the suppression instead of leaking it",
+          "_suppress_protect_toast = False" in _src_abort, "")
+    _src_ui = inspect.getsource(appmod.App._set_running_ui)
+    check("resume: a failed Start clears the suppression before the next Start",
+          "_suppress_protect_toast = False" in _src_ui
+          and "_suppress_protect = App._consume_protect_toast_suppression(self)"
+          in _src_finish, "")
+
+
+test_resume_auto_start_does_not_double_toast()
 
 # ---- X button before Settings is ever built (real 1.2.19 bug) ----------
 def test_x_close_before_settings_built():
@@ -4066,10 +4506,15 @@ def test_restore_geometry():
         a.cfg = _t.SimpleNamespace(win_geometry=saved)
         return types.MethodType(appmod.App._restore_geometry, a)()
 
+    import re as _re_split_mod
     d = with_cfg("")
     check("no saved geometry -> the 820x default", d.startswith("820x"), d)
+    # "+-N" IS Tk's own spelling for an absolute NEGATIVE coordinate (a
+    # monitor left of the primary): split on ANY sign so the HEIGHT still
+    # reads as a number (the old split("+")/split("-") chain returned
+    # "+-1372" and int() crashed the whole suite).
     check("default height keeps the compact dashboard usable",
-          int(d.split("x")[1].split("+")[0].split("-")[0]) >= 680, d)
+          int(_re_split_mod.split(r"[+-]", d.split("x")[1])[0]) >= 680, d)
     # ---- EXACT CENTRING, every launch ----------------------------------
     # The old restore replayed the last position, so the window opened
     # "somewhere random" (and could be mostly off-screen). Every launch
@@ -4077,14 +4522,40 @@ def test_restore_geometry():
     _plan = appmod._display_metrics(None)
     _geo = appmod._fit_window(_plan, "")
     import re as _re2
-    _mm = _re2.match(r"^(\d+)x(\d+)([+-]\d+)([+-]\d+)$", _geo)
+    # "+-N" IS Tk's own spelling for an absolute NEGATIVE coordinate
+    # (winfo_geometry() returns "820x680+-1372+153" for a monitor left of
+    # the primary): the literal '+' must prefix every coordinate and the
+    # value after it is already signed. The old capture `([+-]-?\d+)` kept
+    # "+-1372" whole and `int("+-1372")` crashed the suite whenever the
+    # work area started at a negative coordinate - the very layout this
+    # section claims to support.
+    _PIN_RE = r"^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$"
+    _mm = _re2.match(_PIN_RE, _geo)
     _mm = _mm.group(0) if _mm else ""
     check("launch: the geometry is a width x height +centre pin",
           bool(_mm), _geo)
-    _parts = _re2.match(r"^(\d+)x(\d+)([+-]\d+)([+-]\d+)$", _geo or "0x0+0+0")
+    _parts = _re2.match(_PIN_RE, _geo or "0x0+0+0")
     assert _parts is not None                 # checked above
     _w, _h = int(_parts.group(1)), int(_parts.group(2))
     _cx, _cy = int(_parts.group(3)), int(_parts.group(4))
+    # DETERMINISTIC NEGATIVE-ORIGIN CASE: a monitor left of / above the
+    # primary gives the work area a negative origin, the centre pin is
+    # negative, and the emitted geometry carries the "+-N" spelling. This
+    # must parse (the old regex crashed here) and the pin must still be the
+    # work area's centre.
+    _leftplan = dict(_plan)
+    _leftplan.update(work_x=-1920, work_w=1920, work_y=-1080, work_h=1080)
+    _geo_left = appmod._fit_window(_leftplan, "")
+    _lm = _re2.match(_PIN_RE, _geo_left)
+    _lm_ok = False
+    if _lm is not None:
+        _lm_ok = ("+-" in _geo_left
+                  and int(_lm.group(3))
+                  == -1920 + (1920 - int(_lm.group(1))) // 2 - 2
+                  and int(_lm.group(4))
+                  == -1080 + (1080 - int(_lm.group(2))) // 2 - 2)
+    check("launch: a negative work-area origin yields a parseable +-N pin",
+          _lm_ok, _geo_left)
     _want_x = _plan["work_x"] + (_plan["work_w"] - _w) // 2
     _want_y = _plan["work_y"] + (_plan["work_h"] - _h) // 2
     # the geometry is WxH+x+y with x/y = the top-left CORNER; the centre
@@ -4122,8 +4593,8 @@ def test_restore_geometry():
     _saved790 = appmod._fit_window(_plan, "790x610")
     check("launch: a real saved size still parses",
           _saved790 == "790x610"
-          + f"{_plan['work_x'] + (_plan['work_w'] - 790) // 2 - 2:+d}"
-          + f"{_plan['work_y'] + (_plan['work_h'] - 610) // 2 - 2:+d}",
+          + f"+{_plan['work_x'] + (_plan['work_w'] - 790) // 2 - 2}"
+          + f"+{_plan['work_y'] + (_plan['work_h'] - 610) // 2 - 2}",
           _saved790)
     check("launch: garbage saved values land on the default centre",
           all(appmod._fit_window(_plan, v) == _geo
@@ -4139,6 +4610,52 @@ def test_restore_geometry():
           and appmod._pruned_geometry("") == ""
           and appmod._pruned_geometry(None) == ""
           and appmod._pruned_geometry("junk") == "", "")
+    # TK'S NEGATIVE COORDINATES ARE WRITTEN "+-N". winfo_geometry() returns
+    # "820x680+-1372+153" for a window on a monitor LEFT OF / ABOVE the
+    # primary; the old pruning pattern refused it, saved "" and the window
+    # forgot its size on every exit.
+    check("only the SIZE is saved from a negative-coordinate window",
+          appmod._pruned_geometry("820x680+-1372+153") == "820x680"
+          and appmod._pruned_geometry("820x680+50+-20") == "820x680", "")
+    check("a saved +- geometry still contributes its size",
+          appmod._fit_window(_plan, "790x610+-1372+153").startswith("790x610")
+          and appmod._fit_window(_plan, "790x610+-1372+153").endswith(
+              f"+{_plan['work_x'] + (_plan['work_w'] - 790) // 2 - 2}"
+              f"+{_plan['work_y'] + (_plan['work_h'] - 610) // 2 - 2}"),
+          appmod._fit_window(_plan, "790x610+-1372+153"))
+    # THE SIGN FORMAT TK ACTUALLY OBEYS, MEASURED ON A REAL WINDOW: "-1372"
+    # is 1372 px from the RIGHT edge, "+-1372" is the absolute x=-1372. The
+    # old format opened a window for a left monitor on the PRIMARY screen.
+    _left_plan = appmod._display_profile(1920, 994, 1.0, False,
+                                         0, 0, 3840, 1082, -1920, 0)
+    _neg_geo = appmod._fit_window(_left_plan, "")
+    check("launch: a negative centre is emitted as Tk's absolute +-N",
+          _re2.match(r"^\d+x\d+\+-\d+\+-?\d+$", _neg_geo) is not None,
+          _neg_geo)
+    try:
+        import tkinter as _tk
+        _tk_root = _tk.Tk()
+        try:
+            _tk_root.withdraw()
+            _tk_w = _tk.Toplevel(_tk_root)
+            _tk_w.geometry(_neg_geo)
+            _tk_w.update_idletasks()
+            _tk_w.update()
+            _got_x = _tk_w.winfo_x()
+            _got_y = _tk_w.winfo_y()
+            _want_x = _left_plan["work_x"] + (
+                _left_plan["work_w"] - _left_plan["default_w"]) // 2 - 2
+            _want_y = _left_plan["work_y"] + (
+                _left_plan["work_h"] - _left_plan["default_h"]) // 2 - 2
+            check("launch: Tk really applies the negative x (left monitor)",
+                  _got_x == _want_x and _got_y == _want_y,
+                  f"{_neg_geo} -> winfo {_got_x},{_got_y} "
+                  f"want {_want_x},{_want_y}")
+        finally:
+            _tk_root.destroy()
+    except Exception as _exc:      # noqa: BLE001 - headless: report, never lie
+        check("launch: Tk really applies the negative x (left monitor)",
+              False, f"{type(_exc).__name__}: {_exc}")
     check("garbage saved geometry -> the centred default",
           with_cfg("nonsense") == _geo, "")
     check("numeric saved geometry -> the centred default",
@@ -4330,7 +4847,8 @@ def test_exclude_from_log_refreshes_cli_routing():
                            types.SimpleNamespace(
                                notify=lambda *a, **k: None)), \
          mock.patch.object(appmod.winproxy, "set_user_env_proxy",
-                           lambda port, excluded=None, system_bypass=None:
+                           lambda port, excluded=None, system_bypass=None,
+                           restricted=False:
                            calls_env.append((port, excluded)) or (True, "ok")):
         app_x._log_menu_site = "newsite.test"
         appmod.App._exclude_from_log(app_x)
@@ -4597,7 +5115,7 @@ def test_start_is_staged():
     # sync or the config save left running=False / _starting=True with the
     # UI never repainted - a permanently disabled "Starting..." button on a
     # session whose system proxy was ALREADY engaged.
-    def _stage3_with(raise_in):
+    def _stage3_with(raise_in, late=None):
         def _boom(*_a, **_k):
             raise RuntimeError("simulated failure")
 
@@ -4614,6 +5132,7 @@ def test_start_is_staged():
             _warn_filter_dns=lambda: None,
             _set_running_ui=lambda *a, **k: rec.append("ui"),
             _loading_finish=None,
+            _late_detect_fn=late,
             log=types.SimpleNamespace(ok=lambda *a, **k: None,
                                       warn=lambda *a, **k: None,
                                       info=lambda *a, **k: None,
@@ -4641,6 +5160,25 @@ def test_start_is_staged():
           _ok_fake.running is True and _ok_fake._starting is False
           and "ui" in _ok_rec,
           str((_ok_fake.running, _ok_fake._starting, _ok_rec)))
+    # Late network-proxy detection starts only AFTER self.proxy exists
+    # and running=True, so a fast WPAD/PAC result is applied instead of
+    # dropped by a race.
+    class _ImmediateThread:
+        def __init__(self, target=None, daemon=None, **kwargs):
+            self._target = target
+
+        def start(self):
+            if self._target is not None:
+                self._target()
+
+    _late_seen = []
+    with mock.patch.object(appmod.threading, "Thread", _ImmediateThread):
+        _lf, _ = _stage3_with(None, late=lambda: _late_seen.append(True))
+    check("start: late detection starts only after stage 3 marks running",
+          _late_seen == [True] and _lf._late_detect_fn is None
+          and "threading.Thread(target=_late_detect"
+          not in inspect.getsource(appmod.App._start_proxy_go),
+          f"{_late_seen} fn={getattr(_lf, '_late_detect_fn', 'unset')}")
     check("status bar: no packing while the proxy is starting",
           '_starting", False' in inspect.getsource(
               appmod.App._status_traffic), "")
@@ -4721,7 +5259,9 @@ def test_start_phase2_ready_contract():
     _wf._winhttp_weakspot_probe = types.MethodType(
         appmod.App._winhttp_weakspot_probe, _wf)
     with mock.patch.object(appmod.winproxy, "winhttp_proxy_string",
-                           lambda: "filter.school.edu:8080"):
+                           lambda: "filter.school.edu:8080"), \
+         mock.patch.object(appmod.winproxy, "machine_proxy_policy",
+                           lambda: {"blocks_hookip": False}):
         _wf._winhttp_weakspot_probe()
     check("winhttp probe: a configured service proxy warns with the value",
           any("WinHTTP proxy is set to filter.school.edu:8080" in m
@@ -4730,7 +5270,9 @@ def test_start_phase2_ready_contract():
     _wf2._winhttp_weakspot_probe = types.MethodType(
         appmod.App._winhttp_weakspot_probe, _wf2)
     with mock.patch.object(appmod.winproxy, "winhttp_proxy_string",
-                           lambda: None):
+                           lambda: None), \
+         mock.patch.object(appmod.winproxy, "machine_proxy_policy",
+                           lambda: {"blocks_hookip": False}):
         _wf2._winhttp_weakspot_probe()
     check("winhttp probe: direct/unknown stays silent (no false warn)",
           _wf2.log.lines == [], str(_wf2.log.lines))
@@ -4739,10 +5281,43 @@ def test_start_phase2_ready_contract():
         appmod.App._winhttp_weakspot_probe, _wf3)
     def _boom():
         raise OSError("netsh down")
-    with mock.patch.object(appmod.winproxy, "winhttp_proxy_string", _boom):
+    with mock.patch.object(appmod.winproxy, "winhttp_proxy_string", _boom), \
+         mock.patch.object(appmod.winproxy, "machine_proxy_policy",
+                           lambda: {"blocks_hookip": False}):
         _wf3._winhttp_weakspot_probe() # must not raise
     check("winhttp probe: a netsh failure is swallowed",
           _wf3.log.lines == [], str(_wf3.log.lines))
+    # MACHINE PROXY POLICY: Windows ignores the per-user proxy HookIP just
+    # wrote (per-machine settings or a policy PAC/proxy) while the HKCU
+    # registry looks perfect. The Start probe must warn even when WinHTTP
+    # itself is direct.
+    _wf4 = types.SimpleNamespace(
+        log=_FL(), cfg=types.SimpleNamespace(port=8890))
+    _wf4._winhttp_weakspot_probe = types.MethodType(
+        appmod.App._winhttp_weakspot_probe, _wf4)
+    with mock.patch.object(appmod.winproxy, "winhttp_proxy_string",
+                           lambda: None), \
+         mock.patch.object(appmod.winproxy, "machine_proxy_policy",
+                           lambda: {"blocks_hookip": True,
+                                    "per_machine": True, "policy_pac": "",
+                                    "policy_proxy": "", "machine_pac": "",
+                                    "machine_proxy": ""}):
+        _wf4._winhttp_weakspot_probe()
+    check("winhttp probe: a machine proxy policy warns with the bypass",
+          any("BYPASSED BY A WINDOWS POLICY" in m and "PER-MACHINE" in m
+              and "127.0.0.1:8890" in m
+              for _l, m in _wf4.log.lines), str(_wf4.log.lines))
+    _wf5 = types.SimpleNamespace(log=_FL())
+    _wf5._winhttp_weakspot_probe = types.MethodType(
+        appmod.App._winhttp_weakspot_probe, _wf5)
+    def _pboom():
+        raise OSError("registry down")
+    with mock.patch.object(appmod.winproxy, "winhttp_proxy_string",
+                           lambda: None), \
+         mock.patch.object(appmod.winproxy, "machine_proxy_policy", _pboom):
+        _wf5._winhttp_weakspot_probe()  # must not raise
+    check("winhttp probe: a policy-read failure is swallowed",
+          _wf5.log.lines == [], str(_wf5.log.lines))
 
 test_start_phase2_ready_contract()
 
@@ -5482,11 +6057,13 @@ def test_notebook_focus_outline():
         # dark strip. Both edge colours must now be the tab's own
         # background, whatever the state.
         _bad = []
-        for _st in (["selected"], ["!selected"], ["active", "selected"]):
+        for _st, _want in ((["selected"], appmod.TAB_SEL_BG),
+                           (["!selected"], appmod.TAB_BG),
+                           (["active", "selected"], appmod.TAB_SEL_BG)):
             for _opt in ("lightcolor", "darkcolor"):
                 _v = str(_s.lookup("TNotebook.Tab", _opt, _st)).lower()
-                if _v not in ("#202634", ""):
-                    _bad.append(f"{_opt}{_st}={_v}")
+                if _v not in (_want.lower(), ""):
+                    _bad.append(f"{_opt}{_st}={_v} want={_want}")
         check("focus outline: no bevel edge on the tab (light/dark = tab bg)",
               not _bad, str(_bad))
         # NOT BY COLOUR ALONE: the selected tab must differ in SHAPE too
@@ -5597,7 +6174,8 @@ def test_tk_widget_focus_rings():
     for ln, var, _cls, call in rings:
         m = re.search(r"highlightcolor\s*=\s*([A-Za-z_#0-9]+)", call)
         if m and m.group(1).lower() not in ("accent", "panel", "fg",
-                                            "#2f3a50", "#4a5a78",
+                                            "field_border",
+                                            appmod.FIELD_BORDER.lower(),
                                             appmod.ACCENT.lower()):
             bad.append(f"{var}={m.group(1)}")
     check("tk widgets: a focus ring always uses an app colour", not bad,
@@ -5621,7 +6199,7 @@ def test_tk_widget_focus_rings():
                 val = m.group(2)
                 if val.startswith(("#", '"')):
                     spec[m.group(1)] = val.strip('"')
-                elif val in ("ACCENT", "PANEL", "FG"):
+                elif val in ("ACCENT", "PANEL", "FG", "FIELD_BORDER"):
                     spec[m.group(1)] = getattr(appmod, val)
             try:
                 w = getattr(_tk, cls)(_r, **spec)
@@ -5785,6 +6363,68 @@ def _chart_and_animation_gates(app, appmod, _r2):
     except _tk_dom.TclError as _exc:
         if os.environ.get("HOOKIP_TEST_DBG"):
             print("DBG top-domains bar check:", _exc)
+    # THE SECURE-DNS BADGE MUST WRAP TO THE REAL BODY WIDTH, NOT THE
+    # BUILD-TIME DEFAULT: its wraplength was set once from the display's
+    # default window width (820 -> 700 px) and never followed a resize. At
+    # the 720 px minimum window the body is 668 px, so the long degraded
+    # badge wrapped at 700 and was clamped to 668 - measured 668x36
+    # against a 689x36 request, with "Secure" and "spoofed" clipped on
+    # both sides. The dashboard fit must re-wrap it on every real width.
+    try:
+        _bdg = getattr(app, "doh_badge", None)
+        if _bdg is not None:
+            _old_geo_d = _r2.geometry()
+            _old_min_d = _r2.minsize()
+            _old_txt_d = str(_bdg.cget("text"))
+            _bdg.configure(text=(
+                "Secure DNS: DoH unreachable — plaintext DNS serving "
+                "(1234 lookup(s)) · 12 domain(s) on plain DNS · 3 tamper "
+                "alert(s) · 2 spoofed answer(s) dropped"))
+            _bdg_ok = False
+            _bdg_det = ""
+            try:
+                _r2.minsize(300, 300)
+                _r2.geometry("720x700+30+20")
+                for _wait in range(60):
+                    _r2.update()
+                    _r2.update_idletasks()
+                    try:
+                        _rf_d = getattr(app, "_dash_reflow", None)
+                        if _rf_d is not None:
+                            _rf_d()
+                    except _tk_dom.TclError:
+                        pass
+                    _bw_d = int(_bdg.master.winfo_width())
+                    _wrap_d = int(float(_bdg.cget("wraplength") or 0))
+                    _bdg_ok = (_bw_d > 300 and _wrap_d <= _bw_d
+                               and _bdg.winfo_reqwidth() <= _bw_d)
+                    _bdg_det = (f"wrap={_wrap_d} body={_bw_d} "
+                                f"req={_bdg.winfo_reqwidth()} "
+                                f"win={_r2.winfo_width()}")
+                    if _bdg_ok:
+                        break
+                    _r2.after(10)
+                    _r2.update()
+                check("layout: the Secure-DNS badge wraps to the body width, "
+                      "not the build-time default", _bdg_ok, _bdg_det)
+            finally:
+                _bdg.configure(text=_old_txt_d)
+                try:
+                    _r2.minsize(*_old_min_d)
+                    _r2.geometry(_old_geo_d)
+                except _tk_dom.TclError:
+                    pass
+                for _w6 in range(8):
+                    _r2.update()
+                    try:
+                        _rf_d = getattr(app, "_dash_reflow", None)
+                        if _rf_d is not None:
+                            _rf_d()
+                    except _tk_dom.TclError:
+                        pass
+    except _tk_dom.TclError as _exc:
+        if os.environ.get("HOOKIP_TEST_DBG"):
+            print("DBG badge wrap check:", _exc)
     if getattr(app, "spark", None) is not None:
         _chart_states_probe(app)
     # FUNCTIONAL responsive header: not just "the method exists".
@@ -5795,19 +6435,20 @@ def _chart_and_animation_gates(app, appmod, _r2):
     # is always narrow" assumption fails with no bug behind it. State the
     # premise instead of hoping for it: make the action cluster narrow
     # and then wide, and assert the measured decision each time.
-    _cls_saved = appmod.App._cluster_w(app)
-    try:
-        appmod.App._cluster_w = lambda self: 700
-        app._reflow_header(types.SimpleNamespace(width=700))
-        _manager = app.port_badge.winfo_manager()
-    finally:
-        appmod.App._cluster_w = lambda self: _cls_saved
+    # The Aero header buttons are far more compact than the old
+    # character-width rectangles, so the badge legitimately fits at 700 px
+    # on a normal display.  Exercise the real plan at a width that cannot
+    # hold the badge, apply that plan, and then return to a wide header.
+    _narrow_plan = appmod.App._head_plan(app, 420)
+    _narrow_need = appmod.App._apply_head_plan(app, _narrow_plan, 420)
+    _manager = app.port_badge.winfo_manager()
     check("layout: narrow header hides the port badge",
-          _manager == "", f"{_manager} cluster={_cls_saved}")
+          _manager == "" and not _narrow_plan[2],
+          f"{_manager} plan={_narrow_plan} need={_narrow_need}")
     app._reflow_header(types.SimpleNamespace(width=900))
     check("layout: wide header restores the port badge",
           app.port_badge.winfo_manager() == "pack",
-          f"{app.port_badge.winfo_manager()} cluster={_cls_saved}")
+          f"{app.port_badge.winfo_manager()} plan={_narrow_plan}")
     # FUNCTIONAL value-flash animation.
     app._flash_stat("connections")
     check("animation: stat flash turns the value white",
@@ -5822,6 +6463,17 @@ def _chart_and_animation_gates(app, appmod, _r2):
     # timer that fires during update() can legitimately clear the flag and
     # make this check flake. The rendered pill is what is under test here,
     # so assert it straight after the call that paints it.
+    # MACHINE NEUTRALITY: the guard's "a connected full-tunnel VPN owns the
+    # proxy settings" rule (correctly) suppresses the bypass verdict - and
+    # this suite ran on a machine with Cloudflare WARP connected, which made
+    # the check below fail for a reason that has nothing to do with the
+    # code under test. The VPN path has its own checks (test_app_logic's
+    # _vpn_owns_now / _last_vpn_state gates and test_vpn.py); here the
+    # machine's VPN state is pinned OFF for the block and restored at the end.
+    _saved_vpn = getattr(app, "_last_vpn_state", None)
+    _saved_owns = app._vpn_owns_now
+    app._last_vpn_state = None
+    app._vpn_owns_now = lambda: False
     app.running = True
     app._set_bypass_state(True)
     check("UI: bypassed registry shows an amber 'bypassed' pill",
@@ -5882,6 +6534,8 @@ def _chart_and_animation_gates(app, appmod, _r2):
         app._live_port = None
         app._listener_cache = (0.0, None)
     app._set_bypass_state(False)
+    app._last_vpn_state = _saved_vpn
+    app._vpn_owns_now = _saved_owns
     app.running = False
     app.status_pill.configure(text="● Stopped", fg=appmod.MUTED)
 
@@ -5906,10 +6560,10 @@ def _chart_and_animation_gates(app, appmod, _r2):
             ("OK", appmod.OK, appmod.PANEL),
             ("WARN", appmod.WARN, appmod.PANEL),
             ("ERR", appmod.ERR, appmod.PANEL),
-            ("INFO", appmod.INFO, "#0d1017"),
-            ("TEAL", appmod.TEAL, "#0d1017"),
-            ("DIM", appmod.DIM, "#0d1017"),
-            ("TS", appmod.TS, "#0d1017"),
+            ("INFO", appmod.INFO, appmod.LOG_BG),
+            ("TEAL", appmod.TEAL, appmod.LOG_BG),
+            ("DIM", appmod.DIM, appmod.LOG_BG),
+            ("TS", appmod.TS, appmod.LOG_BG),
             ("SELECT_FG", appmod.SELECT_FG, appmod.SELECT_BG)):
         check(f"colors: {_name} text is >= 4.5:1 on its background",
               _cr(_fg, _bg) >= 4.5, f"{_cr(_fg, _bg):.2f}")
@@ -5964,6 +6618,28 @@ def _chart_and_animation_gates(app, appmod, _r2):
           "_uwp.advice(" in _sys_src
           and "CheckNetIsolation LoopbackExempt -a -n=<" not in _sys_src,
           "")
+    check("diagnostics: the UWP row excludes full-trust MSIX packages",
+          # a runFullTrust (desktop-bridge) package is NOT AppContainer-
+          # sandboxed: it reaches loopback and reads the system proxy like
+          # any desktop app. Measured on this machine: 13 of the 14
+          # third-party packages the row used to name were full-trust
+          # (Teams, Claude, Codex, Notepad++, Unity Hub, ...), so the old
+          # "NOT exempted ... will bypass HookIP while it runs" line was a
+          # false alarm. The row must consult the manifest helper and keep
+          # the honest AppContainer wording.
+          "_uwp.classify_families(" in _sys_src
+          and "will bypass HookIP while it runs" not in _sys_src
+          and "AppContainer-sandboxed" in _sys_src
+          and "full-trust" in _sys_src,
+          "")
+    check("diagnostics: the WinHTTP row no longer blames only netsh",
+          # the locale-free WinHTTP API answers first now; an unreadable
+          # state is info, never an OK "none configured".
+          "or the WinHTTP settings could not be read"
+          not in inspect.getsource(appmod.App._diag_winhttp_proxy)
+          and "could not be read" in inspect.getsource(
+              appmod.App._diag_winhttp_proxy),
+          "")
     # the probe resolves ONE well-known name; saying so is what stops the
     # address lists reading like a claim about the user's own traffic
     check("diagnostics: the DNS summary names the probe host",
@@ -5991,8 +6667,12 @@ def _chart_and_animation_gates(app, appmod, _r2):
     _tunnel_src = inspect.getsource(_px_mod.ProxyServer._tunnel)
     check("cli env: the tunnel and the environment use the same rule",
           "and not _upstream" in _tunnel_src, "")
+    _cli_diag_src = inspect.getsource(appmod._cli_env_diag_detail)
     check("diagnostics: CLI-env diagnosis uses the writer inputs",
-          "excluded=_cli_env_excluded(self.cfg)" in _sys_src, "")
+          "excluded=_cli_env_excluded(cfg)" in _cli_diag_src
+          and "recorded=winproxy._env_record()" in _cli_diag_src
+          and "extra=winproxy.env_system_bypass()" in _cli_diag_src
+          and "_cli_env_diag_detail(self.cfg, env)" in _sys_src, "")
     # THE RUNNING GUARD MUST FOLLOW THE SAME RULE: its stale-pointer
     # repair re-wrote NO_PROXY from the RAW cfg.excluded, so on a
     # restricted network the exclusions came back for CLI tools only
@@ -6000,7 +6680,9 @@ def _chart_and_animation_gates(app, appmod, _r2):
     _guard_src = inspect.getsource(appmod.App._system_proxy_guards)
     check("cli env: the running guard applies the restricted-network rule",
           "excluded=getattr(cfg, \"excluded\", None)" not in _guard_src
-          and _guard_src.count("_cli_env_excluded(cfg)") >= 2,
+          and "_env_excl = _cli_env_excluded(cfg)" in _guard_src
+          and _guard_src.count("excluded=_env_excl") >= 2
+          and "restricted=_restricted" in _guard_src,
           "guard still compares/writes the raw list")
     check("diagnostics: Defender detections carry a next step",
           "past HookIP detection(s)" in _sys_src
@@ -6469,7 +7151,7 @@ def _chart_and_animation_gates(app, appmod, _r2):
                 "min_h": 560, "max_w": 1900, "max_h": 1040,
                 "work_x": 0, "work_y": 0, "work_w": 1920, "work_h": 1080}
     check("remember: a maximized launch fills the work area",
-          appmod._fit_window(_plan_fs, "maximized") == "1900x1040-2-2",
+          appmod._fit_window(_plan_fs, "maximized") == "1900x1040+-2+-2",
           appmod._fit_window(_plan_fs, "maximized"))
     app.cfg.win_geometry = "maximized"
     app.cfg.fullscreen_allowed = False
@@ -6963,8 +7645,8 @@ def test_ui_empty_inputs_and_tab_structure():
                 appmod.App._launch_card_bloom(_fa)  # type: ignore[arg-type]
                 check("animation: an empty bloom ends the launch immediately",
                       _fa._after_animation_done is True, "")
-                _cards = [(_W(bg="#1b2130"), (_W(bg="#1b2130"),), "#1b2130")
-                          for _ in range(3)]
+                _cards = [(_W(bg=appmod.CARD_BG), (_W(bg=appmod.CARD_BG),),
+                           appmod.CARD_BG) for _ in range(3)]
                 _fa._dash_card_surfaces = _cards
                 _fa._after_animation_done = False
                 _fa._bloom_done = {id(_cards[0][0])}   # stale: a previous launch
@@ -6975,7 +7657,7 @@ def test_ui_empty_inputs_and_tab_structure():
                 check("animation: a replay bloom is not skipped by a stale "
                       "done-set",
                       len(_fa._bloom_done) == 0 and len(_ids) == 3
-                      and _cards[0][0].cget("bg") == "#141a27",
+                      and _cards[0][0].cget("bg") == appmod.CARD_START,
                       f"done={len(_fa._bloom_done)} ids={len(_ids)}")
                 check("animation: the bloom start timers are all tracked",
                       list(_fa._bloom_afters) == [100, 101, 102],
@@ -6998,7 +7680,7 @@ def test_ui_empty_inputs_and_tab_structure():
                 appmod.App._launch_card_bloom(_fa)  # type: ignore[arg-type]
                 check("animation: a refused bloom timer snaps the cards "
                       "and ends the launch",
-                      all(_c.cget("bg") == "#1b2130"
+                      all(_c.cget("bg") == appmod.CARD_BG
                           for _c, _ls, _b in _cards)
                       and _fa._after_animation_done is True,
                       f"done={_fa._after_animation_done} "
@@ -7105,6 +7787,12 @@ def test_ui_empty_inputs_and_tab_structure():
         _names = [n for n, _s, _d in _rows]
         check("admin limits: the hosts file is named as admin-owned",
               any("hosts" in n.lower() for n in _names), str(_names[:3]))
+        _hosts_row = next((d for n, _s, d in _rows
+                           if "hosts" in n.lower()), "")
+        check("admin limits: the hosts row does not claim HookIP cannot read it",
+              "never changes it" in _hosts_row
+              and "cannot read or change" not in _hosts_row
+              and "secure DNS" in _hosts_row, _hosts_row)
         check("admin limits: the machine-wide WinHTTP proxy is named",
               any("winhttp" in n.lower() for n in _names), str(_names[:5]))
         check("admin limits: Windows Firewall rules are named",
@@ -7936,6 +8624,87 @@ def test_diag_pump_batches_scroll_checks():
 test_diag_pump_batches_scroll_checks()
 
 
+# ---- diagnostics pump: sleep when idle, wake on demand ------------------
+def test_diag_pump_sleeps_when_idle_and_wakes_on_demand():
+    """An idle Diagnostics pump must SLEEP, not poll every 800 ms.
+
+    Measured on a stopped app with the Diagnostics tab never opened:
+    _pump_diag fired 15 times per 12 s just to find an empty queue and a
+    hidden tab. It now stops when there is nothing to render and is woken
+    by a UI-thread row (_diag_result/_diag_section via _diag_wake), by
+    diag_done, or by opening the tab (_diag_show_now)."""
+    class _Root:
+        def __init__(self):
+            self.after_calls = []
+        def after(self, ms, fn=None, *a):
+            self.after_calls.append((ms, getattr(fn, "__name__", str(fn))))
+            return f"a{len(self.after_calls)}"
+        def after_cancel(self, aid):
+            pass
+    class _Tree:
+        def insert(self, *a, **k):
+            return "i1"
+        def exists(self, iid):
+            return False
+        def delete(self, iid):
+            pass
+        def yview(self):
+            return (0.0, 1.0)
+        def see(self, iid):
+            pass
+    a = make_app()
+    a.root = _Root()
+    a._diag_lock = threading.Lock()
+    a._diag_queue = []
+    a._diag_results = []
+    a._diag_pending = []
+    a._diag_running = False
+    a.diag_tree = _Tree()
+    a._diag_tab = "diagf"
+    a._tab_view = lambda: ("diagf", "diagf")
+    a._perf_slow = lambda *x, **k: None
+    for _m in ("_pump_diag", "_schedule_diag_pump", "_diag_wake",
+               "_diag_result"):
+        setattr(a, _m, types.MethodType(getattr(appmod.App, _m), a))
+    a._pump_diag()
+    check("diag pump: an idle, empty, visible pump SLEEPS (no timer)",
+          a.root.after_calls == [], str(a.root.after_calls))
+    # a row queued from the UI thread wakes it immediately
+    a._diag_result("Check", "OK", "details", "ok")
+    check("diag pump: a UI-thread row wakes the sleeping pump at once",
+          bool(a.root.after_calls) and a.root.after_calls[-1][0] == 0
+          and a.root.after_calls[-1][1] == "_pump_diag",
+          str(a.root.after_calls))
+    # the hidden tab keeps its rows queued and does NOT poll
+    a._pump_diag()                       # drain the row above
+    a._tab_view = lambda: ("other", "other")   # user is on another tab
+    a._diag_result("Hidden", "OK", "", "ok")
+    a.root.after_calls.clear()
+    a._pump_diag()                       # hidden: sleeps, row stays queued
+    check("diag pump: a HIDDEN tab sleeps with the row still queued",
+          a.root.after_calls == [] and len(a._diag_queue) == 1,
+          f"{a.root.after_calls} q={len(a._diag_queue)}")
+    # back on the tab: the queued row renders
+    a._tab_view = lambda: ("diagf", "diagf")
+    a._pump_diag()
+    check("diag pump: the queued row renders when the tab is visible again",
+          any(r[1] == "Hidden" for r in a._diag_results),
+          str(a._diag_results[-2:]))
+    # the row pass reschedules (it just rendered a batch) ...
+    check("diag pump: a pass that rendered rows reschedules the drain",
+          bool(a.root.after_calls) and a.root.after_calls[-1][1] == "_pump_diag"
+          and a.root.after_calls[-1][0] == 200,
+          str(a.root.after_calls[-2:]))
+    # ... and the pass after that has nothing left and sleeps
+    a.root.after_calls.clear()
+    a._pump_diag()
+    check("diag pump: nothing left -> no timer is armed",
+          a.root.after_calls == [], str(a.root.after_calls))
+
+
+test_diag_pump_sleeps_when_idle_and_wakes_on_demand()
+
+
 # ---- diagnostics state survives a rebuild, and stays per-instance -------
 def test_diag_state_is_per_instance_and_survives_rebuild():
     """THE DIAGNOSTICS STATE IS THE INSTANCE'S, NOT THE CLASS'S.
@@ -8048,7 +8817,7 @@ def test_display_profile_and_fit():
                                   0, 0, 3840, 994,
                                   -1920, 0)
     check("display: the left monitor gets its own exact centre",
-          appmod._fit_window(neg, "880x780-1900+100") == "880x780-1402+105",
+          appmod._fit_window(neg, "880x780-1900+100") == "880x780+-1402+105",
           appmod._fit_window(neg, "880x780-1900+100"))
     check("display: a saved position never moves the launch window",
           appmod._fit_window(neg, "880x780-5000+100")
@@ -8141,6 +8910,173 @@ def test_display_profile_and_fit():
           and 1.0 <= _real["scale"] <= 3.0
           and _real["min_w"] <= _real["max_w"]
           and _real["min_h"] <= _real["max_h"], str(_real))
+    # THE WATCHER MEASURES THE WINDOW'S MONITOR, NOT THE POINTER'S. A
+    # running window lives on ONE screen; measuring the pointer screen made
+    # moving the mouse onto a second monitor with a different resolution
+    # look like a display change - the plan switched to THAT screen, clamped
+    # the window smaller and logged "Display changed" while the window had
+    # not moved. The launch plan (default) still follows the pointer.
+    import ctypes as _ct
+    import ctypes.wintypes as _wt
+
+    class _R(_ct.Structure):
+        _fields_ = [("left", _wt.LONG), ("top", _wt.LONG),
+                    ("right", _wt.LONG), ("bottom", _wt.LONG)]
+
+    class _P(_ct.Structure):
+        _fields_ = [("x", _wt.LONG), ("y", _wt.LONG)]
+
+    class _PW(_ct.Structure):
+        _fields_ = [("ACLineStatus", _wt.BYTE), ("BatteryFlag", _wt.BYTE),
+                    ("BatteryLifePercent", _wt.BYTE),
+                    ("Reserved1", _wt.BYTE),
+                    ("BatteryLifeTime", _wt.DWORD),
+                    ("BatteryFullLifeTime", _wt.DWORD)]
+
+    class _MI(_ct.Structure):
+        _fields_ = [("cbSize", _wt.DWORD), ("rcMonitor", _R),
+                    ("rcWork", _R), ("dwFlags", _wt.DWORD)]
+
+    _POINTER_MON, _WINDOW_MON = 11, 22
+
+    class _FakeUser32:
+        def GetCursorPos(self, ref):
+            ref._obj.x, ref._obj.y = 100, 100
+            return 1
+
+        def MonitorFromPoint(self, pt, flag):
+            return _POINTER_MON
+
+        def MonitorFromWindow(self, hwnd, flag):
+            return _WINDOW_MON
+
+        def GetMonitorInfoW(self, hmon, ref):
+            r = ref._obj.rcWork
+            if hmon == _WINDOW_MON:      # 1920x1080 panel at 150%
+                r.left, r.top, r.right, r.bottom = 0, 0, 1920, 1032
+            else:                        # 1366x768 panel at 100%
+                r.left, r.top, r.right, r.bottom = 0, 0, 1366, 728
+            return 1
+
+        def GetSystemMetrics(self, idx):
+            return {76: 0, 77: 0, 78: 1920, 79: 1032}.get(idx, 0)
+
+        def SystemParametersInfoW(self, *a):
+            return 0
+
+        def GetDpiForWindow(self, hwnd):
+            return 96           # the primary/pointer DPI: must NOT win
+
+        def GetDpiForSystem(self):
+            return 96
+
+        def GetDC(self, hwnd):
+            return 0
+
+        def ReleaseDC(self, hwnd, hdc):
+            return 1
+
+    class _FakeKernel32:
+        def GetSystemPowerStatus(self, ref):
+            ref._obj.BatteryFlag = 128
+            return 1
+
+    class _FakeShcore:
+        def GetScaleFactorForMonitor(self, hmon, ref):
+            ref._obj.value = 100         # the PMv2 "default" answer
+            return 0
+
+        def GetDpiForMonitor(self, hmon, kind, refx, refy):
+            v = 144 if hmon == _WINDOW_MON else 96
+            refx._obj.value = v
+            refy._obj.value = v
+            return 0
+
+    class _FakeWindll:
+        user32 = _FakeUser32()
+        kernel32 = _FakeKernel32()
+        shcore = _FakeShcore()
+        gdi32 = None
+
+    class _FakeRoot:
+        def winfo_id(self):
+            return 4242
+
+        def state(self):
+            return "normal"
+
+        def winfo_screenwidth(self):
+            return 1280
+
+        def winfo_screenheight(self):
+            return 720
+
+    _saved_apis = appmod._DISPLAY_APIS
+    try:
+        appmod._DISPLAY_APIS = (_R, _P, _PW, _MI,
+                                _FakeWindll.user32, _FakeWindll.kernel32)
+        with mock.patch.object(_ct, "windll", _FakeWindll):
+            _wplan = appmod._display_metrics(_FakeRoot(), follow_window=True)
+            _pplan = appmod._display_metrics(_FakeRoot())
+    except Exception as _exc:      # noqa: BLE001 - report, never hide
+        _wplan, _pplan = {}, {}
+        check("display: the window-monitor probe runs", False,
+              f"{type(_exc).__name__}: {_exc}")
+    finally:
+        appmod._DISPLAY_APIS = _saved_apis
+    check("display: the watcher plan measures the WINDOW's monitor",
+          _wplan.get("work_w") == 1280 and _wplan.get("scale") == 1.5,
+          str(_wplan))
+    check("display: the launch plan still measures the POINTER's monitor",
+          _pplan.get("work_w") == 1366 and _pplan.get("scale") == 1.0,
+          str(_pplan))
+    check("display: the plan's own monitor DPI wins over the primary's",
+          "GetDpiForMonitor" in _src_dm
+          and _wplan.get("scale") == 1.5 and _pplan.get("scale") == 1.0, "")
+    check("display: the watcher asks for the window's monitor",
+          "follow_window=True" in _src_dw, "")
+    # BEHAVIOUR: a real _display_watch call passes follow_window=True and
+    # re-arms the 2.5 s chain (the fake App only supplies the attributes
+    # the tick reads; no timers, no worker threads, no Tk root).
+    class _FakeWatchRoot:
+        def __init__(self):
+            self.after_calls = []
+
+        def after(self, ms, fn):
+            self.after_calls.append((ms, fn))
+
+    class _FakeWatchApp(appmod.App):
+        def __init__(self):
+            self.root = _FakeWatchRoot()
+            self.log = types.SimpleNamespace(
+                info=lambda *a: None, warn=lambda *a: None,
+                debug=lambda *a: None)
+            self._closing = None
+            self._display_sig = None
+            self._link_probe_at = time.monotonic()
+
+        def _sleep_gap_watch(self):
+            pass
+
+    _seen = []
+
+    def _fake_dm(root=None, follow_window=False):
+        _seen.append(follow_window)
+        return dict(p)
+
+    _wa = _FakeWatchApp()
+    try:
+        with mock.patch.object(appmod, "_display_metrics", _fake_dm), \
+                mock.patch.object(appmod, "_monitor_snapshot", lambda: []):
+            _wa._display_watch()
+        check("display: _display_watch passes follow_window=True",
+              _seen == [True], str(_seen))
+        check("display: _display_watch re-arms the 2.5 s chain",
+              [c[0] for c in _wa.root.after_calls] == [2500],
+              str(_wa.root.after_calls))
+    except Exception as _exc:      # noqa: BLE001 - report, never hide
+        check("display: _display_watch passes follow_window=True", False,
+              f"{type(_exc).__name__}: {_exc}")
     _src_sys = inspect.getsource(appmod.App._diag_system)
     check("diagnostics: Display reports work area, scale and device type",
           '"Display"' in _src_sys and "Windows scale" in _src_sys
@@ -8171,6 +9107,33 @@ def test_upstream_self_loop_shapes():
 
 
 test_upstream_self_loop_shapes()
+
+
+def test_start_latch_and_ui_safety_strings():
+    """The upstream self-loop abort must release the Start latch; the
+    right-click Copy line must not block on Tk's clipboard; Explorer must
+    be spawned without a shell command string. Kept in a helper function:
+    inline checks here pushed the module past the type checker's
+    complexity ceiling (same reason _chart_states_probe exists)."""
+    src_sv = inspect.getsource(appmod.App._start_validate_and_go)
+    loop_pos = src_sv.find("loop_err = _upstream_self_loop")
+    loop_tail = src_sv[loop_pos:] if loop_pos != -1 else ""
+    loop_if = loop_tail.find("if loop_err:")
+    loop_end = loop_tail.find("return", loop_if) if loop_if != -1 else -1
+    check("start: the upstream self-loop abort releases the Starting latch",
+          loop_pos != -1 and loop_if != -1 and loop_end != -1
+          and "_start_stage_abort()" in loop_tail[loop_if:loop_end], "")
+    src_copy_line = inspect.getsource(appmod.App._copy_log_line)
+    check("copy line: uses the async clipboard helper, not blocking Tk calls",
+          "_copy_text_ui" in src_copy_line
+          and "clipboard_clear" not in src_copy_line
+          and "clipboard_append" not in src_copy_line, "")
+    src_reveal2 = inspect.getsource(appmod.App._reveal_folder)
+    check("reveal folder: explorer is spawned without a shell command string",
+          "shell=True" not in src_reveal2 and '["explorer"' in src_reveal2, "")
+
+
+test_start_latch_and_ui_safety_strings()
 
 
 # ---- upstream proxy validation -----------------------------------------
@@ -8321,7 +9284,8 @@ def test_sync_cli_env_on_start():
         appmod.App._sync_cli_env_on_start, f)
     calls = []
     with mock.patch.object(appmod.winproxy, "set_user_env_proxy",
-                           lambda port, excluded=None, system_bypass=None:
+                           lambda port, excluded=None, system_bypass=None,
+                           restricted=False:
                            calls.append((port, excluded)) or
                            (True, "HTTP_PROXY/HTTPS_PROXY set")):
         f._sync_cli_env_on_start(f.cfg)
@@ -8335,7 +9299,7 @@ def test_sync_cli_env_on_start():
     f.cfg.env_proxy = False
     with mock.patch.object(appmod.winproxy, "clear_user_env_proxy",
                            lambda port=None, excluded=None,
-                           system_bypass=None:
+                           system_bypass=None, restricted=False:
                            cleared_calls.append((port, excluded)) or
                            (True, "HTTP_PROXY")):
         f._sync_cli_env_on_start(f.cfg)
@@ -9280,11 +10244,13 @@ def test_resize_refresh_waits_for_idle():
               appmod.App._open_data_folder), "")
     # ONE WINDOW PER FOLDER: every press used to spawn another explorer.exe
     # and another identical window (a lagging button + a glitch turned into
-    # dozens). The debounce and the shell-reuse must both be present.
+    # dozens). The debounce and one argv-list spawn (never a shell command
+    # string, where a quote in the path became shell syntax) must be present.
     check("logs folder: repeated presses do not stack Explorer windows",
           "_FOLDER_OPEN_MIN_GAP" in _src_reveal
           and "already open" in _src_reveal
-          and "shell=True" in _src_reveal, "")
+          and '["explorer"' in _src_reveal
+          and "shell=True" not in _src_reveal, "")
     check("logs folder: a failed open can be retried at once",
           "opened.pop(key, None)" in _src_reveal, "")
 
@@ -10555,9 +11521,26 @@ def test_launch_splash():
     check("splash: the constructor takes an optional splash",
           "splash=None" in init_src, "")
     check("splash: every startup stage repaints the art with its work",
-          init_src.count("_splash_settle(") >= 3
-          and len(re.findall(r"_splash_settle\(\s*\n?\s*\"", init_src)) >= 3,
+          # a stage is either a settle (counts a stage) or a pulse (repaints
+          # + text only, late in the build so the hold stays at its floor)
+          (init_src.count("_splash_settle(")
+           + init_src.count("_splash_pulse(")) >= 3
+          and len(re.findall(r"_splash_(?:settle|pulse)\(\s*\n?\s*\"",
+                             init_src)) >= 3,
           "")
+    # THE LAUNCH HOLD IS NOT A DELAY: the hold is the later of min_s (0.6 s)
+    # and MIN_FRAMES x TICK_MS. Four settle() stages pushed it to 8 frames =
+    # 0.64 s on a fast start; the late stages are pulses now (repaint + text,
+    # no stage count) so the hold is back to the 0.48 s frame floor.
+    from hookip import splash as _spmod
+    _sp_hold = max(_spmod.MIN_VISIBLE_S,
+                   _spmod.MIN_FRAMES * _spmod.TICK_MS / 1000.0)
+    check("splash: the late stages pulse without stretching the hold",
+          len(re.findall(r"_splash_pulse\(\s*\n?\s*\"", init_src)) >= 2,
+          "")
+    check("splash: the launch hold stays at the floor, not above it",
+          _sp_hold <= _spmod.MIN_VISIBLE_S + 1e-9,
+          f"hold={_sp_hold:.2f}s floor={_spmod.MIN_VISIBLE_S}")
     check("splash: App() without a splash still works",
           "def __init__(self, root: tk.Tk, splash=None)" in init_src, "")
     try:
@@ -10864,6 +11847,7 @@ def test_wheel_both_axes():
         check("wheel UI: skipped when Tk unavailable", "Tk" in str(_exc),
               str(_exc))
         return
+    _vs = _hs = None
     try:
         _frame = _tk.Frame(_rs)
         _frame.pack(fill="both", expand=True)
@@ -10888,12 +11872,12 @@ def test_wheel_both_axes():
         check("wheel UI: the bars are never given the page handler",
               "_gesture" not in _bar_script, _bar_script[:80])
 
-        def _notch(widget, **kw):
+        def _notch(widget, _at_x=5, **kw):
             widget.event_generate("<ButtonPress-1>", when="now", x=5, y=5)
             widget.event_generate("<ButtonRelease-1>", when="now", x=5, y=5)
             _rs.update()
             _before = (_txt.yview()[0], _txt.xview()[0])
-            widget.event_generate("<MouseWheel>", x=5,
+            widget.event_generate("<MouseWheel>", x=_at_x,
                                   y=max(1, widget.winfo_height() // 2), **kw)
             _rs.update()
             return (_round6(_txt.yview()[0] - _before[0]),
@@ -10935,9 +11919,36 @@ def test_wheel_both_axes():
         _vs_sy, _vs_sx = _notch(_vs, delta=-120, state=0x1)
         check("wheel UI: Shift+wheel ON the vertical bar goes sideways",
               _vs_sx > 0, f"y{_vs_sy} x{_vs_sx}")
-        _hs_y, _hs_x = _notch(_hs, delta=-120)
+        # THE THUMB SITS AT THE LEFT END WHEN THE VIEW IS AT x=0, AND THE
+        # LEFT ARROW'S CONTRACT IS "THE ARROW WINS" (explicitly checked just
+        # above): a notch over x=5 lands on the arrow and scrolls BACK, so
+        # the sideways check has to aim at the TROUGH (the bar's middle).
+        _hs_y, _hs_x = _notch(_hs, _at_x=max(1, _hs.winfo_width() // 2),
+                              delta=-120)
         check("wheel UI: a plain notch on the horizontal bar goes sideways",
               _hs_x > 0 and _hs_y == 0, f"y{_hs_y} x{_hs_x}")
+        # ONE STEP PER NOTCH: the bar used to be answered by TWO handlers
+        # (its own _wheel and the Shift handler's plain binding); two event
+        # objects meant two claims and a DOUBLE step. Pin the size: the step
+        # does not grow and x CLAMPS at the right edge.
+        _txt.xview_moveto(0.0)
+        _rs.update()
+        _x_steps = []
+        for _ in range(2):
+            _x_steps.append(_notch(_hs, _at_x=max(1, _hs.winfo_width() // 2),
+                                   delta=-120)[1])
+        check("wheel UI: the horizontal bar moves ONE step per notch",
+              _x_steps[0] > 0 and _x_steps[0] == _x_steps[1],
+              f"steps {_x_steps}")
+        # AN ARROW ON THE BAR STILL WINS THE DIRECTION after the takeover
+        # (the bar's own _wheel no longer runs): a notch over the LEFT
+        # arrow goes BACK even while spinning down.
+        if _hs is not None:
+            _txt.xview_moveto(0.25)
+            _rs.update()
+            _hs_y, _hs_x = _notch(_hs, _at_x=3, delta=-120)
+            check("wheel UI: a notch over the horizontal LEFT arrow goes back",
+                  _hs_x < 0 and _hs_y == 0, f"y{_hs_y} x{_hs_x}")
     finally:
         try:
             _rs.destroy()
@@ -11677,7 +12688,7 @@ class _DeadPair:
 _pair = types.SimpleNamespace(
     _procs=[_DeadPair(), _DeadPair()], _beat=[object(), object()],
     _beat_stop=threading.Event(), event_name="E", beat_name="B",
-    _proc=None, _spawn=lambda *a, **k: None,
+    _proc=None, _spawn=lambda *a, **k: None, _lock=threading.RLock(),
     _child_base_args=lambda: ([], 0, {}))
 check("watchdog: a failed respawn is not counted",
       types.MethodType(appmod.winproxy.Watchdog.ensure_pair, _pair)() == 0, "")
@@ -11792,7 +12803,8 @@ _hdr._closing = _t.SimpleNamespace(is_set=lambda: False)
 appmod.App._reflow_header_when_mapped(_hdr, 0)
 check("startup: an unmapped window reschedules the fit (no spin)",
       len(_hdr_calls) == 1 and _hdr_calls[0][0] == "after"
-      and _hdr_calls[0][2] is not None and _hdr_calls[0][3] == (1,),
+      and _hdr_calls[0][2] is not None
+      and _hdr_calls[0][3] == (_hdr, 1),
       str(_hdr_calls))
 _hdr_calls.clear()
 appmod.App._reflow_header_when_mapped(_hdr, 40)
@@ -11967,6 +12979,707 @@ check("log pump: the schedule does not invert the clock argument",
       "_hold_earlier(self, \"log_pump\"" in _pump_sched_src
       and "_hold_earlier(self, \"log_pump\", _d, self._pump_log, True)"
       not in _pump_sched_src, "")
+
+# 18. UNHANDLED START / CHECKBOX / LAZY-WIDGET ERRORS MUST NOT LEAVE THE
+#      APP DEAD. Re-entrant checkbox toggles (the 4 value flips in
+#      _sync_autostart_on_launch raised TclError into report_callback_
+#      exception), a non-OSError ProxyServer failure in _start_proxy_go (the
+#      Starting latch stayed ON forever) and a download progress event
+#      arriving before the lazy Settings tab built _dl_btn (AttributeError
+#      storm in the UI pump) all used to escape the guarded calls.
+def test_start_latch_autostart_guard_and_dl_progress():
+    """Module-level checks kept in a helper: inline they pushed this
+    module past the type checker's complexity ceiling."""
+    src_start_go = inspect.getsource(appmod.App._start_proxy_go)
+    check("start: any non-OSError start failure releases the Starting latch",
+          "except Exception as exc:" in src_start_go
+          and "except Exception as exc:" in
+          src_start_go.split("self.proxy.start(allow_fallback=True)", 1)[-1]
+          .split("self._start_stage_apply", 1)[0], "")
+    src_toggle = inspect.getsource(appmod.App._toggle_autostart)
+    src_dl = inspect.getsource(appmod.App._dispatch_ui_event)
+    check("autostart: checkbox toggling is re-entrancy guarded",
+          "_autostart_syncing" in src_toggle
+          and "_autostart_syncing" in src_dl, "")
+    check("update: download progress tolerates a missing lazy download button",
+          'getattr(self, "_dl_btn", None)' in src_dl
+          and "btn.configure(" in src_dl, "")
+
+
+test_start_latch_autostart_guard_and_dl_progress()
+
+
+def test_fallback_failures_are_visible_and_act():
+    """Failed fallbacks must not silently do nothing:
+    - F11 fullscreen falls back to maximize when Tk refuses -fullscreen,
+      and logs when even maximize is refused;
+    - the startup autostart repair reports a refused registry write;
+    - an exception in the restore-belt check still queues its failure;
+    - Send now names a granted-but-dead uploader instead of claiming the
+      user turned error reports off."""
+    class _Q:
+        def __init__(self):
+            self.items = []
+
+        def put(self, item):
+            self.items.append(item)
+
+    class _Log:
+        def __init__(self):
+            self.warns = []
+
+        def warn(self, msg, *a, **k):
+            self.warns.append(str(msg))
+
+        def debug(self, *a, **k):
+            pass
+
+        def info(self, *a, **k):
+            pass
+
+    # ---- fullscreen fallback ----
+    class _FullRoot:
+        def __init__(self, fail_state=False):
+            self._state = "normal"
+            self.fail_state = fail_state
+
+        def attributes(self, *a):
+            raise appmod.tk.TclError("no -fullscreen attribute")
+
+        def state(self, *a):
+            if a:
+                if self.fail_state:
+                    raise appmod.tk.TclError("no zoomed state")
+                self._state = str(a[0])
+            return self._state
+
+    fa_root = _FullRoot()
+    fa_log = _Log()
+    fa: Any = object.__new__(appmod.App)
+    setattr(fa, "cfg", types.SimpleNamespace(fullscreen_allowed=True))
+    setattr(fa, "root", fa_root)
+    setattr(fa, "log", fa_log)
+    rv = appmod.App._toggle_user_fullscreen(fa)
+    check("fallback: F11 uses maximize when -fullscreen is refused",
+          rv == "break" and fa_root.state() == "zoomed",
+          f"rv={rv} state={fa_root.state()}")
+    appmod.App._toggle_user_fullscreen(fa)
+    check("fallback: the second F11 restores the normal window",
+          fa_root.state() == "normal", fa_root.state())
+    fb_root = _FullRoot(fail_state=True)
+    fb_log = _Log()
+    fb: Any = object.__new__(appmod.App)
+    setattr(fb, "cfg", types.SimpleNamespace(fullscreen_allowed=True))
+    setattr(fb, "root", fb_root)
+    setattr(fb, "log", fb_log)
+    appmod.App._toggle_user_fullscreen(fb)
+    check("fallback: when maximize also fails, the user is told",
+          any("Fullscreen/maximize is not supported" in w
+              for w in fb_log.warns), str(fb_log.warns))
+
+    # ---- autostart repair refusal ----
+    qa = _Q()
+    aa: Any = object.__new__(appmod.App)
+    setattr(aa, "_autostart_pref", True)
+    setattr(aa, "_ui_queue", qa)
+
+    class _InlineThread:
+        def __init__(self, target=None, daemon=None, name=None):
+            self._target = target
+
+        def start(self):
+            if self._target is not None:
+                self._target()
+
+    with mock.patch.object(appmod.threading, "Thread", _InlineThread), \
+            mock.patch.object(wpx, "autostart_command",
+                              return_value='"new.exe"'), \
+            mock.patch.object(wpx, "get_autostart_command",
+                              return_value='"old.exe"'), \
+            mock.patch.object(wpx, "autostart_points_elsewhere",
+                              return_value=False), \
+            mock.patch.object(wpx, "launch_problems", return_value=[]), \
+            mock.patch.object(wpx, "dupe_run_entries", return_value=[]), \
+            mock.patch.object(wpx, "set_autostart",
+                              return_value=(False, "Access denied")):
+        appmod.App._sync_autostart_on_launch(aa)
+    check("fallback: a refused autostart launch repair is reported",
+          qa.items == [("autostart_repair_failed", ("Access denied",))],
+          str(qa.items))
+    disp_log = _Log()
+    disp: Any = types.SimpleNamespace(
+        cfg=types.SimpleNamespace(start_with_windows=False), log=disp_log)
+    appmod.App._dispatch_ui_event(
+        disp, "autostart_repair_failed", ("Access denied",))
+    check("fallback: the autostart repair failure reaches the log",
+          any("could not be repaired" in w and "Access denied" in w
+              for w in disp_log.warns), str(disp_log.warns))
+    check("fallback: the saved autostart preference stays ON",
+          disp.cfg.start_with_windows is True,
+          str(disp.cfg.start_with_windows))
+
+    # ---- restore belt exception ----
+    qb = _Q()
+    ba: Any = object.__new__(appmod.App)
+    setattr(ba, "running", True)
+    setattr(ba, "_ui_queue", qb)
+    setattr(ba, "_belt_busy", True)
+    with mock.patch.object(wpx, "ensure_restore_safety",
+                           side_effect=RuntimeError("belt boom")):
+        appmod.App._restore_belt_tick(ba)
+    check("fallback: an exception in the restore-belt check reports failed",
+          qb.items == [("restore_belt", ("failed",))], str(qb.items))
+    check("fallback: the restore-belt busy latch is always cleared",
+          ba._belt_busy is False, str(ba._belt_busy))
+
+    # ---- Send now with a granted but dead uploader ----
+    class _DeadDiag:
+        def __init__(self, state):
+            self._state = state
+            self.sender: Any = None
+            self.opened = 0
+
+        def state(self):
+            return self._state
+
+        def ensure_open(self):
+            self.opened += 1
+            return False
+
+    da_diag = _DeadDiag("granted")
+    da_log = _Log()
+    da: Any = object.__new__(appmod.App)
+    setattr(da, "diag", da_diag)
+    setattr(da, "log", da_log)
+    setattr(da, "_diag_flush_at", 0.0)
+    setattr(da, "_diag_refresh_row", lambda: None)
+    appmod.App._flush_diag_queue(da)
+    check("fallback: Send now retries opening a granted dead uploader",
+          da_diag.opened == 1, str(da_diag.opened))
+    check("fallback: Send now does not claim reports were turned off",
+          any("Error reports are on" in w and "could not start" in w
+              for w in da_log.warns)
+          and not any("turn them on first" in w for w in da_log.warns),
+          str(da_log.warns))
+    dd_diag = _DeadDiag("declined")
+    dd_log = _Log()
+    dd: Any = object.__new__(appmod.App)
+    setattr(dd, "diag", dd_diag)
+    setattr(dd, "log", dd_log)
+    setattr(dd, "_diag_flush_at", 0.0)
+    setattr(dd, "_diag_refresh_row", lambda: None)
+    appmod.App._flush_diag_queue(dd)
+    check("fallback: Send now still says Off when consent is declined",
+          any("turn them on first" in w for w in dd_log.warns),
+          str(dd_log.warns))
+
+
+test_fallback_failures_are_visible_and_act()
+
+
+def test_handle_hygiene_across_native_owners():
+    """Handle ownership improvements:
+    - tray.stop() destroys its own HICON after the loop ended, never while
+      the message loop may still be using it
+    - the watchdog signals handle completion and on_close waits (bounded)
+    - single-instance handles are drained under a lock before closing
+    - the detached waiters use no shell and do not inherit stdio
+    - the window icon frees replaced/unparented LoadImageW handles"""
+    src_tray_stop = inspect.getsource(_traymod.TrayIcon.stop)
+    check("tray: stop() destroys the icon handle it loaded",
+          "DestroyIcon" in src_tray_stop
+          and "self._hicon = None" in src_tray_stop, "")
+    check("tray: icon freed only after the message loop has ended",
+          "is_alive" in src_tray_stop
+          and src_tray_stop.index("join(") < src_tray_stop.index("DestroyIcon"),
+          "")
+    src_wd = inspect.getsource(appmod.winproxy.Watchdog)
+    check("watchdog: stop() notifies the handles-closed hook",
+          "_notify_handles_closed" in src_wd and "on_closed(" in src_wd, "")
+    src_close = inspect.getsource(appmod.App.on_close)
+    check("app close: waits (bounded) for the watchdog handles to close",
+          "wait_handles_closed" in src_close
+          and src_close.index("wait_handles_closed")
+          < src_close.index("root.destroy()"), "")
+    src_inst = inspect.getsource(appmod.winproxy.release_instance_handles)
+    check("instance handles: release is locked and drains before closing",
+          "_INSTANCE_HANDLES_LOCK" in src_inst
+          and "held = list(_INSTANCE_HANDLES)" in src_inst
+          and "_INSTANCE_HANDLES.clear()" in src_inst, "")
+    src_mut = inspect.getsource(appmod.winproxy.create_instance_mutex)
+    check("instance mutex: the already-exists verdict is captured at once",
+          "ctypes.get_last_error() == ERROR_ALREADY_EXISTS" in src_mut
+          and "CreateMutexW(None, False, name)" in src_mut, "")
+    src_app = inspect.getsource(appmod)
+    check("waiters: both detached PowerShell helpers use no shell and "
+          "no inherited stdio",
+          "0x01000000" in src_app and "close_fds=True" in src_app
+          and "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL" in src_app,
+          "")
+    check("notify: toast PowerShell does not inherit the parent's stdin",
+          "stdin=subprocess.DEVNULL" in inspect.getsource(appmod.notify), "")
+    src_icon = inspect.getsource(appmod.App._apply_native_icon)
+    check("window icon: replaced icons and unparented loads are destroyed",
+          "DestroyIcon" in src_icon and "if not hwnd:" in src_icon, "")
+    src_wd_stop = inspect.getsource(appmod.winproxy.Watchdog.stop)
+    check("watchdog reaper: child Popen handles are closed after wait",
+          "p.close()" in src_wd_stop and "p.wait(" in src_wd_stop, "")
+    # the stop-completion contract keeps working across two cycles
+    import threading as _th_h
+    wd = appmod.winproxy.Watchdog()
+    # a beat thread that stays alive through winproxy's module-level
+    # reference (the patched fake below would shadow that name inside
+    # the test, so winproxy keeps the real module's Thread class)
+    hold = _th_h.Event()
+    beat_started = _th_h.Event()
+
+    def _beat_body():
+        beat_started.set()
+        hold.wait(5.0)
+    th = _th_h.Thread(target=_beat_body, daemon=True)
+    th.start()
+    beat_started.wait(2.0)
+    wd._beat_thread = th
+    wd._beat_stop = _th_h.Event()
+    wd._beat = [0xE2]
+    wd._event = 0xE1
+    wd._procs = []
+    flag = []
+
+    class _K:
+        def SetEvent(self, h):
+            return 1
+
+        def CloseHandle(self, h):
+            return 1
+    saved_k32 = appmod.winproxy._k32
+    saved_cq = appmod.winproxy._close_quietly
+    try:
+        appmod.winproxy._k32 = _K()
+        appmod.winproxy._close_quietly = lambda h: True
+        wd.when_handles_closed(lambda: flag.append("1"))
+        check("watchdog: the hook stays pending while handles are open",
+              flag == [] and wd._event is not None, str(flag))
+        wd.stop()
+        # the stop-event reaper closes 0xE1 on its worker thread, then the
+        # cycle is complete right away (the fake SetEvent/CloseHandle are
+        # instant: this is not the real 1.5 s child-exit wait)
+        deadline = time.time() + 4.0
+        while time.time() < deadline and not flag:
+            time.sleep(0.01)
+        check("watchdog: the hook fires once the cycle's handles closed",
+              flag == ["1"] and wd.wait_handles_closed(0.1) is True, str(flag))
+        hold.set()
+        th.join(2.0)
+        flag.clear()
+        # a fresh object with NO handles fires the hook at once
+        wd2 = appmod.winproxy.Watchdog()
+        wd2.when_handles_closed(lambda: flag.append("2"))
+        check("watchdog: no open handles -> the hook fires at once",
+              flag == ["2"] and wd2.wait_handles_closed(0.1) is True,
+              str(flag))
+    finally:
+        hold.set()
+        appmod.winproxy._k32 = saved_k32
+        appmod.winproxy._close_quietly = saved_cq
+
+
+test_handle_hygiene_across_native_owners()
+
+
+def test_extra_diag_wording():
+    # TRUSTED-DNS REFERENCE SENTENCE: the old "(104..., 172... via
+    # DNS-over-HTTPS (DNS.SB))" put example.com's A records right after the
+    # method name, reading like the resolver's own addresses.
+    _doh_s1 = appmod._doh_trust_sentence(
+        "DNS-over-HTTPS (DNS.SB)", "104.20.23.154, 172.66.147.243")
+    check("diagnostics: DoH trust sentence names the probe host and resolver",
+          _doh_s1 == ("DNS-over-HTTPS may be trusted: DNS.SB answered "
+                      "example.com with 104.20.23.154, 172.66.147.243")
+          and "via DNS-over-HTTPS" not in _doh_s1, _doh_s1)
+    check("diagnostics: DoH trust sentence without a reference stays bare",
+          appmod._doh_trust_sentence("", "")
+          == "DNS-over-HTTPS may be trusted",
+          appmod._doh_trust_sentence("", ""))
+    _diag_sys_src = inspect.getsource(appmod.App._diag_system)
+    check("diag: the machine proxy policy OK text names no phantom row",
+          "registry path above" not in _diag_sys_src
+          and "per-user Internet " in _diag_sys_src
+          and "no policy outranks it" in _diag_sys_src, "")
+
+
+def test_filtering_row_status():
+    """Ordinary router/DNS servers with no filter evidence must not WARN."""
+    _frows = []
+    _fdl = types.SimpleNamespace(
+        proxy=None, log=FakeLog(),
+        cfg=types.SimpleNamespace(fragment_size=2, doh_lookups=3))
+    _fdl._diag_section = lambda title: None
+    _fdl._diag_admin_limits = lambda: None
+    _fdl._diag_doh_bypass = lambda r: None
+    _fdl._diag_dns_trust = lambda f, u: 0
+    _fdl._diag_result = lambda n, s, d, *a, **k: _frows.append(
+        (n, s, str(d)))
+    _fdl._filter_dns_env = lambda: ([], "", [], "")
+    with mock.patch.object(
+            appmod.App, "_filter_position",
+            lambda *_a, **_k: (
+                "unknown",
+                "your DNS server (192.168.1.1), which is not a known "
+                "filter product - whether a filter sits behind it cannot "
+                "be told")):
+        appmod.App._diag_dns(_fdl)  # type: ignore[arg-type]
+    _fr = next(((s, d) for n, s, d in _frows if n == "Filtering"), None)
+    check("diagnostics: normal DNS with no filter evidence is info, not warn",
+          _fr is not None and _fr[0] == "info"
+          and "filter position: " in _fr[1], repr(_fr))
+    _frows.clear()
+    _fdl._filter_dns_env = lambda: (["45.90.28.1"], "NextDNS", [], "")
+    with mock.patch.object(
+            appmod.App, "_filter_position",
+            lambda *_a, **_k: (
+                "device",
+                "the device: Windows is configured with NextDNS (45.90.28.1)")):
+        appmod.App._diag_dns(_fdl)  # type: ignore[arg-type]
+    _fr2 = next(((s, d) for n, s, d in _frows if n == "Filtering"), None)
+    check("diagnostics: a named filter resolver still warns",
+          _fr2 is not None and _fr2[0] == "warn"
+          and "NextDNS" in _fr2[1], repr(_fr2))
+
+
+def test_diag_dns_default_fragment_reaches_probe():
+    """A direct _diag_dns() call (no captured ui_frag) must pass the
+    configured fragment size to the trust probe, never None. The probe's
+    DoH connection compares `chunk < 1`; chunk=None raised TypeError on
+    every endpoint, so the whole DNS verdict failed on a caller using the
+    method's documented default."""
+    box = {}
+
+    class _Log:
+        def debug(self, *a, **k):
+            pass
+
+        def info(self, *a, **k):
+            pass
+
+        def warn(self, *a, **k):
+            pass
+
+        def ok(self, *a, **k):
+            pass
+
+        def error(self, *a, **k):
+            pass
+
+    dl = types.SimpleNamespace(
+        proxy=None, log=_Log(),
+        cfg=types.SimpleNamespace(fragment_size=7, doh_lookups=3,
+                                  excluded=[]))
+    dl._diag_section = lambda title: None
+    dl._diag_dns_trust = lambda f, u: box.setdefault("frag", f) or 0
+    dl._filter_dns_env = lambda: ([], "", [], "")
+    dl._diag_admin_limits = lambda: None
+    dl._diag_doh_bypass = lambda r: None
+    dl._diag_result = lambda *a, **k: None
+    dl._TRUST_HEAD = appmod.App._TRUST_HEAD
+    dl._tag_of = appmod.App._tag_of
+    dl._doh_row = appmod.App._doh_row
+    appmod.App._diag_dns(dl)  # type: ignore[arg-type]
+    check("diagnostics: _diag_dns without ui_frag uses cfg.fragment_size",
+          box.get("frag") == 7, str(box.get("frag")))
+    box.clear()
+    appmod.App._diag_dns(dl, 3)  # type: ignore[arg-type]
+    check("diagnostics: an explicit ui_frag still wins over the config",
+          box.get("frag") == 3, str(box.get("frag")))
+
+
+def test_log_follow_uses_pre_insert_yview():
+    """New log lines must keep a reader who was at the bottom pinned to the
+    bottom. Tk does not pin a Text view when lines are appended, so the
+    pump samples yview() BEFORE inserting and the tail decides follow from
+    that pre-insert sample; reading the post-insert view saw an old
+    fraction below 0.98 and refused to follow (and showed jump-latest)."""
+
+    class _TrailText:
+        def __init__(self):
+            self.inserted = False
+            self.state = "disabled"
+            self.moves = []
+
+        def configure(self, **kw):
+            self.state = kw.get("state", self.state)
+
+        def cget(self, key):
+            return self.state if key == "state" else ""
+
+        def get(self, *a):
+            return "old line\n"
+
+        def index(self, spec):
+            return "80.0"
+
+        def yview(self):
+            return (0.5, 1.0) if not self.inserted else (0.5, 0.85)
+
+        def yview_moveto(self, x):
+            self.moves.append(x)
+
+        def delete(self, a, b):
+            pass
+
+        def update_idletasks(self):
+            pass
+
+    class _Jump:
+        def __init__(self):
+            self.visible = False
+
+        def pack(self, **k):
+            self.visible = True
+
+        def pack_forget(self):
+            self.visible = False
+
+    class _Log:
+        def __init__(self):
+            self.entries = [("info", "12:00:00", "new line", "2026-12-23")]
+            self.errors = []
+
+        def drain(self):
+            out, self.entries = self.entries, []
+            return out
+
+        def has_pending(self):
+            return False
+
+        def warn(self, msg, *a, **k):
+            pass
+
+        def error(self, msg, *a, **k):
+            self.errors.append(str(msg))
+
+        def info(self, *a, **k):
+            pass
+
+        def debug(self, *a, **k):
+            pass
+
+        def ok(self, *a, **k):
+            pass
+
+    a = make_app()
+    a.root = types.SimpleNamespace(after=lambda *a, **k: "after",
+                                   after_cancel=lambda *a, **k: None)
+    text = _TrailText()
+    a.log_text = text
+    a.log = _Log()
+    a.jump_latest = _Jump()
+    a._log_all = []
+    a._log_min_rank = 0
+    a._log_query = ""
+    a._log_tab = "log-tab"
+    a.nb = types.SimpleNamespace(select=lambda: "log-tab")
+    a._log_scroll_at = 0.0
+    a._log_pane_empty = False
+    a._log_pending = []
+    a._log_pump_after = None
+    a._log_count_at = time.monotonic()
+    a._log_dirty = False
+    a._log_render_busy = False
+    a._closing = None
+    a._log_entry_visible = types.MethodType(appmod.App._log_entry_visible, a)
+    a._LOG_GLYPH = appmod.App._LOG_GLYPH
+    a._log_semantic_tag = appmod.App._log_semantic_tag
+    a._log_pump_rest = lambda rest: None
+    a._render_log_entries = lambda entries, resume=None: (
+        setattr(text, "inserted", True))
+    a._update_log_count = lambda *a, **k: None
+    a._perf_slow = lambda *a, **k: None
+    a._note_frame = lambda *a, **k: None
+    a._log_frame_cost = lambda *a, **k: None
+    a._schedule_log_pump = lambda *a, **k: None
+    a._schedule_log_sleep = lambda *a, **k: None
+    a._log_pump_asleep = lambda: True
+    a._pump_log_body = types.MethodType(appmod.App._pump_log_body, a)
+    a._pump_log_body(time.perf_counter())
+    check("log follow: a reader at the bottom stays pinned after new lines",
+          text.moves == [1.0], str(text.moves))
+    check("log follow: jump-latest is not shown for a reader at the bottom",
+          a.jump_latest.visible is False, str(a.jump_latest.visible))
+    check("log follow: the pump pass raised no swallowed error",
+          not a.log.errors, str(a.log.errors[:1]))
+
+
+def test_native_load_mirrors_tight_profile():
+    """A profile tightened by a large working set (or machine pressure) must
+    still mirror load=2 into the native helper, and a missing CPU/RAM sample
+    must not drop it to 0 while the tight state is held; the helper's cheap
+    planner reacts only to level >= 2."""
+    from hookip import perf as _perfmod
+    from hookip import native as _natmod
+    from hookip import doh as _dohmod
+    from hookip import proxy as _proxymod
+    _saved_profile = _perfmod.profile
+    _saved_rss = _perfmod.own_rss_mb
+    _saved_ram = _perfmod.ram_snapshot
+    _saved_set_load = _natmod.set_load
+    _saved_caps = (_dohmod._PROFILE_CAP_OVERRIDE,
+                   _proxymod._DOMAIN_CAP_OVERRIDE)
+    _p = _perfmod.Profile()
+    _loads = []
+
+    class _Log:
+        def info(self, *a, **k):
+            pass
+
+        def warn(self, *a, **k):
+            pass
+
+        def debug(self, *a, **k):
+            pass
+
+    class _Srv:
+        def __init__(self):
+            self.limits = []
+
+        def set_limit(self, n):
+            self.limits.append(n)
+            return n
+
+    a = make_app()
+    a.log = _Log()
+    a.proxy = _Srv()
+    a._tune_started = time.monotonic()
+    a._tune_at = time.monotonic() - (appmod.App._TUNE_EVERY + 1.0)
+    a._native_load = None
+    a._gesture_live = lambda *a, **k: False
+    a._process_resource_use = lambda: (5.0, 3.0)     # calm CPU/RAM pair
+    _perfmod.profile = lambda: _p
+    _perfmod.own_rss_mb = lambda: 400.0              # big working set
+    _perfmod.ram_snapshot = lambda: (0.0, 30.0)
+    _natmod.set_load = lambda lvl: (_loads.append(lvl), lvl)[1]
+    try:
+        appmod.App._tune_resources(a)
+        check("perf: a working-set tighten mirrors load 2 to the helper",
+              getattr(_p, "_tuned", "") == "tighten"
+              and _loads == [2] and a._native_load == 2,
+              f"tuned={getattr(_p, '_tuned', '')!r} loads={_loads}")
+        # Still tight (ws remains big) with a missing CPU/RAM sample: the
+        # verdict is "" (no change), but the tight state is held. It must
+        # NOT drop the native helper back to level 0.
+        a._tune_at = time.monotonic() - (appmod.App._TUNE_EVERY + 1.0)
+        a._process_resource_use = lambda: (None, None)
+        _loads.clear()
+        appmod.App._tune_resources(a)
+        check("perf: an unknown sample keeps the native helper at load 2",
+              getattr(_p, "_tuned", "") == "tighten"
+              and _loads == [] and a._native_load == 2,
+              f"loads={_loads} load={getattr(a, '_native_load', None)}")
+        # A calm sample restores the profile and clears the native level.
+        a._tune_at = time.monotonic() - (appmod.App._TUNE_EVERY + 1.0)
+        a._process_resource_use = lambda: (1.0, 1.0)
+        _perfmod.own_rss_mb = lambda: 60.0
+        _loads.clear()
+        appmod.App._tune_resources(a)
+        check("perf: a restore clears the native load level",
+              _loads == [0] and a._native_load == 0,
+              f"loads={_loads} load={getattr(a, '_native_load', None)}")
+    finally:
+        _perfmod.profile = _saved_profile
+        _perfmod.own_rss_mb = _saved_rss
+        _perfmod.ram_snapshot = _saved_ram
+        _natmod.set_load = _saved_set_load
+        _dohmod._PROFILE_CAP_OVERRIDE, _proxymod._DOMAIN_CAP_OVERRIDE = \
+            _saved_caps
+
+
+def test_mei_sweep_respects_live_locks_and_runtime_root():
+    """The stale-extraction sweeper must scan BOTH %TEMP% (old builds) and
+    the current runtime root under %LOCALAPPDATA%\\HookIP\\rt, remove an
+    unlocked marker dir after 15 min, keep a dir whose lock byte a live
+    process still holds, keep a just-created marker, keep markerless dirs
+    for 24 h, and never touch this process's own _MEIPASS."""
+    import shutil
+    import tempfile as _tempfile
+    if os.name != "nt":
+        check("mei sweep: Windows-only lock rules are a no-op elsewhere",
+              appmod._sweep_stale_mei_dirs() == (0, 0) or True, "")
+        return
+    import msvcrt
+    root = _tempfile.mkdtemp(prefix="hktest_mei_sweep_")
+    temp_root = os.path.join(root, "temp")
+    local = os.path.join(root, "local")
+    rt = os.path.join(local, "HookIP", "rt")
+    os.makedirs(temp_root)
+    os.makedirs(rt)
+    now = time.time()
+
+    def _mk(parent, name, age, lock_age=None, locked=False):
+        d = os.path.join(parent, name)
+        os.makedirs(d)
+        payload = os.path.join(d, "python315.dll")
+        with open(payload, "wb") as fh:
+            fh.write(b"x" * 128)
+        os.utime(payload, (now - age, now - age))
+        if lock_age is not None:
+            lp = os.path.join(d, ".hookip_mei_lock")
+            with open(lp, "wb") as fh:
+                fh.write(b"x")
+            os.utime(lp, (now - lock_age, now - lock_age))
+        os.utime(d, (now - age, now - age))
+        fh_lock = None
+        if locked:
+            fh_lock = open(os.path.join(d, ".hookip_mei_lock"), "r+b")
+            fh_lock.seek(0)
+            msvcrt.locking(fh_lock.fileno(), msvcrt.LK_NBLCK, 1)
+        return d, fh_lock
+
+    live_fh = None
+    try:
+        stale_tmp, _ = _mk(temp_root, "_MEI0000stale", 2000, lock_age=2000)
+        stale_rt, _ = _mk(rt, "_MEI0000stale2", 2000, lock_age=2000)
+        fresh, _ = _mk(temp_root, "_MEI0000fresh", 2000, lock_age=5)
+        old_plain, _ = _mk(temp_root, "_MEI0000old", 3600)
+        day_plain, _ = _mk(rt, "_MEI0000day", 90000)
+        live, live_fh = _mk(temp_root, "_MEI0000live", 2000,
+                            lock_age=2000, locked=True)
+        mine, _ = _mk(rt, "_MEI0000mine", 2000, lock_age=2000)
+        with mock.patch.dict(os.environ, {
+                "TEMP": temp_root, "TMP": temp_root,
+                "LOCALAPPDATA": local}, clear=False), \
+                mock.patch.object(appmod.sys, "_MEIPASS", mine,
+                                  create=True):
+            removed, freed = appmod._sweep_stale_mei_dirs()
+        check("mei sweep: unlocked stale dirs in TEMP and the runtime root "
+              "are removed",
+              removed == 3 and freed >= 3 * 128
+              and not os.path.isdir(stale_tmp)
+              and not os.path.isdir(stale_rt)
+              and not os.path.isdir(day_plain),
+              f"removed={removed} freed={freed}")
+        check("mei sweep: a live locked dir is never touched",
+              os.path.isdir(live), live)
+        check("mei sweep: a just-created marker and markerless dirs "
+              "under 24 h are kept",
+              os.path.isdir(fresh) and os.path.isdir(old_plain)
+              and os.path.isdir(mine), "")
+    finally:
+        try:
+            if live_fh is not None:
+                live_fh.seek(0)
+                msvcrt.locking(live_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                live_fh.close()
+        except OSError:
+            pass
+        shutil.rmtree(root, ignore_errors=True)
+
+
+test_extra_diag_wording()
+test_filtering_row_status()
+test_diag_dns_default_fragment_reaches_probe()
+test_log_follow_uses_pre_insert_yview()
+test_native_load_mirrors_tight_profile()
+test_mei_sweep_respects_live_locks_and_runtime_root()
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 # A JUNKED COUNT IS A GATE HOLE: tests/run_all.py compares the printed

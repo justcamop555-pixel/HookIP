@@ -246,6 +246,69 @@ def main():
     check("tray: a real Win32 message window was created", real_ok,
           "(skipped: not Windows)" if sys.platform != "win32" else "")
 
+    # ---- 7b. TRAY LIFECYCLE: STOPPED IS NOT AVAILABLE, STOP FREES ITS
+    # WINDOW AND CLASS, START AFTER STOP COMES BACK ALIVE, A WAKE POKES Tk -
+    if sys.platform == "win32":
+        ta = traymod.TrayIcon("HookIP lifecycle")
+        ta.start()
+        _h1 = ta._hwnd
+        _cls1 = ta._class_name
+        check("tray: a started icon reports available", ta.available is True)
+        ta.stop()
+        check("tray: a stopped icon is NOT available (the X must not hide "
+              "the window with no icon to bring it back)",
+              ta.available is False,
+              f"available={ta.available} ready={ta._ready.is_set()} "
+              f"failed={ta._failed}")
+        check("tray: stop() frees the hidden window and the window class",
+              ta._hwnd is None and ta._class_name == "",
+              f"hwnd={ta._hwnd!r} cls={ta._class_name!r}")
+        th1 = ta._thread
+        th1.join(timeout=3.0) if th1 is not None else None
+        # a stop()'d tray refuses a revive until the app clears the request
+        ta.start()
+        check("tray: start() after stop() does not revive a stopped tray",
+              ta._thread is th1 and not ta.available)
+        ta._stop_requested = False
+        ta.start()
+        _n = 0
+        while _n < 40 and not ta.available:
+            time.sleep(0.05)
+            _n += 1
+        check("tray: a restarted tray gets a fresh window, class and "
+              "thread", ta.available and ta._hwnd is not None
+              and ta._hwnd != _h1 and ta._class_name != _cls1
+              and ta._thread is not th1,
+              f"available={ta.available} hwnd={ta._hwnd!r} cls={ta._class_name!r}")
+        _woke = []
+        ta._wake = lambda: _woke.append(1)
+        ta.events.put(("show",))
+        # the wake is what the tray thread posts after queueing an event:
+        # calling it directly is the same hook the wndproc/_show_menu use
+        traymod._wake_tray(ta)
+        check("tray: queueing an event wakes the Tk pump hook",
+              _woke == [1], str(_woke))
+        ta.stop()
+        check("tray: stopped again -> unavailable", ta.available is False)
+
+    # ---- 7c. A TaskbarCreated RETRY STOPS WHEN THE TRAY WAS STOPPED -----
+    # stop() while a retry sleeps: the add would re-create the icon after
+    # its window was destroyed - a ghost nobody can click.
+    tq = traymod.TrayIcon("HookIP retry stop")
+    tq._visible = False
+    tq._failed = True
+    tq._stop_requested = True
+    _adds = []
+    tq._add = lambda: _adds.append(1) or True
+    _sl = traymod.time.sleep
+    traymod.time.sleep = lambda s: None
+    try:
+        tq._retry_readd()
+    finally:
+        traymod.time.sleep = _sl
+    check("tray: a re-add retry stops when stop() was called",
+          _adds == [], str(_adds))
+
     # ---- 8. THE APP AND THE TRAY AGREE ON "RUNNING" --------------------
     # The tray's label and the app's Start/Stop button are two renderings
     # of one fact. If the app ever writes `running` without pushing it,
@@ -259,6 +322,19 @@ def main():
     check("app: the tray tip is written from the same place as the menu",
           a_src.count("self.tray.set_tip(") <= 2,
           f"{a_src.count('self.tray.set_tip(')} writers")
+
+    # ---- 9. LATE-RECOVERED ICON GETS THE TRUE STATE --------------------
+    # available is False while explorer is still bringing the tray up.
+    # The state push must still store the menu/tooltip so the moment the
+    # bounded re-add succeeds the user sees "running on 127.0.0.1:<port>".
+    a2 = _app_stub()
+    a2._live_port = 8890
+    a2.tray.available = False
+    appmod.App._push_tray_state(a2, True, False)  # type: ignore[arg-type]
+    check("tray: the tooltip/menu are pushed even while available is False",
+          a2.tray.menu == [(True, False)] and len(a2.tray.tips) == 1
+          and "running on 127.0.0.1:8890" in a2.tray.tips[0],
+          f"menu={a2.tray.menu} tips={a2.tray.tips}")
 
     total = len(RESULTS)
     good = sum(1 for _n, ok_ in RESULTS if ok_)

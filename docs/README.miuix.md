@@ -123,7 +123,7 @@ Get-FileHash .\HookIP.exe -Algorithm SHA256
 | **Still blocked** | Diagnostics → run the checks. The report usually names the cause: a DNS filter, an antivirus scanner, a dead route |
 | **A Store app ignores it** | Store apps are sandboxed from loopback. Diagnostics names the optional one-time command |
 | **Antivirus complains** | HTTPS scanning can break the split. Disable its SSL scanning, or exclude HookIP |
-| **Updates** | Settings → Updates → **Check for updates**, or the tray menu / header pill. A quiet check also runs at launch, but it only reads a version number — nothing downloads or installs until you press Download |
+| **Updates** | Settings → Maintenance → **Check for updates**, or the tray menu / header pill. A quiet check also runs at launch and repeats every 30 minutes while nothing is new, but it reads only release metadata (tag, pre-release flag, notes, asset names) — nothing downloads or installs until you press Download |
 | **Starting over** | Press **Stop**, or **↻ Restore internet**. Nothing on your system is permanently changed |
 
 </div>

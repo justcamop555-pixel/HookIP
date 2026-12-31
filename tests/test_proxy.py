@@ -318,8 +318,8 @@ def test_lf_header_smuggling_neutralized():
     data = got["data"]
     check("origin saw no LF inside a header line",
           b"\n" not in data.replace(b"\r\n", b""), data[:80])
-    check("origin saw the headers as clean CRLF lines",
-          b"x-a: v1\r\n" in data and b"x-injected: 1\r\n" in data,
+    check("origin saw the headers as clean CRLF lines, original casing kept",
+          b"X-A: v1\r\n" in data and b"X-Injected: 1\r\n" in data,
           data[:120])
     client.close(); client_peer.close()
 
@@ -2184,6 +2184,74 @@ def test_post_body_bare_lf_intact():
         client.close(); client_peer.close()
 
 
+def test_plain_http_header_bytes_pass_through():
+    """Promise: HookIP relays the rest BYTE FOR BYTE. Plain HTTP used to
+    rebuild every header lowercased and merged (duplicate Cookie lines,
+    header casing and order rewritten). Apart from the unavoidable proxy
+    edits (origin-form target, proxy-auth headers removed, Connection
+    close/Upgrade, Host supplied when absent) the origin must see the
+    client's exact header lines and body bytes."""
+    responses = (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                 b"Connection: close\r\n\r\nhi")
+    body = b"raw\nbody\x00bytes\r\n"
+    for upstream in (False, True):
+        label = "upstream" if upstream else "direct"
+        got, done, _srv, origin_port = origin_server(responses=responses)
+        ps = make_server(upstream_proxy=("127.0.0.1:" + str(origin_port)
+                                         if upstream else ""))
+        client, client_peer = socketpair()
+        target = f"http://127.0.0.1:{origin_port}/x?q=1"
+        lines = [
+            f"GET {target} HTTP/1.1",
+            "hOsT: 127.0.0.1",
+            "X-Dupe: one",
+            "X-Dupe: two",
+            "Cookie: a=1",
+            "Cookie: b=2",
+            "Proxy-Connection: keep-alive",
+            "Proxy-Authorization: Basic c2VjcmV0",
+            "X-CaSe: Va",
+            "Connection: close",
+        ]
+        head = ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+        result = {}
+
+        def call():
+            try:
+                ps._plain_http(client, head, "GET", target,
+                               ProxyServer._parse_head(head)[2])
+                result["ok"] = True
+            except Exception as e:
+                result["err"] = e
+
+        th = threading.Thread(target=call, daemon=True)
+        th.start()
+        th.join(8)
+        check(f"header-bytes: request completes ({label})", result.get("ok"),
+              repr(result.get("err")))
+        if result.get("ok"):
+            done.wait(5)
+            data = got["data"]
+            if upstream:
+                expected_lines = [
+                    l for l in lines
+                    if not l.lower().startswith(("proxy-connection:",
+                                                 "proxy-authorization:"))]
+                expected = ("\r\n".join(expected_lines)
+                            + "\r\n\r\n").encode() + body
+            else:
+                expected_lines = [
+                    f"GET /x?q=1 HTTP/1.1", "hOsT: 127.0.0.1",
+                    "X-Dupe: one", "X-Dupe: two", "Cookie: a=1",
+                    "Cookie: b=2", "X-CaSe: Va", "Connection: close",
+                ]
+                expected = ("\r\n".join(expected_lines)
+                            + "\r\n\r\n").encode() + body
+            check(f"header-bytes: origin saw the exact bytes ({label})",
+                  data == expected, f"got={data!r} want={expected!r}")
+        client.close(); client_peer.close()
+
+
 def test_handle_canonicalizes_only_complete_heads():
     """A complete head with interior bare LF is canonicalized (and the
     request proceeds); a head WITHOUT a terminator is never manufactured
@@ -2318,13 +2386,38 @@ def test_invalid_port_rejected():
     time.sleep(0.15)
     peer.sendall(b"CONNECT badhost:99999 HTTP/1.1\r\nHost: badhost\r\n\r\n")
     th.join(15)
+    peer.settimeout(1.0)
+    try:
+        _bad_resp = peer.recv(4096)
+    except OSError:
+        _bad_resp = b""
     warn_lines = [m for (lvl, m) in ps.log.lines
                   if lvl == "warn" and "Malformed request" in m]
     check("host:99999 -> malformed-request log", len(warn_lines) == 1,
           str(ps.log.lines[-3:]))
+    check("host:99999 -> CONNECT gets HTTP 400, not an empty reply",
+          _bad_resp.startswith(b"HTTP/1.1 400"), repr(_bad_resp[:80]))
     tot, act, up, down, failed, blocked = ps.stats.totals()
     check("host:99999 -> stats stay balanced (nothing opened)",
           tot == 0 and act == 0 and failed == 0, str((tot, act, failed)))
+
+    # malformed CONNECT host (authority delimiter) must also get a 400
+    ps_bh = make_server()
+    client_bh, peer_bh = socketpair()
+    th_bh = threading.Thread(target=ps_bh._handle, args=(client_bh,),
+                             daemon=True)
+    th_bh.start()
+    time.sleep(0.15)
+    peer_bh.sendall(b"CONNECT bad/host:443 HTTP/1.1\r\nHost: bad/host\r\n\r\n")
+    th_bh.join(15)
+    peer_bh.settimeout(1.0)
+    try:
+        _bh_resp = peer_bh.recv(4096)
+    except OSError:
+        _bh_resp = b""
+    check("malformed CONNECT host -> HTTP 400, not an empty reply",
+          _bh_resp.startswith(b"HTTP/1.1 400"), repr(_bh_resp[:80]))
+    peer_bh.close(); client_bh.close()
 
     # plain-HTTP invalid port: the ValueError fires AFTER _handle set
     # opened=True — without the compensating conn_open, conn_close
@@ -2346,6 +2439,13 @@ def test_invalid_port_rejected():
     time.sleep(0.15)
     peer2.sendall(b"GET http://badhost:99999/ HTTP/1.1\r\nHost: badhost\r\n\r\n")
     th2.join(15)
+    peer2.settimeout(1.0)
+    try:
+        _p2_resp = peer2.recv(4096)
+    except OSError:
+        _p2_resp = b""
+    check("plain-HTTP invalid port -> HTTP 400, not an empty reply",
+          _p2_resp.startswith(b"HTTP/1.1 400"), repr(_p2_resp[:80]))
     tot2, act2, up2, down2, failed2, blocked2 = ps2.stats.totals()
     check("plain-HTTP invalid port: counted once, balanced",
           tot2 == 1 and act2 == 0 and failed2 == 1,
@@ -2984,6 +3084,92 @@ def test_adaptive_escalates_frag_after_kill():
     check("adaptive: per-host memory recorded the kills",
           ps._recent_dpi("escal.test") >= 3, str(ps._dpi_hist.get("escal.test")))
     client.close(); peer.close()
+
+
+def test_sni_less_dpi_reset_does_not_promise_escalation():
+    """NO-SPLIT LADDER: a ClientHello with no SNI (IP-literal host,
+    server-first protocol) collapses the strategy list to ["raw"] alone.
+    When that single attempt died with a DPI reset the log still said
+    "DPI reset - escalating to 2-byte fragments for the remaining
+    attempts" with ZERO attempts left (wild log:
+    69.171.211.205:443 "retry budget ran out after 1 attempt")."""
+    ps = make_server(fragment_size=2)
+    calls = []
+
+    def fake(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        calls.append(strategy)
+        raise DpiReset(f"{host}:{port} connection reset during ClientHello")
+
+    ps._tunnel_once = fake
+    _body = (b"\x03\x03" + b"\x22" * 32 + b"\x00"
+             + (2).to_bytes(2, "big") + b"\x13\x01"
+             + b"\x01\x00" + (2).to_bytes(2, "big") + b"\x00\x00")
+    _hs = b"\x01" + len(_body).to_bytes(3, "big") + _body
+    _no_sni = bytes([0x16, 0x03, 0x01]) + len(_hs).to_bytes(2, "big") + _hs
+    client, peer = socketpair()
+    res = {}
+    th = run_tunnel_async(ps, client, peer, "69.171.211.205", 443, res,
+                          hello=_no_sni)
+    th.join(10)
+    client.close(); peer.close()
+    dbg = [m for (lvl, m) in ps.log.lines if lvl == "debug"]
+    check("no-split: the retry ladder really collapsed to one attempt",
+          calls == ["raw"], str(calls))
+    check("no-split: a DPI reset with no attempts left promises no escalation",
+          not any("escalating to" in m for m in dbg),
+          str([m for m in dbg if "escalating" in m][:1]))
+
+
+def test_tunnel_no_split_probe_does_not_replan():
+    """The no-split decision reads the parse already made for the site
+    label; it must not call fragment() a second time on every first flight.
+    The old probe planned the whole hello just to count pieces, then
+    _tunnel_once planned it again."""
+    ps = make_server()
+    hello = b""
+    name = b"probe.example"
+    entry = b"\x00" + len(name).to_bytes(2, "big") + name
+    snil = len(entry).to_bytes(2, "big") + entry
+    sni = b"\x00\x00" + len(snil).to_bytes(2, "big") + snil
+    exts = sni + b"\x00\x2b\x00\x05\x04\x03\x04\x03\x03"
+    body = (b"\x03\x03" + bytes(range(32)) + b"\x00"
+            + b"\x00\x02\xc0\x2c" + b"\x01\x00"
+            + len(exts).to_bytes(2, "big") + exts)
+    hs = b"\x01" + len(body).to_bytes(3, "big") + body
+    hello = b"\x16\x03\x01" + len(hs).to_bytes(2, "big") + hs
+
+    def fake(csock, host, port, strategy, first, excl=False,
+             force_no_frag=False, count_first=True, frag_size=None):
+        s1, s2 = socketpair()
+        s2.close()
+        return s1
+
+    ps._tunnel_once = fake
+    real_fragment = proxymod.tlsfrag.fragment
+    calls = []
+
+    def spy(*a, **k):
+        calls.append(1)
+        return real_fragment(*a, **k)
+
+    proxymod.tlsfrag.fragment = spy
+    try:
+        client, peer = socketpair()
+        res = {}
+        th = run_tunnel_async(ps, client, peer, "probe.test", 443, res,
+                              hello=hello)
+        th.join(10)
+        got = res.get("s")
+        if got is not None:
+            got.close()
+        client.close()
+        peer.close()
+    finally:
+        proxymod.tlsfrag.fragment = real_fragment
+    check("tunnel: no-split decision does not re-plan the first flight",
+          res.get("ok") is True and not calls,
+          f"ok={res.get('ok')} fragment_calls={len(calls)} err={res.get('err')}")
 
 
 def test_antibot_host_classification():
@@ -4884,9 +5070,15 @@ def test_parse_hostport_shapes():
         (("2001:db8::1", 80), ("2001:db8::1", 80)),
         # non-numeric / out-of-range stay the caller's reject path
         (("example.com:99999", 443), ("example.com", 99999)),
-        (("example.com:abc", 443), ("example.com", 443)),
-        (("example.com:", 443), ("example.com", 443)),
+        (("example.com:abc", 443), ("example.com", 0)),
+        (("example.com:", 443), ("example.com", 0)),
         (("http://p:8080", 443), ("http://p:8080", 443)),
+        # bracketed host with junk suffix or bad port is MALFORMED (0) so
+        # the caller's 1..65535 range check rejects it; it used to fall
+        # back to the default port silently
+        (("[::1]junk", 443), ("::1", 0)),
+        (("[::1]:443x", 443), ("::1", 0)),
+        (("[::1]:", 443), ("::1", 0)),
     ]
     ok = True
     detail = []
@@ -5137,6 +5329,25 @@ def test_site_detection():
     check("pre-domain: an empty host is named by the SNI too",
           proxymod._site_of("", hello("example.com")) == "example.com",
           "")
+    # The same first-flight bytes object is passed through _tunnel and
+    # every _tunnel_once retry; the site parse must be reused, not redone.
+    parses = []
+    real_parse = proxymod.tlsfrag.parse_client_hello
+
+    def spy_parse(*a, **k):
+        parses.append(1)
+        return real_parse(*a, **k)
+
+    proxymod.tlsfrag.parse_client_hello = spy_parse
+    try:
+        h = hello("www.example.com")
+        _s1 = proxymod._site_of("93.184.216.34", h)
+        _s2 = proxymod._site_of("93.184.216.34", h)
+    finally:
+        proxymod.tlsfrag.parse_client_hello = real_parse
+    check("pre-domain: site parse is reused across tunnel retries",
+          _s1 == _s2 == "www.example.com" and len(parses) == 1,
+          f"sites={_s1}/{_s2} parses={len(parses)}")
     # the label must never become a dial target: IPv6 forms stay put
     check("pre-domain: an IPv6 CONNECT is named by its SNI",
           proxymod._site_of("2606:2800:220:1::1", hello("shop.test"))
@@ -5262,6 +5473,7 @@ if __name__ == "__main__":
     test_exclusion_matching()
     test_exclusion_port_and_injection()
     test_post_body_bare_lf_intact()
+    test_plain_http_header_bytes_pass_through()
     test_handle_canonicalizes_only_complete_heads()
     test_stop_does_no_disk_io()
     test_upstream_connect_failure_is_connectdead()
@@ -5291,6 +5503,7 @@ if __name__ == "__main__":
     test_fallback_ladder_per_failure_kind()
     test_terminal_refusal_stops_the_ladder()
     test_no_sni_hello_skips_the_ladder()
+    test_tunnel_no_split_probe_does_not_replan()
     test_adaptive_false_positives()
     test_antibot_fragmentation_verdict_uses_coarse()
     test_kill_memories_keep_one_clock()
@@ -5307,6 +5520,7 @@ if __name__ == "__main__":
     test_top_domains_over_cap()
     test_top_domains_cache_invalidation()
     test_adaptive_escalates_frag_after_kill()
+    test_sni_less_dpi_reset_does_not_promise_escalation()
     test_adaptive_rotates_away_from_killed_strategy()
     test_adaptive_hot_start()
     test_adaptive_backoff_sleeps()
@@ -6130,6 +6344,46 @@ test_tunnel_seeded_flight_does_not_wait()
 test_plain_http_upgrade_and_host()
 test_plain_http_client_half_close()
 
+
+def test_plain_http_leading_crlf_is_skipped():
+    """RFC 7230 allows a stray empty line before the request line. The old
+    parser saw an empty first line, failed to parse and closed with no
+    answer at all (empty reply)."""
+    def h_ok(c, _buf, out):
+        out["head"] = _buf
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                  b"Connection: close\r\n\r\nok")
+
+    port, out = quick_origin(h_ok)
+    ps = make_server()
+    client, peer = socketpair()
+    result = {}
+
+    def run():
+        try:
+            ps._handle(client)
+            result["done"] = True
+        except Exception as exc:  # noqa: BLE001 - asserted below
+            result["err"] = exc
+
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    time.sleep(0.1)
+    peer.sendall((f"\r\nGET http://127.0.0.1:{port}/lead HTTP/1.1\r\n"
+                  f"Host: 127.0.0.1:{port}\r\n\r\n").encode())
+    resp = recv_until(peer, b"ok", budget=6)
+    th.join(6)
+    check("leading CRLF: request still gets a 200 answer",
+          b"200 OK" in resp and b"ok" in resp, repr(resp[:80]))
+    check("leading CRLF: origin kept a clean request line",
+          str(out.get("head", b"")).startswith("b'GET ")
+          or b"GET /lead HTTP/1.1" in out.get("head", b""),
+          repr(out.get("head", b"")[:60]))
+    client.close(); peer.close()
+
+
+test_plain_http_leading_crlf_is_skipped()
+
 test_via_upstream_resp_total_deadline()
 
 # ---- silent upstreams: the app-side "refused to connect" --------------
@@ -6942,10 +7196,20 @@ def test_teams_school_hosts_open_unfragmented_first():
             pass
         return list(seen)
 
-    _hello_for = lambda h: (
-        b"\x16\x03\x01\x00\x4a\x01\x00\x00\x46\x03\x03" + b"\x11" * 32
-        + b"\x00\x00\x02\x13\x01\x01\x00\x00\x1b\x00\x00\x00\x17\x00\x15"
-        + b"\x00\x00" + len(h.encode()).to_bytes(2, "big") + h.encode())
+    def _hello_for(h):
+        # PROPER ClientHello SNI serialization (the old fixture had one
+        # extra 0x00 byte before the hostname length, so the parser saw a
+        # zero-length host_name and no_hidden_hostname rightly answered
+        # "nothing to hide" — the ladder never ran).
+        hb = h.encode()
+        entry = b"\x00" + len(hb).to_bytes(2, "big") + hb
+        ext_data = len(entry).to_bytes(2, "big") + entry
+        ext = b"\x00\x00" + len(ext_data).to_bytes(2, "big") + ext_data
+        exts = len(ext).to_bytes(2, "big") + ext
+        body = (b"\x03\x03" + b"\x11" * 32 + b"\x00"
+                + b"\x00\x02\x13\x01" + b"\x01\x00" + exts)
+        hs = b"\x01" + len(body).to_bytes(3, "big") + body
+        return b"\x16\x03\x01" + len(hs).to_bytes(2, "big") + hs
     order = run("teams.microsoft.com")
     check("teams: the FIRST attempt is an unfragmented handshake",
           order[:1] == ["raw"], str(order[:3]))

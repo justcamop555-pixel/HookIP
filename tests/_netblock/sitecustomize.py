@@ -13,8 +13,15 @@ A per-file discipline was already broken once, so this is the backstop:
 here a connection attempt raises immediately. A suite that needs a fake
 server uses a loopback socket, which stays allowed.
 """
+import os
 import socket
 import sys
+
+# WinInet traffic bypasses the Python socket guard above, so the Rust update
+# checker's network fetch is disabled by default for every battery process.
+# test_update_native.py enables it deliberately and stubs the Rust fetch; the
+# post-publish live checker runs outside the battery and uses the native path.
+os.environ.setdefault("HOOKIP_UPDATE_NATIVE", "0")
 
 _LOCAL = ("127.0.0.1", "::1", "localhost", "0.0.0.0", "::")
 _orig_connect = socket.socket.connect

@@ -2,6 +2,9 @@
 tier wiring into the log buffer. Pure logic — no real hardware assumed."""
 import os
 import sys
+import time
+import threading
+import types
 import unittest.mock as mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -243,6 +246,452 @@ def test_startup_import_diet():
 
 
 test_startup_import_diet()
+
+
+def test_adaptive_budgets():
+    """The profile adapts to the process's own footprint, not only to
+    the tier: a heavy working set tightens the connection budget, the
+    DNS cache caps and the render batch; a calm process restores them;
+    the machine-wide memory pressure is a third trigger; absurd samples
+    (inf/nan/negative) are ignored; and the live consumers (proxy
+    semaphore view, DNS cache override, host-table cap) follow."""
+    p = tier_for(8, 16.0)       # high tier: 512 connections, cache 8192
+    base = (p.max_connections, p.cache_cap, p.neg_cache_cap,
+            p.domain_cap, p.log_render_batch)
+    check("adaptive: calm and small working set does nothing",
+          p.tune(5.0, 3.0, 60.0) == "" and p.max_connections == base[0])
+    check("adaptive: a heavy WORKING SET tightens the connection budget",
+          p.tune(5.0, 3.0, 400.0) == "tighten"
+          and p.max_connections < base[0] and p.cache_cap < base[1],
+          str((p.max_connections, p.cache_cap)))
+    check("adaptive: a big working set tightens harder than a mid one",
+          p.max_connections < int(base[0] * 0.8) + 1)
+    check("adaptive: the tight state is idempotent",
+          p.tune(5.0, 3.0, 400.0) == "" and p.max_connections < base[0])
+    check("adaptive: a calm process restores every budget",
+          p.tune(1.0, 1.0, 80.0) == "restore"
+          and (p.max_connections, p.cache_cap, p.neg_cache_cap,
+               p.domain_cap, p.log_render_batch) == base,
+          str((p.max_connections, p.cache_cap, p.log_render_batch)))
+    # machine-wide pressure: RAM 90 % full tightens even though HookIP
+    # itself is tiny (the browser needs that memory more than we do)
+    p2 = tier_for(8, 16.0)
+    b2 = p2.max_connections
+    check("adaptive: machine memory pressure (90 %) tightens",
+          p2.tune(1.0, 1.0, 10.0, 90.0) == "tighten" and p2.max_connections < b2)
+    check("adaptive: machine pressure back to 50 % restores",
+          p2.tune(1.0, 1.0, 10.0, 50.0) == "restore"
+          and p2.max_connections == b2)
+    # absurd samples never poison the state machine
+    check("adaptive: nan/inf/negative samples are ignored",
+          p2.tune(float("nan"), float("inf"), float("nan"),
+                  float("inf")) == ""
+          and p2.tune(-50.0, -1.0, -999.0, -3.0) == ""
+          and p2.max_connections == b2)
+    # the absolute-RAM cap: a 64 GB machine must not open a huge budget
+    p3 = tier_for(24, 64.0, physical=12)
+    check("adaptive: a 64 GB machine is capped below the 512 tier value",
+          p3.max_connections <= 512 and p3.max_connections >= 320,
+          str(p3.max_connections))
+    # --- propagation to the live consumers (sacrificial profile) ------
+    from hookip import doh as _doh
+    from hookip import proxy as _proxy
+    old_doh, old_dom = _doh._PROFILE_CAP_OVERRIDE, _proxy._DOMAIN_CAP_OVERRIDE
+    try:
+        _doh._PROFILE_CAP_OVERRIDE = None
+        _proxy._DOMAIN_CAP_OVERRIDE = None
+        class _Srv:
+            def __init__(self):
+                self.limits = []
+            def set_limit(self, n):
+                self.limits.append(n)
+                return n
+        srv = _Srv()
+        q = tier_for(8, 16.0)
+        check("adaptive: tightening propagates the limits to the consumer",
+              q.tune(5.0, 3.0, 700.0) == "tighten"
+              and (q.apply_limits(srv) is None)
+              and srv.limits and srv.limits[-1] == q.max_connections
+              and _doh._PROFILE_CAP_OVERRIDE == (q.cache_cap,
+                                                 q.neg_cache_cap)
+              and _proxy._DOMAIN_CAP_OVERRIDE == q.domain_cap,
+              str((srv.limits[-1:], _doh._PROFILE_CAP_OVERRIDE,
+                   _proxy._DOMAIN_CAP_OVERRIDE)))
+        check("adaptive: restoring clears the cache/host overrides",
+              q.tune(1.0, 1.0, 10.0) == "restore"
+              and _doh._PROFILE_CAP_OVERRIDE is None
+              and _proxy._DOMAIN_CAP_OVERRIDE is None)
+        check("adaptive: a broken consumer never raises out of apply_limits",
+              q.tune(5.0, 3.0, 700.0) == "tighten"
+              and _Bad.apply(q) is None)
+    finally:
+        _doh._PROFILE_CAP_OVERRIDE, _proxy._DOMAIN_CAP_OVERRIDE = (old_doh,
+                                                                  old_dom)
+    # live detectors answer sanely on this machine
+    check("adaptive: own_rss_mb() is a sane number here",
+          0.0 < perf.own_rss_mb() < 100000.0, str(perf.own_rss_mb()))
+    check("adaptive: ram_snapshot() reports load 0..100 here",
+          0.0 <= perf.ram_snapshot()[1] <= 100.0, str(perf.ram_snapshot()))
+
+
+class _Bad:
+    def set_limit(self, n):
+        raise RuntimeError("boom")
+
+    @staticmethod
+    def apply(q):
+        return q.apply_limits(_Bad())
+
+
+test_adaptive_budgets()
+
+
+def test_unknown_sample_fallback():
+    """A sample that could not be taken (None / NaN) is NOT calm: it must
+    not restore a tightened profile on the first missing sample, and a
+    sampler that stays silent long enough must not leave the tight budgets
+    stuck for the rest of the session - the tuner hands them back after
+    _UNKNOWN_RESTORE_S and says so (`_last_verdict`)."""
+    p = tier_for(8, 16.0)
+    base = (p.dash_interval_ms, p.log_screen_lines, p.max_connections,
+            p.cache_cap, p.log_render_batch)
+    # the clock is frozen for the whole scenario so only the mock moves it
+    with mock.patch.object(perf.time, "monotonic", lambda: 900.0):
+        check("fallback: hot sample tightens",
+              p.tune(60.0, 30.0) == "tighten", "")
+    # the first unknown sample only starts the clock - nothing changes
+    with mock.patch.object(perf.time, "monotonic", lambda: 1000.0):
+        v1 = p.tune(None, None, 0.0, 0.0)
+    check("fallback: one unknown sample does not restore",
+          v1 == "" and p._tuned == "tighten"
+          and p.max_connections < base[2],
+          f"verdict={v1!r}")
+    # still inside the window: nothing changes either
+    with mock.patch.object(perf.time, "monotonic", lambda: 1010.0):
+        v2 = p.tune(None, None, 0.0, 0.0)
+    check("fallback: a short unknown stretch does not restore",
+          v2 == "" and p._tuned == "tighten", f"verdict={v2!r}")
+    # past the window: the original budgets come back
+    with mock.patch.object(perf.time, "monotonic",
+                           lambda: 1000.0 + perf.Profile._UNKNOWN_RESTORE_S):
+        v3 = p.tune(None, None, 0.0, 0.0)
+    check("fallback: a long silent stretch restores the budgets",
+          v3 == "restore"
+          and (p.dash_interval_ms, p.log_screen_lines, p.max_connections,
+               p.cache_cap, p.log_render_batch) == base
+          and p._tuned == "",
+          f"verdict={v3!r} tuned={p._tuned!r}")
+    check("fallback: the restore is remembered for the log",
+          p._last_verdict == "restore", repr(p._last_verdict))
+    # a KNOWN calm sample resets the unknown clock: a missing tick between
+    # calm ones must never add up to a fallback
+    p2 = tier_for(8, 16.0)
+    p2.tune(60.0, 30.0)
+    with mock.patch.object(perf.time, "monotonic", lambda: 2000.0):
+        p2.tune(None, None, 0.0, 0.0)
+    p2.tune(1.0, 1.0, 50.0, 20.0)        # known calm -> restores, clears
+    p2.tune(60.0, 30.0)                  # tighten again
+    with mock.patch.object(perf.time, "monotonic", lambda: 2005.0):
+        v4 = p2.tune(None, None, 0.0, 0.0)
+    check("fallback: the unknown clock restarts after a known sample",
+          v4 == "" and p2._tuned == "tighten", f"verdict={v4!r}")
+    # a calm profile with unknown samples never creates a tighten
+    p3 = tier_for(8, 16.0)
+    check("fallback: unknown samples on a calm profile change nothing",
+          p3.tune(None, None, 0.0, 0.0) == "" and p3._tuned == "", "")
+    # a non-finite value in one signal is ignored, not used as a number
+    p4 = tier_for(8, 16.0)
+    b4 = p4.max_connections
+    check("fallback: a NaN working set is not a hot working set",
+          p4.tune(5.0, 3.0, float("nan"), 50.0) == ""
+          and p4.max_connections == b4, "")
+    # the tighten reason names the trigger
+    p5 = tier_for(8, 16.0)
+    p5.tune(70.0, 40.0, 10.0, 10.0)
+    check("fallback: the tighten reason names the own CPU+RAM trigger",
+          "CPU" in p5._last_tighten_why, repr(p5._last_tighten_why))
+    p6 = tier_for(8, 16.0)
+    p6.tune(1.0, 1.0, 700.0, 10.0)
+    check("fallback: the tighten reason names the working set",
+          "working set" in p6._last_tighten_why,
+          repr(p6._last_tighten_why))
+    # the failed-write names are recorded, not swallowed silently
+    q = tier_for(8, 16.0)
+    q.apply_limits(_Bad())
+    check("fallback: apply_limits records the failed write name",
+          "proxy connection limit" in getattr(q, "_limits_failed", []),
+          str(getattr(q, "_limits_failed", None)))
+    # a host-wide RAM flood with NO readable own load pair (None/None: the
+    # sampler's first call has no CPU baseline) still tightens through the
+    # machine signal alone - and an unknown sample with low pressure does not
+    p7 = tier_for(8, 16.0)
+    b7 = p7.max_connections
+    v7 = p7.tune(None, None, 60.0, 92.0)
+    check("fallback: high machine pressure tightens without an own-CPU baseline",
+          v7 == "tighten" and p7.max_connections < b7
+          and "machine memory pressure" in p7._last_tighten_why,
+          f"verdict={v7!r} why={p7._last_tighten_why!r}")
+    p8 = tier_for(8, 16.0)
+    v8 = p8.tune(None, None, 60.0, 40.0)
+    check("fallback: an unknown pair with low pressure changes nothing",
+          v8 == "" and p8._tuned == "", f"verdict={v8!r}")
+    # the unknown clock never starts while the profile is CALM (a calm
+    # profile given an unknown sample must not own a running clock)
+    p9 = tier_for(8, 16.0)
+    with mock.patch.object(perf.time, "monotonic", lambda: 3000.0):
+        v9 = p9.tune(None, None, 0.0, 0.0)
+    check("fallback: a calm profile never starts the unknown clock",
+          v9 == "" and p9._unknown_since is None, repr(p9._unknown_since))
+    # a KNOWN machine pressure >= 85 keeps a tightened profile tight and
+    # clears the fallback clock; a known calm sample then restores it
+    p10 = tier_for(8, 16.0)
+    b10 = p10.max_connections
+    p10.tune(60.0, 30.0)
+    with mock.patch.object(perf.time, "monotonic", lambda: 4000.0):
+        v10 = p10.tune(None, None, 0.0, 0.0)
+        v10b = p10.tune(1.0, 1.0, 80.0, 89.0)
+    check("fallback: known high machine pressure holds the tight state",
+          v10 == "" and v10b == "" and p10._tuned == "tighten"
+          and p10._unknown_since is None,
+          f"a={v10!r} b={v10b!r} tuned={p10._tuned!r}")
+    v10c = p10.tune(1.0, 1.0, 80.0, 50.0)
+    check("fallback: known calm restores after that",
+          v10c == "restore" and p10.max_connections == b10,
+          f"verdict={v10c!r}")
+    # A PARTIAL sample (CPU/RAM pair missing, working set + machine pressure
+    # known and calm) must not leave the tight state stuck forever: the
+    # present signals are all calm, so the budgets come back.
+    p11 = tier_for(8, 16.0)
+    b11 = p11.max_connections
+    check("fallback: hot sample tightens before partial sample",
+          p11.tune(60.0, 30.0) == "tighten" and p11._tuned == "tighten")
+    v11 = p11.tune(None, None, 80.0, 50.0)
+    check("fallback: partial sample with calm present signals restores",
+          v11 == "restore" and p11.max_connections == b11
+          and p11._tuned == "", f"verdict={v11!r} tuned={p11._tuned!r}")
+
+
+test_unknown_sample_fallback()
+
+
+def test_worker_pool():
+    """The proxy's connection workers are REUSED from an idle pool
+    instead of one fresh thread per connection, and the live count is
+    bounded with the connection cap (thread stacks cost memory on a
+    portable machine)."""
+    from hookip import proxy as pm
+    class _Srv:
+        def __init__(self):
+            self._idle_workers = []
+            self._idle_workers_lock = threading.Lock()
+            self._live_workers = 0
+            self.handled = []
+            class _L:
+                def release(self):
+                    pass
+            self._conn_limit = _L()
+        def _handle(self, s):
+            self.handled.append(s)
+        def _drop_worker(self):
+            with self._idle_workers_lock:
+                self._live_workers -= 1
+    s = _Srv()
+    s._live_workers = 1
+    w = pm._Worker(s, "a")
+    w.thread.start()
+    for _ in range(40):
+        if s.handled:
+            break
+        time.sleep(0.02)
+    check("pool: the first socket is handled by the new worker",
+          s.handled == ["a"], str(s.handled))
+    parked = []
+    for _ in range(40):
+        parked = list(s._idle_workers)
+        if parked:
+            break
+        time.sleep(0.02)
+    check("pool: the idle worker parks itself in the pool",
+          len(parked) == 1 and parked[0] is w, str(len(parked)))
+    check("pool: a parked worker accepts the next socket",
+          w.acquire("b") is True)
+    for _ in range(40):
+        if len(s.handled) >= 2:
+            break
+        time.sleep(0.02)
+    check("pool: the reused worker handles the next socket",
+          s.handled == ["a", "b"], str(s.handled))
+    # WAIT until the worker has parked again after "b" (the previous
+    # loop only waited for the HANDLE to finish, not for the park)
+    for _ in range(60):
+        if list(s._idle_workers):
+            break
+        time.sleep(0.02)
+    w.retire()
+    for _ in range(60):
+        if not s._idle_workers and s._live_workers == 0:
+            break
+        time.sleep(0.02)
+    check("pool: retiring a parked worker removes it from the pool",
+          not s._idle_workers, str(len(s._idle_workers)))
+    check("pool: the live count follows the worker down",
+          s._live_workers == 0, str(s._live_workers))
+    check("pool: a retiring worker refuses a socket",
+          w.acquire("c") is False)
+    # pruning surplus idle workers (unbound ProxyServer method on a tiny
+    # stand-in carrying the same attributes)
+    class _P(_Srv):
+        _prune_workers = pm.ProxyServer._prune_workers
+    s3 = _P()
+    s3._live_workers = 5
+    ws = []
+    for i in range(5):
+        ww = pm._Worker(s3, None)
+        ws.append(ww)
+        s3._idle_workers.append(ww)
+    n = s3._prune_workers(max_idle=2)
+    check("pool: prune retires the surplus idle workers",
+          n == 3 and len(s3._idle_workers) == 2,
+          f"{n} {len(s3._idle_workers)}")
+    check("pool: prune is a no-op when the pool is small",
+          s3._prune_workers(max_idle=10) == 0
+          and len(s3._idle_workers) == 2)
+    # the server's worker cap is bounded with the connection cap
+    ps = pm.ProxyServer.__new__(pm.ProxyServer)
+    ps.conn_limit = 40
+    cap_small = pm.ProxyServer._worker_cap(ps)
+    ps.conn_limit = 512
+    cap_big = pm.ProxyServer._worker_cap(ps)
+    check("pool: the worker cap follows the connection cap",
+          16 <= cap_small <= cap_big <= pm.ProxyServer._WORKER_HARD_CAP,
+          f"{cap_small} {cap_big}")
+    # set_limit lowers the public cap and leaves the semaphore intact
+    ps2 = make_real_srv()
+    before = ps2._conn_limit.acquire(blocking=False)
+    cap = ps2.set_limit(24)
+    check("pool: set_limit clamps the public cap",
+          cap == 24 and ps2.conn_limit == 24)
+    check("pool: set_limit never resizes the semaphore below its max",
+          ps2._conn_limit.acquire(blocking=False) is True)
+    ps2.set_limit(999999)
+    check("pool: set_limit cannot exceed the base budget",
+          ps2.conn_limit == pm._MAX_CONNECTIONS)
+    if before:
+        ps2._conn_limit.release()
+    ps2._conn_limit.release()
+    check("pool: set_limit ignores junk input",
+          ps2.set_limit("banana") == ps2.conn_limit)
+
+
+def test_worker_pool_timeout_handoff():
+    """A socket acquired at the idle-timeout boundary must be handled, not
+    dropped: the old wait()-timeout branch set _done and returned without
+    consuming _sock, leaking the accepted socket and its connection slot."""
+    from hookip import proxy as pm
+
+    class _Srv:
+        def __init__(self):
+            self._idle_workers = []
+            self._idle_workers_lock = threading.Lock()
+            self._live_workers = 0
+            self.handled = []
+
+        class _L:
+            def release(self):
+                pass
+
+        def _init_limit(self):
+            self._conn_limit = self._L()
+
+        def _handle(self, s):
+            self.handled.append(s)
+
+        def _drop_worker(self):
+            with self._idle_workers_lock:
+                self._live_workers -= 1
+
+    class _RaceEvent(threading.Event):
+        """wait() returns False after release even if set() happened first."""
+
+        def __init__(self):
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def wait(self, timeout=None):
+            self.entered.set()
+            self.release.wait(5)
+            return False
+
+    s = _Srv()
+    s._init_limit()
+    s._live_workers = 1
+    w = pm._Worker(s, "a")
+    ev = _RaceEvent()
+    w._ev = ev
+    w.thread.start()
+    for _ in range(100):
+        if s.handled == ["a"] and list(s._idle_workers):
+            break
+        time.sleep(0.01)
+    check("pool timeout: worker parks for the boundary test",
+          s.handled == ["a"] and ev.entered.wait(2),
+          str(s.handled))
+    check("pool timeout: acquire at the timeout boundary accepts the socket",
+          w.acquire("b") is True, "")
+    ev.release.set()
+    for _ in range(100):
+        if "b" in s.handled:
+            break
+        time.sleep(0.01)
+    check("pool timeout: the socket delivered at expiry is handled, not "
+          "dropped", s.handled == ["a", "b"], str(s.handled))
+    w.retire()
+    for _ in range(100):
+        if s._live_workers == 0 and not s._idle_workers:
+            break
+        time.sleep(0.01)
+    check("pool timeout: the timing-out worker exits with accounting clean",
+          s._live_workers == 0 and not s._idle_workers,
+          f"live={s._live_workers} idle={len(s._idle_workers)}")
+
+    # The normal idle-timeout path also leaves no entry and drops the count.
+    s2 = _Srv()
+    s2._init_limit()
+    s2._live_workers = 1
+    w2 = pm._Worker(s2, "x")
+    w2._IDLE_WORKER_TTL = 0.02
+    w2.thread.start()
+    for _ in range(150):
+        if s2.handled == ["x"] and list(s2._idle_workers):
+            break
+        time.sleep(0.01)
+    for _ in range(150):
+        if s2._live_workers == 0 and not s2._idle_workers:
+            break
+        time.sleep(0.01)
+    check("pool timeout: an idle worker retires after the TTL",
+          s2.handled == ["x"] and s2._live_workers == 0
+          and not s2._idle_workers
+          and w2.acquire("y") is False,
+          f"handled={s2.handled} live={s2._live_workers}")
+
+
+def make_real_srv():
+    from hookip import proxy as pm
+    cfg = types.SimpleNamespace(port=9401, fragment_size=2, strategy="smart",
+                                excluded=[], doh_enabled=False,
+                                proxy_mode="manual", upstream_proxy="")
+    return pm.ProxyServer(cfg, _FakeLog2(), pm.Stats(), "tok")
+
+
+class _FakeLog2:
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
+test_worker_pool()
+test_worker_pool_timeout_handoff()
 
 
 for fn in (test_tiers, test_physical_cores, test_per_tier_limits,

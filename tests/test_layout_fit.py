@@ -104,6 +104,112 @@ try:
 finally:
     native._REFUSED = _prev_refused
 
+# ---- 1b. out-of-domain asks: both paths answer the SAME thing ------------
+# The native path used to hand `details_want` straight to the ctypes u32
+# boundary: -1 arrived as 0xFFFFFFFF (a VALID huge want) and 2**32 arrived
+# as 0, so `_layout_cols_native` answered a DIFFERENT tuple than
+# `_layout_cols_py` (which clamped the negative to details_min). Both
+# paths now go through native._layout_args.
+_BAD_ASKS = [
+    (0, 298, 152, 230, 0, 720, 4),            # zero pane
+    (-5, 298, 152, 230, 0, 720, 4),           # negative pane
+    (800, 2**32, 150, 230, 600, 720, 4),      # check past the max dim
+    (800, 300, 150, 230, 600, 2**32, 4),      # cap past the max dim
+    (800, 300, 150, 230, 600, 720, -1),       # negative slack
+    (800, 300, 150, 2**32, 600, 720, 4),      # floor past the max dim
+]
+for _bad in _BAD_ASKS:
+    check(f"layout: both paths refuse an out-of-domain ask {_bad}",
+          native._layout_cols_py(*_bad) is None
+          and native._layout_cols_native(*_bad) is None
+          and native.layout_cols(*_bad) is None,
+          f"py={native._layout_cols_py(*_bad)} "
+          f"nat={native._layout_cols_native(*_bad)}")
+_want_args = native._layout_args(800, 300, 150, 230, 2**32, 720, 4)
+check("layout: details_want is unbounded and the cap clips it",
+      native._layout_cols_py(800, 300, 150, 230, -1, 720, 4)
+      == (300, 150, 720, False)
+      and native._layout_cols_py(800, 300, 150, 230, 2**32, 720, 4)
+      == (300, 150, 720, False)
+      and native._layout_cols_py(800, 300, 150, 230, 10**30, 720, 4)
+      == (300, 150, 720, False)
+      and _want_args is not None
+      and _want_args[4] == native._UINT32_MAX,
+      f"{native._layout_cols_py(800, 300, 150, 230, -1, 720, 4)}")
+if native.available():
+    _WANT_EDGES = [
+        (800, 300, 150, 230, -1, 720, 4),
+        (800, 300, 150, 230, 2**32, 720, 4),
+        (800, 300, 150, 230, 10**30, 720, 4),
+        (800, 300, 150, 230, 345, 720, 4),
+        (800, 300, 150, 230, 0, 720, 4),
+    ]
+    _nat_w = [native._layout_cols_native(*c) for c in _WANT_EDGES]
+    _py_w = [native._layout_cols_py(*c) for c in _WANT_EDGES]
+    check("layout: native and fallback agree for every details_want edge",
+          _nat_w == _py_w,
+          "\n".join(f"{c[4]}: {n} != {p}"
+                    for c, n, p in zip(_WANT_EDGES, _nat_w, _py_w)
+                    if n != p))
+    check("layout: layout_cols answers a negative want like the fallback",
+          native.layout_cols(800, 300, 150, 230, -1, 720, 4) == _py_w[0], "")
+
+# ...and the C++ reference DLL answers the SAME fit when driven directly
+# (the source check further down cannot catch a stale or drifted C++ binary).
+_cpp_layout = os.path.join(ROOT, "native", "build", "HookIPNativeCpp.dll")
+if not os.path.isfile(_cpp_layout):
+    print("SKIP layout cpp: HookIPNativeCpp.dll not built", flush=True)
+else:
+    import ctypes as _ct
+    try:
+        _cpp_dll = _ct.CDLL(_cpp_layout)
+        _cpp_lay = _cpp_dll.hookip_layout_cols
+        _cpp_lay.argtypes = [_ct.c_uint32] * 7 + [
+            _ct.POINTER(_ct.c_uint32), _ct.POINTER(_ct.c_int32)]
+        _cpp_lay.restype = _ct.c_int
+
+        def _cpp_fit(case):
+            # the DLL takes u32s: drive it with the SAME normalized domain
+            # the wrapper uses (a raw 2**32 would mask to 0 inside ctypes
+            # and compare the equally wrong answer against itself)
+            _norm = native._layout_args(*case)
+            if _norm is None:
+                return None
+            _cw = (_ct.c_uint32 * 3)()
+            _cf = _ct.c_int32()
+            _crc = int(_cpp_lay(*_norm, _cw, _ct.byref(_cf)))
+            if _crc != 1:
+                return None
+            return (int(_cw[0]), int(_cw[1]), int(_cw[2]), bool(_cf.value))
+
+        _cpp_cases = list(_CASES) + [
+            (800, 300, 150, 230, -1, 720, 4),
+            (800, 300, 150, 230, 2**32, 720, 4),
+            (800, 300, 150, 230, 10**30, 720, 4),
+            (800, 300, 150, 230, 0, 720, 4),
+        ]
+        _cpp_got = [_cpp_fit(c) for c in _cpp_cases]
+        _cpp_want = [native._layout_cols_py(*c) for c in _cpp_cases]
+        check("layout: the C++ reference DLL agrees with the Python fallback",
+              _cpp_got == _cpp_want
+              and all(v is not None for v in _cpp_got),
+              "\n".join(f"{c}: {a} != {b}"
+                        for c, a, b in zip(_cpp_cases, _cpp_got, _cpp_want)
+                        if a != b))
+        # A raw ctypes call masks every argument to u32 BEFORE the DLL sees
+        # it, so only asks that stay out of domain after that wrap (zero or
+        # huge pane / column / slack) are refused by the DLL itself; the
+        # Python wrapper's _layout_args refuses the 2**32 forms before the
+        # crossing (checked in the _BAD_ASKS block above).
+        check("layout: the C++ reference DLL refuses out-of-domain asks",
+              all(_cpp_fit(c) is None for c in (
+                  (0, 298, 152, 230, 0, 720, 4),
+                  (-5, 298, 152, 230, 0, 720, 4),
+                  (800, 300, 150, 230, 600, 720, -1),
+                  (800, 1048576 + 1, 0, 0, 0, 0, 0))), "")
+    except OSError as _exc:
+        check("layout: the C++ reference DLL loads", False, str(_exc))
+
 
 # ---- 2. the C++ reference carries the same rule ---------------------------
 def _strip_comments(text):
@@ -432,6 +538,16 @@ if os.name == "nt":
         app.nb.select(tabs["Dashboard"])
         app._on_tab_changed()
         root.update()
+        # START FROM A SETTLED WINDOW: the first map <Configure> can be
+        # delivered a turn late under load (the battery runs the UI stress
+        # suite just before this one) and it arms _resize_until/_move_until
+        # for 0.15-0.20 s. The show pass defers while a gesture is live (by
+        # design, see _pump_diag), so the check must not race the event loop:
+        # clear the gesture grace AFTER this update, right before the switch.
+        app._anim_until = 0.0
+        app._resize_until = 0.0
+        app._move_until = 0.0
+        app._tab_switch_until = 0.0
         # queue a report while the tab is hidden
         for i in range(120):
             app._diag_result(f"Check {i}", "OK", "a short note", "ok")
@@ -473,6 +589,32 @@ if os.name == "nt":
             except Exception:
                 pass
         stack.close()
+
+# ---- THE HEADER FIT's RESCHEDULED TIMER MUST RUN ON THE APP ------------
+# The timer used to get the BARE class function with only the counter, so
+# Tk called it with the int attempt as `self` -> "Internal error:
+# AttributeError: 'int' object has no attribute 'root'
+# (_reflow_header_when_mapped)" - the only ERROR in the uploaded report
+# history (2026-12-18).
+_calls = []
+_hdr = types.SimpleNamespace(
+    root=types.SimpleNamespace(winfo_width=lambda: 1),
+    _closing=types.SimpleNamespace(is_set=lambda: False),
+    _reflow_header=lambda: _calls.append("fit"),
+    _after_tracked=lambda ms, fn, *a: _calls.append(("after", ms, fn, a)))
+appmod.App._reflow_header_when_mapped(_hdr, 0)  # type: ignore[arg-type]
+_sched_fn, _sched_args = _calls[0][2], _calls[0][3]
+_hdr.root.winfo_width = lambda: 820
+_calls.clear()
+try:
+    _sched_fn(*_sched_args)
+    _resched_ok = _calls == ["fit"]
+    _resched_err = str(_calls)
+except Exception as _exc:      # noqa: BLE001 - a raising callback is the bug
+    _resched_ok = False
+    _resched_err = f"{type(_exc).__name__}: {_exc}"
+check("startup: the rescheduled header fit runs on the right app "
+      "(not self=int)", _resched_ok, _resched_err)
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

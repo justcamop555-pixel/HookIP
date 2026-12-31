@@ -148,8 +148,9 @@ HOOKIP_API int hookip_plan_strategy(uint32_t strategy,
                                     uint32_t* lengths, uint32_t capacity);
 
 // In-binary verification: 0 = the helper really works. Called by
-// native.selfcheck() at startup so a damaged/foreign DLL is named
-// instead of trusted.
+// native.selfcheck() at startup and again from Diagnostics while the app
+// is live, so it must be NON-DESTRUCTIVE: it preserves the caller's tier,
+// warm shade ring, and any live resize subclass or gesture in flight.
 HOOKIP_API int hookip_selftest(void);
 
 // --- FRAME SHADER: pre-redraw (shades) and redraw (shade per frame) -------
@@ -294,6 +295,56 @@ HOOKIP_API int hookip_spark_frame(const float* samples, uint32_t count,
 // (app._spark_peak_for's `cur`). Returns 0 for an empty ring; finite always.
 HOOKIP_API float hookip_spark_peak(const float* samples, uint32_t count);
 
+// --- THE SPARKLINE RING: the 720-sample mirror kept inside the helper ------
+// The flat entry point above still costs the UI thread a Python pass over the
+// 720 (up, down) pairs BEFORE the call: with a 720-pair ring measured on
+// 2026-12-24 across repeated runs, the list copy cost 5-8 us, the peak scan
+// 33-38 us, the activity key 20-21 us and the flat frame call 55-78 us (the
+// Python flatten alone ~52 us) - 133-138 us of Python work per dashboard
+// frame. The ring path below (state + info + peak + sig + frame) measured
+// 19-23 us for the same frame, ~110-119 us less on the thread that owns every
+// other widget (the graph repaints ~14x/s while traffic flows and during a
+// resize).
+//
+// The helper now keeps the SAME 720-pair ring (a mirror of Stats.samples,
+// pushed by the 4 Hz stats ticker and cleared on reset) so a frame needs NO
+// Python flatten and NO Python scan:
+//
+//   hookip_spark_push(up, down)   append one sample (non-finite or negative
+//                                 values are stored as 0, keeping the graph
+//                                 finite); returns the new count (1..720)
+//   hookip_spark_clear()          empty the ring; returns the NEW revision
+//   hookip_spark_ring_info(c,r)   current count and revision (sync check:
+//                                 Python compares both against its own stats
+//                                 ring and falls back when they disagree)
+//   hookip_spark_ring_peak()      max(up, down) over the ring (0 when empty)
+//   hookip_spark_ring_sig(window) 64-bit FNV-1a signature over the float bits
+//                                 of the NON-ZERO pairs among the last `window`
+//                                 samples (0 = whole ring), in order; 0 when
+//                                 that window holds no activity (the
+//                                 identical-frame skip key; a flat tail keeps
+//                                 the same value every frame)
+//   hookip_spark_ring_frame(...)  the same contract as hookip_spark_frame
+//                                 (same refusals, same coordinate arithmetic)
+//                                 but reading the native ring
+//
+// THREAD SAFETY: push runs on the proxy stats thread (4 Hz) and the frame on
+// the Tk thread, so both implementations guard the ring with a lock (Rust:
+// std::sync::Mutex, C++: SRWLOCK); the frame copies the ring out under the
+// lock and computes outside it. Both builds must give identical counts,
+// peaks, signatures and coordinates - the parity suite drives the DLL, the
+// C++ reference and the Rust self-test against the same pushes.
+#define HOOKIP_SPARK_RING 720u
+HOOKIP_API int32_t hookip_spark_push(float up, float down);
+HOOKIP_API uint32_t hookip_spark_clear(void);
+HOOKIP_API int32_t hookip_spark_ring_info(uint32_t* out_count,
+                                          uint32_t* out_rev);
+HOOKIP_API float hookip_spark_ring_peak(void);
+HOOKIP_API uint64_t hookip_spark_ring_sig(uint32_t window);
+HOOKIP_API int32_t hookip_spark_ring_frame(uint32_t max_points, float w,
+                                           float h, float peak, double* out_u,
+                                           double* out_d, uint32_t out_points);
+
 // --- TAB LAYOUT: the Diagnostics column widths + sideways-bar verdict ------
 // The Diagnostics table re-fits its three columns on every <Configure> of
 // the tree and on every batch of rows a check streams in, on the Tk thread.
@@ -316,15 +367,101 @@ HOOKIP_API float hookip_spark_peak(const float* samples, uint32_t count);
 //
 // out_widths receives THREE elements - [check, result, width] - and
 // out_fits 1 when the columns fit the pane (0 when a sideways bar is
-// needed). Returns 1, or 0 when refused (a null pointer, avail == 0, or any
-// dimension above HOOKIP_LAYOUT_MAX_DIM - a negative Python int arrives as
-// a huge u32 through ctypes): the caller then keeps its Python widths.
-// The Rust implementation (hookip_native/src/layout.rs) and the C++ copy
-// (hookip_native.cpp) must agree with the Python fallback value for value.
-// Never allocates, never panics.
+// needed). Returns 1, or 0 when refused (a null pointer, avail == 0, or
+// any argument EXCEPT details_want above HOOKIP_LAYOUT_MAX_DIM - a
+// negative Python int arrives as a huge u32 through ctypes):
+// details_want is a measured text width with no upper bound and is
+// clipped by details_cap inside the formula. On refusal the caller keeps
+// its Python widths (native._layout_args applies this same domain to both
+// the helper and the fallback). The Rust implementation
+// (hookip_native/src/layout.rs) and the C++ copy (hookip_native.cpp) must
+// agree with the Python fallback value for value. Never allocates, never
+// panics.
 #define HOOKIP_LAYOUT_MAX_DIM (1u << 20)
 HOOKIP_API int hookip_layout_cols(uint32_t avail, uint32_t check,
                                   uint32_t result, uint32_t details_min,
                                   uint32_t details_want, uint32_t details_cap,
                                   uint32_t slack, uint32_t* out_widths,
                                   int32_t* out_fits);
+
+// --- SMOOTH RESIZE: the pre-redraw during a live window drag ---------------
+// Dragging or resizing the window costs Tk 30-90 ms PER FRAME: measured on
+// the real app, the Dashboard took 50-69 ms a resize step, Settings 85-93 ms
+// and Activity 32-35 ms, while the same size change done in ONE snap cost
+// 38.8 ms total. The cost is Tk's C-side layout and paint of every widget
+// (the Python handlers measured ~0.15 ms), paid again for each of the 30-60
+// WM_WINDOWPOSCHANGED messages the OS sends while the mouse button is held.
+//
+// This helper takes the OS modal size/move loop (WM_ENTERSIZEMOVE ..
+// WM_EXITSIZEMOVE) away from Tk for the duration of the gesture:
+//
+//   * `hookip_resize_arm` captures the client area into a DIB (PrintWindow)
+//     and builds the Direct2D/WIC-free DIB render target + the DirectWrite
+//     size badge ONCE, while the mouse button goes down (measured: 170 ms
+//     the first time in a process, 0.35 ms per frame afterwards - the RT is
+//     warmed at app start, so the gesture pays only the capture);
+//   * `hookip_resize_step` is called from the subclassed window proc for
+//     EVERY suppressed WM_WINDOWPOSCHANGED: the preview bitmap is stretched
+//     over the new client with Direct2D and the new "W x H" size is drawn
+//     with DirectWrite (measured 0.35 ms/frame in total, vs 50-90 ms);
+//   * `hookip_resize_end` restores the Tk child window and replays the final
+//     geometry ONCE (WM_WINDOWPOSCHANGED + SWP_FRAMECHANGED), so Tk lays the
+//     content out for the new size exactly once instead of once per step.
+//
+// THE HELPER IS OPTIONAL AND STRICTLY ADDITIVE: every entry point returns 0
+// (refused) on a missing D2D1/DirectWrite, a failed capture, a null/odd
+// handle or an unknown phase - the caller then leaves Tk's normal resize in
+// place, which is what shipped. No dependency, no new import in the DLL:
+// d2d1.dll / dwrite.dll are LoadLibrary'd on demand and their COM vtables
+// are called through hand-written function pointers, so an OS without them
+// simply reports the feature unavailable.
+//
+// `hookip_resize_phase` returns where the helper is:
+//   0 = idle (Tk owns the window, normal behavior)
+//   1 = armed   (entering the gesture; capture taken, preview ready)
+//   2 = preview (WM_WINDOWPOSCHANGED suppressed, D2D preview on screen)
+//   3 = settling (final geometry being replayed to Tk)
+#define HOOKIP_RESIZE_IDLE 0
+#define HOOKIP_RESIZE_ARMED 1
+#define HOOKIP_RESIZE_PREVIEW 2
+#define HOOKIP_RESIZE_SETTLING 3
+// Subclass the toplevel `top_hwnd` (whose Tk child is `child_hwnd`) with the
+// helper's OWN window proc: on WM_ENTERSIZEMOVE it arms, on every
+// WM_WINDOWPOSCHANGED/WM_SIZE while armed it draws a preview frame and
+// SWALLOWS the message (Tk never relayouts for that size), on
+// WM_EXITSIZEMOVE it ends (the final geometry is replayed to Tk once) and on
+// WM_NCDESTROY it detaches. The whole gesture runs in native code - a Python
+// (ctypes) WNDPROC cannot be used here: Tk's own event handling can run
+// Python callbacks from inside the proc, and on CPython 3.15 a Python
+// callback nested inside a ctypes callback aborts the process. Returns 1
+// when installed (1 also when this window is already subclassed), 0 on
+// refusal (bad handle, or another window is already subclassed).
+HOOKIP_API int hookip_resize_install(void* top_hwnd, void* child_hwnd);
+// Undo hookip_resize_install: settle a gesture in flight and restore the proc
+// Tk installed. Returns 1 when a subclass was removed, 0 when none was.
+HOOKIP_API int hookip_resize_uninstall(void);
+// Warm the factories - and the Direct2D render target when `top_hwnd` is a
+// real toplevel window - at app start. The render target costs 170 ms to
+// bring up in a fresh process and 0.3 ms to reuse; warming it here (while the
+// window is still opening) keeps that out of the user's first drag. `top_hwnd`
+// may be NULL to warm the factories only.
+HOOKIP_API int hookip_resize_warm(void* top_hwnd);
+// Arm the preview for the toplevel HWND `top_hwnd` whose Tk child is
+// `child_hwnd`. Returns 1 when the preview is ready, 0 when this machine or
+// this window cannot be previewed (the caller keeps Tk's normal resize).
+HOOKIP_API int hookip_resize_arm(void* top_hwnd, void* child_hwnd);
+// Draw one preview frame for the OS-reported client size `w` x `h` (the
+// new client area). Returns 1 when the frame was drawn, 0 on refusal (the
+// caller then lets the message reach Tk).
+HOOKIP_API int hookip_resize_step(int32_t w, int32_t h);
+// Restore the Tk child and replay the final geometry to Tk once. Returns 1
+// when the helper had a gesture to finish, 0 when it was idle.
+HOOKIP_API int hookip_resize_end(void);
+// 0 idle / 1 armed / 2 preview / 3 settling (see HOOKIP_RESIZE_*).
+HOOKIP_API int hookip_resize_phase(void);
+// 1 when the helper can preview on this machine (D2D1 + DirectWrite
+// available), 0 otherwise. Constant for the life of the process.
+HOOKIP_API int hookip_resize_available(void);
+// Drop every cached resource (the app is closing; also what the self-test
+// uses between runs). Safe to call at any time, from any phase.
+HOOKIP_API void hookip_resize_release(void);

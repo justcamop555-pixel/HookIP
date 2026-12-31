@@ -172,6 +172,28 @@ def test_compression_pointers():
     except ValueError:
         check("truncated packet rejected", True)
 
+    # compressed RDATA: CNAME/PTR values may be a compression pointer whose
+    # two bytes exactly fill rdlength.
+    qfull = enc_name("example.com") + struct.pack(">HH", 1, 1)
+    hdr2 = struct.pack(">HHHHHH", 0x1234, 0x8180, 1, 2, 0, 0)
+    ans_cn = (b"\xc0\x0c" + struct.pack(">HHIH", 5, 1, 60, 2) + b"\xc0\x0c")
+    ans_a = (b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4)
+             + b"\x01\x02\x03\x04")
+    rcode, answers_c = dm.parse_response(hdr2 + qfull + ans_cn + ans_a,
+                                         qname="example.com")
+    vals_c = [(t, v) for (_n, t, _ttl, v) in answers_c]
+    check("compressed CNAME RDATA decodes to the question name",
+          rcode == 0 and (5, "example.com") in vals_c
+          and (1, "1.2.3.4") in vals_c, str(answers_c))
+    hdr1 = struct.pack(">HHHHHH", 0x1234, 0x8180, 1, 1, 0, 0)
+    ans_ptr = (b"\xc0\x0c" + struct.pack(">HHIH", 12, 1, 60, 2) + b"\xc0\x0c")
+    rcode, answers_p = dm.parse_response(hdr1 + qfull + ans_ptr,
+                                         qname="example.com")
+    check("compressed PTR RDATA decodes to the question name",
+          rcode == 0 and any(t == 12 and v == "example.com"
+                             for (_n, t, _ttl, v) in answers_p),
+          str(answers_p))
+
 
 def test_rcode_and_aaaa():
     resp = build_resp("gone.test", [])
@@ -222,6 +244,9 @@ for label, bad in [
         ("empty name", ""),
         ("only dots", "."),
         ("empty label a..b", "a..b"),
+        ("double trailing dot", "example.com.."),
+        ("only two dots", ".."),
+        ("trailing dot hides empty label", "a.b.."),
         ("leading dot", ".a.com"),
         ("64-byte label", "a" * 64 + ".com"),
         ("254-byte name", "b" * 63 + "." + "c" * 63 + "." +
@@ -245,7 +270,8 @@ resp = (b"\xab\xcd\x81\x80\x00\x01\x00\x03\x00\x00\x00\x00"
         # answer 2: A for example.com (appears BEFORE the CNAME)
         b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x01\x02\x03\x04"
         # answer 3: CNAME example.com -> alias.test (AFTER its A record)
-        b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x08"
+        # RDATA is 12 wire bytes: 1+5 alias + 1+4 test + root.
+        b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x0c"
         b"\x05alias\x04test\x00")
 rcode, answers = dm.parse_response(resp, qname="example.com")
 check("round trip: rcode 0, 2 owned records",

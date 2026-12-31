@@ -1,4 +1,4 @@
-"""Lightweight dark-theme tooltips — pure tkinter, no dependencies.
+"""Lightweight Aero tooltips — pure tkinter, no dependencies.
 
 Usage: Tooltip(widget, "text"). Works on tk and ttk widgets, shows after a
 short hover delay, hides on leave/click, and never steals focus.
@@ -13,6 +13,8 @@ disabled-state explanation can pass disabled_text=...
 import time
 import tkinter as tk
 from typing import Any
+
+from .theme import TOOLTIP_BG as _TIP_BG, TOOLTIP_FG as _TIP_FG
 
 
 # fade+slide-in: the tip used to pop in instantly, which read as a
@@ -110,6 +112,59 @@ def _desktop_box():
     _DESKTOP["box"] = box
     _DESKTOP["at"] = now
     return box
+
+
+# the MonitorInfoW structure, built once (a tip show must not mint classes)
+_MONINFO: dict[str, Any] = {"cls": None}
+
+
+def _monitor_box(x, y):
+    """(left, top, right, bottom) of the work area of the monitor that
+    contains (x, y), or None when Windows cannot answer. Never raises."""
+    try:
+        import ctypes
+        import ctypes.wintypes as _wt
+
+        cls = _MONINFO.get("cls")
+        if cls is None:
+            class _MONITORINFO(ctypes.Structure):
+                _fields_ = [("cbSize", _wt.DWORD),
+                            ("rcMonitor", _wt.RECT),
+                            ("rcWork", _wt.RECT),
+                            ("dwFlags", _wt.DWORD)]
+            cls = _MONITORINFO
+            _MONINFO["cls"] = cls
+        user32 = ctypes.windll.user32
+        pt = _wt.POINT(int(x), int(y))
+        hmon = user32.MonitorFromPoint(pt, 2)       # MONITOR_DEFAULTTONEAREST
+        if not hmon:
+            return None
+        mi = cls()
+        mi.cbSize = ctypes.sizeof(cls)
+        if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            return None
+        r = mi.rcWork
+        if (r.right - r.left) > 0 and (r.bottom - r.top) > 0:
+            return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+    except Exception:      # noqa: BLE001 - a tip never needs a monitor
+        return None
+    return None
+
+
+def _work_box_at(x, y):
+    """(left, top, right, bottom) of the work area of the monitor under
+    (x, y), falling back to the primary work area (_desktop_box).
+
+    _desktop_box() IS ONLY THE PRIMARY MONITOR. Using it as the clamp box
+    yanked every tooltip shown on a second monitor back onto the primary
+    one - measured on a dual-monitor machine (pointer on the left monitor,
+    work area x=-1920..0): a tip requested at x=-1400 was clamped to x=8,
+    i.e. drawn on the other screen, far from the control it described.
+    The clamp must follow the monitor the tip is shown ON."""
+    box = _monitor_box(x, y)
+    if box is not None:
+        return box
+    return _desktop_box()
 
 
 def _tip_anchor(widget, px=None, py=None, fallback=None):
@@ -228,11 +283,16 @@ def _tip_follow(tip, px, py, flipped):
         th = tip.winfo_height() or tip.winfo_reqheight()
     except Exception:
         th = 0
-    y = max(8, py - th - _TIP_FLIP_GAP) if flipped else py + _TIP_DY
     # A TIP THAT FOLLOWS MUST STAY ON SCREEN TOO: without this the
     # pointer near the right edge dragged the box out of the desktop,
     # which is the "tooltip flickers at the window border" report.
-    box = _desktop_box()
+    # THE MONITOR UNDER THE POINTER, not the primary one (see _work_box_at)
+    box = _work_box_at(px, py)
+    if flipped:
+        y = (max(box[1] + 8, py - th - _TIP_FLIP_GAP) if box
+             else py - th - _TIP_FLIP_GAP)
+    else:
+        y = py + _TIP_DY
     _x = px + _TIP_DX
     try:
         tw = tip.winfo_width() or tip.winfo_reqwidth()
@@ -245,6 +305,8 @@ def _tip_follow(tip, px, py, flipped):
             _x = box[0] + 8
         if y + th > box[3] - 8:
             y = max(box[1] + 8, box[3] - th - 8)
+        if y < box[1] + 8:
+            y = box[1] + 8
         px = _x - _TIP_DX
     # update the animation holder too: a step still pending would
     # otherwise snap the tip back to where the hover started
@@ -478,31 +540,36 @@ def _animate_in(win, x, y, anchor_widget=None, anchor_y=None, after_sink=None,
         # cycle) for a size that did not change.
         if remeasure:
             win.update_idletasks()
-        # THE WORK AREA, NOT THE VIRTUAL DESKTOP (see _desktop_box)
-        box = _desktop_box()
+        # THE WORK AREA OF THE MONITOR THE TIP IS SHOWN ON, not the virtual
+        # desktop (see _desktop_box) and not the primary monitor only (see
+        # _work_box_at). The clamp edges are the box's OWN left/top/right/
+        # bottom: on a monitor left of / above the primary they are negative,
+        # and a hard-coded 8 pinned every tip to the primary screen edge.
+        box = _work_box_at(x, y)
         if box is not None:
-            sw, sh = box[2], box[3]
+            bx0, by0, sw, sh = box
         else:
+            bx0 = by0 = 0
             sw = win.winfo_screenwidth()
             sh = win.winfo_screenheight()
         tw = win.winfo_reqwidth()
         th = win.winfo_reqheight()
         if x + tw > sw - 8:
-            x = max(8, sw - tw - 8)
-        if x < 8:
-            x = 8
+            x = max(bx0 + 8, sw - tw - 8)
+        if x < bx0 + 8:
+            x = bx0 + 8
         if y + th > sh - 8:
             flipped = True
             if anchor_y is not None:
                 # flip above the POINTER, not the widget: on a tall pane
                 # the widget's top is far above the hovered spot
-                y = max(8, anchor_y - th - _TIP_FLIP_GAP)
+                y = max(by0 + 8, anchor_y - th - _TIP_FLIP_GAP)
             elif anchor_widget is not None:
-                y = max(8, anchor_widget.winfo_rooty() - th - 6)
+                y = max(by0 + 8, anchor_widget.winfo_rooty() - th - 6)
             else:
-                y = max(8, sh - th - 8)
-        if y < 8:
-            y = 8
+                y = max(by0 + 8, sh - th - 8)
+        if y < by0 + 8:
+            y = by0 + 8
         # NEITHER THE POINTER NOR THE CONTROL GUARANTEES ROOM. Measured
         # on the real window: a control on the LAST row of the Settings
         # form (its bottom is below the canvas viewport) put the tip at
@@ -512,27 +579,27 @@ def _animate_in(win, x, y, anchor_widget=None, anchor_y=None, after_sink=None,
         # itself below the edge, its top would clamp the tip to the very
         # bottom again.
         if y + th > sh - 8:
-            y = max(8, sh - th - 8)
+            y = max(by0 + 8, sh - th - 8)
         if anchor_widget is not None and y + th > sh - 8:
             try:
                 _wy = int(anchor_widget.winfo_rooty())
                 _wh = int(anchor_widget.winfo_height())
             except Exception:
                 _wy, _wh = -1, 0
-            if 0 < _wy and _wy - th - 6 >= 8:
+            if by0 < _wy and _wy - th - 6 >= by0 + 8:
                 y = _wy - th - 6
-        if y < 8:
-            y = 8
+        if y < by0 + 8:
+            y = by0 + 8
         # THE FINAL POSITION MUST FIT FIRST. The fade slides UP from
         # y + _FADE_SLIDE_PX, so clamping only the final y still DREW the
         # first frames of the box below the bottom edge - measured on a
         # real tip requested near the taskbar: settled bottom 1016 in a
         # 994 px work area, even after the flip had done its job.
         if y + th > sh - 8:
-            y = max(8, sh - th - 8)
+            y = max(by0 + 8, sh - th - 8)
         start_y = y + _FADE_SLIDE_PX
         if start_y + th > sh - 8:
-            start_y = max(8, sh - th - 8)
+            start_y = max(by0 + 8, sh - th - 8)
         # THE POSITION LIVES IN A MUTABLE HOLDER: every animation step
         # reads it, so a `_tip_follow()` that moves the tip mid-fade is not
         # overwritten by the next step (the follow was clobbered back to
@@ -542,6 +609,13 @@ def _animate_in(win, x, y, anchor_widget=None, anchor_y=None, after_sink=None,
         win.wm_geometry(f"+{x}+{start_y}")
         win.wm_attributes("-alpha", 0.0)
     except Exception:
+        # INSTANT SHOW: a reused tip parked mid-fade can still carry a
+        # partial opacity, so a failed animation must force it opaque or
+        # the tip is "shown" but invisible / translucent.
+        try:
+            win.wm_attributes("-alpha", 1.0)
+        except Exception:
+            pass
         return False              # instant show at whatever geometry holds
 
     def _sink(aid):
@@ -974,11 +1048,13 @@ class Tooltip:
                 tip.wm_geometry(f"+{x}+{y}")
                 tip.deiconify()
                 tip.attributes("-topmost", True)
-                # THE WORK AREA, not the virtual desktop (see
-                # _desktop_box): a tip on a 1920 px screen wrapped at
-                # the 3840 px virtual width of a dual-monitor desktop.
+                # THE WORK AREA OF THIS TIP'S MONITOR, not the virtual
+                # desktop (see _desktop_box) and not the primary only (see
+                # _work_box_at): a tip on a 1920 px screen wrapped at the
+                # 3840 px virtual width of a dual-monitor desktop, and one on
+                # a smaller second monitor wrapped wider than that screen.
                 try:
-                    _dbox = _desktop_box()
+                    _dbox = _work_box_at(_lx, _ly)
                     _sw = ((_dbox[2] - _dbox[0]) if _dbox
                            else int(tip.winfo_screenwidth()))
                     _wrap = max(160, min(self.width, _sw - 40))
@@ -995,13 +1071,29 @@ class Tooltip:
                     # required height: the clamp in _animate_in then
                     # measured a short box, decided it fitted, and the
                     # label was cut off at the bottom of the screen (or
-                    # flipped into place with the previous size).
+                    # flipped into place with the previous size). The
+                    # configure can post the recomputation as an IDLE
+                    # task (seen as a stale geometry for one tick); loop
+                    # idletasks until the requested height is settled -
+                    # bounded so a busy Tk cannot spin here.
                     lbl.configure(text=text, wraplength=_wrap)
-                    try:
-                        lbl.update_idletasks()
-                        tip.update_idletasks()
-                    except Exception:
-                        pass
+                    _h_prev = -1
+                    for _ in range(4):
+                        try:
+                            lbl.update_idletasks()
+                            tip.update_idletasks()
+                        except Exception:
+                            break
+                        try:
+                            _h_now = int(lbl.winfo_reqheight())
+                        except Exception:
+                            break
+                        # stop once the height is REAL and unchanged: a 0
+                        # after the first idle pass means Tk has not
+                        # recomputed the label yet (busy event loop)
+                        if _h_now > 0 and _h_now == _h_prev:
+                            break
+                        _h_prev = _h_now
                 else:
                     lbl.configure(wraplength=_wrap)
             else:
@@ -1009,18 +1101,18 @@ class Tooltip:
                 tip.wm_overrideredirect(True)
                 tip.attributes("-topmost", True)
                 tip.wm_geometry(f"+{x}+{y}")
-                # THE WORK AREA, not the virtual desktop (see
-                # _desktop_box): a tip on a 1920 px screen wrapped at
-                # the 3840 px virtual width of a dual-monitor desktop.
+                # THE WORK AREA OF THIS TIP'S MONITOR, not the virtual
+                # desktop (see _desktop_box) and not the primary only (see
+                # _work_box_at).
                 try:
-                    _dbox = _desktop_box()
+                    _dbox = _work_box_at(_lx, _ly)
                     _sw = ((_dbox[2] - _dbox[0]) if _dbox
                            else int(tip.winfo_screenwidth()))
                     _wrap = max(160, min(self.width, _sw - 40))
                 except Exception:
                     _wrap = self.width
                 lbl = tk.Label(
-                    tip, text=text, bg="#12161f", fg="#e6e9f0",
+                    tip, text=text, bg=_TIP_BG, fg=_TIP_FG,
                     relief="solid", borderwidth=1, font=("Segoe UI", 9),
                     justify="left", padx=8, pady=5, wraplength=_wrap)
                 lbl.pack()
@@ -1238,16 +1330,16 @@ class TreeviewTips:
             tip.wm_overrideredirect(True)
             tip.attributes("-topmost", True)
             tip.wm_geometry(f"+{x}+{y}")
-            # THE WORK AREA, not the virtual desktop (see _desktop_box)
+            # THE WORK AREA OF THIS TIP'S MONITOR (see _work_box_at)
             try:
-                _dbox = _desktop_box()
+                _dbox = _work_box_at(_lx, _ly)
                 _sw = ((_dbox[2] - _dbox[0]) if _dbox
                        else int(tip.winfo_screenwidth()))
                 _wrap = max(160, min(self.width, _sw - 40))
             except Exception:
                 _wrap = self.width
             lbl = tk.Label(
-                tip, text=text, bg="#12161f", fg="#e6e9f0",
+                tip, text=text, bg=_TIP_BG, fg=_TIP_FG,
                 relief="solid", borderwidth=1, font=("Segoe UI", 9),
                 justify="left", padx=8, pady=5, wraplength=_wrap)
             lbl.pack()
@@ -1355,7 +1447,7 @@ class NotebookTips:
             tip.attributes("-topmost", True)
             tip.wm_geometry(f"+{x}+{y}")
             lbl = tk.Label(
-                tip, text=self.texts[idx], bg="#12161f", fg="#e6e9f0",
+                tip, text=self.texts[idx], bg=_TIP_BG, fg=_TIP_FG,
                 relief="solid", borderwidth=1, font=("Segoe UI", 9),
                 justify="left", padx=8, pady=5, wraplength=380)
             lbl.pack()

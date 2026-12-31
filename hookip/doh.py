@@ -24,6 +24,8 @@ degrades the dashboard badge and is cached for _PLAINTEXT_TTL_CAP seconds.
 The source kind is normalised by _plain_source_kind() (`udp:<server>` is
 still UDP) - never compare a raw source label to "udp".
 """
+from __future__ import annotations
+
 import datetime
 import ipaddress
 import os
@@ -79,6 +81,32 @@ SINKHOLE_ADDRESSES = {"0.0.0.0", "::"}
 # accumulated body can grow unbounded in RAM (a compromised edge could
 # otherwise keep a handler thread feeding memory until the deadline).
 _MAX_DNS_BODY = 65535
+# Adaptive tuner override for the DNS cache caps: (cache_cap, neg_cap) or
+# None. Set by perf.apply_limits() when the machine is under load; the
+# resolver clamps its own caps to this pair so a tightened profile really
+# frees memory. Reset to None when the tuner restores the base limits.
+_PROFILE_CAP_OVERRIDE = None
+
+
+def _set_cached_profile_caps(cache_cap, neg_cache_cap=None):
+    """Module-level override from perf.Profile.apply_limits (best effort).
+
+    Passing None (or 0) clears the override - the profile restored its
+    base limits and the resolver's own profile() reads are authoritative
+    again."""
+    global _PROFILE_CAP_OVERRIDE
+    try:
+        if cache_cap is None:
+            _PROFILE_CAP_OVERRIDE = None
+            return
+        c = int(cache_cap or 0)
+        if c <= 0:
+            _PROFILE_CAP_OVERRIDE = None
+            return
+        n = int(neg_cache_cap or c)
+        _PROFILE_CAP_OVERRIDE = (c, max(1, n))
+    except Exception:
+        pass
 
 # DNS-FILTER BLOCK PAGES: managed networks (Cisco Umbrella / OpenDNS are
 # the overwhelming majority on school and corporate laptops) answer every
@@ -363,16 +391,20 @@ def filter_position(servers, nrpt=None, system_doh="", intercepted=False,
     kinds = {s: _ip_kind(s) for s in servers}
     real = [s for s in servers if kinds[s] != "invalid"]
     invalid = [s for s in servers if kinds[s] == "invalid"]
-    if not real:
-        return POS_UNKNOWN, ("!empty: the DNS server value could not be "
-                             "read (" + ", ".join(invalid[:2] or
-                                                  servers[:2]) + ")")
+    # A PRODUCT NAME ALONE IS NOT A FILTER DETECTION. ControlD's free,
+    # unfiltered anycast ranges (76.76.2.0/24, 76.76.10.0/24) are also
+    # shipped by HookIP as a trusted DoH resolver and are deliberately NOT
+    # in _FILTERING_NETS. Naming them "ControlD" is useful, but calling a
+    # device configured for one a filter (POS_DEVICE, WARN) was a false
+    # position: the same address was simultaneously "trusted resolver"
+    # and "the filter". Only an address in the filtering ranges counts.
+    named = [s for s in real
+             if filter_product_of(s) and is_filtering_range(s)]
     names = []
-    for s in real:
+    for s in named:
         p = filter_product_of(s)
         if p and p not in names:
             names.append(p)
-    named = [s for s in real if filter_product_of(s)]
     if named:
         # the filter's range is CONFIGURED: a registry fact, not a guess
         return POS_DEVICE, (
@@ -380,10 +412,11 @@ def filter_position(servers, nrpt=None, system_doh="", intercepted=False,
             f"{' / '.join(names)} ({', '.join(named[:2])})"
             + (" - your DNS server forwards to it" if len(named) < len(real)
                else " - these ARE your DNS servers"))
-    if invalid:
-        return POS_UNKNOWN, ("!empty: only the other DNS value could be read "
-                             "- (" + ", ".join(invalid[:2]) + ") is not an "
-                             "address")
+    # WINDOWS POLICY IS A POSITION EVEN WHEN THE DNS SERVER VALUE COULD
+    # NOT BE READ. This check used to sit below `if not real`, so a
+    # machine with no readable resolver but an NRPT rule / DoH policy
+    # answered POS_UNKNOWN "could not be read ()" - a false position with
+    # empty parentheses instead of naming the policy that is really there.
     if rules or system_doh:
         what = ([f"{len(rules)} Windows DNS policy rule(s) ({rules[0]})"]
                 if rules else [])
@@ -394,6 +427,14 @@ def filter_position(servers, nrpt=None, system_doh="", intercepted=False,
             + (" cover names" if len(what) > 1 else " covers names")
             + " outside the per-connection proxy, so those lookups never "
             "reach HookIP - they stay blocked whatever HookIP does")
+    if not real:
+        return POS_UNKNOWN, ("!empty: the DNS server value could not be "
+                             "read (" + ", ".join(invalid[:2] or
+                                                  servers[:2]) + ")")
+    if invalid:
+        return POS_UNKNOWN, ("!empty: only the other DNS value could be read "
+                             "- (" + ", ".join(invalid[:2]) + ") is not an "
+                             "address")
     # nothing known and no policy: a resolver that is NOT a known filter
     # product was configured - a filter can only show up in its ANSWERS
     where = ", ".join(real[:3])
@@ -694,6 +735,7 @@ _REASON_TEXT = {
     "blocked": "this network blocks that method (firewall / timeout)",
     "rcode": "answers with an error code instead of records",
     "wrong": "disagrees with every other resolver about a well-known name",
+    "refuted": "disagrees with the authenticated DNS-over-HTTPS answer",
     "skipped": "not tested",
     "budget": "the probe ran out of time before asking it",
 }
@@ -719,18 +761,13 @@ def _doh_label_of(name) -> str:
     return f"{_DOH_LABEL} ({name})"
 
 
-def _system_dns_servers():
-    """[(ip, 'port 53')] — the OS resolver the device is configured with.
+_FIXED_INFO_TYPES = None
 
-    GetNetworkParams() fills a FIXED_INFO. Reading it as TEXT was the bug:
-    `buf.value` stops at the first NUL, which is the 132-byte HOSTNAME, so
-    the parser only ever saw "DESKTOP-xxxx" and this function returned []
-    on every machine - the "device resolver" row (and the product naming
-    that comes with it, e.g. "the filter owns this device") could never
-    appear in the DNS trust panel. Walk the DNS_SERVER list instead.
-    """
-    out = []
-    try:
+
+def _fixed_info_types():
+    """(IP_ADDR_STRING, FIXED_INFO) ctypes layouts, defined once."""
+    global _FIXED_INFO_TYPES
+    if _FIXED_INFO_TYPES is None:
         import ctypes
 
         class IP_ADDR_STRING(ctypes.Structure):
@@ -756,27 +793,200 @@ def _system_dns_servers():
                 ("EnableDns", ctypes.c_uint),
             ]
 
+        _FIXED_INFO_TYPES = (IP_ADDR_STRING, FIXED_INFO)
+    return _FIXED_INFO_TYPES
+
+
+def _fixed_info_dns_ips(buf):
+    """Walk FIXED_INFO.DnsServerList in `buf` -> list of IP address strings.
+
+    Reading the buffer as TEXT was the bug: buf.value stops at the first NUL,
+    which is the 132-byte HostName, so the parser only ever saw the computer
+    name and never a DNS address. BOTH _system_dns_servers() and
+    Resolver._dns_server_is_local() read the struct through this walker."""
+    import ctypes as _ct
+    _IP_ADDR_STRING, _FIXED_INFO = _fixed_info_types()
+    out = []
+    seen = set()
+    try:
+        info = _ct.cast(buf, _ct.POINTER(_FIXED_INFO)).contents
+    except Exception:      # noqa: BLE001 - malformed buffer: report nothing
+        return out
+    node = _ct.pointer(info.DnsServerList)
+    while node and len(out) < 8:
+        addr = node.contents.IpAddress.decode("mbcs", "replace").strip()
+        if addr and addr not in seen:
+            try:
+                ipaddress.ip_address(addr)
+            except ValueError:
+                pass
+            else:
+                seen.add(addr)
+                out.append(addr)
+        node = node.contents.Next
+    return out
+
+
+_ADAPTER_DNS_TYPE = None
+_ADAPTER_DNS_PLACEHOLDER = ipaddress.ip_network("fec0:0:0:ffff::/64")
+
+
+def _adapter_dns_type():
+    """(SOCKET_ADDRESS, IP_ADAPTER_DNS_SERVER_ADDRESS) layouts, defined once."""
+    global _ADAPTER_DNS_TYPE
+    if _ADAPTER_DNS_TYPE is None:
+        import ctypes
+        from ctypes import wintypes as wt
+
+        class SOCKET_ADDRESS(ctypes.Structure):
+            _fields_ = [("lpSockaddr", ctypes.c_void_p),
+                        ("iSockaddrLength", ctypes.c_int)]
+
+        class IP_ADAPTER_DNS_SERVER_ADDRESS(ctypes.Structure):
+            pass
+
+        IP_ADAPTER_DNS_SERVER_ADDRESS._fields_ = [
+            ("Length", wt.ULONG),
+            ("Reserved", wt.DWORD),
+            ("Next", ctypes.POINTER(IP_ADAPTER_DNS_SERVER_ADDRESS)),
+            ("Address", SOCKET_ADDRESS),
+        ]
+        _ADAPTER_DNS_TYPE = (SOCKET_ADDRESS,
+                             IP_ADAPTER_DNS_SERVER_ADDRESS)
+    return _ADAPTER_DNS_TYPE
+
+
+def _dns_ip_from_sockaddr(ptr, length):
+    """Turn a SOCKET_ADDRESS payload into an IP string, or None.
+
+    Handles sockaddr_in (AF_INET) and sockaddr_in6 (AF_INET6). An
+    IPv4-mapped IPv6 address (::ffff:a.b.c.d, which Windows stores beside
+    IPv4 DNS on dual-stack adapters) is normalized to its IPv4 form, so
+    the same server is never listed twice or mistaken for a public v6 one.
+    """
+    if not ptr or not length or int(length) < 2:
+        return None
+    try:
+        import ctypes as _ct
+        base = int(ptr)
+        family = _ct.cast(base, _ct.POINTER(_ct.c_ushort)).contents.value
+        if family == 2 and int(length) >= 8:        # AF_INET
+            raw = _ct.string_at(base + 4, 4)
+            return socket.inet_ntop(socket.AF_INET, raw)
+        if family == 23 and int(length) >= 24:      # AF_INET6
+            raw = _ct.string_at(base + 8, 16)
+            ip = socket.inet_ntop(socket.AF_INET6, raw)
+            addr = ipaddress.ip_address(ip)
+            if isinstance(addr, ipaddress.IPv6Address) \
+                    and addr.ipv4_mapped is not None:
+                return str(addr.ipv4_mapped)
+            return ip
+    except Exception:      # noqa: BLE001 - malformed socket address
+        return None
+    return None
+
+
+def _adapter_dns_ips():
+    """DNS server IP strings from every UP adapter, IPv4 AND IPv6.
+
+    FIXED_INFO.DnsServerList holds char[16] addresses only, so IPv6 DNS
+    servers (Router Advertisement RDNSS, DHCPv6, IPv6-only networks) were
+    invisible to _system_dns_servers() and _dns_server_is_local(). Read
+    GetAdaptersAddresses instead (zero admin, read-only). The Windows
+    placeholder site-local DNS trio fec0:0:0:ffff::1-3 is filtered out:
+    it is attached to idle/loopback adapters and is not a real resolver.
+    """
+    out = []
+    if os.name != "nt":
+        return out
+    try:
+        import ctypes
+        from ctypes import wintypes as wt
+        from . import netif
+        aa_t = netif._aa_type()
+        _, dns_t = _adapter_dns_type()
+        iphlp = ctypes.WinDLL("iphlpapi")
+        iphlp.GetAdaptersAddresses.argtypes = [
+            wt.ULONG, wt.ULONG, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.POINTER(wt.ULONG)]
+        iphlp.GetAdaptersAddresses.restype = wt.ULONG
+        flags = 1 | 2 | 4       # skip unicast/anycast/multicast; KEEP DNS
+        size = wt.ULONG(32768)
+        buf = ctypes.create_string_buffer(size.value)
+        rc = int(iphlp.GetAdaptersAddresses(0, flags, None, buf,
+                                            ctypes.byref(size)))
+        if rc == 111 or (rc != 0 and int(size.value) > len(buf)):
+            buf = ctypes.create_string_buffer(max(32768, int(size.value)))
+            size = wt.ULONG(len(buf))
+            rc = int(iphlp.GetAdaptersAddresses(0, flags, None, buf,
+                                                ctypes.byref(size)))
+        if rc != 0:
+            return out
+        seen = set()
+        p = ctypes.cast(buf, ctypes.POINTER(aa_t))
+        while p:
+            a = p.contents
+            if int(a.OperStatus) == 1:      # IfOperStatusUp
+                q = (ctypes.cast(a.FirstDns, ctypes.POINTER(dns_t))
+                     if a.FirstDns else None)
+                while q and len(out) < 16:
+                    d = q.contents
+                    ip = _dns_ip_from_sockaddr(d.Address.lpSockaddr,
+                                               d.Address.iSockaddrLength)
+                    if ip and ip not in seen:
+                        try:
+                            addr = ipaddress.ip_address(ip)
+                        except ValueError:
+                            addr = None
+                        skip = addr is None or addr.is_unspecified
+                        if not skip and isinstance(addr, ipaddress.IPv6Address):
+                            skip = addr in _ADAPTER_DNS_PLACEHOLDER
+                        if not skip:
+                            seen.add(ip)
+                            out.append(ip)
+                    q = d.Next
+            p = a.Next
+    except Exception:      # noqa: BLE001 - the probe reports, never raises
+        return out
+    return out
+
+
+def _system_dns_servers():
+    """[(ip, 'port 53')] — the OS resolver the device is configured with.
+
+    GetNetworkParams() fills a FIXED_INFO. Reading it as TEXT was the bug:
+    `buf.value` stops at the first NUL, which is the 132-byte HOSTNAME, so
+    the parser only ever saw "DESKTOP-xxxx" and this function returned []
+    on every machine - the "device resolver" row (and the product naming
+    that comes with it, e.g. "the filter owns this device") could never
+    appear in the DNS trust panel. Walk the DNS_SERVER list instead.
+
+    FIXED_INFO only carries IPv4 strings; GetAdaptersAddresses supplies
+    the IPv6 DNS servers configured on UP adapters (RDNSS/DHCPv6/IPv6-only
+    networks), deduplicated against the IPv4 list.
+    """
+    ips = []
+    try:
+        import ctypes
+
+        _IP_ADDR_STRING, _FIXED_INFO = _fixed_info_types()
         iphlp = ctypes.windll.iphlpapi
         size = ctypes.c_ulong(65536)
         buf = ctypes.create_string_buffer(size.value)
-        if iphlp.GetNetworkParams(buf, ctypes.byref(size)) != 0:
-            return []
-        info = ctypes.cast(buf, ctypes.POINTER(FIXED_INFO)).contents
-        node = ctypes.pointer(info.DnsServerList)
-        seen = set()
-        while node and len(out) < 8:
-            addr = node.contents.IpAddress.decode("mbcs", "replace").strip()
-            if addr and addr not in seen:
-                try:
-                    ipaddress.ip_address(addr)
-                except ValueError:
-                    pass
-                else:
-                    seen.add(addr)
-                    out.append((addr, "port 53"))
-            node = node.contents.Next
+        if iphlp.GetNetworkParams(buf, ctypes.byref(size)) == 0:
+            ips.extend(_fixed_info_dns_ips(buf))
     except Exception:      # noqa: BLE001 - the probe reports, never raises
-        return out
+        pass
+    try:
+        ips.extend(_adapter_dns_ips())
+    except Exception:      # noqa: BLE001 - the probe reports, never raises
+        pass
+    out = []
+    seen = set()
+    for ip in ips:
+        if ip and ip not in seen:
+            seen.add(ip)
+            out.append((ip, "port 53"))
     return out
 
 
@@ -896,6 +1106,10 @@ class DnsMethodTrust:
         self._answered: set = set()
         self._verdicts: dict = {}
         self._truth_ips: list = []
+        # union of every honest DoH answer seen: resolvers may legitimately
+        # rotate subsets of a CDN's addresses, so a plaintext answer must be
+        # compared with all authenticated answers, not only the last one
+        self._ref_ips: list = []
         self._truth_from = ""
         self._device_ip = ""
         self._device_method = ""
@@ -939,24 +1153,37 @@ class DnsMethodTrust:
         """One observation: status is a _plain_query()-style outcome."""
         if rtt is not None:
             self._rtt[method] = rtt
-        if ips:
-            # only real, non-empty addresses: str(None) would print as an
-            # "address" in the Diagnostics row ("answered a blocked name
-            # with its filter's block page: None")
-            got = [str(ip) for ip in ips if ip is not None and str(ip)]
-            if got:
-                self._answer_ips[f"{method}:{name}" if name else method] = \
-                    got[:4]
+        # only real, non-empty addresses: str(None) would print as an
+        # "address" in the Diagnostics row ("answered a blocked name
+        # with its filter's block page: None")
+        got = ([str(ip) for ip in (ips or ())
+                if ip is not None and str(ip)])
+        if got:
+            self._answer_ips[f"{method}:{name}" if name else method] = \
+                got[:4]
         if reason:
             self._bad(method, reason, name)
             return
         if status == "ok":
-            # an answer WITH addresses is what judge() needs to accept a
-            # method at all (reachable-but-empty must not read as proven)
-            if ips:
-                self._answered.add(f"{method}:{name}" if name else method)
-            else:
+            # an answer WITH real addresses is what judge() needs to accept
+            # a method at all (reachable-but-empty must not read as proven,
+            # including a list whose only entries are None/empty strings)
+            if not got:
                 self._bad(method, "none", name)
+                return
+            # COMPARE THE ANSWER WITH THE AUTHENTICATED REFERENCE. The
+            # class docstring and judge() promise that a plaintext method
+            # contradicting the DoH answer is recorded as a "refuted" strike;
+            # this comparison was missing, so a rewritten plaintext wire was
+            # accepted as TRUSTED whenever it returned any syntactically
+            # valid address. DoH is the reference itself, so only the other
+            # methods are compared. One contradicting answer is a strike,
+            # not yet a verdict (judge applies _WRONG_CONFIRM).
+            if (method != "doh" and self._ref_ips
+                    and not (set(got) & set(self._ref_ips))):
+                self._bad(method, "refuted", name)
+                return
+            self._answered.add(f"{method}:{name}" if name else method)
         elif status in ("blockpage", "sinkhole"):
             self._bad(method, status, name)
         else:
@@ -967,6 +1194,9 @@ class DnsMethodTrust:
         """The reference answer: the best authenticated DoH reply."""
         if ips:
             self._truth_ips = list(ips)
+            for ip in self._truth_ips:
+                if ip not in self._ref_ips:
+                    self._ref_ips.append(ip)
             self._truth_from = _doh_label_of(name) if name else _DOH_LABEL
         elif status == "blockpage":
             self._truth_from = "filtered"
@@ -1005,7 +1235,6 @@ class DnsMethodTrust:
 
     def judge(self):
         """Decide every method against the reference answer."""
-        truth = set(self._truth_ips)
         out = {}
         for m in ("doh", "plain", "tcp", "udp", "system"):
             need = _WRONG_CONFIRM.get(m, 2)
@@ -1198,6 +1427,12 @@ def note_blockpage_address(ip):
             for k in [k for k, e in _LEARNED_BLOCK_IPS.items()
                       if e[0] <= now]:
                 _LEARNED_BLOCK_IPS.pop(k, None)
+            # Live entries (all inside the 15-minute TTL) are still
+            # bounded: evict the earliest-expiring until the cap holds.
+            while len(_LEARNED_BLOCK_IPS) > 64:
+                _eldest = min(_LEARNED_BLOCK_IPS,
+                              key=lambda k: _LEARNED_BLOCK_IPS[k][0])
+                _LEARNED_BLOCK_IPS.pop(_eldest, None)
 
 
 def learned_blockpage(ip, count_only=False):
@@ -1361,6 +1596,28 @@ def _ssl_context():
     return _SSL_CTX
 
 
+def trust_state():
+    """Measure and return the loaded Windows root-store verdict.
+
+    The Diagnostics row used to read the bare ``_TRUST_STATE`` before
+    anything in the process had built the shared DoH TLS context, so a
+    fresh report always said "Windows roots not measured yet" - even while
+    the DoH rows in the SAME report were proving certificates worked.
+    Asking through here builds the shared context once and records the
+    real answer ('ok', 'empty' or 'unknown' when the probe itself fails)."""
+    global _TRUST_STATE
+    if _TRUST_STATE != "unknown":
+        return _TRUST_STATE
+    try:
+        ctx = _ssl_context()
+        stats = ctx.cert_store_stats()
+        _TRUST_STATE = ("ok" if int(stats.get("x509", 0) or 0) > 0
+                        else "empty")
+    except (ValueError, TypeError, ssl.SSLError, AttributeError, OSError):
+        _TRUST_STATE = "unknown"
+    return _TRUST_STATE
+
+
 _NOVERIFY_CTX = None
 
 
@@ -1456,6 +1713,37 @@ def _is_impossible_ip(ip):
     return False
 
 
+def _answers_match_qtype(ips, qtype):
+    """True when every address belongs to the record type that was asked.
+
+    The CROSS-TYPE fallback deliberately caches the OTHER family's answer
+    under the requested key ("positive cached, negative cleared"): an
+    AAAA NODATA on an A-only host leaves the IPv4 answer in
+    ``_cache[(host, TYPE_AAAA)]``. Such an entry is NOT evidence that
+    this record type resolved before, so the tamper-evidence check must
+    not treat it as a contradiction - it fired a false "this network may
+    be tampering with secure DNS" WARN and a bogus 30-s stale serve on
+    EVERY AAAA lookup of EVERY A-only host (alertus.lexnyc.org, the
+    roblox edges in the wild log).
+
+    A real DoH answer is family-pure: dnsmsg.extract_ips() keeps only
+    records of the requested type, so an A answer is always IPv4 and an
+    AAAA answer always IPv6. Unknown record types / unreadable values
+    answer True (be conservative, keep the old behavior).
+    """
+    try:
+        vals = [str(ip) for ip in (ips or ())]
+    except TypeError:
+        return True
+    if not vals:
+        return True
+    if qtype == dnsmsg.TYPE_AAAA:
+        return all(":" in ip for ip in vals)
+    if qtype == dnsmsg.TYPE_A:
+        return all(":" not in ip for ip in vals)
+    return True
+
+
 def _public_hostname(host, excluded=()):
     """False for names that plausibly live on a LAN and may legitimately
     resolve to private addresses: single-label, private-ish suffixes,
@@ -1496,8 +1784,12 @@ def _open_doh_socket(ip, timeout=3.5, upstream=""):
         try:
             sock.settimeout(timeout)
             auth = _upstream_auth_header(up)
-            req = (f"CONNECT {ip}:443 HTTP/1.1\r\n"
-                   f"Host: {ip}:443\r\n"
+            _ip_txt = str(ip)
+            _auth_host = (f"[{_ip_txt}]"
+                          if ":" in _ip_txt and not _ip_txt.startswith("[")
+                          else _ip_txt)
+            req = (f"CONNECT {_auth_host}:443 HTTP/1.1\r\n"
+                   f"Host: {_auth_host}:443\r\n"
                    "Proxy-Connection: keep-alive\r\n").encode() + auth + b"\r\n"
             sock.sendall(req)
             head = b""
@@ -1508,11 +1800,26 @@ def _open_doh_socket(ip, timeout=3.5, upstream=""):
                 head += part
                 if len(head) > 16384:
                     raise OSError("upstream proxy CONNECT response too large")
-            status = head.split(b"\r\n", 1)[0]
-            if b" 200 " not in status:
+            hdr, _sep, tail = head.partition(b"\r\n\r\n")
+            status = hdr.split(b"\r\n", 1)[0]
+            # HTTP/1.1 allows a status line with NO reason phrase
+            # ("HTTP/1.1 200\r\n"), and a proxy may also send HTTP/1.0.
+            # The old `b" 200 " in status` test rejected "HTTP/1.1 200"
+            # and fell back to a DIRECT connect that a restricted network
+            # blocks. Parse the status tokens, like proxy._via_upstream.
+            parts = status.split()
+            if (len(parts) < 2 or not parts[0].startswith(b"HTTP/")
+                    or parts[1] != b"200"):
                 raise OSError(
                     "upstream proxy refused CONNECT to the DoH resolver "
                     f"({status.decode(errors='replace')[:80]})")
+            if tail:
+                # CONNECT is answered before the client sends TLS; any
+                # bytes after the header block are not readable via the
+                # plain socket API used here and would corrupt the TLS
+                # handshake if silently discarded.
+                raise OSError(
+                    "upstream proxy sent unexpected data after CONNECT 200")
             return sock
         except BaseException:
             try:
@@ -2184,51 +2491,73 @@ class Resolver:
             # would stall behind it. Create outside, register after (the
             # slot was reserved under the lock BEFORE creating).
             if reserved:
+                # THE RESERVATION IS RELEASED ON EVERY PATH, INCLUDING A
+                # RAISE FROM INSIDE THE CERT-VERIFICATION HANDLER. An
+                # exception raised inside `except SSLCertVerificationError`
+                # is NOT caught by the sibling `except BaseException`
+                # below: a ValueError from the unverified retry used to
+                # leak _pending[name] forever, and once a low-tier pool
+                # (max 1) hit the leak the wait branch spun in
+                # time.sleep(0.01) with no timeout - every DoH lookup
+                # hung for the rest of the session.
+                _released = False
+
+                def _release_slot():
+                    nonlocal _released
+                    if not _released:
+                        _released = True
+                        with self._pool_lock:
+                            self._pending[name] -= 1
+
                 try:
-                    new_conn = self._new_conn(name, ip, dns_host)
-                except ssl.SSLCertVerificationError as exc:
-                    # LOCAL TRUST GAP: every verified shape failed and the
-                    # store could not be loaded, so there is no
-                    # verification this machine could ever pass — not for
-                    # this resolver, not for any host it looks up. DoH is
-                    # the only encrypted path (the alternative is
-                    # forgeable plaintext DNS), the resolver is one of the
-                    # five built-in addresses, and _open_conn already has
-                    # the repair note: keep the channel, explicitly
-                    # unverified, and remember it so only the FIRST
-                    # checkout of a resolver pays for the probe.
-                    if _TRUST_STATE != "empty":
-                        raise
-                    from . import doh as _self_mod
-                    conn_cls = getattr(_self_mod, "_DoHConn", None)
-                    if conn_cls is None:
-                        raise
                     try:
-                        new_conn = conn_cls(ip, dns_host,
-                                             chunk=max(1, self.chunk),
-                                             keepalive=True,
-                                             validate_by_ip=False,
-                                             upstream=self._doh_upstream(),
-                                             verify=False)
-                    except TypeError:
-                        # a stand-in without the verify switch (only test
-                        # doubles): the verified failure stands
-                        raise exc
-                    except (OSError, ssl.SSLError):
-                        raise exc
-                    self._ctx_soft = getattr(self, "_ctx_soft", {})
-                    self._ctx_soft[name] = time.time()
+                        new_conn = self._new_conn(name, ip, dns_host)
+                    except ssl.SSLCertVerificationError as exc:
+                        # LOCAL TRUST GAP: every verified shape failed and
+                        # the store could not be loaded, so there is no
+                        # verification this machine could ever pass — not
+                        # for this resolver, not for any host it looks up.
+                        # DoH is the only encrypted path (the alternative is
+                        # forgeable plaintext DNS), the resolver is one of
+                        # the five built-in addresses, and _open_conn already
+                        # has the repair note: keep the channel, explicitly
+                        # unverified, and remember it so only the FIRST
+                        # checkout of a resolver pays for the probe.
+                        if _TRUST_STATE != "empty":
+                            raise
+                        from . import doh as _self_mod
+                        conn_cls = getattr(_self_mod, "_DoHConn", None)
+                        if conn_cls is None:
+                            raise
+                        try:
+                            new_conn = conn_cls(ip, dns_host,
+                                                 chunk=max(1, self.chunk),
+                                                 keepalive=True,
+                                                 validate_by_ip=False,
+                                                 upstream=self._doh_upstream(),
+                                                 verify=False)
+                        except TypeError:
+                            # a stand-in without the verify switch (only test
+                            # doubles): the verified failure stands
+                            raise exc
+                        except (OSError, ssl.SSLError, ValueError):
+                            raise exc
+                        self._ctx_soft = getattr(self, "_ctx_soft", {})
+                        self._ctx_soft[name] = time.time()
                 except BaseException:
-                    # reservation released whether creation succeeded or failed
-                    with self._pool_lock:
-                        self._pending[name] -= 1
+                    _release_slot()
                     raise
-                new_conn._reqlock.acquire()   # we just built it — it is ours
-                with self._pool_lock:
-                    # decrement + append in ONE section: split, a gap shows
-                    # a slot free that is about to be filled again
-                    self._pending[name] -= 1
-                    self._pool.setdefault(name, []).append(new_conn)
+                try:
+                    new_conn._reqlock.acquire()   # we just built it — ours
+                    with self._pool_lock:
+                        # decrement + append in ONE section: split, a gap
+                        # shows a slot free that is about to be filled again
+                        _released = True
+                        self._pending[name] -= 1
+                        self._pool.setdefault(name, []).append(new_conn)
+                except BaseException:
+                    _release_slot()
+                    raise
                 new_conn.used = time.time()   # refresh at checkout
                 return new_conn
             # all slots busy and pool full — wait for the first conn
@@ -2480,6 +2809,12 @@ class Resolver:
         _neg_cache without bound."""
         cap = profile().cache_cap
         neg_cap = profile().neg_cache_cap
+        # the adaptive tuner may have capped them below the tier values
+        # (perf.apply_limits -> _set_cached_profile_caps): honour the
+        # smaller number so a tightened profile actually frees RAM
+        if _PROFILE_CAP_OVERRIDE is not None:
+            cap = min(cap, _PROFILE_CAP_OVERRIDE[0])
+            neg_cap = min(neg_cap, _PROFILE_CAP_OVERRIDE[1])
         # Keep room for the entry the caller is ABOUT to insert: trimming
         # only when len > cap let a full cache become cap+1 forever, and
         # the old cap//2 eviction threw away half the cache on every
@@ -2950,7 +3285,13 @@ class Resolver:
         # answered NXDOMAIN/NODATA, a corporate split-horizon name that
         # exists only on the company resolver (answering 10.x over
         # plaintext) must be ACCEPTED, not refused as 'poisoning'.
-        doh_answered = doh_note is not None or verified_neg is not None
+        # A single unconfirmed NXDOMAIN/NODATA DoH VOTE ("single
+        # resolver"/"unconfirmed") is not a DoH verdict — it must not
+        # bypass the plaintext private-range guard.
+        doh_answered = (verified_neg is not None
+                        or (doh_note is not None
+                            and "unconfirmed" not in str(doh_note)
+                            and "single resolver" not in str(doh_note)))
         # ("stale" answers ARE DoH answers — TLS-authenticated when they
         # were cached — so they are exempt from the plaintext-only guard)
         if (self.cfg.doh_enabled and not doh_answered
@@ -3023,7 +3364,7 @@ class Resolver:
         # (or the answer carries the filter's block-page CNAME).
         learned = [ip for ip in ips
                    if learned_blockpage(ip, count_only=True)
-                   or (doh_note is None and learned_blockpage(ip))]
+                   or (not doh_answered and learned_blockpage(ip))]
         if learned:
             self._network_intercepted = True
             ips = [ip for ip in ips if ip not in learned]
@@ -3341,11 +3682,17 @@ class Resolver:
             # one-time honest WARN; a genuine domain takedown just
             # re-raises the same warning shape and heals the same way.
             stale_rescue = None
+            _neg_is_nx = bool(verified_neg and "NXDOMAIN" in verified_neg)
             if (verified_neg and self.cfg.doh_enabled
                     and not str(verified_neg).lower().startswith("error")):
                 with self._lock:
                     prev = self._cache.get((host, qtype))
-                if prev and now - prev[0] <= 3600:
+                # ONLY A SAME-FAMILY CACHED ANSWER IS CONTRADICTED. A
+                # cross-type fill (the IPv4 A answer cached under the
+                # AAAA key) never answered THIS type, so an AAAA NODATA
+                # against it is the expected reply, not tampering.
+                if (prev and now - prev[0] <= 3600
+                        and _answers_match_qtype(prev[1], qtype)):
                     neg_ttl = 60
                     # TAMPER-RESISTANT STALE RESCUE: a NXDOMAIN that
                     # contradicts a recently authenticated positive is
@@ -3360,7 +3707,7 @@ class Resolver:
                         with self._lock:
                             self._nx_flip_warned[host] = now
                             self._tamper_events += 1
-                        _kind = ("NXDOMAIN" if "NXDOMAIN" in verified_neg
+                        _kind = ("NXDOMAIN" if _neg_is_nx
                                   else "an empty DNS answer")
                         self.log.warn(
                             f"Secure DNS suddenly returned {_kind} for "
@@ -3378,7 +3725,8 @@ class Resolver:
                 verified_neg = None
                 self.log.info(
                     f"{host}: serving the last secure DNS answer for 30 s "
-                    "instead of a suspicious NXDOMAIN.")
+                    "instead of a suspicious "
+                    + ("NXDOMAIN." if _neg_is_nx else "empty answer."))
             if not ips:
                 # EVIDENCE-GATED: a UDP/TCP timeout is not a verdict. A
                 # DoH VOTE (even an unconfirmed single-resolver NXDOMAIN)
@@ -3771,6 +4119,17 @@ class Resolver:
         if ip and ip not in UDP_DNS_LAST_RESORT \
                 and ip not in TCP_DNS_FALLBACKS:
             return True         # the network's own server answered
+        # A PUBLIC ANYCAST SERVER IS NEVER THE LOCAL AUTHORITY. 1.1.1.1 /
+        # 8.8.8.8 (the last-resort lists above) are public servers; the
+        # answer came from THEM, not from the machine's split-DNS resolver.
+        # This used to fall through to _dns_server_is_local(), which only
+        # looked right while that helper was silently broken (always
+        # False). Once the helper parsed FIXED_INFO correctly, a 1.1.1.1
+        # answer on a machine whose own resolver is loopback (VPN/WARP DNS
+        # proxy) was wrongly trusted as a local authority - and a bare
+        # silence got cached as a negative.
+        if ip:
+            return False
         # A PINNED NAME IS NOT A LAN NAME: the OS answers a hosts-file (or
         # MDM/AV block-listing) entry before any DNS server - admin-owned,
         # so HookIP cannot even read it, but a HOST-LOCAL pin is not a
@@ -3800,28 +4159,45 @@ class Resolver:
         return Resolver._NETPARAMS_BUF
 
     def _dns_server_is_local(self):
-        """Is the system DNS server a LAN/loopback address (split DNS)?"""
+        """Is the system DNS server a LAN/loopback address (split DNS)?
+
+        Walks FIXED_INFO.DnsServerList through the shared struct walker
+        (reusing _netparams_buf) and adds the IPv4+IPv6 DNS servers of UP
+        adapters from GetAdaptersAddresses: FIXED_INFO is IPv4-only, so an
+        IPv6-only router/DHCPv6 local resolver (fd00::1, fe80::1, ::1) was
+        invisible and a split-horizon network was misread as public DNS.
+        The old version decoded the buffer as TEXT: `buf.value` stops at
+        the first NUL (the 132-byte HostName), so it answered False on
+        EVERY machine."""
+        ips = []
         try:
             import ctypes
             from ctypes import wintypes as wt
+            _IP_ADDR_STRING, _FIXED_INFO = _fixed_info_types()
             iphlp = ctypes.windll.iphlpapi
             size = wt.ULONG(65536)
             buf = self._netparams_buf()
-            if iphlp.GetNetworkParams(buf, ctypes.byref(size)) != 0:
-                return False
-            import ipaddress
-            for raw in str(buf.value.decode("mbcs", "replace")).split("\n"):
-                txt = raw.strip()
-                if not txt:
-                    continue
-                try:
-                    addr = ipaddress.ip_address(txt)
-                except ValueError:
-                    continue
-                if addr.is_loopback or addr.is_private:
-                    return True
+            if iphlp.GetNetworkParams(buf, ctypes.byref(size)) == 0:
+                ips.extend(_fixed_info_dns_ips(buf))
         except Exception:      # noqa: BLE001 - diagnostics only
-            return False
+            pass
+        try:
+            ips.extend(_adapter_dns_ips())
+        except Exception:      # noqa: BLE001 - diagnostics only
+            pass
+        for txt in ips:
+            try:
+                addr = ipaddress.ip_address(txt)
+            except ValueError:
+                continue
+            if addr.is_loopback or addr.is_private or addr.is_link_local:
+                return True
+            if isinstance(addr, ipaddress.IPv6Address):
+                mapped = addr.ipv4_mapped
+                if mapped is not None and (mapped.is_loopback or
+                                           mapped.is_private or
+                                           mapped.is_link_local):
+                    return True
         return False
 
     def _force_ignore_doh(self, host, reason):
@@ -5008,8 +5384,13 @@ class Resolver:
                 # unreachable network - the old test only knew 10051/10065,
                 # so a firewall block was reported as a blocked PORT
                 from .proxy import _os_refused
-                if not _os_refused(exc) and "10051" not in str(exc) \
-                        and "10065" not in str(exc):
+                if _os_refused(exc):
+                    # The local OS refused the socket: a firewall/local
+                    # policy block, not proof the network is down. Keep it
+                    # out of the 'every server unreachable' verdict and let
+                    # the specific OS-blocked warning be the diagnostic.
+                    refused.append(ip)
+                elif "10051" not in str(exc) and "10065" not in str(exc):
                     _all_unreachable = False
                 continue
         if len(nx_seen) >= 2 and self.cfg.doh_enabled and not doh_nx_vote:

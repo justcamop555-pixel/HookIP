@@ -190,6 +190,7 @@ class Config:
         # today; this makes the hazard impossible rather than avoided).
         self._data["excluded"] = list(self._data["excluded"])
         self._data["strat_memory"] = dict(self._data["strat_memory"])
+        self._data["warned_config"] = list(self._data["warned_config"])
         if data:
             clean = {k: v for k, v in data.items() if k in DEFAULTS}
             self._data.update(self._sanitize(clean))
@@ -212,9 +213,31 @@ class Config:
             clean["proxy_mode"] = DEFAULTS["proxy_mode"]
         for k in ("doh_enabled", "verbose", "remember", "minimize_to_tray",
                   "start_with_windows", "env_proxy", "upstream_failover",
-                  "fullscreen_allowed", "auto_resume"):
+                  "fullscreen_allowed", "auto_resume", "auto_moving_proxy",
+                  "diag_consent", "diag_consent_asked", "diag_told_blocked"):
             if not isinstance(clean.get(k), bool):
                 clean[k] = DEFAULTS[k]
+        if clean.get("diag_autosend") not in ("now", "hourly", "manual"):
+            clean["diag_autosend"] = DEFAULTS["diag_autosend"]
+        _did = clean.get("diag_install_id")
+        if (not isinstance(_did, str) or len(_did) > 64
+                or not all(c.isascii() and (c.isalnum() or c in "-_")
+                           for c in _did)):
+            clean["diag_install_id"] = DEFAULTS["diag_install_id"]
+        _wc = clean.get("warned_config")
+        if (not isinstance(_wc, list)
+                or not all(isinstance(x, str) and x for x in _wc)):
+            clean["warned_config"] = list(DEFAULTS["warned_config"])
+        else:
+            seen_w = set()
+            kept_w = []
+            for x in _wc:
+                t = x.strip()
+                if not t or len(t) > 320 or t in seen_w:
+                    continue
+                seen_w.add(t)
+                kept_w.append(t)
+            clean["warned_config"] = kept_w[:256]
         if not isinstance(clean.get("excluded"), list) or \
                 not all(isinstance(x, str) for x in clean["excluded"]):
             clean["excluded"] = list(DEFAULTS["excluded"])
@@ -229,10 +252,12 @@ class Config:
             # hand-edited settings.json must not inject quotes, backslashes
             # or ";" into ProxyOverride (semicolon is the list separator!)
             # or into the PAC shExpMatch argument.
-            _bad = set('\\";/ \t\r\n\x00')
+            # Also reject the other quote and every C0/DEL control char.
+            _bad = set('\\";/ \'')
             for x in clean["excluded"]:
                 t = x.strip().lower().rstrip(".").strip()
                 if (not t or len(t) > 253 or any(c in _bad for c in t)
+                        or any(ord(c) < 0x20 or ord(c) == 0x7f for c in t)
                         or t in seen):
                     continue
                 seen.add(t)
@@ -259,7 +284,9 @@ class Config:
             #   current host: {"s": "smart", "t": epoch}
             entries = {}
             for k, v in sm.items():
-                if not isinstance(k, str):
+                if (not isinstance(k, str) or not k or len(k) > 253
+                        or any(ord(c) < 0x21 or ord(c) == 0x7f for c in k)
+                        or any(c in k for c in "\"'\\;")):
                     continue
                 if isinstance(v, str) and \
                         v in ("smart", "chunk", "random", "raw"):

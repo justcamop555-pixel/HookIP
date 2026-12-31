@@ -377,12 +377,15 @@ def _run_body(before, port, tmp, at_start=()):
             # A skipped check must still be VISIBLE (rule 6: "skipped checks
             # must be visible"). The existing "[SKIP: ...]" text stays in the
             # name - it is the marker a reader greps for.
-            check("end task: a fresh launch cleans the dead proxy "
-                  "AUTOMATICALLY [SKIP: another HookIP started mid-run]",
-                  True, "a peer HookIP started during this run")
-            check("end task: ...and the user is told what happened"
-                  " [SKIP: another HookIP started mid-run]",
-                  True, "a peer HookIP started during this run")
+            for _nm in ("end task: a fresh launch cleans the dead proxy "
+                        "AUTOMATICALLY [SKIP: another HookIP started mid-run]",
+                        "end task: ...and the user is told what happened"
+                        " [SKIP: another HookIP started mid-run]"):
+                check(_nm, True, "a peer HookIP started during this run")
+                # A SKIP line as well: the battery counts skips from lines
+                # STARTING WITH "SKIP", so the PASS line's marker alone left
+                # this skip missing from the summary's skipped note.
+                print("SKIP " + _nm, flush=True)
         else:
             check("end task: a fresh launch cleans the dead proxy "
                   "AUTOMATICALLY",
@@ -577,10 +580,14 @@ def _run_body(before, port, tmp, at_start=()):
             # another HookIP happened to be live.
             check("watchdog: a LIVE local proxy is never cleared "
                   "by the rescue [SKIP: a live HookIP is running]", True)
+            print("SKIP watchdog: a LIVE local proxy is never cleared "
+                  "by the rescue [a live HookIP is running]", flush=True)
         else:
             _live_checks(backup, tmp)
     finally:
         _notify.notify = _saved_notify3
+    _adopted_backup_checks()
+    _tray_hide_checks()
 
 
 def _live_checks(backup, appdir):
@@ -630,14 +637,44 @@ def _live_checks(backup, appdir):
         return got
     winproxy.remove_proxy = _rm_spy
     winproxy.is_dead_hookip_entry = _dead_spy
+    cur = _pre
+    _rc = False
+    kept = False
     try:
-        _rc = wd._restore_and_notify(backup, None, parent_pid=0)
+        # An external writer (WARP / WinINET refresh) can disable the proxy
+        # between our write and the rescue's read. That makes the rescue
+        # see a direct configuration (and wait ~10 s for a backup that does
+        # not exist) without ever clearing the live proxy; retry ONLY when
+        # the spy proves the rescue itself did not call remove_proxy.
+        for _attempt in range(3):
+            winproxy._write({"ProxyEnable": 1,
+                             "ProxyServer": f"127.0.0.1:{live_port}",
+                             "ProxyOverride": "<local>",
+                             "AutoConfigURL": None})
+            _pre = winproxy.read_current()
+            _planted_live = (
+                bool(_pre.get("ProxyEnable"))
+                and f"127.0.0.1:{live_port}"
+                in str(_pre.get("ProxyServer") or ""))
+            if not _planted_live:
+                print("      [note] live proxy entry was changed by another "
+                      "writer before the probe; re-planting")
+                continue
+            _before_clear = _ran["clear"]
+            _rc = wd._restore_and_notify(backup, None, parent_pid=0)
+            cur = winproxy.read_current()
+            kept = (bool(cur.get("ProxyEnable"))
+                    and f"127.0.0.1:{live_port}"
+                    in str(cur.get("ProxyServer") or ""))
+            if kept:
+                break
+            if _ran["clear"] > _before_clear:
+                break            # the rescue itself cleared it: real failure
+            print("      [note] live proxy entry changed by another writer "
+                  f"during the probe (attempt {_attempt + 1}); re-planting")
     finally:
         winproxy.remove_proxy = _rm
         winproxy.is_dead_hookip_entry = _dead_fn
-    cur = winproxy.read_current()
-    kept = (bool(cur.get("ProxyEnable"))
-            and f"127.0.0.1:{live_port}" in str(cur.get("ProxyServer")))
     srv.close()
     if os.path.exists(backup):
         os.remove(backup)
@@ -701,6 +738,13 @@ def _hookip_processes():
     except Exception:      # noqa: BLE001 - a probe, never a failure
         return []
 
+
+def _adopted_backup_checks():
+    """A child born before the backup exists must ADOPT it later.
+
+    These checks lived inside _hookip_processes() AFTER its
+    returns, so they never ran (a gate hole)."""
+    backup = winproxy.BACKUP_PATH
     # A CHILD BORN BEFORE THE BACKUP EXISTS must not keep no copy: the
     # twins are spawned during Start, while the app may still be
     # writing the file, and the in-memory copy is the restore that
@@ -723,9 +767,34 @@ def _hookip_processes():
           bool(mem_backup) and isinstance(mem_vals, dict),
           f"adopted={bool(mem_backup)} parsed={isinstance(mem_vals, dict)}")
     os.remove(backup)
+    # SECTION 4 LEAVES A LIVE LOOPBACK LISTENER IN THE REGISTRY (its own
+    # socket on 127.0.0.1 is still open until _live_checks returns), and
+    # _do_restore rightly refuses to write while a third-party proxy is
+    # live. This section measures the in-memory write path itself, so the
+    # registry is put back to a plain dead entry first - otherwise the
+    # check fails or passes depending on that leftover socket.
+    _restore_cur = winproxy.read_current()
+    winproxy._write({"ProxyEnable": 1,
+                     "ProxyServer": "127.0.0.1:41000",
+                     "ProxyOverride": "<local>", "AutoConfigURL": None})
+    try:
+        _adopted_ok = wd._do_restore(backup, mem_backup, mem_vals) is True
+    finally:
+        winproxy._write(_restore_cur)
     check("watchdog: the adopted copy restores with the file gone",
-          wd._do_restore(backup, mem_backup, mem_vals) is True, "")
+          _adopted_ok, "")
 
+
+
+def _tray_hide_checks():
+    """Section 4: the tray-hide path (End task is a WM_CLOSE) tells
+    the user, warns about an unconfirmed crash belt while RUNNING,
+    and stays quiet about the belt while STOPPED.
+
+    These checks also sat after _hookip_processes()'s return, so
+    they never ran until the fix that gated the belt warning."""
+    import tkinter as tk
+    from hookip import notify as _notify
     # ---------------------------------------------------------------
     # 4. THE TRAY-HIDE PATH (End task is a WM_CLOSE) TELLS THE USER.
     # ---------------------------------------------------------------
@@ -762,6 +831,19 @@ def _hookip_processes():
             warns.clear()
             app._on_close_request()
             hid_warn = len(toasts) == 1 and len(warns) == 1
+            hid_warn_n = len(warns)
+            # A STOPPED PROXY NEEDS NO CRASH BELT: hiding to the tray
+            # with the proxy off used to run the belt check anyway and
+            # warn "Crash recovery could not be confirmed ... so the
+            # proxy is released" for a proxy that was never on (12 hits
+            # / 10 installs in the uploaded reports). Only the
+            # hidden-but-RUNNING state needs the belt.
+            app.running = False
+            toasts.clear()
+            warns.clear()
+            app._on_close_request()
+            hid_stopped_quiet = len(warns) == 0
+            app.running = True
         finally:
             winproxy.ensure_restore_safety = _saved_belt
             app.running = False
@@ -769,7 +851,10 @@ def _hookip_processes():
         check("tray: hiding for 'end task' is never silent", hid_ok,
               f"{len(toasts)} toast(s)")
         check("tray: an unconfirmed crash belt is a loud warning",
-              hid_warn, f"toasts={len(toasts)} warns={len(warns)}")
+              hid_warn, f"warns={hid_warn_n}")
+        check("tray: hiding with the proxy STOPPED does not warn "
+              "about the crash belt", hid_stopped_quiet,
+              f"warns={len(warns)}")
     finally:
         _notify.notify = _saved_notify4
         if root is not None:
@@ -781,7 +866,6 @@ def _hookip_processes():
     # had printed 16 PASS lines - run_all reads that as "summary says N/N
     # but the output printed N+1 PASS" and fails the suite for a counting
     # bug it does not have.
-    return 0
 
 
 if __name__ == "__main__":

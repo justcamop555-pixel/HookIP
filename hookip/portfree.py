@@ -62,7 +62,7 @@ def probe(port):
     """
     try:
         p = int(port)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False, "not a number"
     if not (1 <= p <= 65535):
         return False, "outside 1-65535"
@@ -79,6 +79,19 @@ def probe(port):
             pass
 
 
+def _is_addr_in_use(exc):
+    """True when a bind failed because another listener owns the port."""
+    win = getattr(exc, "winerror", None)
+    eno = getattr(exc, "errno", None)
+    if win == _WSAEADDRINUSE or eno == _WSAEADDRINUSE:
+        return True
+    first = exc.args[:1]
+    if first == (_WSAEADDRINUSE,):
+        return True
+    text = str(exc).lower()
+    return "address already in use" in text or "only one usage" in text
+
+
 def _explain(exc):
     """One sentence naming the CAUSE, not the exception."""
     win = getattr(exc, "winerror", None)
@@ -86,7 +99,7 @@ def _explain(exc):
     if win == _WSAEACCES or eno == WSAEACCES_ERRNO or exc.args[:1] == (13,):
         return ("blocked by Windows (reserved port range or policy) - pick "
                 "another port")
-    if win == _WSAEADDRINUSE:
+    if _is_addr_in_use(exc):
         return "in use by another program"
     return f"unusable ({exc})"
 
@@ -98,15 +111,22 @@ def squatter(port, listen=True):
     refuses it), which avoids guessing from a connect attempt: connecting
     to a free port also "fails", just more slowly.
     """
-    ok, _why = probe(port)
+    try:
+        p = int(port)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not (1 <= p <= 65535):
+        return False
+    ok, _why = probe(p)
     if ok:
         return False
     s = _socket(socket.AF_INET)
     try:
-        s.bind(("127.0.0.1", int(port)))
+        s.bind(("127.0.0.1", p))
         return False                # bindable again: the refusal was not a squatter
-    except OSError:
-        return True
+    except OSError as exc:
+        # Reserved-port / policy refusals are not a listener.
+        return _is_addr_in_use(exc)
     finally:
         try:
             s.close()
@@ -121,12 +141,23 @@ def v6_listener(port):
     twin is a real, separate listener that a `[::1]:port` proxy setting
     would reach instead of HookIP.
     """
-    s = _socket(socket.AF_INET6)
     try:
-        s.bind(("::1", int(port)))
+        p = int(port)
+    except (TypeError, ValueError, OverflowError):
         return False
-    except (OSError, ValueError):
-        return True
+    if not (1 <= p <= 65535):
+        return False
+    try:
+        s = _socket(socket.AF_INET6)
+    except OSError:
+        return False                 # IPv6 unavailable: no v6 listener
+    try:
+        s.bind(("::1", p))
+        return False
+    except OSError as exc:
+        # An unavailable family or reserved port is NOT a listener; only
+        # address-in-use means the v6 twin really is occupied.
+        return _is_addr_in_use(exc)
     finally:
         try:
             s.close()
@@ -167,7 +198,7 @@ def in_reserved(port, ranges=None):
     """True when `port` falls inside a Windows-excluded range."""
     try:
         p = int(port)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     for lo, hi in (ranges if ranges is not None else reserved_ranges()):
         if lo <= p <= hi:
@@ -190,7 +221,7 @@ def first_free(lo, hi, prefer=None, ranges=None):
     """
     try:
         a, b = int(lo), int(hi)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if a > b:
         a, b = b, a
@@ -205,7 +236,7 @@ def first_free(lo, hi, prefer=None, ranges=None):
     if prefer is not None:
         try:
             start = int(prefer)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             start = a
         start = min(max(start, a), b)
         # outward from `prefer`: it first, then its neighbours

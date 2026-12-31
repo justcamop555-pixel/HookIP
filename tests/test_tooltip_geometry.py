@@ -50,6 +50,33 @@ def check(name, ok, detail=""):
     print(f"{'PASS' if ok else 'FAIL'} {name} {detail}".rstrip())
 
 
+# ---- 0a. a failed fade must still make the reused tip visible ----------
+# A parked tip left at partial opacity used to keep that alpha when the
+# fade's setup raised: _animate_in returned False without restoring alpha,
+# so the caller marked it shown while the tip was invisible/translucent.
+class _FadeFailWin:
+    def __init__(self):
+        self.alpha = 0.25
+        self.alpha_writes = []
+
+    def update_idletasks(self):
+        raise RuntimeError("measure failed")
+
+    def wm_attributes(self, *args):
+        if len(args) == 2 and args[0] == "-alpha":
+            self.alpha = float(args[1])
+            self.alpha_writes.append(self.alpha)
+            return
+        raise RuntimeError("unsupported attribute")
+
+
+_fw = _FadeFailWin()
+_fa = tooltips._animate_in(_fw, 10, 10)
+check("tooltip fallback: a failed fade forces the reused tip opaque",
+      _fa is False and _fw.alpha == 1.0,
+      f"alpha={_fw.alpha} writes={_fw.alpha_writes}")
+
+
 # ---- 0. the helper itself: it must NOT report the virtual desktop -----
 box = tooltips._desktop_box()
 check("the desktop box is the real work area",
@@ -146,7 +173,32 @@ try:
         t._py = by + max(2, bh // 2)
         t._win_at_event = None
         t._cancel()
-        t._show()
+        # THE HOVER GUARD IS ANSWERED BY THE REAL DESKTOP. Another app can
+        # lock the cursor (a game's pointer capture leaves SetCursorPos
+        # reporting success while GetCursorPos never moves) or sit above
+        # this window; _show() then correctly refuses because nobody is
+        # over the control, and the geometry measurement would fail for
+        # the ENVIRONMENT. The hover guard has its own checks (a real hover
+        # shows the tip; pointer_inside / drifting pointer / Leave), so
+        # verify the precondition and make only this placement proposal
+        # deterministic when the desktop cannot deliver it.
+        _real_over = False
+        try:
+            _lx, _ly = w.winfo_pointerxy()
+            _cur = w.winfo_containing(int(_lx), int(_ly))
+            while _cur is not None:
+                if _cur is w:
+                    _real_over = True
+                    break
+                _cur = getattr(_cur, "master", None)
+        except Exception:      # noqa: BLE001 - headless
+            pass
+        if _real_over:
+            t._show()
+        else:
+            with mock.patch.object(tooltips.Tooltip, "_pointer_inside",
+                                   lambda *_: True):
+                t._show()
         return t._tip
 
     for tab in win.nb.tabs():
@@ -257,6 +309,82 @@ try:
           bx[1] >= T, f"{bx}")
     probe.destroy()
 
+    # ---- 2b. THE CLAMP FOLLOWS THE MONITOR THE TIP IS ON ----------------
+    # _desktop_box() is the PRIMARY work area only. The old clamp used its
+    # ABSOLUTE edges with a hard-coded 8 px margin, so on a second monitor
+    # (left/right/above/below the primary) every tooltip was pulled onto the
+    # primary screen: measured on this dual-monitor machine (pointer on the
+    # left monitor, work area x=-1920..0), a tip requested at x=-1400 was
+    # drawn at x=8 - on the OTHER screen, far from the control it described.
+    _wb_here = tooltips._work_box_at(L + 10, T + 10)
+    check("tooltip: _work_box_at(primary point) returns the primary work "
+          "area", box is None or _wb_here == box, f"{_wb_here} vs {box}")
+    _SYN = (-1920, -40, 0, 1000)
+    with mock.patch.object(tooltips, "_work_box_at", lambda x, y: _SYN):
+        probe2 = tk.Toplevel(root)
+        probe2.wm_overrideredirect(True)
+        tk.Label(probe2, text="synthetic second monitor probe",
+                 font=("Segoe UI", 9), wraplength=340).pack()
+        probe2.update_idletasks()
+        tooltips._animate_in(probe2, -1400, 300)
+        probe2.update_idletasks()
+        bx2 = tip_box(probe2)
+        check("tooltip: a tip on a left monitor is NOT pulled to the primary",
+              abs(bx2[0] - (-1400)) <= 2,
+              f"{bx2} (old code clamped it to x=+8)")
+        tooltips._animate_in(probe2, -10, 300, remeasure=False)
+        probe2.update_idletasks()
+        bx3 = tip_box(probe2)
+        check("tooltip: the right-edge clamp uses that monitor's edge",
+              bx3[0] + bx3[2] <= _SYN[2] and bx3[0] >= _SYN[0]
+              and bx3[0] + bx3[2] > _SYN[2] - 16,
+              f"{bx3} box {_SYN}")
+        tooltips._animate_in(probe2, -1400, _SYN[3] - 10, remeasure=False)
+        probe2.update_idletasks()
+        bx4 = tip_box(probe2)
+        check("tooltip: the bottom clamp uses that monitor's work bottom",
+              bx4[1] + bx4[3] <= _SYN[3] and bx4[1] >= _SYN[1],
+              f"{bx4} box {_SYN}")
+        tooltips._tip_follow(probe2, -1400, 300, False)
+        probe2.update_idletasks()
+        bx5 = tip_box(probe2)
+        check("tooltip: a following tip stays on the pointer's monitor",
+              abs(bx5[0] - (-1400 + tooltips._TIP_DX)) <= 2,
+              f"{bx5} (old code put it at x=+8)")
+        probe2.destroy()
+    # THE SAME RULE AGAINST THE REAL MONITORS: when this machine has a
+    # monitor that is not the primary, _work_box_at names ITS work area and
+    # a tip shown there stays inside it.
+    _other = None
+    for _h, _wr, _prim in appmod._monitor_snapshot():
+        if not _prim and (_wr[0] < 0 or _wr[1] < 0 or _wr[2] > R
+                          or _wr[3] > B):
+            _other = _wr
+            break
+    if _other is not None:
+        _mx, _my = _other[0] + 200, _other[1] + 200
+        check("tooltip: _work_box_at names a real second monitor's work area",
+              tooltips._work_box_at(_mx, _my) == tuple(_other),
+              f"{tooltips._work_box_at(_mx, _my)} vs {_other}")
+        probe3 = tk.Toplevel(root)
+        probe3.wm_overrideredirect(True)
+        tk.Label(probe3, text="real second monitor probe",
+                 font=("Segoe UI", 9), wraplength=340).pack()
+        tooltips._animate_in(probe3, _other[0] + 80, _other[1] + 40)
+        probe3.update_idletasks()
+        bx6 = tip_box(probe3)
+        check("tooltip: a tip on the real second monitor stays on it",
+              _other[0] <= bx6[0] and bx6[0] + bx6[2] <= _other[2]
+              and _other[1] <= bx6[1] and bx6[1] + bx6[3] <= _other[3],
+              f"{bx6} monitor work area {_other}")
+        probe3.destroy()
+    else:
+        check("tooltip: _work_box_at names the primary box on a single "
+              "monitor",
+              box is None
+              or tooltips._work_box_at(L + 50, T + 50) == tuple(box),
+              str(tooltips._work_box_at(L + 50, T + 50)))
+
     # ---- 3. a REUSED tip re-measures a changed text ------------------
     # The reuse path parks the window on hide and rewrites the label on the
     # next show. If it did not re-measure, a short text replaced by a long
@@ -301,9 +429,34 @@ try:
         tip._px, tip._py = _ox, _oy
         tip._win_at_event = None
         tip._cancel()
+        # THIS PROBE TESTS RE-MEASUREMENT, NOT THE HOVER HIT TEST: a peer
+        # suite's window (or a lost foreground/cursor position in a full
+        # battery) can make winfo_containing() answer None, and _show()
+        # then correctly refuses to show a tip for a control nobody
+        # hovers — the measurement below would read "0 -> 0" for the
+        # ENVIRONMENT, not the app. The hover guard has its own checks;
+        # make this proposal deterministic.
+        tip._pointer_inside = lambda *_: True
         tip._show()                     # REUSE the parked window
         _l = tip._tip_label
-        _h = _l.winfo_reqheight() if _l is not None else 0
+        _h = 0
+        if _l is not None:
+            # WAIT FOR THE GEOMETRY MANAGER: reading winfo_reqheight()
+            # right after _show() returned 0 on a busy Tk (the "0 -> 0"
+            # flake in a full battery) - the requested height is only
+            # computed once idle tasks have run, and a loaded event loop
+            # can leave the FIRST idle pass pending: poll (bounded) until
+            # the label reports a real height instead of reading 0 once.
+            for _ in range(30):
+                try:
+                    _l.update_idletasks()
+                    tip._tip.update_idletasks() if tip._tip is not None else None
+                    root.update()
+                except Exception:      # noqa: BLE001 - keep the last read
+                    pass
+                _h = int(_l.winfo_reqheight())
+                if _h > 0:
+                    break
         tip._hide()
         root.update()
         return _h

@@ -20,6 +20,7 @@ sys.path.insert(0, ROOT)
 from hookip import app as appmod                              # noqa: E402
 from hookip import config as cfgmod                           # noqa: E402
 from hookip import diagctl, diagui                             # noqa: E402
+from hookip import winproxy as _wpx                           # noqa: E402
 
 RESULTS = []
 
@@ -35,6 +36,300 @@ def _log():
         info=lambda *a, **k: None, ok=lambda *a, **k: None,
         warn=lambda *a, **k: None, error=lambda *a, **k: None,
         debug=lambda *a, **k: None)
+
+
+def _watchdog_arm_checks():
+    """Field report: the dominant UI THREAD BLOCKED stack in the uploaded
+    reports (77 rows across 1.3.2 and 1.3.3) ends in subprocess.Popen
+    inside Watchdog.start() called from _start_stage_apply on the UI thread
+    - 1.1-4.5 s freezes while Starting. Arming must run on a WORKER; the
+    Start stage keeps reporting how many watchdog processes survived, and
+    an aborted Start must not leave a freshly spawned pair running."""
+    import threading
+    import time
+
+    class _Log:
+        def __init__(self):
+            self.lines = []
+
+        def _w(self, lvl):
+            def f(msg, *a, **k):
+                self.lines.append((lvl, str(msg)))
+            return f
+
+        info = property(lambda self: self._w("info"))
+        ok = property(lambda self: self._w("ok"))
+        warn = property(lambda self: self._w("warn"))
+        error = property(lambda self: self._w("error"))
+        debug = property(lambda self: self._w("debug"))
+
+    def _app(**extra):
+        ns = types.SimpleNamespace(
+            log=_Log(), _close_done=False, _start_aborted=False,
+            _start_aborted_now=lambda: False,
+            _closing=types.SimpleNamespace(is_set=lambda: False),
+            _start_seq=1, proxy=object())
+        for k, v in extra.items():
+            setattr(ns, k, v)
+        return ns
+
+    started = []
+    done = threading.Event()
+
+    class _WD:
+        def start(self, port):
+            started.append(("start", port, threading.current_thread().name))
+
+        def watchers(self):
+            done.set()
+            return 2
+
+        def stop(self):
+            started.append(("stop",))
+
+    a = _app(watchdog=_WD())
+    appmod.App._arm_watchdog_async(a, 9500)  # type: ignore[arg-type]
+    done.wait(3.0)
+    check("bug5: Start arms the watchdogs on a WORKER, not the UI thread",
+          len(started) == 1 and started[0][0] == "start"
+          and started[0][1] == 9500
+          and started[0][2] != threading.current_thread().name,
+          str(started))
+    oks = [m for (lvl, m) in a.log.lines if lvl == "ok"]
+    check("bug5: the surviving watchdog count is still reported",
+          any("Crash protection: 2/2" in m for m in oks),
+          str(a.log.lines[-2:]))
+    _apply_src = inspect.getsource(appmod.App._start_stage_apply)
+    check("bug5: _start_stage_apply hands arming to the worker helper",
+          "_arm_watchdog_async(cfg.port)" in _apply_src
+          and "self.watchdog.start(" not in _apply_src, "")
+
+    # Stop pressed BEFORE the worker armed the pair -> never arm
+    aborted = [True]
+    calls2 = []
+
+    class _WD2:
+        def start(self, port):
+            calls2.append("start")
+
+        def watchers(self):
+            return 2
+
+        def stop(self):
+            calls2.append("stop")
+
+    b = _app(watchdog=_WD2(), _start_aborted_now=lambda: aborted[0])
+    appmod.App._arm_watchdog_async(b, 9500)  # type: ignore[arg-type]
+    time.sleep(0.2)
+    check("bug5: an aborted Start never arms the watchdogs",
+          calls2 == [], str(calls2))
+
+    # Stop landing WHILE the children were being created -> stop them again
+    state = {"abort": False}
+    calls3 = []
+
+    class _WD3:
+        def start(self, port):
+            calls3.append("start")
+            state["abort"] = True
+
+        def watchers(self):
+            calls3.append("watchers")
+            return 2
+
+        def stop(self):
+            calls3.append("stop")
+
+    c = _app(watchdog=_WD3(), _start_aborted_now=lambda: state["abort"])
+    appmod.App._arm_watchdog_async(c, 9500)  # type: ignore[arg-type]
+    time.sleep(0.2)
+    check("bug5: a Stop landing mid-arm stops the fresh watchdog pair",
+          calls3 == ["start", "stop"], str(calls3))
+
+    # THE PRE-RUNNING WINDOW: Stop pressed after the system-proxy write
+    # but BEFORE stage 3 sets running=True makes stop_proxy() return
+    # early (running False, _start_aborted False) WITHOUT stopping the
+    # watchdog, and start_proxy() can run a new Start right after (which
+    # resets _start_aborted=False). Neither flag change may let the old
+    # Start's worker arm - or keep - a watchdog pair for a dead session.
+    calls4 = []
+    gate = threading.Event()
+
+    class _WD4:
+        def start(self, port):
+            calls4.append("start")
+            gate.wait(3.0)
+
+        def watchers(self):
+            calls4.append("watchers")
+            return 2
+
+        def stop(self):
+            calls4.append("stop")
+
+    # case 1: a new Start began while the pair was being created
+    d = _app(watchdog=_WD4(), _start_seq=1, proxy=object())
+    appmod.App._arm_watchdog_async(d, 9500)  # type: ignore[arg-type]
+    for _ in range(100):
+        if calls4:
+            break
+        time.sleep(0.01)
+    d._start_seq = 2            # start_proxy() again (resets the abort flag)
+    d.proxy = object()          # new Start's listener
+    gate.set()
+    time.sleep(0.2)
+    check("bug5: a NEW Start's generation makes the old worker stop its pair",
+          calls4 == ["start", "stop"], str(calls4))
+
+    # case 2: the proxy object disappeared (guard path stopped the
+    # proxy) while the pair was being created
+    calls5 = []
+    gate2 = threading.Event()
+
+    class _WD5:
+        def start(self, port):
+            calls5.append("start")
+            gate2.wait(3.0)
+
+        def watchers(self):
+            calls5.append("watchers")
+            return 2
+
+        def stop(self):
+            calls5.append("stop")
+
+    e = _app(watchdog=_WD5(), _start_seq=5, proxy=object())
+    appmod.App._arm_watchdog_async(e, 9500)  # type: ignore[arg-type]
+    for _ in range(100):
+        if calls5:
+            break
+        time.sleep(0.01)
+    e.proxy = None
+    gate2.set()
+    time.sleep(0.2)
+    check("bug5: a stopped proxy makes the worker drop its fresh pair",
+          calls5 == ["start", "stop"], str(calls5))
+
+    # case 3: Stop already landed before the worker started at all
+    calls6 = []
+
+    class _WD6:
+        def start(self, port):
+            calls6.append("start")
+
+        def watchers(self):
+            return 2
+
+        def stop(self):
+            calls6.append("stop")
+
+    f = _app(watchdog=_WD6(), _start_seq=1, proxy=None)
+    appmod.App._arm_watchdog_async(f, 9500)  # type: ignore[arg-type]
+    time.sleep(0.2)
+    check("bug5: no proxy object -> the watchdogs are never armed",
+          calls6 == [], str(calls6))
+    check("bug5: every Start stamps a new generation id",
+          "_start_seq = getattr(self, \"_start_seq\", 0) + 1"
+          in inspect.getsource(appmod.App.start_proxy), "")
+
+
+def _abort_and_watchdog_checks():
+    """Stop/close during 'Starting…' AFTER stage 2 engaged the system proxy
+    (`running` is still False until stage 3), and the Watchdog lock that
+    lets an async arming worker coexist with a Stop."""
+    import threading
+    import time
+
+    # A. engaged start -> the silent stop path runs, then the flags are
+    #    back to the stopped state
+    calls = []
+    a = types.SimpleNamespace(
+        _starting=True, running=False, proxy=object(), _proxy_engaged=True,
+        stop_proxy=lambda tell_user=True: calls.append(("stop", tell_user)))
+    appmod.App._abort_engaged_start(a)  # type: ignore[arg-type]
+    check("bug6: an engaged aborted Start runs the silent stop path",
+          calls == [("stop", False)] and a._starting is False
+          and a.running is False,
+          f"{calls} starting={a._starting} running={a.running}")
+
+    # B. nothing engaged -> the proxy is left alone
+    calls2 = []
+    b = types.SimpleNamespace(
+        _starting=True, running=False, proxy=None, _proxy_engaged=False,
+        stop_proxy=lambda tell_user=True: calls2.append(tell_user))
+    appmod.App._abort_engaged_start(b)  # type: ignore[arg-type]
+    check("bug6: a Start aborted before stage 2 leaves the proxy alone",
+          calls2 == [], str(calls2))
+
+    # C. wired into every abort path
+    _stop_src = inspect.getsource(appmod.App.stop_proxy)
+    _abort_src = inspect.getsource(appmod.App._start_stage_abort)
+    _close_src = inspect.getsource(appmod.App.on_close)
+    check("bug6: Stop during Starting cleans up an engaged stage 2",
+          "_abort_engaged_start(self)" in _stop_src.split(
+              "if not self.running:")[0], "")
+    check("bug6: a staged abort cleans up an engaged stage 2",
+          "_abort_engaged_start(self)" in _abort_src, "")
+    check("bug6: closing during Starting cleans up an engaged stage 2",
+          "_abort_engaged_start(self)" in _close_src, "")
+    check("bug6: the dashboard liveness tick skips while arming",
+          'not getattr(self, "_wd_arming", False)' in inspect.getsource(
+              appmod.App._refresh_dashboard), "")
+    check("bug6: drift repair skips the watchdog while arming",
+          '_arming = bool(getattr(self, "_wd_arming", False))'
+          in inspect.getsource(appmod.App._repair_proxy_drift), "")
+
+    # D. Watchdog.stop() WAITS for an in-flight start() (RLock) instead of
+    #    racing it (half-closed handles / a leaked fresh pair)
+    from unittest import mock
+    wd = _wpx.Watchdog()
+    order = []
+    in_spawn = threading.Event()
+    release = threading.Event()
+
+    def _slow_spawn(self, args, flags, env):
+        order.append("spawn-begin")
+        in_spawn.set()
+        release.wait(3.0)
+        order.append("spawn-end")
+        return types.SimpleNamespace(poll=lambda: 0)
+
+    handles = {"n": 0x3000}
+
+    def _mk_event(*_a, **_k):
+        handles["n"] += 1
+        return handles["n"]
+
+    with mock.patch.object(_wpx.Watchdog, "_spawn", _slow_spawn), \
+            mock.patch.object(_wpx, "_k32") as fk:
+        fk.CreateEventW.side_effect = _mk_event
+        fk.ResetEvent.return_value = True
+        fk.SetEvent.return_value = True
+        fk.CloseHandle.return_value = True
+        t = threading.Thread(target=lambda: wd.start(9501))
+        t.start()
+        in_spawn.wait(3.0)
+        stop_done = threading.Event()
+
+        def _do_stop():
+            wd.stop()
+            order.append("stop-done")
+            stop_done.set()
+
+        ts = threading.Thread(target=_do_stop)
+        ts.start()
+        time.sleep(0.2)
+        blocked = not stop_done.is_set()
+        release.set()
+        t.join(3.0)
+        ts.join(3.0)
+    check("bug6: Watchdog.stop waits for an in-flight start (no race)",
+          blocked and stop_done.is_set() and order
+          and order[-1] == "stop-done",
+          f"blocked={blocked} order={order}")
+    check("bug6: ...and the stopped watchdog keeps no live pair",
+          wd.watchers() == 0 and wd._procs == [] and wd._event is None,
+          f"watchers={wd.watchers()} procs={wd._procs} event={wd._event}")
 
 
 def main():
@@ -183,6 +478,48 @@ def main():
         _ok_empty = False
     check("bug2: an EMPTY queue is not expedited", _ok_empty,
           str(_exp_called))
+
+    # ...and the SAME link answered every 15 s is NOT a change: the wild log
+    # had 115 identical "Network link changed: -> Wi-Fi (Wi-Fi)" lines in 30
+    # minutes, and each one also refreshed the bar and reset the uploader's
+    # retry backoff (expedite()) - an offline report retried every 15 s.
+    _lw_logs, _lw_refreshes, _lw_exp = [], [], []
+
+    class _LwInner:
+        def info(self, msg, *a, **k):
+            _lw_logs.append(str(msg))
+
+        def debug(self, *a, **k):
+            pass
+
+    _lw_app = types.SimpleNamespace(
+        diag=types.SimpleNamespace(sender=_ExpSender(2)),
+        _status_refresh_now=lambda: _lw_refreshes.append(1),
+        log=_LwInner(), _link_kind="", _link_name="")
+    _lw_app.diag.sender.expedite = lambda: _lw_exp.append(1)
+    _probe = getattr(appmod.App, "_on_link_probe")
+    _probe(_lw_app, "Wi-Fi", "Wi-Fi")
+    _probe(_lw_app, "Wi-Fi", "Wi-Fi")
+    _probe(_lw_app, "Wi-Fi", "Wi-Fi")
+    check("bug2: an identical repeated probe is NOT 'link changed'",
+          len(_lw_logs) == 1 and _lw_logs[0].startswith(
+              "Network link changed: -> Wi-Fi (Wi-Fi)"), str(_lw_logs))
+    check("bug2: an unchanged probe does not refresh/expedite again",
+          len(_lw_refreshes) == 1 and len(_lw_exp) == 1,
+          f"refreshes={len(_lw_refreshes)} expedites={len(_lw_exp)}")
+    _probe(_lw_app, "Ethernet", "Ethernet")
+    check("bug2: a REAL link change still logs and expedites",
+          len(_lw_logs) == 2
+          and _lw_logs[1].startswith("Network link changed: -> Ethernet")
+          and len(_lw_refreshes) == 2 and len(_lw_exp) == 2,
+          f"logs={_lw_logs} refreshes={len(_lw_refreshes)} "
+          f"expedites={len(_lw_exp)}")
+    _probe(_lw_app, "Unknown", "")
+    _probe(_lw_app, "Unknown", "")
+    check("bug2: losing the named link logs once, then stays quiet",
+          len(_lw_logs) == 3 and _lw_logs[2].startswith(
+              "Network link changed: -> Unknown") and _lw_app._link_kind == "",
+          f"logs={_lw_logs} kind={_lw_app._link_kind!r}")
     ups = inspect.getsource(__import__("hookip.diagupload",
                                        fromlist=["x"]))
     check("bug2: the retry backoff is capped at 5 minutes, not an hour",
@@ -285,13 +622,20 @@ def main():
     _src_all = inspect.getsource(appmod)
     check("bug4: no second inline version comparison in the worker",
           "_ver_key(tag) > App._ver_key(__version__)" not in _src_all, "")
-    check("bug4: the checksum probes ask the one rule",
-          _src_all.count("if App._tag_is_newer(tag) else None)") == 3, "")
+    check("bug4: the update decisions ask the one rule",
+          _src_all.count("if App._tag_is_newer(tag):") == 4, "")
+    _worker_src = inspect.getsource(appmod.App._update_worker_impl)
+    check("bug4: the quiet check never probes a checksum",
+          "_tag_checksum(" not in _worker_src
+          and "_mirror_tag_sha(" not in _worker_src, "")
 
     # 4g. a transport failure is not a captive portal
     _probe_src = inspect.getsource(appmod.App._captive_probe)
     check("bug4: no answer from the probe is 'inconclusive', not a portal",
           "elif not resp:" in _probe_src, "")
+
+    _watchdog_arm_checks()
+    _abort_and_watchdog_checks()
 
     passed = sum(1 for _n, ok in RESULTS if ok)
     print(f"\nSummary: {passed}/{len(RESULTS)} passed")

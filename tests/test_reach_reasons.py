@@ -159,6 +159,24 @@ def main():
           k == reach.UNKNOWN and "unexpected" in s.lower(), k)
     check("reach: an unknown failure still carries its own detail",
           "weird" in s.lower(), s[:80])
+    k, s, _a = reach.classify(ValueError("weird"))
+    check("reach: a bare ValueError on default stage is UNKNOWN, not timeout",
+          k == reach.UNKNOWN and "unexpected" in s.lower(), f"{k}: {s[:60]}")
+    # WinError 10060 is WSAETIMEDOUT, not a reset; a reset verdict gives the
+    # wrong remedy ("cut by a filter") for a timeout.
+    _to = OSError(10060, "operation timed out")
+    setattr(_to, "winerror", 10060)
+    _tk = reach.classify(_to, stage="connect")[0]
+    check("reach: WinError 10060 is a TIMEOUT, never RESET",
+          _tk in (reach.TIMEOUT, reach.OFFLINE) and _tk != reach.RESET, _tk)
+    check("reach: remote IPv6 containing ::1 is not local",
+          reach._to_self("timeout connecting 2001:db8::1") is False
+          and reach._to_self("10.0.0.0") is False)
+    check("reach: real loopback targets still match _to_self",
+          reach._to_self("http://localhost:8890/x") is True
+          and reach._to_self("127.0.0.1:8890") is True
+          and reach._to_self("[::1]:8890") is True
+          and reach._to_self("127.0.0.10") is False)
     k2, s2, _a = reach.classify(None, stage="send")
     check("reach: a failure with no exception still yields a sentence",
           bool(s2) and k2 == reach.UNKNOWN, s2[:60])
@@ -171,6 +189,9 @@ def main():
             raise RuntimeError("broken __str__")
 
     bad.append(_Broken())
+    _bk = reach.classify(_Broken(), stage="connect")[0]
+    check("reach: a broken __str__ still yields an honest UNKNOWN",
+          _bk == reach.UNKNOWN, _bk)
     ok = True
     for b in bad:
         try:

@@ -160,11 +160,20 @@ int main(int argc, char** argv) {
     static uint32_t s_offs_spare[4096];       // a third, independent plan
     static uint32_t s_lens_spare[4096];
     check("ABI version", hookip_native_abi() == 1);
-    // WHICH IMPLEMENTATION THIS DLL IS: the suite links the SHIPPING DLL
-    // (the Rust cdylib), so the value must be that build's own id. A wrong
-    // value means a stale or foreign DLL is sitting where the app loads.
-    check("implementation id is the Rust build",
-          hookip_native_impl() == HOOKIP_IMPL_RUST);
+    // WHICH IMPLEMENTATION THIS DLL IS. The SAME suite is compiled twice in
+    // the combined native build (packaging/build_native.bat):
+    //   * /DHOOKIP_EXPECT_IMPL=2 + HookIPNative.lib  -> the SHIPPING Rust DLL;
+    //   * /DHOOKIP_EXPECT_IMPL=1 + HookIPNativeCpp.lib -> the C++ reference.
+    // A wrong value means a stale or foreign DLL is sitting where the suite
+    // links. A build that defines neither expects the Rust DLL (the default
+    // the project always used).
+#ifndef HOOKIP_EXPECT_IMPL
+#define HOOKIP_EXPECT_IMPL HOOKIP_IMPL_RUST
+#endif
+    check("implementation id is the build under test",
+          hookip_native_impl() == HOOKIP_EXPECT_IMPL,
+          hookip_native_impl() == HOOKIP_IMPL_RUST ? "rust"
+              : hookip_native_impl() == HOOKIP_IMPL_CPP ? "cpp" : "unknown");
     check("spring curve endpoints 0..1",
           hookip_spring01(0.0) == 0.0 && hookip_spring01(1.0) == 1.0);
     check("spring curve is bounded and starts fast",
@@ -420,7 +429,7 @@ int main(int argc, char** argv) {
     // that hands DPI the complete hostname in a single write, i.e. the
     // bypass silently switched OFF exactly while the machine was busy.
     // "Cost-first" means FEWER pieces, never a piece that carries the name.
-    // This test used to ASSERT that broken behaviour.
+    // This test used to ASSERT that broken behavior.
     hookip_set_load(2);
     {
         std::vector<unsigned char> big = hello("example.com", false);
@@ -460,6 +469,118 @@ int main(int argc, char** argv) {
     hookip_set_load(0);
     check("under-load planner: level resets for the next session",
           hookip_load_level() == 0);
+
+    // THE HARDWARE TIER ON THE PLANNING PATH (not only the shade ladder):
+    // a weak machine widens a tiny configured chunk to the 4-byte floor, and
+    // writes coarser 2048-byte pieces under load; mid keeps the configured
+    // chunk size and the measured 1400-byte under-load default. Both builds
+    // implement these rules, so the same assertions run against each DLL.
+    {
+        auto padded_hello = [](const char* host, size_t pad) {
+            std::vector<unsigned char> rec = hello(host);
+            std::vector<unsigned char> ext;
+            put16(ext, 0x0015);            // padding extension
+            put16(ext, (uint16_t)pad);
+            ext.insert(ext.end(), pad, 0x00);
+            uint32_t hslen = ((uint32_t)rec[6] << 16) |
+                             ((uint32_t)rec[7] << 8) | (uint32_t)rec[8];
+            hslen += (uint32_t)ext.size();
+            rec[6] = (unsigned char)(hslen >> 16);
+            rec[7] = (unsigned char)(hslen >> 8);
+            rec[8] = (unsigned char)hslen;
+            uint32_t ext_total = ((uint32_t)rec[50] << 8) | (uint32_t)rec[51];
+            ext_total += (uint32_t)ext.size();
+            rec[50] = (unsigned char)(ext_total >> 8);
+            rec[51] = (unsigned char)ext_total;
+            const uint32_t reclen = (uint32_t)(rec.size() - 5) +
+                                    (uint32_t)ext.size();
+            rec[3] = (unsigned char)(reclen >> 8);
+            rec[4] = (unsigned char)reclen;
+            rec.insert(rec.end(), ext.begin(), ext.end());
+            return rec;
+        };
+
+        const int before_tier = hookip_tier();
+        std::vector<unsigned char> h = hello("example.com");
+        HookipHelloInfo hi{};
+        hookip_set_load(0);
+        hookip_set_tier(0);
+        const int weak_rc = hookip_plan_strategy(
+            1, h.data(), (uint32_t)h.size(), 0, 1, &hi, s_offs, s_lens, 4096);
+        bool weak_ok = weak_rc >= 3;
+        uint32_t pos = 0;
+        bool weak_floor = weak_ok;
+        for (int i = 0; weak_ok && i < weak_rc - 1; ++i) {
+            if (s_lens[i] == 0 || s_offs[i] != pos) { weak_ok = false; break; }
+            if (i + 2 < weak_rc && s_lens[i] != 4u) weak_floor = false;
+            pos += s_lens[i];
+        }
+        if (weak_ok) weak_ok = pos == h.size();
+        check("tier: a weak machine widens a tiny chunk to the 4-byte floor",
+              weak_ok && weak_floor, "rc=" + std::to_string(weak_rc));
+        // The floor belongs to EVERY chunk entry point: hookip_fragment_chunk
+        // must produce the same weak-tier plan as hookip_plan_strategy(1)
+        // (the "SAME through every entry point" rule holds on a weak machine
+        // too, not only on the mid-tier default).
+        const int f_rc = hookip_fragment_chunk(
+            h.data(), (uint32_t)h.size(), 1, s_offs_mirror, s_lens_mirror,
+            4096);
+        const int s_rc = hookip_plan_strategy(
+            1, h.data(), (uint32_t)h.size(), 0, 1, &hi, s_offs, s_lens, 4096) - 1;
+        bool same_weak = f_rc == s_rc && f_rc >= 2;
+        for (int i = 0; same_weak && i < f_rc; ++i)
+            same_weak = (s_offs_mirror[i] == s_offs[i] &&
+                         s_lens_mirror[i] == s_lens[i]);
+        check("tier: hookip_fragment_chunk applies the weak floor too",
+              same_weak, "frag=" + std::to_string(f_rc) + " strat=" +
+                  std::to_string(s_rc));
+        hookip_set_tier(1);
+        const int mid_rc = hookip_plan_strategy(
+            1, h.data(), (uint32_t)h.size(), 0, 1, &hi, s_offs, s_lens, 4096);
+        check("tier: mid keeps the configured 1-byte chunk exactly",
+              mid_rc == (int)h.size() + 1, "rc=" + std::to_string(mid_rc));
+
+        // Under load: a ~1.7 KB record is THREE pieces on mid (1400-byte
+        // coarse pieces) and TWO on weak (2048-byte pieces), hostname split
+        // in both and no piece bigger than the tier's size. The scratch
+        // arrays are shared, so each plan is validated BEFORE the next call.
+        std::vector<unsigned char> big = padded_hello("example.com", 1600);
+        HookipHelloInfo bi{};
+        const bool parsed_big = hookip_parse_client_hello(
+            big.data(), (uint32_t)big.size(), 0, &bi) == 1 &&
+            bi.has_sni && bi.sni_end > bi.sni_start;
+        auto check_plan = [&](int rc, uint32_t cap, bool expect_split) {
+            if (rc < 2 || !parsed_big) return false;
+            uint32_t p = 0;
+            for (int i = 0; i < rc - 1; ++i) {
+                if (s_lens[i] == 0 || s_offs[i] != p || s_lens[i] > cap)
+                    return false;
+                if (expect_split && p <= bi.sni_start &&
+                    bi.sni_end <= p + s_lens[i])
+                    return false;
+                p += s_lens[i];
+            }
+            return p == big.size();
+        };
+        hookip_set_load(2);
+        hookip_set_tier(1);
+        const int mid_lw = hookip_plan_load(
+            big.data(), (uint32_t)big.size(), 2, s_offs, s_lens, 4096);
+        const bool mid_lw_ok = check_plan(mid_lw, 1400u, true);
+        hookip_set_tier(0);
+        const int weak_lw = hookip_plan_load(
+            big.data(), (uint32_t)big.size(), 2, s_offs, s_lens, 4096);
+        const bool weak_lw_ok = check_plan(weak_lw, 2048u, true);
+        check("tier: mid under load writes <= 1400-byte split pieces",
+              mid_lw_ok, "parts=" + std::to_string(mid_lw - 1));
+        check("tier: weak under load writes 2048-byte split pieces "
+              "(fewer pieces)",
+              weak_lw_ok && weak_lw < mid_lw,
+              "weak=" + std::to_string(weak_lw - 1) + " mid=" +
+                  std::to_string(mid_lw - 1));
+        hookip_set_load(0);
+        hookip_set_tier(before_tier);
+    }
 
     // DEFENSIVE CONTRACTS the Python bridge relies on when a caller
     // passes a bad plan: refuse, never write.
@@ -505,6 +626,27 @@ int main(int argc, char** argv) {
         hookip_set_tier(1);
         hookip_set_load(0);
         check("hookip_selftest is independent of tier/load state", stable);
+    }
+    // THE SELF-TEST MUST NOT CLOBBER THE CALLER'S STATE EITHER. The app
+    // runs selfcheck() again from Diagnostics after it has mirrored the
+    // hardware tier and warmed a table: a self-test that reset the tier to
+    // mid or cleared the warm shade ring silently changed runtime behavior.
+    {
+        hookip_set_tier(2);
+        hookip_shade_clear();
+        const uint32_t from = 0x123456u, to = 0x654321u;
+        const bool warm_ok = hookip_shade_warm(from, to, 6) == 6;
+        const uint32_t before = hookip_shade_lookup(from, to, 6, 0, 3);
+        const int rc = hookip_selftest();
+        const uint32_t after = hookip_shade_lookup(from, to, 6, 0, 3);
+        const int tier_after = hookip_tier();
+        check("hookip_selftest preserves the caller's tier and warm shade ring",
+              warm_ok && rc == 0 && tier_after == 2 &&
+              before != HOOKIP_SHADE_LOOKUP_COLD && after == before,
+              "rc=" + std::to_string(rc) + " tier=" +
+                  std::to_string(tier_after));
+        hookip_set_tier(1);
+        hookip_shade_clear();
     }
 
     // ---- ROUND 2: invariants found by reading the source ---------------
@@ -1036,10 +1178,44 @@ int main(int argc, char** argv) {
                     std::chrono::duration<double, std::nano>(t1 - t0)
                             .count() / (50000.0 * (double)steps));
             }
-            // 20% slack: the two are within a few ns of each other, so a
-            // strict "<" reads scheduler noise as a regression.
+            // Scheduler noise: the two are within a few ns of each other
+            // (both are a handful of instructions), and when the machine
+            // is busy the minimum-of-3 timing still jitters by tens of
+            // percent - measured 7.7 ns vs 5.8 ns under a concurrent test
+            // run. Retry the whole comparison a few times with a 40%
+            // slack, so a real regression (a per-call table rebuild is
+            // 10x+ slower) still fails while ordinary contention does not.
+            bool warm_ok = lookup_ns <= formula_ns * 1.4;
+            for (int attempt = 0; attempt < 3 && !warm_ok; ++attempt) {
+                double ln = 1e9, fn = 1e9;
+                for (int round = 0; round < 3; ++round) {
+                    const auto a0 = clock::now();
+                    for (int i = 0; i < 50000; ++i)
+                        for (uint32_t k = 0; k < steps; ++k)
+                            sink += hookip_shade_lookup(from, to, steps, 0, k);
+                    const auto a1 = clock::now();
+                    ln = std::min(ln,
+                                  std::chrono::duration<double, std::nano>(
+                                      a1 - a0).count() /
+                                      (50000.0 * (double)steps));
+                    const auto b0 = clock::now();
+                    for (int i = 0; i < 50000; ++i)
+                        for (uint32_t k = 0; k < steps; ++k)
+                            sink += hookip_shade_at(from, to,
+                                                    (double)k /
+                                                        (double)(steps - 1));
+                    const auto b1 = clock::now();
+                    fn = std::min(fn,
+                                  std::chrono::duration<double, std::nano>(
+                                      b1 - b0).count() /
+                                      (50000.0 * (double)steps));
+                }
+                lookup_ns = ln;
+                formula_ns = fn;
+                warm_ok = lookup_ns <= formula_ns * 1.4;
+            }
             check("warm: a lookup is no slower than the formula it replaces",
-                  lookup_ns <= formula_ns * 1.2,
+                  warm_ok,
                   std::to_string(lookup_ns).substr(0, 5) + " ns vs " +
                       std::to_string(formula_ns).substr(0, 5) + " ns");
             (void)sink;
@@ -1098,6 +1274,157 @@ int main(int argc, char** argv) {
                   hookip_spark_peak(ring, 0u) == 0.0f &&
                       hookip_spark_peak(nullptr, 10u) == 0.0f,
                   "");
+        }
+
+        // ---- the native sparkline ring mirror ------------------------------
+        // The app pushes every 4 Hz stats sample into the helper's ring and
+        // draws the graph from it (no Python flatten/peak scan). These checks
+        // run against WHICHEVER DLL this exe links (Rust or C++), so both
+        // implementations must answer identically.
+        {
+            hookip_spark_clear();
+            uint32_t rc = 99u, rrev = 0u;
+            const int32_t info_empty = hookip_spark_ring_info(&rc, &rrev);
+            check("spark ring: a cleared ring is empty",
+                  info_empty == 1 && rc == 0u && rrev != 0u &&
+                      hookip_spark_ring_peak() == 0.0f &&
+                      hookip_spark_ring_sig(240u) == 0u,
+                  std::to_string(rc) + " rev=" + std::to_string(rrev));
+            static double ru[360] = {}, rd[360] = {};
+            check("spark ring: an empty ring refuses a frame",
+                  hookip_spark_ring_frame(180u, 692.0f, 112.0f, 1.0f, ru, rd,
+                                          180u) == 0,
+                  "");
+            const uint32_t rev_before = rrev;
+            check("spark ring: push returns the new count",
+                  hookip_spark_push(10.0f, 20.0f) == 1 &&
+                      hookip_spark_push(30.0f, 40.0f) == 2,
+                  "");
+            const int32_t info_two = hookip_spark_ring_info(&rc, &rrev);
+            check("spark ring: info counts the pushes and moves the revision",
+                  info_two == 1 && rc == 2u && rrev != rev_before,
+                  std::to_string(rc) + " rev=" + std::to_string(rrev));
+            check("spark ring: ring peak equals the flat peak for the same pairs",
+                  hookip_spark_ring_peak() == 40.0f, "");
+            // 720 patterned pushes (the full capacity): every check below
+            // compares the ring path with the flat entry point on the SAME
+            // 720 pairs.
+            static float ring720[720 * 2];
+            hookip_spark_clear();
+            for (uint32_t i = 0; i < 720u; ++i) {
+                const float up = (float)(i % 100u) * 30.0f;
+                const float dn = (float)((i * 7u) % 100u) * 40.0f;
+                ring720[i * 2u] = up;
+                ring720[i * 2u + 1u] = dn;
+                if (hookip_spark_push(up, dn) != (int32_t)(i + 1u)) {
+                    check("spark ring: 720 pushes fill the ring", false,
+                          std::to_string(i));
+                    break;
+                }
+            }
+            uint32_t rcount = 0u, rrev2 = 0u;
+            hookip_spark_ring_info(&rcount, &rrev2);
+            check("spark ring: 720 pushes fill the ring to 720",
+                  rcount == 720u, std::to_string(rcount));
+            const float flat_pk = hookip_spark_peak(ring720, 720u);
+            check("spark ring: ring peak matches the flat peak at 720",
+                  hookip_spark_ring_peak() == flat_pk,
+                  std::to_string(hookip_spark_ring_peak()) + " vs " +
+                      std::to_string(flat_pk));
+            static double u2[360] = {}, d2[360] = {}, r2u[360] = {}, r2d[360] = {};
+            const int flat_n = hookip_spark_frame(ring720, 720u, 180u, 692.0f,
+                                                  112.0f, flat_pk, u2, d2,
+                                                  180u);
+            const int ring_n = hookip_spark_ring_frame(180u, 692.0f, 112.0f,
+                                                       flat_pk, r2u, r2d,
+                                                       180u);
+            bool same_pts = (flat_n > 0 && ring_n == flat_n);
+            if (same_pts) {
+                for (int i = 0; i < flat_n * 2; ++i)
+                    if (u2[i] != r2u[i] || d2[i] != r2d[i]) same_pts = false;
+            }
+            check("spark ring: the ring frame equals the flat frame bit-for-bit",
+                  same_pts, std::to_string(flat_n) + " vs " +
+                                std::to_string(ring_n));
+            const int over_n = hookip_spark_ring_frame(600u, 692.0f, 112.0f,
+                                                       flat_pk, r2u, r2d,
+                                                       512u);
+            check("spark ring: a decimation target above the cap is refused",
+                  over_n == 0, std::to_string(over_n));
+            const uint64_t sig_a = hookip_spark_ring_sig(240u);
+            const uint64_t sig_all = hookip_spark_ring_sig(0u);
+            const uint64_t sig_b = hookip_spark_ring_sig(240u);
+            check("spark ring: the activity signature is stable and non-zero",
+                  sig_a != 0u && sig_a == sig_b && sig_all != 0u,
+                  std::to_string(sig_a));
+            // EVICTION: the 721st pair pushes the oldest one out. The ring
+            // then equals the flat last-719 + the new pair.
+            static float shifted[720 * 2];
+            for (uint32_t i = 0; i < 719u; ++i) {
+                shifted[i * 2u] = ring720[(i + 1u) * 2u];
+                shifted[i * 2u + 1u] = ring720[(i + 1u) * 2u + 1u];
+            }
+            shifted[719u * 2u] = 5.0f;
+            shifted[719u * 2u + 1u] = 7.0f;
+            check("spark ring: the 721st push keeps the count at 720",
+                  hookip_spark_push(5.0f, 7.0f) == 720,
+                  "");
+            const int sh_n = hookip_spark_frame(shifted, 720u, 180u, 692.0f,
+                                                112.0f, 100.0f, u2, d2, 180u);
+            const int rn2 = hookip_spark_ring_frame(180u, 692.0f, 112.0f,
+                                                    100.0f, r2u, r2d, 180u);
+            bool evict_ok = (sh_n > 0 && rn2 == sh_n);
+            if (evict_ok) {
+                for (int i = 0; i < sh_n * 2; ++i)
+                    if (u2[i] != r2u[i] || d2[i] != r2d[i]) evict_ok = false;
+            }
+            check("spark ring: eviction draws the same frame as the flat ring",
+                  evict_ok, std::to_string(sh_n) + " vs " + std::to_string(rn2));
+            // SANITIZE: NaN/inf/negative rates become 0 (the graph must stay
+            // finite); a flat (all-zero) window has signature 0; the window
+            // argument limits the signature to the last pairs.
+            hookip_spark_clear();
+            hookip_spark_push(std::nanf(""), -5.0f);
+            hookip_spark_push(std::numeric_limits<float>::infinity(), 0.0f);
+            check("spark ring: non-finite and negative rates become 0",
+                  hookip_spark_ring_peak() == 0.0f &&
+                      hookip_spark_ring_sig(240u) == 0u,
+                  "");
+            hookip_spark_push(0.0f, 0.0f);
+            hookip_spark_push(0.0f, 0.0f);
+            check("spark ring: an all-zero window has signature 0",
+                  hookip_spark_ring_sig(240u) == 0u, "");
+            hookip_spark_push(3.0f, 0.0f);
+            const uint64_t one_sig = hookip_spark_ring_sig(1u);
+            hookip_spark_push(0.0f, 0.0f);
+            hookip_spark_push(0.0f, 0.0f);
+            check("spark ring: the signature window ignores the zero tail",
+                  one_sig != 0u && hookip_spark_ring_sig(240u) == one_sig &&
+                      hookip_spark_ring_sig(2u) == 0u &&
+                      hookip_spark_ring_sig(3u) == one_sig,
+                  std::to_string(one_sig));
+            check("spark ring: null out pointers are refused, not written",
+                  hookip_spark_ring_info(nullptr, &rrev) == 0 &&
+                      hookip_spark_ring_info(&rc, nullptr) == 0 &&
+                      hookip_spark_ring_frame(180u, 692.0f, 112.0f, 1.0f,
+                                              nullptr, r2d, 180u) == 0 &&
+                      hookip_spark_ring_frame(180u, 692.0f, 112.0f, 1.0f, r2u,
+                                              nullptr, 180u) == 0,
+                  "");
+            // Refusals mirror the flat entry point: a zero target/capacity
+            // and a degenerate plot box answer 0 (the caller falls back).
+            check("spark ring: bad targets and boxes are refused",
+                  hookip_spark_ring_frame(0u, 692.0f, 112.0f, 1.0f, r2u, r2d,
+                                          180u) == 0 &&
+                      hookip_spark_ring_frame(180u, 692.0f, 112.0f, 1.0f, r2u,
+                                              r2d, 0u) == 0 &&
+                      hookip_spark_ring_frame(180u, 0.0f, 112.0f, 1.0f, r2u, r2d,
+                                              180u) == 0 &&
+                      hookip_spark_ring_frame(180u, 692.0f, 112.0f,
+                                              std::nanf(""), r2u, r2d, 180u) ==
+                          0,
+                  "");
+            hookip_spark_clear();
         }
 
         // ---- the Diagnostics column fit: widths + sideways-bar verdict -----

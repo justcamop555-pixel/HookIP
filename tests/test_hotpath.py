@@ -108,10 +108,75 @@ def main():
     check("hotpath: max_piece_in_hostname measures the hostname span",
           hotpath.max_piece_in_hostname([2, 6, 2], 2, 8) == 6
           and hotpath.max_piece_in_hostname([2, 2, 2, 2, 2], 2, 8) == 2, "")
+    check("hotpath: overlap rule stops after the hostname and ignores "
+          "empty/invalid ranges",
+          hotpath.max_piece_in_hostname([2, 6, 4], 2, 8) == 6
+          and hotpath.max_piece_in_hostname([10], 2, 8) == 6
+          and hotpath.max_piece_in_hostname([2, 2], 8, 8) == 0
+          and hotpath.max_piece_in_hostname([2, 2], 8, 2) == 0, "")
     check("hotpath: pieces_carry_hostname is the ONE no-whole-hostname rule",
           hotpath.pieces_carry_hostname([2, 6], 2, 8)
           and not hotpath.pieces_carry_hostname([2, 2, 2, 2, 2], 2, 8)
           and not hotpath.pieces_carry_hostname([2, 6], 2, 3), "")
+    # ---- the native helpers obey the SAME plan contract ----------------
+    # This module's rules (exact replay, the piece bound, the one no-whole-
+    # hostname predicate) must hold for plans produced by the native helper
+    # as well as for the Python planner. Driven through tlsfrag.fragment
+    # (the router) when the helper is loaded, and through the pure-Python
+    # planner with hotpath.plan when it is not.
+    from hookip import native, tlsfrag
+    import struct as _struct
+
+    def _hp_hello(host="www.example.com"):
+        sn = host.encode("ascii")
+        entry = b"\x00" + _struct.pack(">H", len(sn)) + sn
+        ext = _struct.pack(">H", len(entry)) + entry
+        sni = b"\x00\x00" + _struct.pack(">H", len(ext)) + ext
+        exts = sni + b"\x00\x2b\x00\x03\x02\x03\x04"
+        body = (b"\x03\x03" + b"\x11" * 32 + b"\x00"
+                + b"\x00\x02\x13\x01" + b"\x01\x00"
+                + _struct.pack(">H", len(exts)) + exts)
+        hs = b"\x01" + _struct.pack(">I", len(body))[1:] + body
+        return b"\x16\x03\x01" + _struct.pack(">H", len(hs)) + hs
+
+    _rec_hp = _hp_hello()
+    _inf_hp = tlsfrag.parse_client_hello(_rec_hp)
+    _s, _e = _inf_hp["sni_start"], _inf_hp["sni_end"]
+    if not native.available():
+        print("SKIP hotpath native: HookIPNative.dll is not available - the "
+              "routed-plan contract is only checked on the Python planner",
+              flush=True)
+    else:
+        _hp_bad = []
+        for _st in ("smart", "chunk", "random", "coarse"):
+            for _cs in (2, 8, 40):
+                _parts = tlsfrag.fragment(_rec_hp, _st, _cs)
+                _lens = [len(p) for p in _parts]
+                if (not hotpath.replay_is_exact(_rec_hp, _parts)
+                        or len(_parts) > hotpath.MAX_PLAN_PARTS
+                        or hotpath.pieces_carry_hostname(_lens, _s, _e)):
+                    _hp_bad.append((_st, _cs, len(_parts)))
+        check("hotpath: routed native/Python plans pass the shared contract",
+              not _hp_bad, str(_hp_bad[:3]))
+
+    # The pure-Python planner behind hotpath.plan: frozen once, replayed
+    # byte-exact, and the frozen answer satisfies the same hostname rule.
+    hotpath.reset_plan_cache()
+    _py_calls = []
+
+    def _py_planner(r, strategy, chunk):
+        _py_calls.append(1)
+        info = tlsfrag.parse_client_hello(r)
+        return tlsfrag.python_fragment_plan(r, strategy, info, chunk)
+
+    _p1 = hotpath.plan(_rec_hp, "smart", 2, _py_planner)
+    _p2 = hotpath.plan(_rec_hp, "smart", 2, _py_planner)
+    check("hotpath: the pure-Python planner's plan is frozen and replayed",
+          _p1 is not None and _p1 == _p2 and len(_py_calls) == 1
+          and hotpath.replay_is_exact(_rec_hp, _p1)
+          and not hotpath.pieces_carry_hostname(
+              [len(p) for p in _p1], _s, _e),
+          f"calls={len(_py_calls)} parts={None if _p1 is None else len(_p1)}")
     passed = sum(1 for _n, ok in RESULTS if ok)
     print(f"Summary: {passed}/{len(RESULTS)} passed")
     return 0 if passed == len(RESULTS) else 1

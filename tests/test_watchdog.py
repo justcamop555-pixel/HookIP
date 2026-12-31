@@ -315,6 +315,74 @@ def test_heartbeat_wedge_detection():
           not th.is_alive() and restored == ["unresponsive"], str(restored))
 
 
+def test_window_freeze_fast_restore():
+    """A frozen window thread (process alive, beat thread naive) used to
+    take ~40 s to detect. The child probes the window with WM_NULL; a
+    window that stops answering several short probes restores promptly."""
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "backup.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write('{"ProxyEnable": 0}')
+    live = _k32.CreateEventW(None, True, False, None)
+    stop = _k32.CreateEventW(None, True, False, None)
+    beat = _k32.CreateEventW(None, False, False, None)
+    restored = []
+    t0 = time.monotonic()
+    with mock.patch.object(wd, "_find_parent_window", lambda pid: 1234), \
+         mock.patch.object(wd, "_window_responds", lambda h, *a: False), \
+         mock.patch.object(wd._k32, "OpenProcess",
+                           lambda access, inh, pid: live), \
+         mock.patch.object(wd._k32, "OpenEventW",
+                           lambda access, inh, name: stop if "Stop" in name else beat), \
+         mock.patch.object(wd, "HEARTBEAT_TIMEOUT_MS", 60000), \
+         mock.patch.object(wd, "HEARTBEAT_GRACE_MS", 60000), \
+         mock.patch.object(wd, "WINDOW_CHECK_MS", 50), \
+         mock.patch.object(wd, "WINDOW_HUNG_LIMIT", 2), \
+         mock.patch.object(wd, "_restore_and_notify",
+                           lambda p, m, pid=0, reason=None, mem_vals=None:
+                           restored.append(reason) or True):
+        th = threading.Thread(
+            target=wd.main, args=(path, str(os.getpid()), "HookIP_Stop_x",
+                                  "HookIP_Beat_x"), daemon=True)
+        th.start()
+        th.join(10)
+        dt = time.monotonic() - t0
+    _k32.CloseHandle(live); _k32.CloseHandle(stop); _k32.CloseHandle(beat)
+    check("window freeze: restore with 'unresponsive' reason",
+          not th.is_alive() and restored == ["unresponsive"], str(restored))
+    check("window freeze: detected in well under a heartbeat timeout",
+          dt < 2.5, f"{dt:.2f}s")
+
+    # a responsive window keeps the watchdog watching even without a beat
+    live = _k32.CreateEventW(None, True, False, None)
+    stop = _k32.CreateEventW(None, True, False, None)
+    beat = _k32.CreateEventW(None, False, False, None)
+    restored = []
+    with mock.patch.object(wd, "_find_parent_window", lambda pid: 1234), \
+         mock.patch.object(wd, "_window_responds", lambda h, *a: True), \
+         mock.patch.object(wd._k32, "OpenProcess",
+                           lambda access, inh, pid: live), \
+         mock.patch.object(wd._k32, "OpenEventW",
+                           lambda access, inh, name: stop if "Stop" in name else beat), \
+         mock.patch.object(wd, "HEARTBEAT_TIMEOUT_MS", 150), \
+         mock.patch.object(wd, "HEARTBEAT_GRACE_MS", 100), \
+         mock.patch.object(wd, "WINDOW_CHECK_MS", 40), \
+         mock.patch.object(wd, "_restore_and_notify",
+                           lambda p, m, pid=0, reason=None, mem_vals=None:
+                           restored.append(reason) or True):
+        th = threading.Thread(
+            target=wd.main, args=(path, str(os.getpid()), "HookIP_Stop_x",
+                                  "HookIP_Beat_x"), daemon=True)
+        th.start()
+        time.sleep(0.5)
+        check("responsive window: no restore past the heartbeat timeout",
+              th.is_alive() and restored == [], str(restored))
+        _k32.SetEvent(stop)
+        th.join(5)
+    _k32.CloseHandle(live); _k32.CloseHandle(stop); _k32.CloseHandle(beat)
+    check("responsive window: exits cleanly on stop event", not th.is_alive())
+
+
 # ---- 7. heartbeat: beats keep the watchdog watching --------------------
 def test_heartbeat_alive_keeps_watching():
     d = tempfile.mkdtemp()
@@ -505,6 +573,7 @@ test_self_check_rebuilds_backup()
 test_parent_child_cycle()
 test_parent_death_restore()
 test_heartbeat_wedge_detection()
+test_window_freeze_fast_restore()
 test_heartbeat_alive_keeps_watching()
 
 
@@ -601,8 +670,6 @@ def test_twin_standdown_cleans_handles():
         fh.write('{"ProxyEnable": 0}')
     pid = os.getpid()
     done_name = f"HookIP_Restored_{pid}"
-    h_done = _k32.CreateEventW(None, True, False, done_name)
-    _k32.SetEvent(h_done)                    # twin already restored
     released, closed = [], []
     real_release = _k32.ReleaseMutex
     real_close = _k32.CloseHandle
@@ -615,29 +682,43 @@ def test_twin_standdown_cleans_handles():
         closed.append(h)
         return real_close(h)
 
-    try:
-        with mock.patch.object(wd, "_k32",
-                               types.SimpleNamespace(
-                                   CreateMutexW=_k32.CreateMutexW,
-                                   CreateEventW=_k32.CreateEventW,
-                                   WaitForSingleObject=_k32.WaitForSingleObject,
-                                   ReleaseMutex=counting_release,
-                                   CloseHandle=counting_close)),              mock.patch.object(wd, "restore_from_file",
-                               lambda p: (_ for _ in ()).throw(AssertionError(
-                                   "must NOT restore when standing down"))),              mock.patch.object(wd.notify, "notify", lambda *a, **k: None):
-            ok = wd._restore_and_notify(path, None, parent_pid=pid)
-    finally:
-        _k32.CloseHandle(h_done)
-        try:
-            _k32.ResetEvent(h_done)
-        except OSError:
-            pass
+    def _seen_done(attrs, manual, initial, name):
+        h = _k32.CreateEventW(attrs, manual, initial, name)
+        # the twin's marker is already set: the watcher's own named-event
+        # create comes back signalled, as a real twin would leave it
+        if name == done_name and h:
+            _k32.SetEvent(h)
+        return h
+
+    set_calls = []
+    orig_set = _k32.SetEvent
+
+    def counting_set(h):
+        set_calls.append(h)
+        return orig_set(h)
+
+    with mock.patch.object(wd, "_k32",
+                           types.SimpleNamespace(
+                               CreateMutexW=_k32.CreateMutexW,
+                               CreateEventW=_seen_done,
+                               WaitForSingleObject=_k32.WaitForSingleObject,
+                               ReleaseMutex=counting_release,
+                               SetEvent=counting_set,
+                               CloseHandle=counting_close)), \
+            mock.patch.object(wd, "_registry_still_needs_restore",
+                              lambda *a, **k: True), \
+            mock.patch.object(wd, "restore_from_file",
+                              lambda p: (_ for _ in ()).throw(AssertionError(
+                                  "must NOT restore when standing down"))), \
+            mock.patch.object(wd.notify, "notify", lambda *a, **k: None):
+        ok = wd._restore_and_notify(path, None, parent_pid=pid)
+    check("stand-down does not set the twin marker for itself",
+          len(set_calls) == 1, str(set_calls))
     check("stand-down returns True without restoring", ok is True, str(ok))
     check("stand-down releases the restore mutex",
           len(released) == 1, str(released))
     check("stand-down closes BOTH handles (done + mutex)",
           len(closed) >= 2, str(closed))
-
 
 test_sleep_resume_no_restore()
 test_restore_dedupe()

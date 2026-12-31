@@ -154,12 +154,22 @@ try:
 
     slow = appmod.App._log_frame_cost.__get__(win, appmod.App)
     win._log_slow_until = win._log_fallback_until = 0.0
+    # ISOLATE THE DRAG: the CPU/RAM tuner is a second, independent pressure
+    # source (`_resource_hot`) that may have legitimately tightened after the
+    # start-up burst above on a busy machine. This block asks what the DRAG
+    # arms (`_log_fallback_until`), so the tuner flag is cleared for the
+    # measurement and restored afterwards.
+    _hot_saved = getattr(win, "_resource_hot", False)
+    win._resource_hot = False
     win._resize_until = time.monotonic() + 2.0
     slow(150.0)                    # a render as slow as a drag frame
     check("a slow render mid-drag does not arm the back-off",
           _slow_until() <= 1.1, f"{_slow_until()} s")
     check("...so no log pressure is raised by a drag",
-          not appmod.App._log_pressure(win))
+          not appmod.App._log_pressure(win),
+          f"fallback={getattr(win, '_log_fallback_until', 0.0) - time.monotonic():.1f}s "
+          f"hot={getattr(win, '_resource_hot', False)}")
+    win._resource_hot = _hot_saved
     win._resize_until = 0.0
     win._log_slow_until = win._log_fallback_until = 0.0
     slow(150.0)                    # the same render, settled

@@ -13,7 +13,21 @@ import tkinter as tk
 from tkinter import ttk
 
 from . import diagscrub, diagupload
+from . import theme as _aero
 from .tooltips import Tooltip
+
+
+def _stage3_call(name, *args):
+    """Call an optional Rust stage-3 helper; None means use the Python path."""
+    try:
+        from . import rustcore
+        if rustcore.available():
+            fn = getattr(rustcore, name, None)
+            if fn is not None:
+                return fn(*args)
+    except Exception:      # noqa: BLE001 - Rust core is optional
+        pass
+    return None
 
 _SAMPLE = ("www.youtube.com:443 failed after TimeoutError; "
            "signed in as alice@school.edu on C:\\Users\\alice\\Desktop")
@@ -31,8 +45,11 @@ def bind_wheel(pane):
 
     One handler owns the notch on both platforms (Windows/macOS send
     <MouseWheel> with a +/-120 delta, X11 sends Button-4/Button-5), with
-    Shift for the sideways gesture. It never raises: a report window must
-    open even if a binding is refused.
+    Shift for the sideways gesture. Tk 9 delivers a laptop precision
+    touchpad / high-resolution wheel as <TouchpadScroll> (both axes
+    packed into %D, in pixels) - bound here too, or the report was dead
+    on a laptop while working on a desktop mouse. Never raises: a report
+    window must open even if a binding is refused.
     """
     def _notch(event):
         try:
@@ -60,12 +77,43 @@ def bind_wheel(pane):
             pass
         return "break"
 
+    def _touch(event):
+        try:
+            raw = int(getattr(event, "delta", 0) or 0) & 0xFFFFFFFF
+            if raw >= 0x80000000:
+                raw -= 0x100000000
+            dx = raw >> 16
+            low = raw & 0xFFFF
+            dy = low - 0x10000 if low >= 0x8000 else low
+            if not dx and not dy:
+                return "break"
+            try:
+                scale = max(0.5, min(4.0, float(
+                    pane.tk.call("tk", "scaling")) * 0.75))
+            except (tk.TclError, AttributeError, TypeError, ValueError):
+                scale = 1.0
+            if int(getattr(event, "state", 0) or 0) & 0x4:
+                scale *= 3.0
+            if dx:
+                px = max(1, int(round(abs(dx) * scale)))
+                pane.xview_scroll(-px if dx > 0 else px, "pixels")
+            if dy:
+                px = max(1, int(round(abs(dy) * scale)))
+                pane.yview_scroll(-px if dy > 0 else px, "pixels")
+        except (tk.TclError, AttributeError, TypeError, ValueError):
+            pass
+        return "break"
+
     for _seq in ("<MouseWheel>", "<Button-4>", "<Button-5>",
                  "<Shift-MouseWheel>", "<Shift-Button-4>", "<Shift-Button-5>"):
         try:
             pane.bind(_seq, _notch, add="+")
         except (tk.TclError, AttributeError):
             return pane
+    try:
+        pane.bind("<TouchpadScroll>", _touch, add="+")
+    except (tk.TclError, AttributeError):
+        pass
     return pane
 
 
@@ -129,7 +177,7 @@ def ask_consent(parent, salt, on_answer, context="", install_id=""):
     """Show the card once. on_answer(True|False) is called exactly once."""
     win = tk.Toplevel(parent)
     win.title("HookIP — help improve it?")
-    win.configure(bg="#161a21")
+    win.configure(bg=_aero.PANEL)
     win.resizable(False, False)
     win.transient(parent)
     try:
@@ -146,7 +194,7 @@ def ask_consent(parent, salt, on_answer, context="", install_id=""):
         _sw = 1280
     _wrap = _wrap_for(_sw)
 
-    body = tk.Frame(win, bg="#161a21", padx=24, pady=20)
+    body = tk.Frame(win, bg=_aero.PANEL, padx=24, pady=20)
     # NO expand=True ON THE CONTENT: packing it with expand=True turned
     # every pixel the card was taller than its content into a blank gap
     # between the last bullet and the buttons (measured: 115 px empty on a
@@ -161,15 +209,15 @@ def ask_consent(parent, salt, on_answer, context="", install_id=""):
     # row 0/1 = text, row 2 = facts, row 3 = preview, row 4 = toggle.
     body.columnconfigure(0, weight=1)
     _PV_ROW = 3
-    _pv_row = tk.Frame(body, bg="#161a21")
+    _pv_row = tk.Frame(body, bg=_aero.PANEL)
 
-    _line(body, "Share anonymous error reports?", "#e6edf3", 14,
+    _line(body, "Share anonymous error reports?", _aero.FG, 14,
           bold=True, wrap=_wrap).grid(row=0, column=0, sticky="ew")
     _line(body, "When something goes wrong, HookIP can send the error — "
-                "nothing else — so it can be fixed.", "#8b949e", 11,
+                "nothing else — so it can be fixed.", _aero.MUTED, 11,
           wrap=_wrap).grid(row=1, column=0, sticky="ew", pady=(6, 10))
 
-    facts = tk.Frame(body, bg="#161a21")
+    facts = tk.Frame(body, bg=_aero.PANEL)
     facts.grid(row=2, column=0, sticky="ew")
     for mark, text in (
             # THE WORDING MUST MATCH THE FIELDS. It used to promise "an
@@ -187,12 +235,12 @@ def ask_consent(parent, salt, on_answer, context="", install_id=""):
             ("✓", "You can look at the exact message first, turn this off at "
                   "any time in Settings, and delete what is waiting."),
             ("✓", "Off unless you say yes. Saying no is remembered.")):
-        row = tk.Frame(facts, bg="#161a21")
+        row = tk.Frame(facts, bg=_aero.PANEL)
         row.pack(fill="x", pady=2)
-        tk.Label(row, text=mark, bg="#161a21", fg="#3fb950",
+        tk.Label(row, text=mark, bg=_aero.PANEL, fg=_aero.OK,
                  font=("Segoe UI", 11, "bold")).pack(side="left", padx=(0, 8),
                                                      anchor="n")
-        tk.Label(row, text=text, bg="#161a21", fg="#e6edf3",
+        tk.Label(row, text=text, bg=_aero.PANEL, fg=_aero.FG,
                  font=("Segoe UI", 10), anchor="w", justify="left",
                  wraplength=_wrap - 50).pack(side="left", fill="x")
 
@@ -202,11 +250,16 @@ def ask_consent(parent, salt, on_answer, context="", install_id=""):
     # consenting was the one they could not see, and there was no
     # scrollbar. Size it from the CONTENT, and keep a scrollbar for the
     # pathological case (a very long message on a narrow screen).
-    preview = tk.Text(_pv_row, height=1, bg="#0f1115", fg="#8b949e",
+    preview = tk.Text(_pv_row, height=1, bg=_aero.LOG_BG, fg=_aero.FG,
+                      insertbackground=_aero.FG,
+                      selectbackground=_aero.SELECT_BG,
+                      selectforeground=_aero.SELECT_FG,
+                      highlightthickness=1, highlightbackground=_aero.BORDER_SOFT,
+                      highlightcolor=_aero.FIELD_BORDER,
                       relief="flat", font=("Consolas", 9), wrap="word")
     vsb = tk.Scrollbar(_pv_row, orient="vertical", command=preview.yview,
-                        width=10, bg="#161a21", troughcolor="#0f1115",
-                        activebackground="#2a303b", bd=0,
+                        width=10, bg=_aero.PANEL, troughcolor=_aero.LOG_BG,
+                        activebackground=_aero.PANEL_ALT_HOVER, bd=0,
                         highlightthickness=0)
     preview.configure(yscrollcommand=vsb.set)
     # DO NOT PLACE THE ROW YET: an empty preview must cost ONE line of text,
@@ -321,8 +374,9 @@ def ask_consent(parent, salt, on_answer, context="", install_id=""):
         except tk.TclError:
             pass
 
-    toggle = tk.Button(body, text=_HIDDEN, bg="#161a21",
-                       fg="#4f8cff", relief="flat", activebackground="#161a21",
+    toggle = tk.Button(body, text=_HIDDEN, bg=_aero.PANEL,
+                       fg=_aero.ACCENT, relief="flat",
+                       activebackground=_aero.PANEL, activeforeground=_aero.ACCENT,
                        font=("Segoe UI", 9, "underline"), cursor="hand2",
                        command=_show)
     toggle.grid(row=4, column=0, sticky="w", pady=(4, 0))
@@ -346,11 +400,12 @@ def ask_consent(parent, salt, on_answer, context="", install_id=""):
         win.destroy()
         on_answer(yes)
 
-    buttons = tk.Frame(win, bg="#161a21", padx=24, pady=14)
+    buttons = tk.Frame(win, bg=_aero.PANEL, padx=24, pady=14)
     buttons.pack(fill="x", side="bottom")
     no_btn = tk.Button(buttons, text="No, thanks", command=lambda: _answer(False),
-                       bg="#0f1115", fg="#e6edf3", relief="flat",
-                       activebackground="#1f242d", font=("Segoe UI", 10),
+                       bg=_aero.PANEL_ALT, fg=_aero.FG, relief="flat",
+                       activebackground=_aero.PANEL_ALT_HOVER,
+                       activeforeground=_aero.FG, font=("Segoe UI", 10),
                        padx=16, pady=6, cursor="hand2")
     no_btn.pack(side="right")
     # A PRIVACY DECISION MUST EXPLAIN BOTH ANSWERS. These three controls
@@ -363,9 +418,12 @@ def ask_consent(parent, salt, on_answer, context="", install_id=""):
             "Keep error reports on this PC only. Nothing is uploaded. You "
             "can change this later in Settings, and saying no will not be "
             "asked of you again.")
+    _aero.skin_button(no_btn)
     yes_btn = tk.Button(buttons, text="Share error reports",
-                        command=lambda: _answer(True), bg="#3fb950",
-                        fg="#0f1115", relief="flat", activebackground="#4fd060",
+                        command=lambda: _answer(True), bg=_aero.BTN_OK,
+                        fg="white", relief="flat",
+                        activebackground=_aero.BTN_OK_HI,
+                        activeforeground="white",
                         font=("Segoe UI", 10, "bold"), padx=18, pady=6,
                         cursor="hand2")
     yes_btn.pack(side="right", padx=(0, 10))
@@ -373,6 +431,7 @@ def ask_consent(parent, salt, on_answer, context="", install_id=""):
             "Send anonymous error reports so bugs can be found and fixed. "
             "Only the error type and the app's own technical details are "
             "sent - never your browsing history or any site you visited.")
+    _aero.skin_button(yes_btn, "primary")
 
     win.protocol("WM_DELETE_WINDOW", lambda: _answer(False))
     win.bind("<Escape>", lambda _e: _answer(False))
@@ -389,7 +448,7 @@ def ask_consent(parent, salt, on_answer, context="", install_id=""):
     return win
 
 
-def failure_text(status) -> str:
+def _failure_text_py(status) -> str:
     """Plain English for why the upload is not getting through.
 
     A FIREWALL THAT BLOCKS the reporting host is silent by nature: the
@@ -580,6 +639,17 @@ def failure_text(status) -> str:
             "retried automatically.")
 
 
+def failure_text(status) -> str:
+    try:
+        err = str(status.get("last_error") or "")
+    except Exception:      # noqa: BLE001
+        return _failure_text_py(status)
+    got = _stage3_call("diag_failure_text", err)
+    if got is not None:
+        return got
+    return _failure_text_py(status)
+
+
 def status_text(ctl) -> str:
     """One line for Settings, honest about every state."""
     if ctl is None:
@@ -634,9 +704,9 @@ def show_preview(parent, rows, salt, context="", install_id=""):
     """A read-only window with the exact bytes that would be uploaded."""
     win = tk.Toplevel(parent)
     win.title("HookIP — what is sent")
-    win.configure(bg="#161a21")
+    win.configure(bg=_aero.PANEL)
     win.transient(parent)
-    body = tk.Frame(win, bg="#161a21", padx=18, pady=14)
+    body = tk.Frame(win, bg=_aero.PANEL, padx=18, pady=14)
     body.pack(fill="both", expand=True)
     if rows:
         head = f"{len(rows)} report(s) waiting on this PC, exactly as they "
@@ -660,7 +730,7 @@ def show_preview(parent, rows, salt, context="", install_id=""):
     except tk.TclError:
         _sw = 1280
     _wrap = _wrap_for(_sw)
-    tk.Label(body, text=head, bg="#161a21", fg="#e6edf3",
+    tk.Label(body, text=head, bg=_aero.PANEL, fg=_aero.FG,
              font=("Segoe UI", 10), anchor="w", justify="left",
              wraplength=_wrap).pack(fill="x")
     # the Text is sized in CHARACTERS: 72 columns of Consolas 9 is ~500 px,
@@ -672,16 +742,18 @@ def show_preview(parent, rows, salt, context="", install_id=""):
     # the one they could not - the report "it shows example but empty".
     # Wrapping shows every field; the vertical scrollbar covers the case
     # where the wrapped text is taller than the box.
-    _txt_row = tk.Frame(body, bg="#161a21")
+    _txt_row = tk.Frame(body, bg=_aero.PANEL)
     _txt_row.pack(fill="both", expand=True, pady=(8, 0))
-    txt = tk.Text(_txt_row, height=18, width=_cols, bg="#0f1115",
-                  fg="#e6edf3", insertbackground="#e6edf3",
+    txt = tk.Text(_txt_row, height=18, width=_cols, bg=_aero.LOG_BG,
+                  fg=_aero.FG, insertbackground=_aero.FG,
                   relief="flat", font=("Consolas", 9), wrap="word",
-                  padx=8, pady=6, selectbackground="#2a303b",
-                  highlightthickness=0, bd=0)
+                  padx=8, pady=6, selectbackground=_aero.SELECT_BG,
+                  selectforeground=_aero.SELECT_FG,
+                  highlightthickness=1, highlightbackground=_aero.BORDER_SOFT,
+                  highlightcolor=_aero.FIELD_BORDER, bd=0)
     _vb = tk.Scrollbar(_txt_row, orient="vertical", command=txt.yview,
-                        width=11, bg="#161a21", troughcolor="#0f1115",
-                        activebackground="#2a303b", bd=0,
+                        width=11, bg=_aero.PANEL, troughcolor=_aero.LOG_BG,
+                        activebackground=_aero.PANEL_ALT_HOVER, bd=0,
                         highlightthickness=0)
     txt.configure(yscrollcommand=_vb.set)
     # a long report is read with the wheel, not by dragging this thumb
@@ -703,8 +775,9 @@ def show_preview(parent, rows, salt, context="", install_id=""):
         pass
     txt.configure(state="disabled")
     _close_btn = tk.Button(body, text="Close", command=win.destroy,
-                           bg="#1f242d", fg="#e6edf3", relief="flat",
-                           activebackground="#2a303b", padx=14, pady=4,
+                           bg=_aero.PANEL_ALT, fg=_aero.FG, relief="flat",
+                           activebackground=_aero.PANEL_ALT_HOVER,
+                           activeforeground=_aero.FG, padx=14, pady=4,
                            cursor="hand2")
     _close_btn.pack(anchor="e", pady=(10, 0))
     # a plain "Close" says nothing about whether anything was sent; the tip
@@ -712,5 +785,6 @@ def show_preview(parent, rows, salt, context="", install_id=""):
     Tooltip(_close_btn,
             "Close this preview. Nothing is sent from here - this box only "
             "shows what a report would contain.")
+    _aero.skin_button(_close_btn)
     win.bind("<Escape>", lambda _e: win.destroy())
     return win

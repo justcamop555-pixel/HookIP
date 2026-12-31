@@ -101,6 +101,33 @@ def test_summary_integrity():
                  "Summary: 3/3 passed")
     check("integrity: a stated count that disagrees is a suite bug",
           ok is False and "9 checks" in note, note)
+    # A SUMMARY WITH NO PASS LINES IS NOT PROOF: a suite that only prints
+    # "Summary: 5/5 passed" (no PASS/FAIL lines at all) used to pass because
+    # there was "nothing to compare".
+    ok, note = f("Summary: 5/5 passed", "Summary: 5/5 passed")
+    check("integrity: a summary with no PASS lines is a suite bug",
+          ok is False and "no PASS line" in note, note)
+    ok, note = f("Checks: 5\nSummary: 5/5 passed", "Summary: 5/5 passed")
+    check("integrity: a stated count with no PASS lines is a suite bug",
+          ok is False and "no PASS line" in note, note)
+    ok, note = f("PASS a\nSummary: 5/5 passed", "Summary: 5/5 passed")
+    check("integrity: fewer PASS lines than claimed is still caught",
+          ok is False and "1 PASS" in note, note)
+    ok, note = f("Checks: 1\nPASS a\nSummary: 1/1 passed", "Summary: 1/1 passed")
+    check("integrity: a stated count with its PASS line agrees",
+          ok is True and note == "", note)
+    # Two real suites (test_english.py, test_sleep_truth.py) indent their
+    # result lines by two spaces. The guard only matched "PASS " at column 0,
+    # so it saw no result lines at all for them and would have missed an
+    # indented FAIL line too.
+    ok, note = f("  PASS a\n  PASS b\nSummary: 2/2 passed",
+                 "Summary: 2/2 passed")
+    check("integrity: indented PASS lines are counted",
+          ok is True and note == "", note)
+    ok, note = f("  PASS a\n  FAIL b\nSummary: 2/2 passed",
+                 "Summary: 2/2 passed")
+    check("integrity: an indented FAIL cannot hide behind 2/2",
+          ok is False and "1 FAIL" in note, note)
 
 
 def test_timeout_path():
@@ -363,9 +390,60 @@ def test_no_absolute_checkout_paths():
           and bool(pat.search('REPO = "/home/ci/HookIP"')), "")
 
 
+def test_repo_hygiene():
+    """Two whole-repo invariants that no single feature suite owns:
+
+    * every test file imports ONLY the standard library or a local
+      project/helper module (no third-party test dependency can creep in
+      and break a clean machine);
+    * shipped Python code contains no `assert` statements - `python -O`
+      (and frozen builds with optimization) strips them, turning an
+      internal guard into a silent no-op.
+    """
+    import ast
+    std = set(sys.stdlib_module_names)
+    local = {n[:-3] for n in os.listdir(HERE) if n.endswith(".py")}
+    local.update({"hookip", "run_hookip"})
+    bad_imports = []
+    for name in sorted(os.listdir(HERE)):
+        if not (name.startswith("test_") and name.endswith(".py")):
+            continue
+        p = os.path.join(HERE, name)
+        try:
+            tree = ast.parse(open(p, encoding="utf-8").read(), filename=name)
+        except (OSError, SyntaxError) as exc:
+            bad_imports.append(f"{name}: {type(exc).__name__}")
+            continue
+        for node in ast.walk(tree):
+            mods = []
+            if isinstance(node, ast.Import):
+                mods = [a.name.split(".")[0] for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 \
+                    and node.module:
+                mods = [node.module.split(".")[0]]
+            for m in mods:
+                if m not in std and m not in local:
+                    bad_imports.append(
+                        f"{name}:{getattr(node, 'lineno', 0)} {m}")
+    check("hygiene: every test imports only stdlib or local modules",
+          not bad_imports, "; ".join(bad_imports[:8]))
+    pkg = os.path.join(ROOT, "hookip")
+    asserts = []
+    for name in sorted(os.listdir(pkg)):
+        if not name.endswith(".py"):
+            continue
+        p = os.path.join(pkg, name)
+        tree = ast.parse(open(p, encoding="utf-8").read(), filename=name)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert):
+                asserts.append(f"{name}:{node.lineno}")
+    check("hygiene: shipped code has no assert statements (stripped by -O)",
+          not asserts, "; ".join(asserts[:8]))
+
+
 for fn in (test_summary_parsing, test_summary_integrity, test_timeout_path,
            test_no_match, test_suites_exist, test_wpad_restore_uses_wininet,
-           test_no_absolute_checkout_paths):
+           test_no_absolute_checkout_paths, test_repo_hygiene):
     fn()
 
 print()

@@ -70,13 +70,8 @@ def with_native(fn: Optional[Callable[..., Any]], *args: Any) -> Any:
         return None
 
 
-def slices_of(data: bytes, offsets: Sequence[int],
-              lengths: Sequence[int]) -> list:
-    """The pure-Python replay of a plan: byte slices, validated.
-
-    Raises ValueError on a plan that is not disjoint, ordered and inside
-    ``data`` - a native plan with any of those defects must never reach a
-    socket (it would drop, duplicate or reorder the ClientHello)."""
+def _slices_of_py(data: bytes | bytearray, offsets: Sequence[int],
+                  lengths: Sequence[int]) -> list:
     out = []
     pos = 0
     for off, ln in zip(offsets, lengths):
@@ -88,6 +83,34 @@ def slices_of(data: bytes, offsets: Sequence[int],
     if pos != len(data):
         raise ValueError("plan is not lossless")
     return out
+
+
+def slices_of(data: bytes | bytearray, offsets: Sequence[int],
+              lengths: Sequence[int]) -> list:
+    """The replay of a plan: byte slices, validated.
+
+    Raises ValueError on a plan that is not disjoint, ordered and inside
+    ``data`` - a native plan with any of those defects must never reach a
+    socket (it would drop, duplicate or reorder the ClientHello). The Rust
+    core checks the plan first when available; Python keeps the full
+    fallback."""
+    if (isinstance(data, (bytes, bytearray))
+            and isinstance(offsets, (list, tuple))
+            and isinstance(lengths, (list, tuple))):
+        try:
+            from . import rustcore
+            if rustcore.available():
+                ok = rustcore.slices_check(data, offsets, lengths)
+                if ok is False:
+                    raise ValueError("plan is not lossless")
+                if ok is True:
+                    return [data[int(off):int(off) + int(ln)]
+                            for off, ln in zip(offsets, lengths)]
+        except ValueError:
+            raise
+        except Exception:      # noqa: BLE001 - Rust core is optional
+            pass
+    return _slices_of_py(data, offsets, lengths)
 
 
 def joined(parts: Iterable[bytes]) -> bytes:
@@ -190,9 +213,13 @@ def plan(data: bytes, strategy: str, chunk_size: int,
 
 
 def _bump(hit: bool) -> None:
+    # The counters are read under _plan_lock (plan_stats) and bumped from
+    # every proxy worker thread: an unlocked += is a read-modify-write the
+    # GIL can interleave, so two concurrent cache hits could lose one.
     global _plan_hits, _plan_falls
-    _plan_hits += int(hit)
-    _plan_falls += int(not hit)
+    with _plan_lock:
+        _plan_hits += int(hit)
+        _plan_falls += int(not hit)
 
 
 def _note_native_fallback(kind: str) -> None:
@@ -245,8 +272,8 @@ def smart_plan(data: bytes, sni: tuple, chunk_size: int,
     return span
 
 
-def max_piece_in_hostname(lengths: Sequence[int], start: int,
-                          end: int) -> int:
+def _max_piece_py(lengths: Sequence[int], start: int,
+                  end: int) -> int:
     """The longest single piece that lies INSIDE the hostname range.
 
     The contract the user's bypass rests on: this must always be smaller
@@ -270,13 +297,23 @@ def max_piece_in_hostname(lengths: Sequence[int], start: int,
     the returning value is identical either way (the `worst` of the
     pieces that were measured, which is exactly the old max whenever the
     loop runs to the end)."""
-    host = int(end) - int(start)
+    s = int(start)
+    e = int(end)
+    host = e - s
+    if host <= 0:
+        return 0
     worst = 0
     pos = 0
     for ln in lengths:
+        # int(ln) and no `pos >= e: break` early exit: both preserve the
+        # historical public fallback for malformed lengths (negative sizes
+        # can move pos backwards, and numeric strings/floats are coerced).
+        # The `worst >= host` early return is safe: an overlap with
+        # [s, e) can never exceed e - s.
         b = pos + int(ln)
-        lo, hi = max(pos, start), min(b, end)
-        if hi > lo:
+        if b > s:
+            lo = pos if pos > s else s
+            hi = b if b < e else e
             overlap = hi - lo
             if overlap > worst:
                 worst = overlap
@@ -286,8 +323,22 @@ def max_piece_in_hostname(lengths: Sequence[int], start: int,
     return worst
 
 
-def pieces_carry_hostname(lengths: Sequence[int], start: int,
-                          end: int) -> bool:
+def max_piece_in_hostname(lengths: Sequence[int], start: int,
+                          end: int) -> int:
+    if isinstance(lengths, (list, tuple)):
+        try:
+            from . import rustcore
+            if rustcore.available():
+                got = rustcore.max_piece_hostname(lengths, start, end)
+                if got is not None:
+                    return got
+        except Exception:      # noqa: BLE001 - Rust core is optional
+            pass
+    return _max_piece_py(lengths, start, end)
+
+
+def _pieces_carry_py(lengths: Sequence[int], start: int,
+                     end: int) -> bool:
     """True when ONE piece carries the WHOLE hostname.
 
     The single no-whole-hostname rule, in one place. It was written out
@@ -299,7 +350,22 @@ def pieces_carry_hostname(lengths: Sequence[int], start: int,
     A hostname of one byte cannot be split and is not a violation."""
     if start is None or end is None or end - start < 2:
         return False
-    return max_piece_in_hostname(lengths, start, end) >= end - start
+    return _max_piece_py(lengths, start, end) >= end - start
+
+
+def pieces_carry_hostname(lengths: Sequence[int], start: int,
+                          end: int) -> bool:
+    if (isinstance(lengths, (list, tuple))
+            and isinstance(start, int) and isinstance(end, int)):
+        try:
+            from . import rustcore
+            if rustcore.available():
+                got = rustcore.pieces_carry_hostname(lengths, start, end)
+                if got is not None:
+                    return got
+        except Exception:      # noqa: BLE001 - Rust core is optional
+            pass
+    return _pieces_carry_py(lengths, start, end)
 
 
 def replay_is_exact(data: bytes, parts: Sequence[bytes]) -> bool:

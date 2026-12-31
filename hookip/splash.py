@@ -35,7 +35,9 @@ MIN_VISIBLE_S = 0.6  # the anti-flash floor: long enough to read the art
 # which is the opposite of what a launch card is for. The card exists to
 # COVER the wait, so it leaves when the wait ends; MIN_VISIBLE_S only
 # stops it flashing away on a machine that starts instantly.
-MIN_FRAMES = 8       # ... and never fewer than 8 painted frames
+MIN_FRAMES = 6       # ... and never fewer than 6 painted frames (0.48 s:
+                     # at 8 the 0.6 s floor became a 0.64 s hold on a fast
+                     # start - 0.04 s longer than the floor itself)
 # The hold loop cannot outlive its minimum by more than this (see
 # finish()): the bound is the wall clock, which no blocked Tk call stops.
 FINISH_HARD_CAP_S = 2.0

@@ -15,6 +15,7 @@ suite pins the library that names both facts:
 
 Run: python tests/test_native_helpers.py
 """
+import ctypes
 import os
 import struct
 import sys
@@ -70,6 +71,53 @@ def test_identity_export():
     check("identity: an older helper reads as unknown, not as the wrong one",
           nativeinfo.impl_name(0) == "unknown"
           and nativeinfo.impl_name(99) == "unknown")
+
+
+def test_cpp_helper_identity():
+    """The helper library describes the C++ reference as accurately as Rust.
+
+    The module docstring promises the same contract on BOTH helpers: same
+    symbol table, same capability list, correct identity. Before this the
+    suite only loaded the shipped Rust DLL; the C++ reference was checked
+    through raw ctypes calls elsewhere, never through probe/describe/handlers.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cpp_path = os.path.join(root, "native", "build", "HookIPNativeCpp.dll")
+    if not os.path.isfile(cpp_path):
+        print("SKIP cpp helper identity (HookIPNativeCpp.dll not built)")
+        return
+    try:
+        cpp = ctypes.CDLL(cpp_path)
+    except OSError as exc:
+        check("cpp identity: the reference helper loads", False, str(exc))
+        return
+    info = nativeinfo.probe(cpp)
+    check("cpp identity: probe names the C++ implementation",
+          info.get("impl_name") == "cpp" and info.get("impl") == 1
+          and info.get("language") == "C++" and info.get("abi") == 1,
+          str(info)[:120])
+    check("cpp identity: the export set matches the capability table",
+          set(info.get("exports") or ()) == set(nativeinfo.CAPABILITIES),
+          str(sorted(set(nativeinfo.CAPABILITIES) - set(info.get("exports") or ()))))
+    desc = nativeinfo.describe(cpp)
+    check("cpp identity: describe reports a usable C++ helper",
+          desc.get("usable") is True
+          and "C++ helper (cpp), ABI 1" in str(desc.get("summary"))
+          and all(c.get("present") for c in desc.get("capabilities") or []),
+          str(desc.get("summary")))
+    table = nativeinfo.handlers(cpp, usable=True, chunk_size=2)
+    check("cpp identity: the handler table routes the same as Rust",
+          table["native"]["available"] is True
+          and table["native"]["impl"] == "cpp"
+          and table["route"] == {"chunk": "python", "coarse": "python",
+                                 "random": "native", "smart": "native"},
+          str(table.get("route")))
+    check("cpp identity: route_for applies the piece-size rule to C++",
+          nativeinfo.route_for("smart", cpp, usable=True, chunk_size=2)
+          == "native"
+          and nativeinfo.route_for("smart", cpp, usable=True, chunk_size=64)
+          == "python",
+          "")
 
 
 def test_probe_and_capabilities():
@@ -162,9 +210,16 @@ def test_handlers_table():
           route.get("smart") == "native" and route.get("random") == "native"
           and route.get("chunk") == "python"
           and route.get("coarse") == "python", str(route))
+    _loaded = native._load()
+    _refused = nativeinfo.handlers(_loaded, usable=True, refused="test")
     check("handlers: a refused helper routes everything to Python",
-          nativeinfo.handlers(None, usable=False, refused="test")
-          ["route"]["smart"] == "python")
+          _refused["native"]["available"] is False
+          and all(v == "python" for v in _refused["route"].values())
+          and nativeinfo.route_for("smart", _loaded, usable=True,
+                                   refused="test") == "python"
+          and nativeinfo.route_for("smart", _loaded, usable=False)
+          == "python",
+          str(_refused.get("route")))
     check("handlers: no helper routes everything to Python",
           all(v == "python" for v in
               nativeinfo.handlers(None)["route"].values()))
@@ -232,6 +287,12 @@ def test_handler_library():
     check("handlers: plan_native refuses a piece size above the limit",
           nativehandlers.plan_native(rec, "smart", 64) is None
           and nativehandlers.handler_for("smart", 64) == "python")
+    _none_plan = nativehandlers.plan_native(
+        rec, "smart", None)  # type: ignore[arg-type]
+    check("handlers: handler_for and plan_native agree when size is omitted",
+          nativehandlers.handler_for("smart", None) == "native"
+          and isinstance(_none_plan, dict)
+          and bool(_none_plan.get("parts")), str(_none_plan)[:80])
 
 
 def _carries_hostname(parts, info):
@@ -365,6 +426,31 @@ def test_hardware_tier():
           and nativeinfo.tier_name(-1) == "unknown"
           and nativeinfo.tier_name(99) == "unknown")
 
+    # COLD START: hw_tier() answers from the mirror set_tier() keeps, but
+    # when the mirror was never set it must call _load() (like set_load()),
+    # not read the bare _dll global which is None until something else
+    # loads the helper. The old read returned -1 (unknown) in a fresh
+    # process even though the DLL answered its default tier (mid = 1).
+    _saved_cold = (native._dll, native._HW_TIER, native._REFUSED,
+                   native._load)
+
+    class _TierDll:
+        @staticmethod
+        def hookip_tier():
+            return 2
+
+    try:
+        native._dll = None
+        native._HW_TIER = -1
+        native._REFUSED = ""
+        native._load = lambda: _TierDll()
+        _cold_tier = native.hw_tier()
+    finally:
+        (native._dll, native._HW_TIER, native._REFUSED,
+         native._load) = _saved_cold
+    check("tier: a cold hw_tier() loads the helper like set_load()",
+          _cold_tier == 2, str(_cold_tier))
+
 
 def test_diagnostic_report():
     """The diagnostics bundle carries the handler report, not just a flag.
@@ -447,6 +533,42 @@ def test_robustness():
           and nativehandlers.is_lossless(
               b"abcd", ["ab", "cd"]) is False  # type: ignore[arg-type]
           and nativehandlers.is_lossless(b"", []) is True)
+    # A NON-FINITE PIECE SIZE raised OverflowError out of routes_native,
+    # handlers() and plan_native (int(float("inf")) inside a try that only
+    # caught TypeError/ValueError) - breaking the never-raises contract.
+    try:
+        _inf_ok = (
+            nativeinfo.routes_native(
+                "smart", float("inf")) is False  # type: ignore[arg-type]
+            and nativeinfo.routes_native(
+                "smart", float("nan")) is False  # type: ignore[arg-type]
+            and nativeinfo.route_for(
+                "smart", None,
+                chunk_size=float("inf")) == "python"  # type: ignore[arg-type]
+            and nativehandlers.plan_native(
+                b"abc", "smart",
+                float("inf")) is None  # type: ignore[arg-type]
+            and nativeinfo.handlers(
+                None, chunk_size=float("inf"))  # type: ignore[arg-type]
+            .get("route", {}).get("smart") == "python"
+            and nativeinfo.tier_name(
+                float("inf")) == "unknown"  # type: ignore[arg-type]
+            and nativeinfo.impl_name(
+                float("inf")) == "unknown")  # type: ignore[arg-type]
+        _inf_err = ""
+    except Exception as _exc:      # noqa: BLE001 - raising IS the bug
+        _inf_ok = False
+        _inf_err = f"{type(_exc).__name__}: {_exc}"
+    check("robustness: a non-finite piece size never raises", _inf_ok, _inf_err)
+    try:
+        _nf = tlsfrag.python_fragment_plan(
+            b"x" * 20, "smart",
+            {"total": 20, "sni_start": float("inf"), "sni_end": 12})
+        _nf_err = ""
+    except Exception as _exc:      # noqa: BLE001 - raising IS the bug
+        _nf, _nf_err = "raised", f"{type(_exc).__name__}: {_exc}"
+    check("robustness: a non-finite SNI range never raises in the planner",
+          _nf is None, _nf_err)
 
 
 def test_shared_tables():
@@ -472,8 +594,9 @@ def test_shared_tables():
     check("shared: every capability is declared in the C header",
           not undeclared, str(undeclared))
     # EXPORT SET DRIFT GUARD: the packaged DLL's export check in build_exe.bat
-    # listed 11 of the 24 wrapped symbols and its comment claimed this test
-    # asserted agreement - no such test existed. All four lists must agree:
+    # used to list only some of the wrapped symbols and its comment claimed
+    # this test asserted agreement - no such test existed. All four lists
+    # (now 39 symbols) must agree:
     # native._API_MAP, the build script's manifest loop, the Rust exports
     # (the shipped helper) and the C++ reference.
     import re as _re
@@ -498,8 +621,12 @@ def test_shared_tables():
     with open(os.path.join(root, "packaging", "build_native.bat"),
               encoding="utf-8", errors="replace") as fh:
         nat = fh.read()
+    # the script writes the list into DEFFILE directly or into an
+    # intermediate DEFLIST that is then appended to DEFFILE; both carry
+    # the same export set, so accept either target variable.
     dloop = _re.search(
-        r"for %%s in \((\s*\n\s*hookip_\w+.*?)\) do >> \"%DEFFILE%\"", nat, _re.S)
+        r"for %%s in \((\s*\n\s*hookip_\w+.*?)\) do >> \"%"
+        r"(?:DEFFILE|DEFLIST)%\"", nat, _re.S)
     defs = set(_re.findall(r"hookip_[a-z0-9_]+", dloop.group(1))) if dloop else set()
     check("shared: the import-library .def lists EVERY wrapped export",
           defs == mapped,
@@ -556,8 +683,231 @@ def test_python_plan_contract():
           good is not None and nativehandlers.is_lossless(rec, good), "")
 
 
+def test_cross_layer_contracts():
+    """Every handler helper keeps its never-raises / refuse-on-doubt rule.
+
+    Each of these is a defensive edge the module docstring promises:
+      * is_lossless() answers False (never raises) for a non-sequence part
+        or an object whose __len__ raises;
+      * plan_python() refuses the plan when the no-whole-hostname rule
+        cannot be evaluated (previously the exception was swallowed and the
+        unchecked plan was returned);
+      * both_agree() / native_handler() never raise even when the handler
+        table itself is broken;
+      * the diagnostics bundle's handler report carries the never-raises
+        guarantee.
+    """
+    class _BadLen:
+        def __len__(self):
+            raise RuntimeError("len blew up")
+
+    class _BadSeq:
+        def __len__(self):
+            raise RuntimeError("seq len blew up")
+
+        def __iter__(self):
+            raise RuntimeError("seq iter blew up")
+
+    check("contract: is_lossless never raises on a hostile part/sequence",
+          nativehandlers.is_lossless(b"abcd", [_BadLen()]) is False  # type: ignore[list-item]
+          and nativehandlers.is_lossless(b"abcd", _BadSeq()) is False)  # type: ignore[arg-type]
+    check("contract: is_lossless refuses bytes vs str without raising",
+          nativehandlers.is_lossless(b"abcd", ["a", "b", "c", "d"])  # type: ignore[arg-type]
+          is False)
+
+    rec = make_hello()
+    info = tlsfrag.parse_client_hello(rec)
+
+    class _BoomHost:
+        def __len__(self):
+            return 1
+
+    # hostpath.pieces_carry_hostname is imported lazily INSIDE the rule
+    # check: make the module attribute broken so the check raises.
+    from hookip import hotpath as _hp
+    _saved_pch = _hp.pieces_carry_hostname
+    _hp.pieces_carry_hostname = lambda *a, **k: (_ for _ in ()).throw(
+        RuntimeError("rule check broke"))
+    try:
+        got = nativehandlers.plan_python(rec, "smart", info, 2)
+        got_nat = nativehandlers.plan_native(rec, "smart", 2)
+    finally:
+        _hp.pieces_carry_hostname = _saved_pch
+    check("contract: plan_python refuses when the hostname rule cannot run",
+          got is None, str(got)[:40])
+    check("contract: plan_native refuses when the hostname rule cannot run",
+          got_nat is None, str(got_nat)[:40])
+
+    # a broken handler table must not escape either fact-sheet helper
+    _saved_hn = nativehandlers.handlers_now
+    nativehandlers.handlers_now = lambda: (_ for _ in ()).throw(
+        RuntimeError("table broke"))
+    try:
+        _ag = nativehandlers.both_agree()
+        _nh = nativehandlers.native_handler()
+    finally:
+        nativehandlers.handlers_now = _saved_hn
+    check("contract: both_agree survives a broken handler table",
+          isinstance(_ag, dict) and _ag.get("python_available") is True
+          and "route" in _ag, str(_ag)[:60])
+    check("contract: native_handler survives a broken handler table",
+          isinstance(_nh, dict) and "available" in _nh, str(_nh)[:60])
+    check("contract: plan_python still plans once the rule check is back",
+          (lambda p: p is not None and b"".join(p) == rec)(
+              nativehandlers.plan_python(rec, "smart", info, 2)))
+
+
+def test_handler_piece_contract():
+    """Both handlers refuse empty/malformed answers instead of returning them.
+
+    The module contract says every returned plan has positive pieces and that
+    a rule check that cannot run refuses the plan. plan_python used to accept
+    a zero-length piece (only the native validator refused one), and
+    _pieces_carry_hostname answered False - "nothing to hide" - for a
+    non-dict parse instead of refusing it. A malformed plan from a mocked or
+    future planner could therefore be returned as valid.
+    """
+    rec = make_hello()
+    info = tlsfrag.parse_client_hello(rec)
+    mid = (info["sni_start"] + info["sni_end"]) // 2
+    split = [rec[:mid], rec[mid:]]
+    real = tlsfrag.python_fragment_plan
+    try:
+        tlsfrag.python_fragment_plan = lambda *a, **k: [b""] + split
+        zero_py = nativehandlers.plan_python(rec, "smart", info, 2)
+        tlsfrag.python_fragment_plan = lambda *a, **k: split
+        bad_info_py = nativehandlers.plan_python(rec, "smart", None, 2)
+    finally:
+        tlsfrag.python_fragment_plan = real
+    zero_nat = nativehandlers._validate_native_plan(
+        rec, info, [b""] + split)
+    empty_nat = nativehandlers._validate_native_plan(rec, info, [])
+    check("handlers: both reject a plan with a zero-length piece",
+          zero_py is None and zero_nat is None, f"{zero_py}/{zero_nat}")
+    check("handlers: a native validator refuses an empty plan",
+          empty_nat is None, str(empty_nat))
+    check("handlers: plan_python refuses a non-dict parse even if planner "
+          "returns a plan", bad_info_py is None, str(bad_info_py))
+
+    class _BoomIter:
+        def __iter__(self):
+            raise RuntimeError("iterator exploded")
+
+    try:
+        tlsfrag.python_fragment_plan = lambda *a, **k: _BoomIter()
+        py_boom = nativehandlers.plan_python(rec, "smart", info, 2)
+    finally:
+        tlsfrag.python_fragment_plan = real
+    try:
+        nat_boom = nativehandlers._validate_native_plan(
+            rec, info, _BoomIter())  # type: ignore[arg-type]
+    except Exception as exc:      # noqa: BLE001 - raising IS the bug
+        nat_boom = f"raised {type(exc).__name__}: {exc}"
+    check("handlers: hostile plan iterables return None, never raise",
+          py_boom is None and nat_boom is None,
+          f"{py_boom}/{nat_boom}")
+
+
+def test_handler_validation_contract():
+    """One contract for both handlers.
+
+    The bridge's answer is held to the validator before it can be called a
+    native plan, and the Python handler is held to the SAME validator: the
+    no-whole-hostname rule is one shared helper (_pieces_carry_hostname)
+    and a rule check that cannot run refuses both plans. Losslessness and
+    the piece bound are checked before the hostname rule, so an oversized
+    answer is refused on the bound alone."""
+    from hookip import nativehandlers as nh
+    from hookip import hotpath
+    rec = make_hello()
+    info = tlsfrag.parse_client_hello(rec)
+    # a plan that carries the whole hostname (one piece): refused
+    _real = native.plan_any_strategy
+    try:
+        native.plan_any_strategy = lambda data, sid, n: (
+            {"total": len(data), "sni_start": info["sni_start"],
+             "sni_end": info["sni_end"], "host": info.get("host")},
+            [bytes(data)])
+        got_lib = nh.plan_native(rec, "smart", 2)
+    finally:
+        native.plan_any_strategy = _real
+    check("handlers: plan_native refuses a whole-hostname native plan",
+          got_lib is None, str(got_lib)[:50])
+    # too many pieces: refused on the bound (checked before the hostname
+    # rule), and an oversized valid answer still passes when it is safe
+    n_parts = max(2, int(hotpath.MAX_PLAN_PARTS) + 1)
+    big = rec + b"\x00" * n_parts
+    many = [bytes(big[i:i + 1]) for i in range(n_parts - 1)]
+    many.append(bytes(big[n_parts - 1:]))
+    native.plan_any_strategy = lambda data, sid, n: (
+        {"total": len(big), "sni_start": None, "sni_end": None,
+         "host": ""}, many)
+    try:
+        got_over = nh.plan_native(big, "smart", 2)
+    finally:
+        native.plan_any_strategy = _real
+    check("handlers: plan_native refuses a native plan over the piece bound",
+          got_over is None and len(many) > hotpath.MAX_PLAN_PARTS,
+          str(got_over)[:50])
+    # the shared hostname rule: native and Python answers go through ONE
+    # helper, so a rule check that cannot run refuses BOTH plans
+    _saved = hotpath.pieces_carry_hostname
+    hotpath.pieces_carry_hostname = lambda *a, **k: (_ for _ in ()).throw(
+        RuntimeError("rule check broke"))
+    try:
+        _pn = nh.plan_native(rec, "smart", 2)
+        _pp = nh.plan_python(rec, "smart", info, 2)
+    finally:
+        hotpath.pieces_carry_hostname = _saved
+    check("handlers: both handlers refuse when the shared rule cannot run",
+          _pn is None and _pp is None, f"{str(_pn)[:20]} {str(_pp)[:20]}")
+    # the rule is ONE helper, called by both handlers
+    import inspect as _inspect
+    src_n = _inspect.getsource(nh._validate_native_plan)
+    src_p = _inspect.getsource(nh.plan_python)
+    check("handlers: the hostname rule has one implementation",
+          "_pieces_carry_hostname" in src_n and "_pieces_carry_hostname" in src_p
+          and src_p.count("hotpath.pieces_carry_hostname") == 0,
+          f"n={src_n.count('_pieces_carry_hostname')} "
+          f"p={src_p.count('_pieces_carry_hostname')}")
+    # the router passes the bridge's validated answer through (the
+    # fallback accounting lives in the bridge, so the router must not
+    # pre-validate or a broken answer would lose its "invalid native
+    # answer" record)
+    _ok = tlsfrag.native_plan_strategy(rec, "smart", 2)
+    check("handlers: the router still returns a native plan",
+          isinstance(_ok, tuple) and len(_ok) == 2
+          and b"".join(_ok[1] or []) == rec, str(type(_ok)))
+    # BYTES-LIKE PIECES ONLY: bytes(3) is three ZERO bytes, so an int piece
+    # in a native answer used to pass as a (zero-filled) plan - or allocate
+    # gigabytes for a large int before the lossless check ran.
+    _int_info = {"total": len(rec), "sni_start": info["sni_start"],
+                 "sni_end": info["sni_end"], "host": info.get("host")}
+    check("handlers: the validator refuses a non-bytes piece",
+          nh._validate_native_plan(
+              rec, _int_info, [len(rec)]) is None, "")  # type: ignore[list-item]
+    _mid = (info["sni_start"] + info["sni_end"]) // 2
+    _mv = [memoryview(rec[:_mid]), memoryview(rec[_mid:])]
+    _mv_val = nh._validate_native_plan(
+        rec, info, _mv)  # type: ignore[arg-type]
+    check("handlers: the validator accepts memoryview pieces",
+          isinstance(_mv_val, dict) and _mv_val.get("parts")
+          and b"".join(_mv_val["parts"]) == rec, str(_mv_val)[:60])
+    _real_plan = tlsfrag.python_fragment_plan
+    tlsfrag.python_fragment_plan = lambda *a, **k: _mv
+    try:
+        _mv_py = nh.plan_python(rec, "smart", info, 2)
+    finally:
+        tlsfrag.python_fragment_plan = _real_plan
+    check("handlers: the Python planner accepts memoryview pieces too",
+          isinstance(_mv_py, list) and bool(_mv_py)
+          and all(isinstance(p, bytes) for p in _mv_py)
+          and b"".join(_mv_py) == rec, str(_mv_py)[:60])
+
+
 def main():
     test_identity_export()
+    test_cpp_helper_identity()
     test_probe_and_capabilities()
     test_describe_summary()
     test_bridge_wrappers()
@@ -569,6 +919,9 @@ def main():
     test_hardware_tier()
     test_diagnostic_report()
     test_python_plan_contract()
+    test_cross_layer_contracts()
+    test_handler_piece_contract()
+    test_handler_validation_contract()
     passed = sum(1 for _n, ok in RESULTS if ok)
     print(f"\nSummary: {passed}/{len(RESULTS)} passed")
     return 0 if passed == len(RESULTS) else 1

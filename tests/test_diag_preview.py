@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import types
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
@@ -65,6 +66,24 @@ check("the preview is valid JSON a user can read", isinstance(shown, dict))
 check("the preview does not fake the install id",
       shown.get("install_id") == real.get("install_id"),
       f"{shown.get('install_id')} vs {real.get('install_id')}")
+
+# THE CONTEXT MUST READ THE REAL SETTING NAME. Config has `doh_enabled`
+# (default True); _context() asked for `doh`, so getattr's False default
+# labelled EVERY uploaded report "doh off" — including rows whose own
+# message said "DoH failed for ..." / "Secure DNS (DoH) unreachable".
+check("the context reports DoH ON when the config enables it",
+      "doh on" in ctl._context(), ctl._context())
+cfg.doh_enabled = False
+check("the context reports DoH off when the config disables it",
+      "doh off" in ctl._context(), ctl._context())
+cfg.doh_enabled = True
+# a duck-typed config that only carries the old `doh` attribute still works
+_old_cfg = ctl.cfg
+ctl.cfg = types.SimpleNamespace(strategy="smart", proxy_mode="manual",
+                                doh=True)
+check("the context still accepts a config with only the old doh flag",
+      "doh on" in ctl._context(), ctl._context())
+ctl.cfg = _old_cfg
 
 # building the sample must not touch the disk
 stray = [f for f in os.listdir(os.getcwd()) if f.endswith(".tmp")]

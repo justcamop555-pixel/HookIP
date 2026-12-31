@@ -56,6 +56,24 @@ check("redact: proxy credentials removed",
 check("redact: e-mail removed", "alice@example.com" not in out, out)
 check("redact: hostnames kept for diagnosis",
       "api.example.com" in out and "1.2.3.4" in out, out)
+_hout = diagbundle.redact(
+    "box alice-pc and ALICE-PC, but not xalice-pc",
+    username="nobody-here", hostname="ALICE-PC")
+check("redact: hostname is removed case-insensitively as a whole token",
+      _hout.lower().count("alice-pc") == 1 and "xalice-pc" in _hout
+      and _hout.count("<host>") == 2, _hout)
+_hfqdn = diagbundle.redact(
+    "host=ALICE-PC.local path=\\\\ALICE-PC\\share ALICE-PC. end",
+    username="nobody-here", hostname="ALICE-PC")
+check("redact: hostname is removed in FQDN, UNC and sentence-end forms",
+      "alice-pc" not in _hfqdn.lower()
+      and "<host>.local" in _hfqdn
+      and "\\\\<host>\\share" in _hfqdn
+      and "<host>. end" in _hfqdn, _hfqdn)
+_udot = diagbundle.redact("contact alice. now", username="alice",
+                          hostname="NOT-THE-HOST")
+check("redact: username followed by a period is removed",
+      "alice" not in _udot.lower() and "<user>." in _udot, _udot)
 
 
 # ---- 2. build_bundle is local and INFO+ only --------------------------
@@ -119,6 +137,62 @@ try:
 finally:
     import shutil
     shutil.rmtree(d3, ignore_errors=True)
+
+# ---- 4b. the AUTOMATIC crash bundle never persists browsing history ---
+d3b = tempfile.mkdtemp(prefix="hookip_auto_scrub_")
+try:
+    _browsing = (
+        "[2026-01-01 00:00:00] [INFO ] started\n"
+        "[2026-01-01 00:00:01] [INFO ] tunnel intranet-node7:443 "
+        "api.example.com -> 10.9.8.7\n"
+        "[2026-01-01 00:00:02] [WARN ] failed https://secret.example.com/path "
+        "token abcdef0123456789abcdef\n"
+        "[2026-01-01 00:00:03] [INFO ] opened "
+        "https://alice.example.com/secret?token=abc\n"
+        "[2026-01-01 00:00:04] [INFO ] opened "
+        "https://ALICE-PC.corp.example.com/private/doc\n"
+        "[2026-01-01 00:00:05] [INFO ] config "
+        "C:/Users/alice/AppData/Local/secret\n")
+    _auto = diagbundle.auto_collect(
+        _log(_browsing), _cfg(), d3b, username="alice", hostname="ALICE-PC",
+        extra_logs=[("previous session tail", _browsing)])
+    with zipfile.ZipFile(_auto) as _za:
+        _zbody = _za.read("report.txt").decode("utf-8")
+    _last = _zbody[_zbody.index("--- log (this session) ---"):]
+    check("auto scrub: hostnames do not survive in the crash bundle",
+          "api.example.com" not in _last and "secret.example.com" not in _last
+          and "intranet-node7" not in _last, _last[:400])
+    check("auto scrub: IPs, URLs and tokens do not survive",
+          "10.9.8.7" not in _last and "https://" not in _last
+          and "abcdef0123456789abcdef" not in _last, _last[:400])
+    check("auto scrub: URL containing username/hostname leaves NO suffix",
+          "example.com/secret" not in _last
+          and "corp.example.com/private" not in _last
+          and "token=abc" not in _last and "alice" not in _last
+          and "ALICE-PC" not in _last, _last[:600])
+    check("auto scrub: forward-slash Windows user path is removed",
+          "AppData" not in _last and "/Users/" not in _last,
+          _last[:600])
+    _short_bundle = diagbundle._report_text(
+        _log("C:/Users/bob/AppData/Local/secret\n"), _cfg(), "bob", "H1",
+        extra_logs=[("x", "a.com b.com")], scrub_identifiers=True)
+    _short_tail = _short_bundle.rsplit("--- x ---", 1)[-1]
+    check("auto scrub: short username path removed and short hostname "
+          "does not corrupt safe tokens",
+          "bob" not in _short_bundle and "AppData" not in _short_bundle
+          and "a.com" not in _short_bundle and "b.com" not in _short_bundle
+          and "\x00" not in _short_bundle and "<host>" not in _short_tail
+          and "<host:" in _short_tail, _short_tail[:300])
+    check("auto scrub: hostname is replaced by a salted token",
+          "<host:" in _last, _last[:400])
+    check("auto scrub: the diagnostic message itself is kept",
+          "started" in _last and "tunnel" in _last
+          and "failed" in _last, _last[:400])
+    check("auto scrub: header says identifiers were tokenized",
+          "salted tokens" in _zbody, _zbody[:200])
+finally:
+    import shutil
+    shutil.rmtree(d3b, ignore_errors=True)
 
 
 

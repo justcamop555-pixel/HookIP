@@ -49,9 +49,9 @@ Optional tools used by the battery and the editor:
 | Tool | Used by | Needed for |
 |---|---|---|
 | Node.js (`npx`) | `tests/test_types.py` | the pinned Pyright type check (skipped without it) |
-| Rust (`cargo`) | `packaging/build_native.bat` | the shipping native helper DLL (x64 only; Python fallback otherwise) |
+| Rust (`cargo`) | `packaging/build_native.bat`, `packaging/build_core.bat` | the shipping parser DLL and pure-logic/update core DLL (x64 only; Python fallback otherwise) |
 | MSVC (`cl`, `lib`) | `packaging/build_native.bat`, `tests/test_types.py` | the import library, the C++ test exe and the C++ reference build check |
-| `dumpbin` | `packaging/build_exe.bat` | verifying the DLL exports all 24 symbols before packaging |
+| `dumpbin` | `packaging/build_exe.bat` | verifying the DLL exports all 39 symbols and the core DLL exports all 62 before packaging |
 
 ## The test battery
 
@@ -145,7 +145,7 @@ House rules for tests:
 - **Native helper** (`native/`): the shipped DLL is built from the Rust crate
   `native/hookip_native` (zero dependencies, `cargo build --release --offline`);
   the C++ file is the reference implementation, compiled at `/W4 /WX` with no
-  exceptions across the DLL boundary. Both export the same 24-symbol C ABI, and
+  exceptions across the DLL boundary. Both export the same 39-symbol C ABI, and
   every export must stay listed in `native._API_MAP` in `hookip/native.py` and
   verified by the build scripts (drift guards live in `tests/test_native_helpers.py`).
 
@@ -206,4 +206,4 @@ is exactly what the source run does not exercise.
 | [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md) | support | when a user-visible failure mode changes |
 | [`CHANGELOG.md`](CHANGELOG.md) | release history | every release |
 | [`FAQ.txt`](FAQ.txt) | the single FAQ source | when an answer changes — it ships beside the exe |
-| [`../native/README.md`](../native/README.md) | native helper (Rust crate + C++ reference) | when an export, planner or measurement changes |
+| [`../native/README.md`](../native/README.md) | native helpers (Rust crates + C++ reference, including HookIPCore updater) | when an export, planner, update rule or measurement changes |

@@ -145,7 +145,9 @@ for i in range(2000):
     try:
         got = appmod._fit_window(plan, saved)
         import re as _re
-        m = _re.match(r"^(\d+)x(\d+)(?:([+-]\d+)([+-]\d+))?$", got)
+        # Tk's absolute-negative spelling "+-N" is the expected form for a
+        # monitor left of / above the primary (see _fit_window).
+        m = _re.match(r"^(\d+)x(\d+)(?:([+-]-?\d+)([+-]-?\d+))?$", got)
         if not m:
             bad5.append((i, saved, got, "syntax"))
             break
@@ -155,7 +157,8 @@ for i in range(2000):
             bad5.append((i, saved, got, "size", plan))
             break
         if m.group(3):
-            x, y = int(m.group(3)), int(m.group(4))
+            x = int(m.group(3).replace("+", "", 1))
+            y = int(m.group(4).replace("+", "", 1))
             # the launch window is CENTRED, and the centre is clamped INTO
             # this monitor's work area (it can grow past the virtual
             # desktop when the monitor's work area sits at its edge), so
@@ -279,6 +282,129 @@ finally:
     _sh7.rmtree(_ld, ignore_errors=True)
 check("fuzz: log retention removes only aged hookip files",
       not _bad7, str(_bad7[:2]))
+
+
+# ---- 8. the SAME fuzz corpus against the native parsers (Rust + C++) ----
+# The pure-Python parser above is the fallback. Every byte it accepts or
+# rejects must be accepted/rejected the same way by the native helpers, or
+# one path would fragment while the other sends the hello whole. The shipped
+# Rust DLL and the C++ reference DLL are both driven; a missing helper is a
+# visible SKIP, never a silent pass.
+from hookip import native as _nat
+from hookip import hotpath as _hp
+
+
+def _fz_hello(host):
+    sn = host.encode("ascii")
+    entry = b"\x00" + len(sn).to_bytes(2, "big") + sn
+    ext = len(entry).to_bytes(2, "big") + entry
+    sni = b"\x00\x00" + len(ext).to_bytes(2, "big") + ext
+    exts = sni + b"\x00\x2b\x00\x03\x02\x03\x04"
+    body = (b"\x03\x03" + b"\x11" * 32 + b"\x00"
+            + b"\x00\x02\x13\x01" + b"\x01\x00"
+            + len(exts).to_bytes(2, "big") + exts)
+    hs = b"\x01" + len(body).to_bytes(3, "big") + body
+    return b"\x16\x03\x01" + len(hs).to_bytes(2, "big") + hs
+
+
+_fzr = random.Random(0xC0DE5)
+_fz_corpus = []
+for _i in range(400):
+    if _i % 4 == 0:
+        _h = bytearray(_fz_hello(("h%d.example" % (_i % 17))
+                                 if _i % 8 == 0 else "ab"))
+        for _ in range(_fzr.randint(1, 3)):
+            if _h:
+                _h[_fzr.randrange(len(_h))] = _fzr.randrange(256)
+        _fz_corpus.append(bytes(_h))
+    else:
+        _fz_corpus.append(bytes(_fzr.randrange(256)
+                                for _ in range(_fzr.randrange(0, 260))))
+
+if not _nat.available():
+    print("SKIP fuzz native: HookIPNative.dll is not available - the native "
+          "parser half is not exercised in this run", flush=True)
+else:
+    _fz_py_bad = []
+    for _i, _blob in enumerate(_fz_corpus):
+        for _partial in (False, True):
+            _p = tlsfrag._parse_client_hello_py(_blob, _partial)
+            _n = _nat.parse_client_hello(_blob, _partial)
+            if _p != _n:
+                _fz_py_bad.append((_i, _partial))
+    check("fuzz: 800 records parse identically in Python and the Rust helper",
+          not _fz_py_bad, str(_fz_py_bad[:3]))
+    # planner fuzz: garbage in never raises; any plan it returns is lossless,
+    # within the piece bound and never carries the whole hostname.
+    _fz_plan_bad = []
+    for _i, _blob in enumerate(_fz_corpus[:150]):
+        _info = tlsfrag._parse_client_hello_py(_blob)
+        for _sid in (0, 1, 2, 3):
+            try:
+                _got = _nat.plan_any_strategy(_blob, _sid, 2)
+            except Exception as _exc:   # noqa: BLE001 - a raise IS the bug
+                _fz_plan_bad.append((_i, _sid, "raise", type(_exc).__name__))
+                continue
+            if _got is None or _got[1] is None:
+                continue
+            _parts = _got[1]
+            if b"".join(_parts) != _blob or len(_parts) > _hp.MAX_PLAN_PARTS:
+                _fz_plan_bad.append((_i, _sid, "lossy/oversize"))
+                continue
+            if _info is not None and _hp.pieces_carry_hostname(
+                    [len(_p) for _p in _parts],
+                    _info["sni_start"], _info["sni_end"]):
+                _fz_plan_bad.append((_i, _sid, "whole hostname"))
+    check("fuzz: native planning on garbage never raises or leaks the host",
+          not _fz_plan_bad, str(_fz_plan_bad[:3]))
+    _nat.reset_fallback_counters()
+
+# ...and the C++ reference parser answers the same as the Python parser.
+_fz_cpp_path = os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), "native", "build", "HookIPNativeCpp.dll")
+_fz_cpp_bad = None
+if not os.path.isfile(_fz_cpp_path):
+    print("SKIP fuzz cpp: HookIPNativeCpp.dll is not built", flush=True)
+else:
+    import ctypes as _fzct
+    try:
+        _fzcpp = _fzct.CDLL(_fz_cpp_path)
+
+        class _FzInf(_fzct.Structure):
+            _fields_ = [("total", _fzct.c_uint32),
+                        ("sni_start", _fzct.c_uint32),
+                        ("sni_end", _fzct.c_uint32),
+                        ("has_sni", _fzct.c_int32)]
+
+        _fzparse = _fzcpp.hookip_parse_client_hello
+        _fzparse.argtypes = [_fzct.c_char_p, _fzct.c_uint32, _fzct.c_int,
+                             _fzct.POINTER(_FzInf)]
+        _fzparse.restype = _fzct.c_int
+        _fz_cpp_bad = []
+        for _i, _blob in enumerate(_fz_corpus):
+            for _partial in (False, True):
+                _p = tlsfrag._parse_client_hello_py(_blob, _partial)
+                _inf = _FzInf()
+                _rc = int(_fzparse(_blob, len(_blob),
+                                   1 if _partial else 0, _fzct.byref(_inf)))
+                if _rc != 1:
+                    if _p is not None:
+                        _fz_cpp_bad.append((_i, _partial, "py-only"))
+                    continue
+                if _p is None:
+                    _fz_cpp_bad.append((_i, _partial, "native-only"))
+                    continue
+                _s = _inf.sni_start if _inf.has_sni else None
+                _e = _inf.sni_end if _inf.has_sni else None
+                if (_inf.total != _p["total"] or _s != _p["sni_start"]
+                        or _e != _p["sni_end"]):
+                    _fz_cpp_bad.append((_i, _partial, "offsets"))
+    except OSError as _exc:
+        print(f"SKIP fuzz cpp: {type(_exc).__name__}: {_exc}", flush=True)
+        _fz_cpp_bad = None
+    if _fz_cpp_bad is not None:
+        check("fuzz: 800 records parse identically in Python and the C++ "
+              "reference", not _fz_cpp_bad, str(_fz_cpp_bad[:3]))
 
 
 print()

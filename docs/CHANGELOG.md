@@ -7,6 +7,7 @@ keeps the engineering detail that used to live at the bottom of the README.
 
 | Version | Date | One line |
 |---|---|---|
+| [v1.3.4](https://github.com/justcamop555-pixel/HookIP/releases/tag/v1.3.4) | 2026-12-30 | Stage-3 Rust helpers with Python fallbacks, fail-closed update guards, Aero redesign |
 | [v1.3.3](https://github.com/justcamop555-pixel/HookIP/releases/tag/v1.3.3) | 2026-12-20 | Rust native helper, honest DNS verdicts, redraw and layout fixes, release assets complete |
 | [v1.3.2](https://github.com/justcamop555-pixel/HookIP/releases/tag/v1.3.2) | 2026-12-16 | Bug reports fixed, English gate, ack-watch state fix |
 | [v1.3.1](https://github.com/justcamop555-pixel/HookIP/releases/tag/v1.3.1) | 2026-12-14 | Bug reports reach the server again; the proxy is defended from the first millisecond |
@@ -24,16 +25,183 @@ Older entries: see the Releases page.
 
 ---
 
+## v1.3.4 highlights
+
+- **Windows 7 Aero-inspired redesign + generated artwork.** HookIP's flat
+  dark UI is replaced by a light Aero glass theme (`hookip/theme.py`):
+  cool blue window chrome, a white content surface tested for >= 4.5:1 text
+  contrast, deep-blue glass dashboard stat cards, glossy Aero tab styling,
+  pale-blue selection, and compact glossy button faces rendered at each
+  widget's exact Tk pixel size (no fixed bitmaps to clip labels at any DPI).
+  Every button face is a fully opaque square rectangle: rounded transparent
+  corners used to expose the button's square `bg` behind the image, which
+  looked like two stacked layers. The header sits directly on the window
+  background (no inset lighter band behind the brand) so the round orb logo
+  has no square panel behind it either.
+  Every button kind (primary green, danger red, amber busy, pale glass) has
+  normal/hover/pressed/disabled artwork; header Start/Stop/Starting/Restore
+  keep their label-driven fit and white-on-saturated contrast. The consent
+  card, preview window, tooltips and FAQ now use the same light palette.
+  New hand-generated assets (`packaging/gen_aero_assets.py`, stdlib-only):
+  glossy Aero orb logo with ring, arrow and green check badge in
+  published blue and test orange — multi-size ICOs (16–256 px) plus PNG
+  masters under `assets/` and `assets/aero/`, and a 20-face button sheet.
+  Regression coverage lives in `tests/test_aero_theme.py`.
+- **Rust migration stage 2: three more pure-logic modules.** New files
+  `native/hookip_core/src/reach.rs`, `notify.rs` and `perf.rs` move the
+  reachability verdict table, loopback/HTML helpers, toast XML/script
+  builder and hardware-tier budget planner into the zero-dependency Rust
+  core (35 exports, +7). ABI 1 is unchanged: the update and extension
+  export groups are bound optionally in `hookip/rustcore.py`, so an older
+  DLL still serves the original 24 exports and each public wrapper keeps
+  its complete Python fallback. The reach wrapper probes the OS link
+  state only when the Rust verdict actually depends on it, matching the
+  Python path's laziness. Parity/dispatch coverage lives in
+  `tests/test_rust_core.py`.
+- **Rust migration stage 3: 27 more exports across proxy, firewall and
+  diagnostic policy helpers.** New files `native/hookip_core/src/proxyrules.rs`
+  (15 exports: domain normalization, loopback/catchall/host-suffix checks,
+  shExpMatch, upstream target/validation/masking, Host header, link-local,
+  IPv6-only, host:port parsing, absolute-URI split, authority validation,
+  IP-literal detection), `fwblock.rs` (7 exports: firewall port scopes, rule
+  scope/formatter, allow-cover predicate, profile/out-block matching, Python
+  exe check, PowerShell quoting) and `diagpolicy.rs` (5 exports: self-report,
+  blocking-status policy, safe context clipping, repeat keys, fixed English
+  failure prose). `proxy.py`, `fwblock.py`, `diagupload.py` and `diagui.py`
+  call the Rust helpers when present and keep the complete `_*_py` fallback
+  next to every wrapper. The 27 exports bind as one optional ABI-1 group, so
+  an older DLL still serves its 35 exports. Parity, Rust-served proof,
+  raising-bridge/`HOOKIP_CORE=0` fallback and old-DLL coverage live in
+  `tests/test_rust_stage3.py`; `packaging/build_exe.bat` verifies all 62 core
+  symbols. Python keeps the Tk UI, Win32/registry calls, OS probes, sockets,
+  stateful engines and fallback implementations.
+- **Windows network-layer APIs (standard user, zero admin).**
+  `GetNetworkConnectivityHint` (Windows 10 2004+) answers the two decisive
+  states — InternetAccess -> FINE and ConstrainedInternetAccess -> CAPTIVE —
+  in ~0.08 ms without spawning PowerShell + netsh (~1.1 s); older Windows
+  or any API failure falls back to the detailed probe.
+  `NotifyNetworkConnectivityHintChange` and `NotifyIpInterfaceChange`
+  register a native watcher that wakes the network watch loop immediately
+  on a change (the 15 s poll stays as the fallback); `CancelMibChangeNotify2`
+  always runs from the closing thread, never inside a callback.
+- **Fixed: connectivity enum scale was read as 0..3.** Live
+  `Get-NetConnectionProfile` values are 0 Disconnected, 1 NoTraffic,
+  2 Subnet, 3 LocalNetwork, 4 Internet. `LocalNetwork` (3) —
+  "connected, no internet", the captive-portal state — was reported as
+  FINE, and `Subnet` (2) was labelled as a portal. Now only 4 is FINE,
+  3 is CAPTIVE, and 2 is NO_INTERNET.
+- **IPv6-only networks are no longer called offline.**
+  `GetBestInterfaceEx` with a public IPv6 destination backs up the
+  IPv4-only route lookup in `winproxy.network_identity()` and
+  `netif._ift_value()`, so the location watcher does not reset caches or
+  log a false disconnect on an IPv6-only link.
+- **IPv6 loopback listeners are detected.** `_loopback_port_bound()` reads
+  both the IPv4 and IPv6 TCP listener tables (`GetExtendedTcpTable`), so a
+  listener bound to `[::1]:<port>` is no longer reported as dead.
+- **WinHTTP direct no longer spawns netsh.** `winhttp_proxy_string()` now
+  uses the three-state `WinHttpGetDefaultProxyConfiguration` reader:
+  "direct" returns None without starting `netsh winhttp show proxy`
+  (localized text parsing is only the "unknown" fallback).
+- **Fixed: split-DNS resolver check always returned False.**
+  `Resolver._dns_server_is_local()` decoded the `FIXED_INFO` buffer as
+  text and stopped at the HostName NUL, so it never saw a DNS address.
+  Both readers now share one `FIXED_INFO.DnsServerList` struct walker; a
+  public anycast UDP source is never treated as a local authority, so a
+  bare silence is not cached as a negative.
+- **Network changes invalidate the cached netblock verdict** (and the
+  watcher wake does too), so a CAPTIVE/NO_INTERNET verdict cannot outlive
+  the network it described.
+- **IPv6 DNS servers were invisible.** `FIXED_INFO.DnsServerList` stores
+  only `char[16]` IPv4 strings, so an IPv6-only / RDNSS / DHCPv6 resolver
+  never reached `_system_dns_servers()` or `_dns_server_is_local()`.
+  `GetAdaptersAddresses` now adds the DNS servers of UP adapters in both
+  families (IPv4-mapped addresses normalized, the Windows placeholder
+  `fec0:0:0:ffff::1-3` trio filtered out), and the split-DNS check also
+  recognizes IPv6 link-local resolvers.
+- **Route-only changes wake the network watcher.** `NotifyRouteChange2`
+  was added beside `NotifyNetworkConnectivityHintChange` and
+  `NotifyIpInterfaceChange`, so a VPN connect/disconnect that changes the
+  default route without bringing an interface up or down no longer waits
+  for the 15 s poll; all handles are still cancelled only from the
+  closing thread.
+- **Docs tell the truth about DPI reassembly and UDP.** README, FAQ and
+  TROUBLESHOOTING now state that fragmentation defeats filters that
+  inspect individual TCP segments, while stateful DPI, NAT, or an
+  antivirus HTTPS scanner that reassembles the stream can still read the
+  SNI; QUIC falls back to TCP only for apps/browsers that honor the
+  system proxy, and SMHNR/DNS leak controls are admin policy, outside
+  HookIP's zero-admin scope.
+- **Tooltip geometry gate no longer trusts a desktop cursor that cannot
+  move.** The geometry test now detects when another app holds the
+  pointer (SetCursorPos succeeds but the cursor stays put) and bypasses
+  only the hover-hit precondition for that measurement; the hover guard
+  keeps its own checks.
+- **Update download fail-closed checksum fix.** An empty or malformed cached
+  digest (`_update_sha_pre = ""`) used to pass the `is not None` check,
+  skipping the release-notes and download-time re-probe sources AND the final
+  hash comparison, so the download could be installed unverified. Only a
+  real 64-hex digest is accepted now, and a rejected/blank value falls
+  through to the next source or refuses the download. Regression check in
+  `tests/test_update.py`.
+- **Frozen native DLL dependency search hardened.** `hookip/rustcore.py` and
+  `hookip/native.py` register the PyInstaller extraction root and the
+  process directory with `os.add_dll_directory` (handles kept open for the
+  process) so `HookIPCore.dll` / `HookIPNative.dll` in `_MEIPASS\assets`
+  resolve `VCRUNTIME140.dll` and the CRT DLLs in `_MEIPASS` explicitly
+  instead of relying on the bootloader's DLL directory.
+- **`--native-check` reports both shipped helper DLLs.** The launcher line
+  now names the Rust core state (`core rust` or `core unavailable: ...`)
+  beside the parser helper's verdict, so a release smoke test proves both
+  `HookIPNative.dll` and `HookIPCore.dll` extracted and loaded.
+- **Fixed stale helper load error.** `hookip/native.py` kept a failed
+  earlier candidate's message as `load_error()` after a later candidate
+  loaded successfully; a successful load now clears it.
+- **Fixed misleading update log line.** The "github.com could not be
+  reached directly ... one-click download is disabled" warning no longer
+  appears for a normal API release that simply carries no usable
+  exe+checksum pair (handled by its own truthful message); it is limited to
+  a relay-named version with no derivable checksum.
+- **Removed stray nested cargo build tree** (`native/hookip_core/native/...`,
+  388 files / ~54 MB) and ignored that path in `.gitignore`.
+- **Post-publish live checker survived a GitHub API 403 and stopped false
+  passes.** When run with the Python engine (`HOOKIP_UPDATE_NATIVE=0`),
+  `tests/check_update_live.py` fetched only `api.github.com` and exited 2 on
+  the unauthenticated 60 req/h rate limit. It now follows the app worker's
+  fallback order (github.com `releases/latest` redirect, then the public
+  relays). It no longer fabricates a derived `.sha256` URL: a missing
+  checksum asset fails, fallback URLs are probed for real reachability, the
+  `.sha256` body must contain a valid 64-hex digest, `--expect-tag` must
+  equal the local published version, and only `verdict: update` passes.
+  Mocked regression coverage lives in `tests/test_release_guards.py`.
+- **Update download guards fail closed.** A frozen download now refuses when
+  the PE FileVersion is missing/unreadable, does not match the release tag,
+  the expected tag is missing, or the PE architecture is unreadable or
+  different from this machine; the old size/empty-value skips could have let a
+  corrupt or mislabelled asset through. A test-only bypass seam keeps the
+  tiny fake-payload tests isolated; functional coverage is in
+  `tests/test_release_guards.py`.
+- **Aero theme checks** (`tests/test_aero_theme.py`, 75 checks): palette
+  hex/Tk validity, >= 4.5:1 contrast for every ink/surface pair, white text
+  across the glossy saturated button faces (normal and hover), generated
+  logo/ICO/button-sheet dimensions and byte parity with the runtime
+  renderer, fully opaque square button faces, header-without-inset-band
+  wiring, removal of the old dark literals, and real Tk skinning
+  (footprint, hover/press/disabled states, text re-measure, compact header
+  faces, amber Starting face).
+- Battery: **7,235 checks in 84 suites** (run twice), types 9/9.
+
+---
+
 ## v1.3.3 highlights
 
 - **The native helper is built from Rust.** `native/hookip_native` is a
   zero-dependency cdylib crate (parser, the four planners, split copy, load
   mirror, frame shader, warm shade ring, spark frame, layout columns,
   self-test). The C++ file is kept as the reference implementation and the
-  C++ suite drives the shipped Rust DLL across the same C ABI (24 exports).
+  C++ suite drives the shipped Rust DLL across the same C ABI (39 exports).
   `tests/test_native_helpers.py` pins every export list in sync: the Rust and
   C++ sources, `native._API_MAP`, the build script's `.def` loop and the
-  `dumpbin` manifest check (all 24 symbols).
+  `dumpbin` manifest check (all 39 symbols).
 - **Per-strategy handler routing with a Python fallback.** `hookip/nativeinfo.py`
   and `hookip/nativehandlers.py` route each strategy (`smart`, `chunk`, `random`,
   `coarse`) to its native or Python handler, validate every native plan for

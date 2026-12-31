@@ -1,7 +1,11 @@
 """Native FRAME SHADER: pre-redraw (shade table) and redraw (one shade).
 
-This suite is C++-ONLY: it drives the exports of HookIPNative.dll directly
-(through a private ctypes binding, so a real App never has to own the DLL)
+This suite drives the shader exports of BOTH native builds directly through
+private ctypes bindings (so a real App never has to own the DLL):
+
+  * HookIPNative.dll    - the shipped Rust helper;
+  * HookIPNativeCpp.dll - the C++ reference built from the same header;
+
 and proves the three things the GUI animation depends on:
 
   PRE-REDRAW  hookip_shades_fill / hookip_shades_pack answer the WHOLE table
@@ -12,8 +16,10 @@ and proves the three things the GUI animation depends on:
               hookip.native._shade_py, so a source run and a packaged run
               cannot animate different colours.
 
-When the DLL is missing the suite prints a visible SKIP for the native half
-(the Python fallback is still exercised, so the fallback cannot rot).
+The C++ reference is checked for the same table, frame, packed, refusal,
+warm-table and tier answers. When a DLL is missing the suite prints a visible
+SKIP for that native half (the Python fallback is still exercised, so the
+fallback cannot rot).
 """
 import ctypes
 import os
@@ -183,6 +189,109 @@ _big = (ctypes.c_uint32 * 64)()
 check("refusal: steps above the documented maximum clamp to 64",
       int(dll.hookip_shades_fill(FROM, TO, 1000, _big)) == 64, "")
 
+# ---- C++ REFERENCE: the same shader contract on hookip_native.cpp -------
+# The C++ reference exports the identical ABI; every functional check above
+# is repeated on its DLL so a regression that lands on only one build (or a
+# C++-only wiring bug) fails here instead of hiding behind the shipped Rust
+# helper. Missing reference DLL is a visible SKIP, never a pass.
+_CPP = os.path.join(ROOT, "native", "build", "HookIPNativeCpp.dll")
+if not os.path.isfile(_CPP):
+    print("SKIP native cpp shader: HookIPNativeCpp.dll not built "
+          "(run packaging\\build_native.bat)", flush=True)
+else:
+    _cpp_dll = _bind(_CPP)
+    check("cpp: the reference DLL self-test includes the frame shader",
+          int(_cpp_dll.hookip_selftest()) == 0, _cpp_dll.hookip_selftest())
+
+    def cpp_shades(a, b, n):
+        buf = (ctypes.c_uint32 * n)()
+        return (int(_cpp_dll.hookip_shades_fill(a, b, n, buf)),
+                [int(buf[i]) for i in range(n)])
+
+    _got, _ctable = cpp_shades(FROM, TO, STEPS)
+    check("cpp: one call returns the whole 6-step table",
+          _got == STEPS and _ctable[0] == FROM and _ctable[-1] == TO
+          and len(set(_ctable)) == 5, _got)
+    check("cpp: no step wastes a frame before the last",
+          all(_ctable[i] != _ctable[i - 1] for i in range(1, STEPS - 1)), "")
+    check("cpp: every 6-step entry matches the shipped Rust table",
+          _ctable == table, f"{_ctable} vs {table}")
+    _cbad = 0
+    for k in range(STEPS):
+        t = k / float(STEPS - 1)
+        if int(_cpp_dll.hookip_shade_at(FROM, TO, t)) != _ctable[k]:
+            _cbad += 1
+    check("cpp: every frame equals its table entry", _cbad == 0, _cbad)
+
+    _cbad = 0
+    _ccmp = 0
+    for a, b in _pairs:
+        for steps in (2, 3, 4, 5, 6, 7, 12, 33, 64):
+            _, cn = cpp_shades(a, b, steps)
+            py = [native._shade_py(a, b, k / float(steps - 1))
+                  for k in range(steps)]
+            _ccmp += 1
+            if cn != py:
+                _cbad += 1
+    check(f"cpp: {_ccmp} tables are byte-identical to the Python path",
+          _cbad == 0, f"{_cbad} mismatched")
+    _cbad = 0
+    for i in range(0, 201):
+        t = i / 200.0
+        for a, b in _pairs:
+            if int(_cpp_dll.hookip_shade_at(a, b, t)) != native._shade_py(a, b, t):
+                _cbad += 1
+    check("cpp: 804 single-frame shades match the Python path",
+          _cbad == 0, f"{_cbad} mismatched")
+
+    _cpk = (ctypes.c_ubyte * (STEPS * 3))()
+    _cn = int(_cpp_dll.hookip_shades_pack(FROM, TO, STEPS, _cpk, STEPS * 3))
+    _cpk_ok = (_cn == STEPS
+               and all(((_cpk[k * 3] << 16) | (_cpk[k * 3 + 1] << 8)
+                        | _cpk[k * 3 + 2]) == _ctable[k]
+                       for k in range(STEPS)))
+    check("cpp: packed R,G,B triples equal the word table", _cpk_ok, _cn)
+    check("cpp: a buffer one byte short is refused",
+          int(_cpp_dll.hookip_shades_pack(FROM, TO, STEPS, _cpk,
+                                      STEPS * 3 - 1)) == 0, "")
+    check("cpp: null tables, null buffers and step clamps behave like Rust",
+          int(_cpp_dll.hookip_shades_fill(FROM, TO, STEPS, None)) == 0
+          and int(_cpp_dll.hookip_shades_pack(FROM, TO, STEPS, None, 64)) == 0
+          and int(_cpp_dll.hookip_shades_fill(
+              FROM, TO, 0, (ctypes.c_uint32 * 2)())) == 2
+          and int(_cpp_dll.hookip_shades_fill(
+              FROM, TO, 1000, (ctypes.c_uint32 * 64)())) == 64, "")
+
+    # WARM TABLE on the C++ reference: same cold sentinel, same lookups.
+    _cpp_dll.hookip_shade_warm.argtypes = [ctypes.c_uint32] * 3
+    _cpp_dll.hookip_shade_warm.restype = ctypes.c_int
+    _cpp_dll.hookip_shade_lookup.argtypes = [ctypes.c_uint32] * 3 + [
+        ctypes.c_int, ctypes.c_uint32]
+    _cpp_dll.hookip_shade_lookup.restype = ctypes.c_uint32
+    _cpp_dll.hookip_shade_clear.argtypes = []
+    _cpp_dll.hookip_shade_clear.restype = None
+    _cpp_dll.hookip_shade_steps_tier.argtypes = [ctypes.c_int, ctypes.c_uint32]
+    _cpp_dll.hookip_shade_steps_tier.restype = ctypes.c_int
+    _cpp_dll.hookip_shade_clear()
+    _cold = int(_cpp_dll.hookip_shade_lookup(FROM, TO, STEPS, 0, 2))
+    _warm_rc = int(_cpp_dll.hookip_shade_warm(FROM, TO, STEPS))
+    _cwarm = [int(_cpp_dll.hookip_shade_lookup(FROM, TO, STEPS, 0, k))
+              for k in range(STEPS)]
+    _cfrac = int(_cpp_dll.hookip_shade_lookup(FROM, TO, STEPS, 1, 32768))
+    check("cpp warm: cold sentinel, warm build and every lookup match Python",
+          _cold == 0xFFFFFFFF and _warm_rc == STEPS
+          and _cwarm == [native._shade_py(FROM, TO, k / float(STEPS - 1))
+                         for k in range(STEPS)]
+          and _cfrac == native._shade_py(FROM, TO, 32768 / 65535.0)
+          and int(_cpp_dll.hookip_shade_lookup(FROM, TO, STEPS, 9, 0))
+          == 0xFFFFFFFF,
+          f"cold={_cold:#x} warm={_warm_rc}")
+    _ctiers = [int(_cpp_dll.hookip_shade_steps_tier(lvl, STEPS))
+               for lvl in (0, 1, 2)]
+    check("cpp tier: the helper answers the same ladder as the Python rule",
+          _ctiers == [3, STEPS, STEPS], str(_ctiers))
+    _cpp_dll.hookip_shade_clear()
+
 # ---- SPEED: one native call vs the same table in Python ---------------
 # The bloom built its table in Python before: `steps` curve evaluations,
 # each parsing two colour strings and formatting the result. One C++ call
@@ -216,8 +325,8 @@ _bloom_src = _bloom_src[:(_bloom_src.find("\n    def ", 1) + 1)]
 check("app: the bloom's table is sized by the startup warm-up",
       "_bloom_steps" in _bloom_src and "_bloom_ms_for(" in _src,
       "the tier's step count must reach the entrance and its deadline")
-check("app: the graph baseline is the plain colour it always was",
-      'fill="#1f2633"' in _src,
+check("app: the graph baseline is the plain Aero colour token",
+      'fill=SPARK_BASE' in _src,
       "a graph gradient silently changed the picture once")
 check("app: the bloom's table is built by ONE shades() call",
       "_nativeparser.shades(" in _src and "_nativeparser.shade_lookup(" not in _src,
@@ -240,13 +349,32 @@ if native.shade_warm(FROM, TO, STEPS) is not None:
           _warm_tab == [native._shade_py(FROM, TO, k / float(STEPS - 1))
                         for k in range(STEPS)],
           ["#%06x" % (v or 0) for v in _warm_tab])
-    # A lookup must be no slower than a fresh table (it is a cache read).
+    # A lookup must be cheaper than building the Python table (it is a cache
+    # read). Compared against a fresh _shade_py table per iteration rather
+    # than an arbitrary absolute threshold.
     _t0 = time.perf_counter()
     for _i in range(20000):
         native.shade_lookup(FROM, TO, STEPS, 2)
     _lookup_us = (time.perf_counter() - _t0) * 1e6 / 20000.0
-    check(f"warm: a lookup ({_lookup_us:.2f} us) is under a frame",
-          _lookup_us < 200.0, f"{_lookup_us:.2f} us")
+    _t_py0 = time.perf_counter()
+    for _i in range(2000):
+        _fresh = [native._shade_py(FROM, TO, k / float(STEPS - 1))
+                  for k in range(STEPS)]
+        _ = _fresh[2]
+    _fresh_us = (time.perf_counter() - _t_py0) * 1e6 / 2000.0
+    check(f"warm: a lookup ({_lookup_us:.2f} us) beats building the table "
+          f"({_fresh_us:.2f} us)",
+          _lookup_us < _fresh_us,
+          f"{_lookup_us:.2f} vs {_fresh_us:.2f} us")
+    # a huge index used to wrap at c_uint32 and return the FIRST shade
+    _last_shade = native.shade_lookup(FROM, TO, STEPS, STEPS - 1)
+    check("warm: huge indices clamp to the last shade",
+          native.shade_lookup(FROM, TO, STEPS, 2 ** 32) == _last_shade
+          and native.shade_lookup(FROM, TO, STEPS, 2 ** 40) == _last_shade,
+          f"{native.shade_lookup(FROM, TO, STEPS, 2 ** 32)!r} "
+          f"{_last_shade!r}")
+    check("warm: a bad colour/steps argument returns None (docstring contract)",
+          native.shade_lookup(-1, TO, STEPS, 0) is None, "")
     # FRACTION mode agrees with the formula at the same weight.
     _mid = native.shade_lookup(FROM, TO, STEPS, 32768, fraction=True)
     check("warm: a fraction lookup is the table's own curve",
@@ -277,7 +405,7 @@ if native.shade_warm(FROM, TO, STEPS) is not None:
         # paid) peaks at the design size, so the strong rung must not be
         # bigger than the design's own step count.
         check("tier: the strong rung is not bigger than the design size",
-              int(_tiers[2] or 0) <= STEPS + 1, _ti)
+              int(_tiers[2] or 0) <= STEPS, _ti)
 else:
     print("SKIP warm: native.shade_warm unavailable", flush=True)
 
@@ -293,8 +421,12 @@ check("graph: the native band equals the Python band", _band == _py_band,
       f"{_band} vs {_py_band}")
 
 _src_app = open(os.path.join(ROOT, "hookip", "app.py"), encoding="utf-8").read()
-check("graph: the graph keeps the baseline colour it had",
-      '"#1f2633"' in _src_app, "the visible baseline must not change")
+_theme_src = open(os.path.join(ROOT, "hookip", "theme.py"),
+                  encoding="utf-8").read()
+check("graph: the graph keeps the plain baseline colour token",
+      "fill=SPARK_BASE" in _src_app
+      and 'SPARK_BASE = "#c8dbee"' in _theme_src,
+      "the visible baseline must stay a plain, non-gradient colour")
 check("graph: the graph does NOT draw a shade gradient",
       "_spark_bands" not in _src_app and "spark_band(" not in _src_app,
       "the graph never had a gradient; one was added by mistake once")
@@ -487,6 +619,12 @@ if os.path.isfile(_cpp_path) and os.path.isfile(_rs_path):
                     _bad.append((_lvl, _base, _nat, _py))
         check("parity: the helper and its Python fallback agree on every tier",
               not _bad, _bad[:6])
+        check("parity: huge tier levels clamp like the fallback",
+              native.shade_steps_tier(2 ** 40, 6)
+              == native.shade_steps_tier(2, 6)
+              and native.shade_steps_tier(2 ** 63, 6)
+              == native.shade_steps_tier(2, 6),
+              f"{native.shade_steps_tier(2 ** 40, 6)}")
 else:
     print("SKIP parity: one of the two shader sources is missing", flush=True)
 

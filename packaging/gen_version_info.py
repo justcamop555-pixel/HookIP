@@ -35,7 +35,21 @@ def main() -> int:
     # up to FOUR numeric components (v1.2.20.150): a 3-part-only
     # stamp would put 1.2.20.0 in the exe resource while the live
     # version said 1.2.20.150 - the exact stale drift this prevents.
-    parts = [int(p) for p in __version__.split(".")[:4]]
+    # SUFFIXES ARE NOT PART OF THE QUAD: a dev/test version such as
+    # "1.4.0-dev" or "1.4.0+build.7" used to make int() raise ValueError,
+    # aborting the build with a traceback. Take the numeric core before
+    # any '-' or '+' suffix; fail with a clear message if there is none.
+    _core = str(__version__).strip().split("+", 1)[0].split("-", 1)[0]
+    parts = []
+    for _p in _core.split(".")[:4]:
+        _m = re.match(r"\d+", _p.strip())
+        if not _m:
+            break
+        parts.append(int(_m.group(0)))
+    if not parts:
+        print(f"version has no numeric component: {__version__!r}",
+              file=sys.stderr)
+        return 1
     while len(parts) < 3:
         parts.append(0)
     while len(parts) < 4:

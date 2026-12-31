@@ -1,0 +1,13 @@
+[package]
+name = "hookip_core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "hookip_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+panic = "abort"

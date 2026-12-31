@@ -37,9 +37,9 @@ APP_DIR_ENV = "HOOKIP_FAQ"       # a test/diagnostic can point at a copy
 # in the band colour anyway: light-on-navy reads as one heavy block that
 # looks like a different widget. Set as a text MARK so the marked span is
 # re-painted over the band, the colour is the app's soft teal.
+from .theme import SELECT_BG as SEL_BG, SELECT_FG as SEL_FG
+
 SEL_TAG = "sel"
-SEL_BG = "#33604f"
-SEL_FG = "#eaf4ee"
 
 
 def mark_selection(widget):
@@ -111,7 +111,8 @@ def faq_candidates():
     if env:
         out.append(env)
     try:
-        out.extend(_portable_dirs()[:2])
+        for folder in _portable_dirs()[:2]:
+            out.append(os.path.join(folder, "FAQ.txt"))
     except Exception:            # noqa: BLE001 - a path probe, not logic
         pass
     meipass = getattr(sys, "_MEIPASS", None)
@@ -178,30 +179,48 @@ def _is_rule(line):
     return len(s) >= 8 and set(s) == {"="}
 
 
+def _parse_py(text):
+    entries = []
+    pending = ""            # unindented text that is not part of an answer
+    answer_open = False     # a question asked and no blank/rule line yet
+    for raw in str(text or "").splitlines():
+        line = raw.rstrip()
+        if not line.strip() or _is_rule(line):
+            pending = ""            # a rule/blank line ends any stray text
+            answer_open = False     # and closes the current answer
+            continue
+        stripped = line.strip()
+        if line[:1] in (" ", "\t"):
+            if entries and not pending and answer_open:
+                entries[-1][1].append(stripped)
+            continue
+        pending = stripped if not pending else pending + " " + stripped
+        answer_open = False
+        if pending.endswith("?"):
+            entries.append((pending, []))
+            pending = ""            # closed: the answer lines may follow
+            answer_open = True
+    return [(q, a) for q, a in entries if a]
+
+
 def parse(text):
     """[(question, [answer lines])] - the order of the file, never sorted.
 
     Rule lines (=== banners) are dropped: they frame the file, they are
     not content a reader needs in a window. A question that WRAPS over
     several unindented lines (an editor hard-wrapping a long one) is
-    joined back into one question instead of being lost."""
-    entries = []
-    pending = ""            # unindented text that is not part of an answer
-    for raw in str(text or "").splitlines():
-        line = raw.rstrip()
-        if not line.strip() or _is_rule(line):
-            pending = ""            # a rule/blank line ends any stray text
-            continue
-        stripped = line.strip()
-        if line[:1] in (" ", "\t"):
-            if entries and not pending:
-                entries[-1][1].append(stripped)
-            continue
-        pending = stripped if not pending else pending + " " + stripped
-        if pending.endswith("?"):
-            entries.append((pending, []))
-            pending = ""            # closed: the answer lines may follow
-    return [(q, a) for q, a in entries if a]
+    joined back into one question instead of being lost.
+    Rust serves the parser when available; the Python implementation stays
+    as the permanent fallback."""
+    try:
+        from . import rustcore
+        if rustcore.available():
+            got = rustcore.faq_parse(str(text or ""))
+            if isinstance(got, list):
+                return got
+    except Exception:      # noqa: BLE001 - Rust core is optional
+        pass
+    return _parse_py(text)
 
 
 def entries(path=None):
@@ -234,7 +253,8 @@ def blocks(items):
     out = []
     start = 1
     for question, answer in items or ():
-        end = start + 1 + len(answer or ())
+        # question + answers + the trailing separator blank line
+        end = start + 1 + len(answer or ()) + 1
         out.append((start, end - 1, question, list(answer)))
         start = end
     return out

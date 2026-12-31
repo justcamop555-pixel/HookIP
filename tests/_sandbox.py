@@ -34,8 +34,8 @@ def stub_update_check():
     if getattr(appmod.App.check_updates, "_hookip_test_stub", False):
         return
 
-    def _no_check(self, manual=False):
-        return None
+    def _no_check(self, manual=False) -> bool:
+        return False
 
     _no_check._hookip_test_stub = True      # type: ignore[attr-defined]
     appmod.App.check_updates = _no_check

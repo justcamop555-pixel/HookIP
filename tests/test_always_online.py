@@ -33,6 +33,7 @@ BUG 6  The restore path asked only about cfg.port when deciding whether
        after Stop, and `ProxyEnable` stayed 1 => "restore did not bring
        the internet back".
 """
+import inspect
 import os
 import sys
 import tempfile
@@ -654,6 +655,181 @@ def test_a_link_change_expedites_the_queue():
           hasattr(diagupload.DiagSender, "expedite"))
 
 
+def test_status_bar_detection_conflicts_and_layout():
+    """Status-bar states may not contradict each other or freeze."""
+    App = appmod.App
+
+    class _Lbl:
+        def __init__(self, x=0, w=0, mapped=True):
+            self._x, self._w, self._m = x, w, mapped
+            self.text = ""
+            self.fg = ""
+
+        def winfo_x(self):
+            return self._x
+
+        def winfo_width(self):
+            return self._w
+
+        def winfo_ismapped(self):
+            return self._m
+
+        def cget(self, key):
+            return self.text if key == "text" else "TkDefaultFont"
+
+        def configure(self, **kw):
+            if "text" in kw:
+                self.text = str(kw["text"])
+            if "fg" in kw:
+                self.fg = kw["fg"]
+
+    def state_stub(listening=True, starting=False, running=False,
+                   bypass=False, eligible=True, upstream=""):
+        a: Any = object.__new__(App)
+        for _k, _v in (("cfg", types.SimpleNamespace(
+                            port=8890, upstream_proxy=upstream)),
+                       ("_live_port", None), ("_link_kind", "Wi-Fi"),
+                       ("running", running), ("_starting", starting),
+                       ("_bypass_state", bypass),
+                       ("_bypass_eligible", eligible),
+                       ("proxy", types.SimpleNamespace(running=listening)),
+                       ("statusbar", _Lbl(0, 900)),
+                       ("proxy_stat", _Lbl(14, 120)),
+                       ("err_stat", _Lbl(780, 39)),
+                       ("warn_stat", _Lbl(700, 59)),
+                       ("traffic_stat", _Lbl(0, 0, mapped=False)),
+                       ("_closing", None)):
+            setattr(a, _k, _v)
+        return a
+
+    _saved_px = App._status_px
+    setattr(App, "_status_px", staticmethod(
+        lambda _app, text: 7 * len(text or "")))
+    try:
+        # A BYPASSED LISTENER IS NOT A HEALTHY "● Proxy: on": the pill says
+        # "bypassed" in amber, so the bar must not stay green "on".
+        b = state_stub(bypass=True)
+        bt, bc = App.__dict__["_status_state_text"](b)
+        check("status bar: a bypassed proxy says 'bypassed', not green on",
+              "bypassed" in bt and bc == appmod.WARN and "Wi-Fi" in bt,
+              f"{bt!r} {bc!r}")
+        b2 = state_stub(bypass=True, eligible=False)
+        b2t, _b2c = App.__dict__["_status_state_text"](b2)
+        check("status bar: an ineligible session never claims bypassed",
+              "bypassed" not in b2t, b2t)
+        # STARTING OUTRANKS A LISTENER THAT STAGE 2 ALREADY BOUND
+        st = state_stub(listening=True, starting=True)
+        stt, stc = App.__dict__["_status_state_text"](st)
+        check("status bar: starting is shown even once the listener is up",
+              "starting" in stt and stc == appmod.WARN, f"{stt!r} {stc!r}")
+        # THE HEADER PILL: Starting must not read "Stopped"
+        pill_app: Any = object.__new__(App)
+        setattr(pill_app, "running", False)
+        setattr(pill_app, "_starting", True)
+        check("pill: Starting while running is still False says Starting",
+              App._pill_text(pill_app) == "● Starting…",
+              App._pill_text(pill_app))
+        setattr(pill_app, "_starting", False)
+        check("pill: no latch and no running still says Stopped",
+              App._pill_text(pill_app) == "● Stopped", App._pill_text(pill_app))
+        # A MAXIMIZED WINDOW IS VISIBLE: Tk state() == "zoomed"
+        for st_name, viewable, want in (("zoomed", 1, True),
+                                        ("normal", 1, True),
+                                        ("iconic", 0, False),
+                                        ("withdrawn", 0, False)):
+            v: Any = object.__new__(App)
+            setattr(v, "root", types.SimpleNamespace(
+                state=lambda _s=st_name: _s,
+                winfo_viewable=lambda _v=viewable: _v))
+            check(f"status bar: state {st_name!r} visible={want}",
+                  App._status_visible(v) is want, str(App._status_visible(v)))
+        # A STATE CHANGE IS NEVER DROPPED BY THE 0.25 s BURST COALESCE
+        calls = []
+        r: Any = object.__new__(App)
+        for _k, _v in (("_statusbar_tick", lambda: calls.append(1)),
+                       ("_starting", True), ("running", False),
+                       ("_bypass_state", False), ("_closing", None),
+                       ("proxy", types.SimpleNamespace(running=False))):
+            setattr(r, _k, _v)
+        App._status_refresh_now(r)
+        App._status_refresh_now(r)            # same state inside 250 ms
+        check("status bar: identical inline refresh inside 250 ms coalesces",
+              len(calls) == 1, str(len(calls)))
+        setattr(r, "running", True)
+        setattr(r, "proxy", types.SimpleNamespace(running=True))
+        App._status_refresh_now(r)            # state changed
+        check("status bar: a state change refreshes even inside 250 ms",
+              len(calls) == 2, str(len(calls)))
+        # THE TRAFFIC SEGMENT IS RESERVED IN THE PROXY'S ROOM (a long proxy
+        # suffix must not squeeze/clip the traffic label)
+        q: Any = object.__new__(App)
+        for _k, _v in (("statusbar", _Lbl(0, 900)),
+                       ("proxy_stat", _Lbl(14, 120)),
+                       ("err_stat", _Lbl(780, 39)),
+                       ("warn_stat", _Lbl(700, 59)),
+                       ("traffic_stat", _Lbl(0, 300, mapped=True)),
+                       ("root", types.SimpleNamespace(
+                           winfo_width=lambda: 900))):
+            setattr(q, _k, _v)
+        room_with = App._status_room(q)
+        check("status bar: the traffic segment reduces the proxy room",
+              room_with == 700 - 14 - appmod._STATUS_GAP_PX - (300
+                  + appmod._STATUS_TRAFFIC_PADX),
+              str(room_with))
+        setattr(q, "traffic_stat", _Lbl(0, 0, mapped=False))
+        room_without = App._status_room(q)
+        check("status bar: a hidden traffic segment reserves nothing",
+              room_without == 700 - 14 - appmod._STATUS_GAP_PX,
+              str(room_without))
+        # UPSTREAM IPv6 IS BRACKETED (never "::1:3128")
+        up: Any = object.__new__(App)
+        setattr(up, "cfg", types.SimpleNamespace(upstream_proxy="[::1]:3128"))
+        check("status bar: an IPv6 upstream prints bracketed host:port",
+              App._status_upstream_label(up) == "[::1]:3128",
+              App._status_upstream_label(up))
+        # A FAILED LINK PROBE POSTS Unknown (never leaves the old link named)
+        class _Q:
+            def __init__(self):
+                self.items = []
+
+            def put(self, item):
+                self.items.append(item)
+        w: Any = object.__new__(App)
+        _wq = _Q()
+        setattr(w, "_ui_queue", _wq)
+        setattr(w, "_link_probe_busy", True)
+        from hookip import netif as _netif
+        _orig = _netif.active_link
+        _netif.active_link = lambda: (_ for _ in ()).throw(
+            RuntimeError("adapter table unreadable"))
+        try:
+            App._link_probe_worker(w)
+        finally:
+            _netif.active_link = _orig
+        check("status bar: a failed link probe posts Unknown",
+              _wq.items == [("link", ("Unknown", ""))], str(_wq.items))
+        check("status bar: a failed link probe clears its busy latch",
+              w._link_probe_busy is False, str(w._link_probe_busy))
+        # A NETWORK CHANGE RE-PROBES THE LINK WITHOUT WAITING 15 s
+        n: Any = object.__new__(App)
+        setattr(n, "_link_probe_at", 123.0)
+        setattr(n, "proxy", None)
+        setattr(n, "running", False)
+        setattr(n, "cfg", types.SimpleNamespace(strat_memory={}))
+        setattr(n, "log", types.SimpleNamespace(
+            debug=lambda *a, **k: None, ok=lambda *a, **k: None,
+            info=lambda *a, **k: None))
+        App._apply_network_change(n)
+        check("status bar: a network change clears the link-probe stamp",
+              n._link_probe_at is None, str(n._link_probe_at))
+        check("netif: adapter-table calls are serialized (shared buffer)",
+              hasattr(_netif, "_LOCK")
+              and "with _LOCK" in inspect.getsource(_netif._adapters),
+              "")
+    finally:
+        setattr(App, "_status_px", _saved_px)
+
+
 def main():
     test_offline_sentence_is_not_a_catch_all()
     test_transient_failures_do_not_mute_the_session()
@@ -661,6 +837,7 @@ def main():
     test_status_bar_names_the_link()
     test_status_bar_combines_and_fits()
     test_status_bar_reports_real_state()
+    test_status_bar_detection_conflicts_and_layout()
     test_header_buttons_are_never_clipped()
     test_header_detection_survives_resize()
     test_settings_layout_switches_at_the_measured_point()

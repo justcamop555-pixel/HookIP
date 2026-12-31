@@ -107,13 +107,18 @@ told = []
 import hookip.notify as _n
 _real_notify = _n.notify
 try:
-    _n.notify = lambda *a, **k: (told.append(a), True)[1]
+    def _cap_notify(*a, **k):
+        told.append((a, k))
+        return True
+    _n.notify = _cap_notify
     b.status()
     b.status()
     b.status()
     check("a blocked sender notifies the user", len(told) == 1, str(len(told)))
-    title = told[0][0] if told else ""
-    msg = told[0][1] if told else ""
+    _t_args = told[0][0] if told else ()
+    _t_kw = told[0][1] if told else {}
+    title = _t_args[0] if _t_args else ""
+    msg = _t_args[1] if len(_t_args) > 1 else ""
     check("the toast says reports cannot be sent",
           "cannot be sent" in title.lower(), title)
     check("the toast promises nothing is lost", "nothing is lost" in msg.lower(),
@@ -121,8 +126,8 @@ try:
     check("the toast never echoes the server error or the key",
           "401" not in msg and "sb_" not in msg and "permission" not in msg,
           msg[:60])
-    check("the toast is silent (it is not an alarm)", told and
-          told[0][2].get("silent") is True if len(told[0]) > 2 else True, "")
+    check("the toast is silent (it is not an alarm)",
+          bool(told) and _t_kw.get("silent") is True, repr(told[:1]))
     check("the user is not told again on a later launch",
           b.cfg.diag_told_blocked is True)
 finally:

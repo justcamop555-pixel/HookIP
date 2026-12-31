@@ -1,9 +1,14 @@
 """Tests for the update checker's version comparison (offline, no Tk).
 Run: python tests/test_update.py"""
+import io
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# This legacy suite drives the pure-Python worker (mocked urllib/HTTPConnection).
+# Force that fallback so no mocked-urllib test can ever reach WinInet; the Rust
+# engine has its own parity and dispatch tests in test_update_native.py.
+os.environ["HOOKIP_UPDATE_NATIVE"] = "0"
 
 from hookip import app as appmod  # noqa: E402
 
@@ -103,7 +108,9 @@ def _newer_than_local():
     builds are never downgraded), so the test asserted behavior the app
     is not supposed to have. The fixture is derived from __version__ now.
     """
-    parts = [int(x) for x in appmod.__version__.lstrip("vV").split(".")[:3]]
+    parts = [int(x) for x in
+             appmod.__version__.lstrip("vV").split("+", 1)[0]
+             .split("-", 1)[0].split(".")[:3]]
     while len(parts) < 3:
         parts.append(0)
     a, b, c = parts
@@ -301,8 +308,16 @@ try:
     open(dest, "wb").write(b"NEW2")
     app5 = make_fake_app()
     app5._downloaded_path = dest
+    real_replace5 = appmod.os.replace
     def failing_replace(a, b):
-        raise OSError("locked")
+        # the first move (exe -> .old) succeeds, the swap of the download
+        # into place fails, so the rollback (old -> exe) must REALLY run
+        # (the old test failed EVERY replace, so exe was never moved and
+        # the "restores the exe" assertion passed vacuously)
+        if os.path.normcase(os.path.abspath(str(a))) == \
+                os.path.normcase(os.path.abspath(dest)):
+            raise OSError("locked")
+        return real_replace5(a, b)
     with _mock.patch.object(appmod.sys, "frozen", True, create=True), \
          _mock.patch.object(appmod.sys, "executable", exe), \
          _mock.patch.object(appmod.os, "replace", failing_replace), \
@@ -314,6 +329,13 @@ try:
           os.path.isfile(dest))
     check("failed swap clears the _installing guard",
           app5._installing is False)
+    check("failed swap re-enables the button for a retry",
+          app5._dl_btn.state == "normal"
+          and app5._dl_btn.text == "▶ Install now",
+          f"{app5._dl_btn.state!r} {app5._dl_btn.text!r}")
+    check("failed swap names the failure in the label",
+          "install failed" in str(app5.update_label.text),
+          str(app5.update_label.text))
 finally:
     shutil.rmtree(d, ignore_errors=True)
 check("beta tag does not beat newer stable",
@@ -357,6 +379,7 @@ def test_sha_pre_fallback_chain():
         return _io2.BytesIO(payload)
 
     with _mock.patch.object(appmod.sys, "frozen", True, create=True), \
+         _mock.patch.object(appmod, "_UPDATE_GUARD_TEST_BYPASS", True), \
          _mock.patch.object(appmod.sys, "executable", exe), \
          _mock.patch.object(_urlreq, "urlopen", fake_urlopen), \
          _mock.patch.object(_urlreq, "build_opener",
@@ -364,13 +387,62 @@ def test_sha_pre_fallback_chain():
         appmod.App._download_worker(app, 'https://github.com/r/HookIP/releases/'
                                     'download/v9.9.9/HookIP.exe')
     newexe = os.path.join(d, 'HookIP.exe.new')
-    check("pre-fetched (check-time) checksum verifies the download",
+    check("a cached checksum verifies the download when the asset is down",
           os.path.isfile(newexe) and open(newexe, 'rb').read() == payload,
           "download refused" if not os.path.isfile(newexe) else "ok")
     # the verify log names the source
-    check("checksum source logged as check-time fetch",
-          any("check-time" in m for m in got_ok), str(got_ok))
+    check("checksum source logged as a previously cached checksum",
+          any("cached checksum" in m for m in got_ok), str(got_ok))
 
+
+def test_empty_cached_checksum_cannot_bypass_verification():
+    """A blank/malformed cached digest must not count as a checksum source:
+    it used to pass `is not None`, skip the notes and download-time re-probe
+    sources AND the final hash comparison, and write the download UNVERIFIED."""
+    captured = []
+    d = tempfile.mkdtemp()
+    try:
+        app = make_fake_app()
+        app._update_body = ""
+        app._downloaded_ok = False
+        app._dl_progress = lambda *a, **k: None
+        app._ui_queue = types.SimpleNamespace(
+            put=lambda item: captured.append(item))
+        app.log = types.SimpleNamespace(
+            debug=lambda *a, **k: None, warn=lambda *a, **k: None,
+            error=lambda *a, **k: None, info=lambda *a, **k: None,
+            ok=lambda *a, **k: None)
+        app._update_asset_url = ("https://github.com/r/HookIP/releases/"
+                                 "download/v9.9.9/HookIP.exe")
+        app._update_sha_url = None
+        app._update_sha_pre = ""          # blank, NOT a checksum
+        app._pending_ver = "v9.9.9"
+        exe = os.path.join(d, 'HookIP.exe')
+        payload = b'UNVERIFIED-SHOULD-BE-REFUSED' * 20
+
+        def fake_urlopen(req, timeout=None):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.endswith(".sha256"):
+                raise OSError("checksum asset unreachable")
+            return _io2.BytesIO(payload)
+
+        with _mock.patch.object(appmod.sys, "frozen", True, create=True), \
+             _mock.patch.object(appmod.sys, "executable", exe), \
+             _mock.patch.object(_urlreq, "urlopen", fake_urlopen), \
+             _mock.patch.object(_urlreq, "build_opener",
+                                lambda *a, **k: (_ for _ in ()).throw(
+                                    OSError("x"))):
+            appmod.App._download_worker(
+                app, 'https://github.com/r/HookIP/releases/download/'
+                'v9.9.9/HookIP.exe')
+        newexe = os.path.join(d, 'HookIP.exe.new')
+        check("blank cached checksum cannot install an unverified download",
+              not os.path.isfile(newexe)
+              and any(it[0] == "dl_done" and it[1] == (False,)
+                      for it in captured),
+              f"file={os.path.isfile(newexe)} queue={captured!r}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def test_update_requests_bypass_proxy_caches():
@@ -412,9 +484,9 @@ def test_update_requests_bypass_proxy_caches():
 
 def test_worker_redirect_populates_checksum_sources():
     """API rate-limited (403) -> the releases/latest redirect still finds
-    the tag AND the tag's .sha256 asset is probed via github.com (not
-    API-rate-limited). The result must carry asset/sha_asset/sha_pre so
-    the download can never hit 'no checksum could be obtained'."""
+    the tag. The check reads NO checksum (it is a version read, one extra
+    fetch was the old violation): asset/sha_asset URLs are derived
+    locally from the tag and the .sha256 is fetched only after Download."""
     import urllib.error as _uerr
 
     class _RateLimitError(_uerr.HTTPError):
@@ -428,8 +500,11 @@ def test_worker_redirect_populates_checksum_sources():
 
     sha_line = ("ab" * 32) + "  HookIP.exe" + chr(10)
 
+    seen_urls = []
+
     def fake_urlopen(req, timeout=None):
         url = req.full_url if hasattr(req, "full_url") else str(req)
+        seen_urls.append(url)
         if "api.github.com" in url:
             raise _RateLimitError(url)
         class R:
@@ -461,10 +536,12 @@ def test_worker_redirect_populates_checksum_sources():
      _herr, sha_pre, _tls, _note) = captured[0][1]
     check("rate-limited check still resolves the tag",
           _latest == "v9.9.9" and _off is False, f"{_latest} off={_off}")
-    check("tag .sha256 probed via github.com (not API)",
-          sha_pre == "ab" * 32 and _sha_asset and _sha_asset.endswith(
+    check("check derives the .sha256 URL without fetching it",
+          sha_pre is None and _sha_asset and _sha_asset.endswith(
               "v9.9.9/HookIP.exe.sha256"),
           f"pre={str(sha_pre)[:12]}… asset={_sha_asset}")
+    check("check made no .sha256 network request",
+          not any(".sha256" in u for u in seen_urls), str(seen_urls))
     check("exe asset derived from the .sha256 asset name",
           _asset and _asset.endswith("v9.9.9/HookIP.exe"), str(_asset))
     # THE REASON MUST SURVIVE THE HOP. api.github.com raised OSError here
@@ -499,14 +576,22 @@ def test_worker_redirect_no_releases_not_a_bogus_tag():
     app = make_fake_app()
     app.UPDATE_REPO = appmod.App.UPDATE_REPO
     app._ui_queue = types.SimpleNamespace(put=lambda item: captured.append(item))
+    app._update_fetch_direct = lambda *a, **k: (_ for _ in ()).throw(
+        OSError("direct blocked"))
     with _mock.patch.object(_urlreq, "urlopen", fake_urlopen), \
          _mock.patch.object(_urlreq, "build_opener",
                             lambda *a, **k: (_ for _ in ()).throw(OSError("direct blocked"))):
         appmod.App._update_worker(app)
-    (_latest, _url, _off, _a, _s, _p, _b, _herr, _pre,
-     _tls) = captured[0][1]
+    _vals = captured[0][1] if captured else ()
+    ok10 = len(_vals) == 11
+    if ok10:
+        (_latest, _url, _off, _a, _s, _p, _b, _herr, _pre,
+         _tls, _note) = _vals
+    else:
+        _latest, _off, _a, _s = None, None, None, None
     check("no-releases redirect is NOT mistaken for a tag",
-          _latest is None and _off is True, f"latest={_latest!r} off={_off}")
+          ok10 and _latest is None and _off is True
+          and _a is None and _s is None, f"latest={_latest!r} off={_off!r}")
 
 
 # the worker-death net: the finally in _update_worker clears the flag
@@ -716,23 +801,24 @@ def test_worker_asset_sha_pairing():
 
 
 test_sha_pre_fallback_chain()
+test_empty_cached_checksum_cannot_bypass_verification()
 test_worker_redirect_populates_checksum_sources()
 test_update_requests_bypass_proxy_caches()
 test_worker_asset_sha_pairing()
 
 
-def test_worker_caches_sha_at_check_time():
-    """NORMAL API path: when the assets list DOES contain the .sha256, the
-    check now fetches it immediately (~70-byte GET) and puts it in the
-    result's sha_pre. The old code only filled sha_pre on the
-    rate-limited/offline fallback paths — with a working API the
-    download-time checksum had exactly ONE live source, and one
-    transient asset-CDN failure refused a good 14 MB download."""
+def test_worker_fetches_no_checksum_at_check_time():
+    """NORMAL API path: the check reads the version/asset metadata ONLY.
+    It must NOT fetch the .sha256 asset at check time (the promise: "it
+    reads a version number and nothing else" / "nothing downloads until
+    you click Download"). The download worker fetches it on click."""
     import json as _json
+    seen_urls = []
     sha_line = (("ef" * 32) + "  HookIP.exe" + chr(10)).encode()
 
     def fake_urlopen(req, timeout=None):
         url = req.full_url if hasattr(req, "full_url") else str(req)
+        seen_urls.append(url)
         if url.endswith(".sha256"):
             class S:
                 def read(self, n=-1): return sha_line
@@ -759,8 +845,14 @@ def test_worker_caches_sha_at_check_time():
                             lambda *a, **k: (_ for _ in ()).throw(OSError("x"))):
         appmod.App._update_worker(app)
     (l, u, off, a, sa, pre, b, e, sp, _tls, _nn) = captured[0][1]
-    check("normal API path caches the checksum at CHECK time",
-          sp == "ef" * 32 and a and sa, f"pre={str(sp)[:12]}…")
+    check("normal API check returns NO prefetched checksum",
+          sp is None, f"pre={str(sp)[:12]}…")
+    check("normal API check issued exactly ONE request (no .sha256 GET)",
+          len(seen_urls) == 1 and not any(".sha256" in x for x in seen_urls),
+          str(seen_urls))
+    check("normal API check still binds the asset URLs for Download",
+          a and a.endswith("/HookIP.exe") and sa and sa.endswith(
+              "/HookIP.exe.sha256"), f"{a} {sa}")
 
 
 def test_download_time_reprobe():
@@ -800,8 +892,12 @@ def test_download_time_reprobe():
                 return S()
             return _io2.BytesIO(payload)
 
-        with _mock.patch.object(appmod.sys, "frozen", True, create=True),              _mock.patch.object(appmod.sys, "executable", exe),              _mock.patch.object(_urlreq, "urlopen", fake_urlopen),              _mock.patch.object(_urlreq, "build_opener",
-                                lambda *a, **k: (_ for _ in ()).throw(OSError("x"))):
+        with _mock.patch.object(appmod.sys, "frozen", True, create=True), \
+                _mock.patch.object(appmod, "_UPDATE_GUARD_TEST_BYPASS", True), \
+                _mock.patch.object(appmod.sys, "executable", exe), \
+                _mock.patch.object(_urlreq, "urlopen", fake_urlopen), \
+                _mock.patch.object(_urlreq, "build_opener",
+                                   lambda *a, **k: (_ for _ in ()).throw(OSError("x"))):
             appmod.App._download_worker(
                 app, 'https://github.com/r/HookIP/releases/'
                 'download/v9.8.8/HookIP.exe')
@@ -815,25 +911,29 @@ def test_download_time_reprobe():
         shutil.rmtree(d, ignore_errors=True)
 
 
-test_worker_caches_sha_at_check_time()
+test_worker_fetches_no_checksum_at_check_time()
 test_download_time_reprobe()
 
 
-# ---- BACKGROUND UPDATE CHECKS: one at launch, then only on FAILURE ------
-# The old contract was "never check unless the user asks". The label text
-# nonetheless promised "will retry" / "will re-check later", and no timer
-# ever existed, so a user whose first check failed on a flaky dual-NIC
-# network sat on a stale failure forever - the reported "many users cant
-# get new update while they having good wifi and ethernet". The corrected
-# contract: ONE check at launch (so a user who never opens Settings still
-# learns about a release), and a 30-minute retry armed ONLY after a
-# failure. A successful check arms nothing - no polling, no storms.
+# ---- BACKGROUND UPDATE CHECKS: launch + 30 min while nothing is new ----
+# The README/FAQ/SETUP contract: one quiet check 6 s after launch; while
+# there is NOTHING NEW (up to date / ahead / retry after failure) the
+# check quietly repeats every 30 minutes; it STOPS after it finds a newer
+# release (the answer is known) or when the user downloads/closes. The
+# old code re-armed from the tick unconditionally, so it polled forever
+# even after offering a release; the result now owns the decision.
 _src = open(os.path.join(os.path.dirname(os.path.dirname(
     os.path.abspath(__file__))), "hookip", "app.py"), encoding="utf-8").read()
 check("launch arms exactly one automatic check",
       _src.count("self.root.after(6000, self._update_recheck_tick)") == 1, "")
 check("the recheck interval is 30 min, not a poll",
       "_UPDATE_RECHECK_MS = 30 * 60 * 1000" in _src, "")
+_tick_src = appmod.App._update_recheck_tick.__doc__ or ""
+check("a started check does not blindly re-arm the 30-minute timer",
+      "_schedule_update_recheck()" in _src[
+          _src.index("def _update_recheck_tick"):_src.index(
+              "def _cancel_update_recheck")],
+      "")
 
 _q2 = []
 _app2 = make_fake_app()
@@ -851,18 +951,75 @@ appmod.App._update_result(_app2, None, None, offline=True, http_error=None)
 check("an OFFLINE check arms the retry too",
       _q2 == [("default", appmod.App._UPDATE_RECHECK_MS)],
       str(_q2))
+
+# up to date / nothing new -> quietly repeat every 30 minutes
 _q2.clear()
-_app2b = make_fake_app()
-_app2b._schedule_update_recheck = lambda ms: _q2.append(ms)
-_app2b._ver_tuple = lambda s: appmod.App._ver_tuple(s)
-_app2b._update_toasted = set()
-_app2b._cancel_update_recheck = lambda: _q2.append("cancel")
-appmod.App._update_result(
-    _app2b, "v1.2.1", "https://github.com/r/HookIP/releases/tag/v1.2.1",
-    offline=False, http_error=None,
-    asset=None, sha_asset=None, prerelease=False, body="notes")
-check("a SUCCESSFUL check arms no retry and cancels any pending one",
+_app_cur = make_fake_app()
+_app_cur._schedule_update_recheck = lambda ms=None: _q2.append(
+    "default" if ms is None else ms)
+_app_cur._cancel_update_recheck = lambda: _q2.append("cancel")
+appmod.App._update_result(_app_cur, appmod.__version__, "u", offline=False)
+check("up-to-date check arms the next 30-minute recheck",
+      _q2 == ["cancel", "default"], str(_q2))
+
+# a newer release -> answer known, chain stops (no further polling)
+_q2.clear()
+_app_new = make_fake_app()
+_app_new._schedule_update_recheck = lambda ms=None: _q2.append(
+    "default" if ms is None else ms)
+_app_new._ver_tuple = lambda s: appmod.App._ver_tuple(s)
+_app_new._update_toasted = set()
+_app_new._cancel_update_recheck = lambda: _q2.append("cancel")
+with _mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
+    appmod.App._update_result(
+        _app_new, "v99.0.0",
+        "https://github.com/r/HookIP/releases/tag/v99.0.0",
+        offline=False, http_error=None,
+        asset="https://github.com/r/HookIP/releases/download/v99.0.0/HookIP.exe",
+        sha_asset="https://github.com/r/HookIP/releases/download/v99.0.0/HookIP.exe.sha256",
+        prerelease=False, body="notes")
+check("a NEWER release arms no retry and cancels any pending one",
       _q2 == ["cancel"], str(_q2))
+
+# tick: a check that starts leaves the timer decision to its result; a
+# check that could not start is retried on the same interval
+_tick_events = []
+_tick_app = types.SimpleNamespace(
+    _closing=None, _update_running=False, _update_recheck_aid=7,
+    check_updates=lambda manual=False: _tick_events.append(
+        ("check", manual)) or True,
+    _schedule_update_recheck=lambda *a, **k: _tick_events.append(("sched",)))
+appmod.App._update_recheck_tick(_tick_app)  # type: ignore[arg-type]
+check("tick: a started check is not re-armed by the tick",
+      _tick_events == [("check", False)], str(_tick_events))
+_tick_events.clear()
+_tick_app.check_updates = lambda manual=False: _tick_events.append(
+    ("check", manual)) or False
+appmod.App._update_recheck_tick(_tick_app)  # type: ignore[arg-type]
+check("tick: a check that could not start retries on the interval",
+      _tick_events == [("check", False), ("sched",)], str(_tick_events))
+
+# automatic failures stay quiet; only a newer release tells the user
+_quiet = make_fake_app()
+_quiet_alerts = []
+_quiet._alert_local_block = lambda note: _quiet_alerts.append(note)
+_quiet._update_manual = False
+appmod.App._update_result(
+    _quiet, None, None, offline=True,
+    net_note={"kind": "app_blocked", "why": "firewall block",
+              "action": "allow it"})
+check("automatic update failure is quiet (no local-block toast)",
+      _quiet_alerts == [], str(_quiet_alerts))
+_manual = make_fake_app()
+_manual_alerts = []
+_manual._alert_local_block = lambda note: _manual_alerts.append(note)
+_manual._update_manual = True
+appmod.App._update_result(
+    _manual, None, None, offline=True,
+    net_note={"kind": "app_blocked", "why": "firewall block",
+              "action": "allow it"})
+check("manual failed check still raises the local-block alert",
+      len(_manual_alerts) == 1, str(_manual_alerts))
 
 
 # ---- STALE ASSET BINDING: a re-check that finds NO usable asset pair ----
@@ -995,16 +1152,58 @@ check("pre-release with NO download still drops the stale binding",
 _ws = " ".join(str(a) for a in (spawned[0] if spawned else []))
 check("waiter retries the launch (AV scan races clear on a fresh extract)",
       "for ($i = 1; $i -le 3; $i++)" in _ws, _ws[:200])
+# THE WINDOW IS THE ONEFILE CHILD'S, NOT THE PARENT'S: -PassThru returns
+# the PyInstaller bootloader PARENT, whose MainWindowTitle is ALWAYS empty
+# (measured on the shipped exe: parent '', child 'HookIP v1.3.3'). The
+# first waiter read only the parent's title, so the bootloader's 'Error'
+# dialog was never seen - the retry never ran and no rollback happened.
+check("waiter reads the window title of the whole process tree "
+      "(the onefile child owns the window)",
+      "Get-CimInstance Win32_Process" in _ws
+      and "ParentProcessId=$procId" in _ws
+      and "Get-Process -Id $procId" in _ws
+      and "MainWindowTitle" in _ws, _ws[:200])
 check("waiter rejects ANY non-app launch window (bootloader error, "
       "already-running dialog, SmartScreen) — HasExited alone cannot see it",
-      "($title -notlike 'HookIP v*')" in _ws
+      "$_ -notlike 'HookIP v*' -and $_ -ne 'tk'" in _ws
+      and "$bad_ticks -ge 8" in _ws
+      and "taskkill /PID $p.Id /T /F" in _ws
       and "Stop-Process" in _ws, _ws[:200])
+check("waiter accepts the app's own window title as the success signal",
+      "$_ -like 'HookIP v*'" in _ws, _ws[:200])
+check("waiter ignores Tk's default 'tk' title while the app is starting "
+      "(measured 535 ms -> 1421 ms before 'HookIP v...')",
+      "$_ -ne 'tk'" in _ws, "")
 check("waiter rolls back to HookIP.exe.old when the update cannot start",
       "Copy-Item $old $exe -Force" in _ws, _ws[:200])
 check("rollback writes the note for the next launch",
       ".rollback" in _ws and "Set-Content" in _ws, _ws[:200])
 check("the note is written only when the rollback COPY succeeded",
       "if ($copied) {" in _ws, _ws[:260])
+# A SYNTAX ERROR IN THE WAITER SCRIPT MEANS NO RELAUNCH AT ALL after an
+# update. Parse the real generated script with PowerShell's own parser
+# (parse only - the script is never executed here).
+import subprocess as _sp_w
+_d_ps = tempfile.mkdtemp(prefix="waitps_")
+try:
+    _f_ps = os.path.join(_d_ps, "waiter.ps1")
+    with open(_f_ps, "w", encoding="utf-8") as _fh:
+        _fh.write(spawned[0][-1] if spawned else "")
+    _parse = (
+        "$e=$null; [void][System.Management.Automation.Language.Parser]"
+        "::ParseFile('%s', [ref]$null, [ref]$e); "
+        "if ($e -and $e.Count -gt 0) { $e | ForEach-Object { $_.Message }; "
+        "exit 1 } else { 'SYNTAX OK' }" % _f_ps.replace("'", "''"))
+    _r_ps = _sp_w.run(["powershell", "-NoProfile", "-Command", _parse],
+                      capture_output=True, text=True, timeout=60)
+    check("waiter script is valid PowerShell (parsed, not executed)",
+          _r_ps.returncode == 0 and "SYNTAX OK" in _r_ps.stdout,
+          (_r_ps.stdout + _r_ps.stderr)[:160])
+except Exception as _exc_ps:  # noqa: BLE001 - a missing parser is a FAIL
+    check("waiter script is valid PowerShell (parsed, not executed)",
+          False, f"{type(_exc_ps).__name__}: {_exc_ps}")
+finally:
+    shutil.rmtree(_d_ps, ignore_errors=True)
 
 # _consume_update_rollback_note: report + clear, None when absent
 _d = tempfile.mkdtemp()
@@ -1018,6 +1217,20 @@ try:
     check("rollback note: text returned and the file cleared",
           _got and "update failed to start" in _got
           and not os.path.isfile(_note), str(_got))
+    # a renamed copy's waiter writes <its own name>.rollback; the reader
+    # must look for the RUNNING exe's name, not only HookIP.exe
+    _note2 = os.path.join(_d, "HookIP_renamed.exe.rollback")
+    with open(_note2, "w", encoding="utf-8") as _fh:
+        _fh.write("renamed rollback\n")
+    _got2 = appmod._consume_update_rollback_note(_d, "HookIP_renamed.exe")
+    check("rollback note: a renamed exe's note is found and cleared",
+          _got2 == "renamed rollback" and not os.path.isfile(_note2),
+          repr(_got2))
+    check("rollback note: startup passes the running exe name",
+          "_consume_update_rollback_note(\n"
+          "            os.path.dirname(os.path.abspath(sys.executable)),\n"
+          "            os.path.basename(os.path.abspath(sys.executable)))"
+          in _src, "")
 finally:
     shutil.rmtree(_d, ignore_errors=True)
 check("startup picks up the rollback note",
@@ -1352,6 +1565,40 @@ check('release resource: generator succeeds',
 check('release resource: current version stamped',
       appmod.__version__ in _rv.stdout
       and 'ProductVersion' in _rv.stdout, _rv.stdout[:200])
+# A dev/test version carries a suffix ("1.4.0-dev", "1.4.0+build.7"): the
+# generator used to call int() on the whole component and abort the build
+# with a traceback. It must parse the numeric core and pad the quad.
+import importlib.util as _ilu
+_gvi_spec = _ilu.spec_from_file_location(
+    "gen_version_info_probe",
+    os.path.join("packaging", "gen_version_info.py"))
+if _gvi_spec is None or _gvi_spec.loader is None:
+    raise RuntimeError("packaging/gen_version_info.py not found")
+_gvi = _ilu.module_from_spec(_gvi_spec)
+_gvi_spec.loader.exec_module(_gvi)
+import hookip as _hookip_pkg
+_orig_ver_pkg = _hookip_pkg.__version__
+_out_dev = os.path.join(tempfile.gettempdir(), "hookip_vi_dev_test.txt")
+_rc_dev = 99
+_dev_txt = ""
+try:
+    _hookip_pkg.__version__ = "1.4.0-dev"
+    _argv_saved = sys.argv[:]
+    sys.argv = ["gen_version_info.py", "--out", _out_dev]
+    try:
+        _rc_dev = _gvi.main()
+    finally:
+        sys.argv = _argv_saved
+    if os.path.isfile(_out_dev):
+        _dev_txt = open(_out_dev, encoding="utf-8").read()
+finally:
+    _hookip_pkg.__version__ = _orig_ver_pkg
+    try:
+        os.remove(_out_dev)
+    except OSError:
+        pass
+check("release resource: a suffixed version (-dev) builds with its numeric quad",
+      _rc_dev == 0 and "'1.4.0.0'" in _dev_txt, f"rc={_rc_dev}")
 
 
 
@@ -1401,6 +1648,28 @@ check('install.ps1: restores the caller ErrorActionPreference',
 check('install.ps1: validates its own syntax text (balanced braces)',
       _inst_text.count('{') == _inst_text.count('}'),
       f"{_inst_text.count('{')} vs {_inst_text.count('}')}")
+# NEVER write the download over the installed exe before validating it:
+# a failed download / HTML page / checksum mismatch used to DELETE the
+# user's working install. Download to .new, verify there, then swap with
+# a restore of the old exe if the swap fails.
+check('install.ps1: downloads to a .new file, never over the installed exe',
+      '$tmp = "$dest.new"' in _inst_text
+      and '-OutFile $dest ' not in _inst_text
+      and 'Get-FileHash $tmp' in _inst_text,
+      '')
+check('install.ps1: checksum is fail-closed (no unverified install)',
+      'No SHA-256 checksum could be obtained' in _inst_text
+      and 'skipping verification' not in _inst_text, '')
+check('install.ps1: swap restores the old exe when replacing fails',
+      '$old = "$dest.old"' in _inst_text
+      and 'Move-Item -LiteralPath $old -Destination $dest -Force' in _inst_text
+      and 'Move-Item -LiteralPath $tmp -Destination $dest -Force' in _inst_text,
+      '')
+check('install.ps1: checksum temp file stays out of the install folder',
+      'HookIP.exe.sha256.$PID' in _inst_text
+      and 'Join-Path $Destination "HookIP.exe.sha256"' not in _inst_text, '')
+check('install.ps1: checksum also tried via the release redirect',
+      'releases/latest/download/HookIP.exe.sha256' in _inst_text, '')
 
 # RELEASE BUILD: urllib.request imports the stdlib 'email' package;
 # excluding it produced a crash-on-check release and a stuck
@@ -1410,6 +1679,13 @@ _bat_path = os.path.join(os.path.dirname(os.path.dirname(
 _bat = open(_bat_path, encoding='utf-8', errors='replace').read()
 check('release build: does not exclude stdlib email',
       '--exclude-module email' not in _bat, '')
+# VERSION-RESOURCE FAILURE MUST NOT MOVE THE PREVIOUS EXE AWAY: the stale
+# artifact guard moves dist\<name>.exe to .prev, and a failing version
+# generator exiting after that move left dist\ with no exe at all.
+check('release build: version resource is generated before the stale move',
+      _bat.index('python packaging\\gen_version_info.py')
+      < _bat.index('move /y "dist\\%EXE_NAME%.exe" '
+                   '"dist\\%EXE_NAME%.exe.prev"'), '')
 _src_w = _inspect.getsource(appmod.App._update_worker_impl)
 check('update worker: import failure clears _update_running',
       'import json as _json' in _src_w
@@ -1497,6 +1773,18 @@ try:
           "struct.calcsize('P') == 8" in _bat, '')
     check("build: release ARCH comes from the real Python machine",
           "platform.machine()" in _bat and "PYARCH" in _bat, '')
+    check("build: packaging never auto-installs pip dependencies",
+          "pip install" in _bat and "python -m pip install" not in
+          _bat.replace("echo   python -m pip install", ""),
+          "the build must stop and print the command, not run pip")
+    _doc_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    _contrib_txt = open(os.path.join(_doc_root, "docs",
+        "CONTRIBUTING.md"), encoding="utf-8").read()
+    _setup_txt = open(os.path.join(_doc_root, "docs",
+        "SETUP.md"), encoding="utf-8").read()
+    check("docs: CONTRIBUTING and SETUP name the real 39 + 62 export counts",
+          "all 39 symbols" in _contrib_txt and "all 62" in _contrib_txt
+          and "all 39 symbols" in _setup_txt and "all 62" in _setup_txt, "")
 finally:
     import shutil
     shutil.rmtree(_pd, ignore_errors=True)
@@ -1563,6 +1851,706 @@ _readme = open(os.path.join(_ROOT, "README.md"), encoding="utf-8",
 check("docs: README says a check never downloads or installs",
       "nothing downloads until you click" in _readme
       or "never downloads and never installs" in _readme, "")
+
+# ---- the DOWNLOAD also uses the secure-DNS answer ------------------------
+# The check falls back to HookIP's DoH resolver when Windows cannot find a
+# host (reach.resolve_over_https). The download did not: on a DNS-filtered
+# network the check SUCCEEDED via DoH and the download then died with
+# gaierror - the user was told an update existed and could not get it.
+# The download's direct attempt now pins the resolved address on the
+# CONNECTION, so the URL (and with it the Host header, TLS SNI and the
+# redirect verification) still carries the real hostname.
+_dl_seen = {}
+_dl_app = make_fake_app()
+_dl_app.UPDATE_REPO = appmod.App.UPDATE_REPO
+_dl_app._update_body = ""
+_dl_app._dl_progress = lambda *a, **k: None
+_dl_app.log = types.SimpleNamespace(
+    debug=lambda *a, **k: None, warn=lambda *a, **k: None,
+    error=lambda *a, **k: None, info=lambda *a, **k: None,
+    ok=lambda *a, **k: None)
+_dl_app._pending_ver = "v9.9.9"
+
+
+class _FakeOpener:
+    def open(self, req, timeout=None):
+        _dl_seen["url"] = getattr(req, "full_url", str(req))
+        raise OSError("stop before the network")
+
+
+_HANDLER_SENTINEL = object()
+
+
+def _fake_handler(cfg=None):
+    _dl_seen["handler_cfg"] = cfg
+    return _HANDLER_SENTINEL
+
+
+def _fake_build_opener(*args, **kw):
+    # the opener must be BUILT WITH the secure handler (build_opener skips
+    # its default HTTPSHandler for an instance of that class). Adding it
+    # afterwards with add_handler APPENDS: the default handler stays first
+    # in the chain and raises the DNS error before the secure one runs.
+    _dl_seen["opener_args"] = args
+    return _FakeOpener()
+
+
+_dl_app.cfg = object()
+
+
+with _mock.patch.object(appmod.App, "_doh_https_handler",
+                        staticmethod(_fake_handler)), \
+        _mock.patch.object(_urlreq, "urlopen",
+                           lambda *a, **k: (_ for _ in ()).throw(
+                               OSError("proxy path dead"))), \
+        _mock.patch.object(_urlreq, "build_opener", _fake_build_opener):
+    try:
+        appmod.App._download_worker(
+            _dl_app, "https://github.com/r/HookIP/releases/download/"
+                     "v9.9.9/HookIP.exe")
+    except Exception:      # noqa: BLE001 - the stubbed open raises on purpose
+        pass
+check("download: the direct attempt builds the secure-DNS handler",
+      _dl_seen.get("handler_cfg") is _dl_app.cfg,
+      str(_dl_seen.get("handler_cfg")))
+check("download: ...and passes it to build_opener (replaces the default)",
+      _HANDLER_SENTINEL in (_dl_seen.get("opener_args") or ()), "")
+check("download: the request URL keeps the real hostname",
+      str(_dl_seen.get("url", "")).startswith(
+          "https://github.com/"), str(_dl_seen.get("url")))
+
+# The REAL opener keeps no default HTTPSHandler next to the secure one.
+_real_opener = _urlreq.build_opener(
+    _urlreq.ProxyHandler({}),
+    appmod.App._doh_https_handler(None))
+_real_https = getattr(_real_opener, "handle_open", {}).get("https", [])
+check("download: the secure handler replaces the default HTTPS handler",
+      len(_real_https) == 1
+      and type(_real_https[0]).__name__ == "_Handler",
+      str([type(x).__name__ for x in _real_https]))
+
+# CONNECT() RESOLVES THE HOST THROUGH THE DoH FALLBACK - and resolves it
+# PER HOST, because a GitHub asset URL on github.com redirects to
+# release-assets.githubusercontent.com (a single pinned IP would dial
+# github.com's address with the CDN's SNI name and fail the certificate).
+import socket as _sock_mod  # noqa: E402
+
+_dl_srv = _sock_mod.socket()
+_dl_srv.bind(("127.0.0.1", 0))
+_dl_srv.listen(1)
+_dl_port = _dl_srv.getsockname()[1]
+_dl_peer = {}
+
+
+def _dl_accept():
+    try:
+        _c, _a = _dl_srv.accept()
+        _dl_peer["addr"] = _a
+        _c.close()
+    except OSError:
+        pass
+
+
+import threading as _thr  # noqa: E402
+_thr.Thread(target=_dl_accept, daemon=True).start()
+
+_dl_hosts = []
+
+
+def _dl_doh_stub(host, cfg=None, log=None):
+    _dl_hosts.append(host)
+    if host == "release-assets.githubusercontent.com":
+        return "127.0.0.1"
+    return ""            # a normally resolvable host is left to the OS
+
+
+import ssl as _ssl_mod  # noqa: E402
+
+_dl_ctx = _ssl_mod.create_default_context()
+_dl_ctx.check_hostname = False
+_dl_ctx.verify_mode = _ssl_mod.CERT_NONE
+
+with _mock.patch.object(appmod.App, "_secure_ip_if_os_dns_fails",
+                        staticmethod(_dl_doh_stub)):
+    _dl_handler = appmod.App._doh_https_handler(None)
+    _dl_captured = {}
+
+    class _DlProbe:
+        def __call__(self, cls, req, **kw):
+            _dl_captured["cls"] = cls
+            raise OSError("stop")
+
+    _dl_handler.do_open = _DlProbe()  # type: ignore[method-assign]
+    try:
+        _dl_handler.https_open(_urlreq.Request("https://example.invalid/x"))
+    except OSError:
+        pass
+    _dl_conn = _dl_captured["cls"](
+        "release-assets.githubusercontent.com", _dl_port, timeout=3,
+        context=_dl_ctx)
+    try:
+        _dl_conn.connect()
+    except Exception:      # noqa: BLE001 - the listener is not TLS
+        pass
+    try:
+        _dl_srv.close()
+    except OSError:
+        pass
+    import time as _time_mod
+    _time_mod.sleep(0.2)
+
+check("download: connect() asks the DoH fallback for the CONNECTED host",
+      "release-assets.githubusercontent.com" in _dl_hosts, str(_dl_hosts))
+check("download: ...and dials the address DoH returned",
+      _dl_peer.get("addr", ("",))[0] == "127.0.0.1", str(_dl_peer))
+
+
+# ---- 24b. direct updater fetch keeps the DoH dial address --------------
+import http.client as _http_client  # noqa: E402
+_dial_seen: list[Any] = []
+_made_conns: list[Any] = []
+
+
+class _FakeHTTPS:
+    def __init__(self, host, port=None, timeout=None, context=None):
+        self.host = host
+        self.port = port
+        self._create_connection = self._real_dial
+        _made_conns.append(self)
+
+    def _real_dial(self, addr, timeout=None, source=None):
+        _dial_seen.append((addr, timeout))
+        return None
+
+    def request(self, method, path, headers=None):
+        self.requested = (method, path, headers)
+
+    def getresponse(self):
+        return types.SimpleNamespace(
+            status=200, reason="OK", headers={},
+            getheader=lambda _k: None, read=lambda: b"ok")
+
+    def close(self):
+        self.closed = True
+
+
+with _mock.patch.object(_http_client, "HTTPSConnection", _FakeHTTPS), \
+     _mock.patch.object(
+         appmod.App, "_secure_ip_if_os_dns_fails",
+         staticmethod(lambda host, cfg=None: "203.0.113.9")):
+    _fd_resp = appmod.App._update_fetch_direct(
+        _urlreq.Request("https://github.com/x"), {"X-Test": "1"}, 3, None)
+_fd_conn = _made_conns[-1]
+_fd_conn._create_connection(("github.com", 443), 3, None)
+check("direct update fetch keeps Host/SNI as the name and dials the DoH IP",
+      _fd_conn.host == "github.com"
+      and _fd_conn.requested[2].get("Host") == "github.com"
+      and _dial_seen and _dial_seen[0][0] == ("203.0.113.9", 443)
+      and _fd_resp.read() == b"ok",
+      f"{_fd_conn.host} {_dial_seen} {_fd_conn.requested}")
+
+
+# ---- 25. GitHub unreachable: a public relay may NAME the version --------
+# "some users couldnt reach new of versio": a school/country filter that
+# blackholes github.com AND api.github.com (but the internet works). Both
+# hosts must fail with a transport error; a relay of the GitHub API then
+# supplies the tag, while a relay can never supply the exe URL.
+def test_mirror_name_only_fallback():
+    import json as _js
+
+    class R:
+        def __init__(self, u, body=b"{}"):
+            self._u = u
+            self._b = body
+
+        def geturl(self):
+            return self._u
+
+        def read(self, n=-1):
+            return self._b[:n] if n is not None and n >= 0 else self._b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return None
+
+    relay_json = _js.dumps([
+        {"tag_name": "v99.0.0", "draft": False, "prerelease": False,
+         "body": "notes", "assets": []},
+    ]).encode()
+
+    def fake_urlopen(req, timeout=None):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if "github.com" in url and "gh-" not in url:
+            # BOTH GitHub hosts blackholed (connect timeout / reset)
+            raise OSError("github is filtered")
+        if "gh-proxy.com" in url or "ghfast.top" in url:
+            return R(url, relay_json)
+        raise OSError("unexpected " + url)
+
+    captured = []
+    app = make_fake_app()
+    app.UPDATE_REPO = appmod.App.UPDATE_REPO
+    app._ui_queue = types.SimpleNamespace(
+        put=lambda item: captured.append(item))
+
+    def _no_direct(*a, **k):
+        raise OSError("direct blocked")
+
+    # the real worker calls self._update_fetch_direct; without this the
+    # old test raised AttributeError before the relay and the error-result
+    # tuple (10 items, skipped by the len==11 guard) made the checks pass
+    app._update_fetch_direct = _no_direct
+    with _mock.patch.object(_urlreq, "urlopen", fake_urlopen), \
+            _mock.patch.object(_urlreq, "build_opener",
+                               lambda *a, **k: (_ for _ in ()).throw(
+                                   OSError("direct blocked"))):
+        appmod.App._update_worker(app)
+    check("mirror: a relay naming the version still produces an answer",
+          len(captured) == 1 and captured[0][0] == "update"
+          and len(captured[0][1]) == 11,
+          str([(c[0], len(c[1]) if len(c) > 1 else -1)
+               for c in captured]))
+    if captured and len(captured[0][1]) == 11:
+        (latest, url, offline, asset, sha_asset, pre, body, herr,
+         sha_pre, tls, note) = captured[0][1]
+        check("mirror: the relay's tag reaches the update rule",
+              latest == "v99.0.0" and offline is False,
+              f"{latest} off={offline}")
+        check("mirror: the link still points at the real GitHub page",
+              url.startswith("https://github.com/") and "/tag/v99.0.0" in url,
+              url)
+        check("mirror: the relay NEVER supplies a download URL or checksum "
+              "(canonical GitHub URLs derived locally, no fetch)",
+              asset == ("https://github.com/justcamop555-pixel/HookIP/"
+                        "releases/download/v99.0.0/HookIP.exe")
+              and sha_asset == ("https://github.com/justcamop555-pixel/HookIP/"
+                                "releases/download/v99.0.0/HookIP.exe.sha256")
+              and sha_pre is None,
+              f"{asset} {sha_asset} {sha_pre}")
+    # a relay that answers HTML/garbage is skipped, not trusted
+    check("mirror: garbage relay output yields no tag",
+          appmod._mirror_latest_tag(
+              "r/x", lambda u: "<html>not json") is None)
+    # no version-shaped tag (e.g. a repo with only a draft or junk tag)
+    check("mirror: a non-version tag is not offered",
+          appmod._mirror_latest_tag(
+              "r/x", lambda u: _js.dumps([{"tag_name": "beta"}])
+          ) is None)
+    # _mirror_release_body returns the maintainer-typed notes for the tag
+    check("mirror: release notes are found for the tag",
+          appmod._mirror_release_body(
+              "r/x", "v1.0.0",
+              lambda u: _js.dumps([{"tag_name": "v1.0.0",
+                                    "body": ("ab" * 32) + "  HookIP.exe"}])
+          ) == ("ab" * 32) + "  HookIP.exe")
+    # the published .sha256 digest through the relay: a real 64-hex is
+    # accepted, junk is refused, and the URL keeps the relay prefix
+    _mseen = []
+
+    def _mget(u):
+        _mseen.append(u)
+        if u.endswith("HookIP.exe.sha256"):
+            return ("cd" * 32) + "  HookIP.exe"
+        raise OSError("nope")
+
+    check("mirror: the published .sha256 digest is fetched via the relay",
+          appmod._mirror_tag_sha("r/x", "v1.0.0", _mget) == "cd" * 32
+          and _mseen and _mseen[0].startswith("https://gh-proxy.com/")
+          and "github.com/r/x/releases/download/v1.0.0/" in _mseen[0]
+          and "https://https://" not in _mseen[0],
+          str(_mseen[:1]))
+    check("mirror: junk checksum from a relay is refused",
+          appmod._mirror_tag_sha("r/x", "v1.0.0",
+                                 lambda u: "<html>nope") is None)
+    # a prerelease entry in the relay's release list must not be offered
+    # as a stable update (GitHub's /releases/latest excludes drafts AND
+    # prereleases; the relay serves the whole /releases array)
+    check("mirror: a prerelease entry is skipped",
+          appmod._mirror_latest_tag(
+              "r/x", lambda u: _js.dumps([
+                  {"tag_name": "v99.1.0", "draft": False,
+                   "prerelease": True},
+                  {"tag_name": "v99.0.0", "draft": False,
+                   "prerelease": False}])) == "v99.0.0", "")
+
+    # THE RELAY ENDPOINT ITSELF IS ALLOWED, NOT ANY FOREIGN HOST: the
+    # trust check must accept a response from the mirror the caller asked
+    # (a system-proxy fetch to gh-proxy.com was rejected as "untrusted",
+    # forcing the direct route; behind a required proxy the check died).
+    class _R:
+        def __init__(self, u):
+            self._u = u
+            self.closed = False
+
+        def geturl(self):
+            return self._u
+
+        def close(self):
+            self.closed = True
+
+    _mresp = _R("https://gh-proxy.com/https://api.github.com/repos/r/x/"
+                "releases")
+    check("mirror: the requested relay host is allowed by the URL trust check",
+          appmod._check_final_url(_mresp, "update check",
+                                  "gh-proxy.com") is _mresp
+          and not _mresp.closed, "")
+    _evil = _R("https://evil.example/steal")
+    try:
+        appmod._check_final_url(_evil, "update check", "gh-proxy.com")
+        _evil_refused = False
+    except OSError:
+        _evil_refused = True
+    check("mirror: a cross-host redirect is still refused",
+          _evil_refused and _evil.closed, "redirect was allowed")
+    check("mirror: the relay host helper only allows listed mirrors",
+          appmod._mirror_request_host(
+              "https://gh-proxy.com/https://api.github.com/x") == "gh-proxy.com"
+          and appmod._mirror_request_host("https://evil.example/x") == "", "")
+
+    # The relay response carries release metadata, but the check must NOT
+    # parse it for a checksum or issue another relay request; it derives
+    # the canonical GitHub HookIP.exe URLs locally and fetches the checksum
+    # only after Download is clicked.
+    _sha_note = "ab" * 32
+    _json_sha = _js.dumps([
+        {"tag_name": "v99.0.0", "draft": False, "prerelease": False,
+         "body": f"SHA-256 {_sha_note} HookIP.exe", "assets": []},
+    ]).encode()
+    _relay_urls = []
+
+    def _fake_sha_urlopen(req, timeout=None):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        _relay_urls.append(url)
+        if "gh-proxy.com" in url:
+            return R(url, _json_sha)
+        raise OSError("github is filtered")
+
+    _cap2 = []
+    _app2 = make_fake_app()
+    _app2.UPDATE_REPO = appmod.App.UPDATE_REPO
+    _app2._ui_queue = types.SimpleNamespace(
+        put=lambda item: _cap2.append(item))
+    _app2._update_fetch_direct = _no_direct
+    with _mock.patch.object(_urlreq, "urlopen", _fake_sha_urlopen), \
+            _mock.patch.object(_urlreq, "build_opener",
+                               lambda *a, **k: (_ for _ in ()).throw(
+                                   OSError("direct blocked"))):
+        appmod.App._update_worker(_app2)
+    _ok2 = bool(_cap2) and len(_cap2[0][1]) == 11
+    if _ok2:
+        (latest2, _url2, offline2, asset2, sha_asset2, _pre2, _body2,
+         _herr2, sha_pre2, _tls2, _note2) = _cap2[0][1]
+        check("mirror: check derives canonical HookIP.exe URLs without "
+              "fetching a checksum",
+              latest2 == "v99.0.0" and offline2 is False
+              and sha_pre2 is None
+              and asset2 == ("https://github.com/"
+                             f"{appmod.App.UPDATE_REPO}/releases/download/"
+                             "v99.0.0/HookIP.exe")
+              and sha_asset2 and sha_asset2.endswith("/HookIP.exe.sha256")
+              and "HookIP_x64.exe" not in str(asset2),
+              f"{asset2} {sha_asset2} {sha_pre2}")
+        check("mirror: no extra relay/checksum request during the check",
+              sum("gh-proxy.com" in u for u in _relay_urls) == 1
+              and not any(".sha256" in u for u in _relay_urls),
+              str(_relay_urls))
+    else:
+        check("mirror: check derives canonical HookIP.exe URLs without "
+              "fetching a checksum", False, str(_cap2)[:200])
+
+
+test_mirror_name_only_fallback()
+
+
+# ---- 2026-12 round: update failures reported by users ------------------
+
+
+def test_stale_proxy_opener_is_refreshed():
+    """H1: urllib.request.urlopen's module opener caches getproxies() at
+    first use. The launch check runs before Start, so a proxy enabled later
+    was never seen; a changed proxy table must rebuild the opener."""
+    import urllib.request as _ur
+    calls = []
+    class ProxyHandler:
+        def __init__(self, proxies):
+            self.proxies = proxies
+    class _FakeOpener:
+        handlers = [ProxyHandler({"http": "http://127.0.0.1:9"})]
+    class _FakeResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return None
+    def fake_urlopen(req, timeout=None):
+        calls.append(("urlopen", timeout))
+        return _FakeResp()
+    def fake_build_opener(*a, **k):
+        calls.append(("build_opener",))
+        return _FakeOpener()
+    installed = []
+    with _mock.patch.object(_ur, "_opener", _FakeOpener()), \
+         _mock.patch.object(_ur, "getproxies", lambda: {}), \
+         _mock.patch.object(_ur, "build_opener", fake_build_opener), \
+         _mock.patch.object(_ur, "install_opener",
+                            lambda op: installed.append(op)), \
+         _mock.patch.object(_ur, "urlopen", fake_urlopen):
+        appmod._open_with_current_proxy("https://api.github.com/x", 5)
+    check("stale proxy opener: changed proxy table rebuilds the opener",
+          len(installed) == 1
+          and [c[0] for c in calls] == ["build_opener", "urlopen"],
+          str(calls))
+    calls.clear()
+    with _mock.patch.object(_ur, "_opener", _FakeOpener()), \
+         _mock.patch.object(_ur, "getproxies",
+                            lambda: {"http": "http://127.0.0.1:9"}), \
+         _mock.patch.object(_ur, "build_opener", fake_build_opener), \
+         _mock.patch.object(_ur, "install_opener",
+                            lambda op: installed.append(op)), \
+         _mock.patch.object(_ur, "urlopen", fake_urlopen):
+        appmod._open_with_current_proxy("https://api.github.com/x", 5)
+    check("stale proxy opener: unchanged proxy table keeps the opener",
+          len(installed) == 1
+          and "build_opener" not in [c[0] for c in calls], str(calls))
+
+
+test_stale_proxy_opener_is_refreshed()
+
+
+def test_install_failure_missing_file_restores_button():
+    d = tempfile.mkdtemp()
+    try:
+        app2 = make_fake_app()
+        app2._downloaded_path = os.path.join(d, "gone.exe.new")
+        with _mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
+            appmod.App._install_downloaded(app2, auto=True)
+        check("install failure (missing file): button enabled + label",
+              app2._dl_btn.state == "normal"
+              and "install failed" in str(app2.update_label.text)
+              and app2._installing is False,
+              f"{app2._dl_btn.state!r} {app2.update_label.text!r}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+test_install_failure_missing_file_restores_button()
+
+
+def test_update_pair_prefers_matching_checksum():
+    repo = "https://github.com/r/r"
+    assets = [
+        {"name": "HookIP_x64.exe",
+         "browser_download_url": f"{repo}/HookIP_x64.exe"},
+        {"name": "HookIP.exe",
+         "browser_download_url": f"{repo}/HookIP.exe"},
+        {"name": "HookIP.exe.sha256",
+         "browser_download_url": f"{repo}/HookIP.exe.sha256"},
+    ]
+    exe, sha = appmod._pick_update_pair(assets, "AMD64")
+    check("update pair: preferred exe without a checksum does not hide a valid pair",
+          bool(exe) and exe.endswith("/HookIP.exe")
+          and bool(sha) and sha.endswith("/HookIP.exe.sha256"),
+          f"{exe} {sha}")
+    exe2, sha2 = appmod._pick_update_pair(assets[:2], "AMD64")
+    check("update pair: release without any .sha256 keeps top exe + derived name",
+          bool(exe2) and exe2.endswith("/HookIP_x64.exe")
+          and sha2 is None, f"{exe2} {sha2}")
+    bad = [assets[1], {"name": "HookIP_x64.exe.sha256",
+                       "browser_download_url":
+                       f"{repo}/HookIP_x64.exe.sha256"}]
+    exe3, sha3 = appmod._pick_update_pair(bad, "AMD64")
+    check("update pair: mismatched checksum set fails closed",
+          exe3 is None and bool(sha3)
+          and sha3.endswith("HookIP_x64.exe.sha256"), f"{exe3} {sha3}")
+
+
+test_update_pair_prefers_matching_checksum()
+
+
+def test_checksum_probe_uses_asset_name_first():
+    seen = []
+    class R:
+        def __init__(self, body):
+            self.body = body
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return None
+        def read(self, n=-1):
+            return self.body[:n] if n is not None and n >= 0 else self.body
+    def fake_fetch(u, timeout):
+        seen.append(u)
+        if u.endswith("/HookIP_ARM64.exe.sha256"):
+            return R(("f" * 64 + "  HookIP_ARM64.exe").encode())
+        return R(b"")
+    found = appmod._tag_checksum("r/r", "v9.9.9", fake_fetch,
+                                 exe_name="HookIP_ARM64.exe")
+    check("checksum probe checks the asset's OWN .sha256 first",
+          bool(found) and found[0] == "f" * 64 and len(seen) == 1
+          and seen[0].endswith("/HookIP_ARM64.exe.sha256"),
+          f"{found} {seen}")
+
+
+test_checksum_probe_uses_asset_name_first()
+
+
+def test_update_rule_trailing_zero_and_garbage():
+    r = appmod.App._update_rule
+    cur = appmod.__version__
+    check("update rule: trailing-zero tag of the same version is current",
+          r("v" + cur + ".0", False) == "current"
+          and r("v" + cur, False) == "current",
+          f"{r('v' + cur + '.0', False)} {r('v' + cur, False)}")
+    check("update rule: unparseable tag is none, not ahead",
+          r("nightly", False) == "none" and r("v", False) == "none",
+          f"{r('nightly', False)} {r('v', False)}")
+    app = make_fake_app()
+    app._update_manual = True
+    with _mock.patch.object(appmod.notify, "notify", lambda *a, **k: None):
+        appmod.App._update_result(app, "nightly", "https://github.com/x")
+    check("update result: unrecognised tag says so, offers no pill/download",
+          "unrecognised tag" in str(app.update_label.text)
+          and app._update_asset_url is None,
+          f"{app.update_label.text!r} {app._update_asset_url!r}")
+
+
+test_update_rule_trailing_zero_and_garbage()
+
+
+def test_update_toast_routes_through_app_toast():
+    seen = []
+    class A:
+        def _toast(self, title, msg, **kw):
+            seen.append((title, msg))
+            return True
+    appmod._notify_checked_for(A(), "t", "m", timeout_s=5)
+    check("update toast: routed through app._toast (notify_checked)",
+          len(seen) == 1 and seen[0] == ("t", "m"), str(seen))
+    import inspect as _inspect
+    dw = _inspect.getsource(appmod.App._download_worker)
+    ins = _inspect.getsource(appmod.App._install_downloaded)
+    check("update toasts: download/install paths do not bypass the checker",
+          "notify.notify(" not in dw and "notify.notify(" not in ins)
+
+
+test_update_toast_routes_through_app_toast()
+
+
+def test_malformed_api_tries_redirect_fallback():
+    class R:
+        def __init__(self, u, b):
+            self._u, self._b = u, b
+        def geturl(self):
+            return self._u
+        def read(self, n=-1):
+            return self._b
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return None
+    def fake_urlopen(req, timeout=None):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if "api.github.com" in url:
+            return R(url, b"<html>captive portal</html>")
+        if url.endswith("/releases/latest"):
+            return R("https://github.com/x/y/releases/tag/v99.0.0", b"")
+        raise OSError("no")
+    cap = []
+    app = make_fake_app()
+    app.UPDATE_REPO = appmod.App.UPDATE_REPO
+    app._ui_queue = types.SimpleNamespace(put=lambda item: cap.append(item))
+    app._update_fetch_direct = lambda *a, **k: (_ for _ in ()).throw(
+        OSError("direct blocked"))
+    with _mock.patch.object(_urlreq, "_opener", None), \
+         _mock.patch.object(_urlreq, "urlopen", fake_urlopen), \
+         _mock.patch.object(_urlreq, "build_opener",
+                            lambda *a, **k: (_ for _ in ()).throw(
+                                OSError("direct blocked"))):
+        appmod.App._update_worker(app)
+    ok = bool(cap) and len(cap[0][1]) == 11
+    if ok:
+        latest, _u, off, asset, _s, _p, _b, _h, _sp, _t, _n = cap[0][1]
+        check("malformed API body (captive portal) still tries the redirect fallback",
+              latest == "v99.0.0" and off is False
+              and bool(asset) and asset.endswith("/HookIP.exe"),
+              f"{latest} {off} {asset}")
+    else:
+        check("malformed API body (captive portal) still tries the redirect fallback",
+              False, str(cap)[:200])
+
+
+test_malformed_api_tries_redirect_fallback()
+
+
+def test_manual_check_sees_prerelease_via_list():
+    import json as _js
+    class R:
+        def __init__(self, u, b):
+            self._u, self._b = u, b
+        def geturl(self):
+            return self._u
+        def read(self, n=-1):
+            return self._b
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return None
+    seen = []
+    def fake_urlopen(req, timeout=None):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        seen.append(url)
+        body = _js.dumps([
+            {"tag_name": "v99.1.0-beta", "prerelease": True, "draft": False,
+             "html_url": "https://github.com/x/y/releases/tag/v99.1.0-beta",
+             "body": "notes", "assets": []},
+            {"tag_name": "v99.0.0", "prerelease": False, "draft": False,
+             "html_url": "https://github.com/x/y/releases/tag/v99.0.0",
+             "body": "notes", "assets": []},
+        ]).encode()
+        return R(url, body)
+    cap = []
+    app = make_fake_app()
+    app.UPDATE_REPO = appmod.App.UPDATE_REPO
+    app._update_manual = True
+    app._ui_queue = types.SimpleNamespace(put=lambda item: cap.append(item))
+    with _mock.patch.object(_urlreq, "_opener", None), \
+         _mock.patch.object(_urlreq, "urlopen", fake_urlopen):
+        appmod.App._update_worker(app)
+    ok = bool(cap) and len(cap[0][1]) == 11
+    if ok:
+        latest, _u, off, _a, _s, pre, _b, _h, _sp, _t, _n = cap[0][1]
+        check("manual check lists releases so a newer pre-release is offered",
+              latest == "v99.1.0-beta" and pre is True and off is False
+              and any("/releases?per_page=10" in u for u in seen),
+              f"{latest} {pre} {seen}")
+    else:
+        check("manual check lists releases so a newer pre-release is offered",
+              False, str(cap)[:200])
+
+
+test_manual_check_sees_prerelease_via_list()
+
+
+def test_startup_order_and_waiter_title():
+    import inspect as _inspect
+    src = io.open(appmod.__file__, encoding="utf-8").read()
+    m = src.find("def run(")
+    i_mutex = src.find("acquire_single_instance_resilient()", m)
+    i_rb = src.find("_rb = _consume_update_rollback_note(", m)
+    check("startup: rollback note consumed AFTER the single-instance check",
+          0 < i_mutex < i_rb, f"mutex={i_mutex} note={i_rb}")
+    check("startup: fresh .old backup is kept for the waiter's rollback",
+          "os.path.getmtime(old) > 600" in src)
+    ins = _inspect.getsource(appmod.App._install_downloaded)
+    check("waiter: ignores the plain 'HookIP' already-running dialog title",
+          "$_ -ne 'HookIP'" in ins)
+    check("waiter: rollback copy retried and recovered exe fallback present",
+          "HookIP_recovered.exe" in ins and "for ($r = 1; $r -le 3; $r++)" in ins)
+
+
+test_startup_order_and_waiter_title()
+
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

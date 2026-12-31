@@ -213,14 +213,20 @@ check("the app passes the context and install_id to the preview window",
 # "a firewalled resolver is unreachable" rows that looked like user
 # traffic. Closing every controller is part of the test, not cleanup.
 _still_open = 0
-for _name, _obj in list(globals().items()):
-    if isinstance(_obj, diagctl.DiagController) and _name != "_":
-        try:
-            _obj.stop()
-            if _obj.sender is not None:
-                _still_open += 1
-        except Exception:      # noqa: BLE001
+_controllers = [obj for name, obj in list(globals().items())
+                if isinstance(obj, diagctl.DiagController) and name != "_"]
+for _obj in _controllers:
+    _sender = getattr(_obj, "sender", None)
+    try:
+        _obj.stop()
+        # stop() must actually end the background sender thread, not just
+        # clear the attribute: a live thread can still POST after exit.
+        if _sender is not None and _sender.running():
             _still_open += 1
+        if getattr(_obj, "sender", None) is not None:
+            _still_open += 1
+    except Exception:      # noqa: BLE001
+        _still_open += 1
 check("every controller this suite opened is closed",
       _still_open == 0, f"{_still_open} still open")
 

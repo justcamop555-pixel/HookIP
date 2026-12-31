@@ -335,9 +335,9 @@ def _fake_icacls(stdout):
     return run
 
 
-def _acl_case(stdout):
+def _acl_case(stdout, path=PATH):
     with mock.patch.object(dg.subprocess, "run", _fake_icacls(stdout)):
-        return dg.acl_is_hardened(PATH)
+        return dg.acl_is_hardened(path)
 
 
 check("acl_is_hardened: first ACE on path line WITH (I) -> False",
@@ -360,17 +360,44 @@ def _acl_case_rc(returncode):
 
 
 check("acl_is_hardened: nonzero rc -> False", _acl_case_rc(2) is False)
+import getpass as _gp
+_me_name = _gp.getuser()
+_weird_path = "C:\\some\\weird (I) name"
 check("acl_is_hardened: not fooled by dir NAME with '(I)'",
-      _acl_case(PATH + " weird (I) name account:(F)") is True)
+      _acl_case(_weird_path + " " + _me_name + ":(F)", _weird_path) is True)
 # the (I) marker can ONLY follow "account:" — '(OI)(CI)' is the
 # inheritance-STRIPPED half of a real hardened ACE, not an inherited one
 # (the old "lines[1:] only" logic reported this line as hardened)
 check("acl_is_hardened: (OI)(CI) is inheritance-STRIPPED, not inherited",
-      _acl_case(PATH + " DESKTOP\\user:(OI)(CI)(F)") is True,
+      _acl_case(PATH + " DESKTOP\\" + _me_name + ":(OI)(CI)(F)") is True,
       "hardened ACE misread as inherited")
+check("acl_is_hardened: an explicit foreign principal -> False (fails closed)",
+      _acl_case(PATH + " Everyone:(F)") is False and
+      _acl_case(PATH + " BUILTIN\\Users:(RX)") is False)
 # line 0 is where icacls puts the FIRST ACE — proving it is inspected
 check("acl_is_hardened: inherited ACE on line 0 only -> False",
       _acl_case(PATH + " BUILTIN\\\\Users:(I)(RX)") is False)
+
+# NULL DACL (Everyone full control) must never read as hardened/empty-locked.
+try:
+    import ctypes as _ct
+    _nullf = os.path.join(tempfile.mkdtemp(), "nulldacl.bin")
+    with open(_nullf, "wb") as _f:
+        _f.write(b"x")
+    # SetNamedSecurityInfoW with pDacl=NULL writes a NULL DACL (Everyone
+    # full control), the exact state the old _dacl_has_aces called locked.
+    _set_rc = dg._advapi32.SetNamedSecurityInfoW(
+        _nullf, 1, dg._DACL_SECURITY_INFORMATION,
+        None, None, None, None)
+    _has_null, _n_null = dg._dacl_has_aces(_nullf)
+    check("dacl: NULL DACL is not reported as empty-locked or hardened",
+          _set_rc == 0 and _has_null is None
+          and dg.acl_is_hardened(_nullf) is False,
+          f"set={_set_rc} has={_has_null} hardened={dg.acl_is_hardened(_nullf)}")
+    os.remove(_nullf)
+    shutil.rmtree(os.path.dirname(_nullf), ignore_errors=True)
+except Exception as _e_null:
+    check("dacl: NULL DACL test could not run", False, str(_e_null))
 
 # harden_dir on a STALE profile path: config.APP_DIR is computed once per
 # process, so a data folder created by another Windows account (or before
@@ -658,15 +685,18 @@ try:
         import winreg as _wr
         with _wr.OpenKey(_wr.HKEY_CURRENT_USER, _TEST_KEY_PATH) as k:
             raw, _t = _wr.QueryValueEx(k, dg._KEY_REGISTRY_VALUE)
-            rawf, _t2 = _wr.QueryValueEx(k, dg._KEY_FULL_VALUE)
+            try:
+                _wr.QueryValueEx(k, dg._KEY_FULL_VALUE)
+                full_present = True
+            except FileNotFoundError:
+                full_present = False
         check("fresh env: registry half is DPAPI-wrapped (HKKEY3, not "
               "raw 32)",
               isinstance(raw, bytes) and raw.startswith(dg._KEY3_MAGIC)
               and len(raw) > 48,
               f"len={len(raw) if isinstance(raw, bytes) else raw!r}")
-        check("fresh env: full-key recovery fallback written (HKKEY3)",
-              isinstance(rawf, bytes) and rawf.startswith(dg._KEY3_MAGIC),
-              repr(rawf[:12] if isinstance(rawf, bytes) else rawf))
+        check("fresh env: NO full-key copy in the registry (two halves only)",
+              not full_present, f"DataKeyFull present={full_present}")
         ks = open(dg._KEYSTORE_PATH, "rb").read()
         check("fresh env: keystore3.bin written next to the data (HKKEY3)",
               ks.startswith(dg._KEY3_MAGIC), repr(ks[:12]))
@@ -1099,6 +1129,39 @@ try:
     c_empty = _Cfg({"excluded": ["", "   "]})
     check("config: exclusions emptied by hand stay empty (user choice)",
           c_empty.excluded == [], str(c_empty.excluded))
+    # The remaining settings flags must be type-checked too: a bad JSON
+    # value used to reach the UI/lifecycle code unchanged.
+    c_diag = _Cfg({"auto_moving_proxy": "yes", "diag_consent": 1,
+                   "diag_consent_asked": "true", "diag_told_blocked": 0,
+                   "diag_autosend": "eager", "diag_install_id": 123,
+                   "warned_config": "x"})
+    _def = _Cfg()
+    check("config: diag/lifecycle bools, autosend, id and warned_config "
+          "reject bad types",
+          c_diag.auto_moving_proxy is _def.auto_moving_proxy
+          and c_diag.diag_consent is False
+          and c_diag.diag_consent_asked is False
+          and c_diag.diag_told_blocked is False
+          and c_diag.diag_autosend == "now"
+          and c_diag.diag_install_id == ""
+          and c_diag.warned_config == [],
+          str((c_diag.auto_moving_proxy, c_diag.diag_consent,
+               c_diag.diag_autosend, c_diag.diag_install_id,
+               c_diag.warned_config)))
+    c_diag_ok = _Cfg({"auto_moving_proxy": False, "diag_consent": True,
+                      "diag_consent_asked": True, "diag_told_blocked": True,
+                      "diag_autosend": "hourly", "diag_install_id": "abc_123",
+                      "warned_config": ["a:b", " a:b ", "c:d"]})
+    check("config: valid diag/lifecycle values are kept and normalized",
+          c_diag_ok.auto_moving_proxy is False
+          and c_diag_ok.diag_consent is True
+          and c_diag_ok.diag_consent_asked is True
+          and c_diag_ok.diag_told_blocked is True
+          and c_diag_ok.diag_autosend == "hourly"
+          and c_diag_ok.diag_install_id == "abc_123"
+          and c_diag_ok.warned_config == ["a:b", "c:d"],
+          str((c_diag_ok.diag_autosend, c_diag_ok.diag_install_id,
+               c_diag_ok.warned_config)))
 finally:
     shutil.rmtree(cfgc, ignore_errors=True)
 
@@ -1179,67 +1242,178 @@ with _v3_env():
     import winreg as _wr4
     with _wr4.OpenKey(_wr4.HKEY_CURRENT_USER, _TEST_KEY_PATH2) as k:
         ra, _1 = _wr4.QueryValueEx(k, dg._KEY_REGISTRY_VALUE)
-        rf, _2 = _wr4.QueryValueEx(k, dg._KEY_FULL_VALUE)
-    check("registry dump: no plaintext key in either registry value",
-          key_now not in ra and key_now not in rf, "no raw key in HKCU")
+    check("registry dump: no plaintext key in the registry half",
+          key_now not in ra, "no raw key in HKCU")
+    check("registry dump: no DataKeyFull value exists at all",
+          dg._reg_get(dg._KEY_FULL_VALUE) is None, "two halves only")
 
-# 6. recovery fallback: data folder loses keystore3.bin -> key survives
-#    via DataKeyFull and the halves self-heal
+# 6. split-key security: losing the data-folder half loses the key
+#    (there is no whole-key recovery shortcut in the registry), but the
+#    surviving half is PRESERVED so restoring the lost half from a backup
+#    can recover the key; the session degrades instead of overwriting it.
 with _v3_env():
     dg.using_per_install_key()
     key_before = dg._key_material()
+    old_blob = dg.encrypt_line("secret before half loss")
+    with open(dg._KEYSTORE_PATH, "rb") as _ksf:
+        ks_before = _ksf.read()
+    import winreg as _wr6c
+    with _wr6c.OpenKey(_wr6c.HKEY_CURRENT_USER, _TEST_KEY_PATH2) as _k6c:
+        raw_before, _t6c = _wr6c.QueryValueEx(_k6c, dg._KEY_REGISTRY_VALUE)
     os.remove(dg._KEYSTORE_PATH)
     _reset_key_globals()
-    dg.using_per_install_key()
-    check("recovery: key survives loss of the data-folder half",
-          dg._key_material() == key_before, "DataKeyFull fallback")
-    check("recovery: keystore3.bin self-heals on the next run",
-          os.path.isfile(dg._KEYSTORE_PATH), "self-healed")
+    per_ok_half = dg.using_per_install_key()
+    with _wr6c.OpenKey(_wr6c.HKEY_CURRENT_USER, _TEST_KEY_PATH2) as _k6c:
+        raw_after, _t6c = _wr6c.QueryValueEx(_k6c, dg._KEY_REGISTRY_VALUE)
+    check("recovery: key does NOT survive loss of the data-folder half",
+          dg._key_material() != key_before and per_ok_half is False,
+          "split key, no shortcut")
+    check("recovery: the surviving half is preserved and no mode is rotated",
+          not os.path.exists(dg._KEYSTORE_PATH) and raw_after == raw_before,
+          "surviving half changed")
+    check("recovery: old ciphertext no longer decrypts",
+          dg.decrypt_line(old_blob) != "secret before half loss",
+          repr(dg.decrypt_line(old_blob))[:40])
+    # Restoring the lost half from a backup must recover the ORIGINAL key.
+    with open(dg._KEYSTORE_PATH, "wb") as _ksf:
+        _ksf.write(ks_before)
+    _reset_key_globals()
+    check("recovery: restoring the lost half recovers the original key",
+          dg.using_per_install_key() is True
+          and dg._key_material() == key_before
+          and dg.decrypt_line(old_blob) == "secret before half loss",
+          "backup recovery")
 
-# 6a. MISSING fallback backfill: halves valid, DataKeyFull absent (a
-#     partial migration can leave exactly that) -> backfilled on load
+# 6-loss-registry: losing the registry half also preserves keystore3.bin
+# instead of overwriting it with a fresh key.
+with _v3_env():
+    dg.using_per_install_key()
+    key_before = dg._key_material()
+    old_blob = dg.encrypt_line("secret before registry half loss")
+    with open(dg._KEYSTORE_PATH, "rb") as _ksf:
+        ks_before = _ksf.read()
+    import winreg as _wr6d
+    with _wr6d.OpenKey(_wr6d.HKEY_CURRENT_USER, _TEST_KEY_PATH2) as _k6d:
+        raw_before, _t6d = _wr6d.QueryValueEx(_k6d, dg._KEY_REGISTRY_VALUE)
+    with _wr6d.OpenKey(_wr6d.HKEY_CURRENT_USER, _TEST_KEY_PATH2, 0,
+                       _wr6d.KEY_SET_VALUE) as _k6d:
+        _wr6d.DeleteValue(_k6d, dg._KEY_REGISTRY_VALUE)
+    _reset_key_globals()
+    per_ok_reg = dg.using_per_install_key()
+    with open(dg._KEYSTORE_PATH, "rb") as _ksf:
+        ks_after = _ksf.read()
+    try:
+        recreated = dg._reg_get(dg._KEY_REGISTRY_VALUE) is not None
+    except OSError:
+        recreated = False
+    check("recovery: losing the registry half preserves the keystore",
+          per_ok_reg is False and ks_after == ks_before
+          and not recreated,
+          f"per_install={per_ok_reg} recreated={recreated}")
+    with _wr6d.OpenKey(_wr6d.HKEY_CURRENT_USER, _TEST_KEY_PATH2, 0,
+                       _wr6d.KEY_SET_VALUE) as _k6d:
+        _wr6d.SetValueEx(_k6d, dg._KEY_REGISTRY_VALUE, 0,
+                         _wr6d.REG_BINARY, raw_before)
+    _reset_key_globals()
+    check("recovery: restoring the registry half recovers the key",
+          dg.using_per_install_key() is True
+          and dg._key_material() == key_before
+          and dg.decrypt_line(old_blob) == "secret before registry half loss",
+          "backup recovery")
+
+# 6a. LEGACY MIGRATION: an older build's DataKeyFull can recover data once,
+#     then is re-split into two halves and DELETED from the registry.
 with _v3_env():
     dg.using_per_install_key()
     real_key = dg._key_material()
+    assert isinstance(real_key, bytes)
+    old_blob = dg.encrypt_line("legacy recovery line")
     import winreg as _wr6b
     with _wr6b.OpenKey(_wr6b.HKEY_CURRENT_USER, _TEST_KEY_PATH2, 0,
                         _wr6b.KEY_SET_VALUE) as k:
-        _wr6b.DeleteValue(k, dg._KEY_FULL_VALUE)
+        _wr6b.SetValueEx(k, dg._KEY_FULL_VALUE, 0, _wr6b.REG_BINARY,
+                         dg._wrap3(dg._dpapi_wrap(real_key,
+                                                  dg._WRAP_ENT_FULL)))
+    os.remove(dg._KEYSTORE_PATH)
     _reset_key_globals()
     dg.using_per_install_key()
-    check("backfill: missing DataKeyFull is rebuilt on the next load",
-          dg._load_key_full_fallback() == real_key, "recovered fallback")
-    check("backfill: key unchanged by the rebuild",
-          dg._key_material() == real_key, "same key")
+    check("legacy migration: full-key fallback recovered the same key",
+          dg._key_material() == real_key, "recovered")
+    check("legacy migration: old ciphertext still decrypts",
+          dg.decrypt_line(old_blob) == "legacy recovery line", "roundtrip")
+    check("legacy migration: DataKeyFull is deleted after re-splitting",
+          dg._reg_get(dg._KEY_FULL_VALUE) is None, "full key gone")
 
-# 6b. PARTIAL-WRITE corruption: A/B halves of one key with the FULL
-#     fallback of another (the exact real-world state a registry error
-#     between the three writes of _write_key_v3 can leave behind). The
-#     full fallback is authoritative: the load must recover THAT key
-#     and re-split the halves.
+# 6b. PARTIAL-WRITE corruption: a checked half pair that does not match
+#     is rejected instead of silently deriving a wrong key.
 with _v3_env():
     dg.using_per_install_key()
     real_key = dg._key_material()
-    wrong_key = bytes(range(32))          # a half-written stranger key
-    wrong_a = bytes(range(32))
-    wrong_b = bytes(x ^ y for x, y in zip(wrong_a, wrong_key))
+    assert real_key is not None
     import winreg as _wr5
+    wrong_a = bytes(range(32))
+    wrong_b = bytes(range(32, 64))
     with _wr5.OpenKey(_wr5.HKEY_CURRENT_USER, _TEST_KEY_PATH2, 0,
                       _wr5.KEY_SET_VALUE) as k:
         _wr5.SetValueEx(k, dg._KEY_REGISTRY_VALUE, 0, _wr5.REG_BINARY,
-                        dg._wrap3(dg._dpapi_wrap(wrong_a,
-                                                 dg._WRAP_ENT_A)))
-        # DataKeyFull deliberately LEFT with the real key (partial write)
+                        dg._wrap3(dg._dpapi_wrap(
+                            wrong_a + dg._key_check(real_key),
+                            dg._WRAP_ENT_A)))
     with open(dg._KEYSTORE_PATH, "wb") as f:
-        f.write(dg._wrap3(dg._dpapi_wrap(wrong_b, dg._WRAP_ENT_B)))
+        f.write(dg._wrap3(dg._dpapi_wrap(
+            wrong_b + dg._key_check(real_key), dg._WRAP_ENT_B)))
+    check("corruption: mismatched checked halves are rejected",
+          dg._load_key_v3() is None, "no wrong key")
+    with _wr5.OpenKey(_wr5.HKEY_CURRENT_USER, _TEST_KEY_PATH2) as _k6e:
+        raw_a_bad, _t6e = _wr5.QueryValueEx(_k6e, dg._KEY_REGISTRY_VALUE)
+    with open(dg._KEYSTORE_PATH, "rb") as _ks6e:
+        raw_b_bad = _ks6e.read()
     _reset_key_globals()
+    per_ok_bad = dg.using_per_install_key()
+    with _wr5.OpenKey(_wr5.HKEY_CURRENT_USER, _TEST_KEY_PATH2) as _k6e:
+        raw_a_after, _t6e = _wr5.QueryValueEx(_k6e, dg._KEY_REGISTRY_VALUE)
+    with open(dg._KEYSTORE_PATH, "rb") as _ks6e:
+        raw_b_after = _ks6e.read()
+    check("corruption: a mismatched pair is NEVER rotated/destroyed",
+          per_ok_bad is False and raw_a_after == raw_a_bad
+          and raw_b_after == raw_b_bad
+          and dg._key_material() == dg._LEGACY_ENTROPY,
+          f"per_install={per_ok_bad}")
+
+# 6c. A failed second write rolls the first location back, leaving the old
+#     pair loadable instead of creating a mismatched pair.
+with _v3_env():
     dg.using_per_install_key()
-    _km3 = dg._key_material()
-    assert isinstance(_km3, bytes)
-    check("corruption: A^B mismatch vs full -> FULL wins (no key loss)",
-          _km3 == real_key, repr(_km3[:8]))
-    check("corruption: halves re-split from the authoritative key",
-          dg._load_key_v3() == real_key, "re-split")
+    key_before = dg._key_material()
+    assert key_before is not None
+    import winreg as _wr6f
+    with _wr6f.OpenKey(_wr6f.HKEY_CURRENT_USER, _TEST_KEY_PATH2) as _k6f:
+        raw_before, _t6f = _wr6f.QueryValueEx(_k6f, dg._KEY_REGISTRY_VALUE)
+    with open(dg._KEYSTORE_PATH, "rb") as _ks6f:
+        ks_before = _ks6f.read()
+    real_set = dg.winreg.SetValueEx
+    calls = {"n": 0}
+
+    def _fail_first(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("simulated registry write failure")
+        return real_set(*a, **kw)
+
+    new_key = bytes(x ^ 0x5A for x in key_before)
+    with mock.patch.object(dg.winreg, "SetValueEx", side_effect=_fail_first):
+        wrote = dg._write_key_v3(new_key)
+    with _wr6f.OpenKey(_wr6f.HKEY_CURRENT_USER, _TEST_KEY_PATH2) as _k6f:
+        raw_after, _t6f = _wr6f.QueryValueEx(_k6f, dg._KEY_REGISTRY_VALUE)
+    with open(dg._KEYSTORE_PATH, "rb") as _ks6f:
+        ks_after = _ks6f.read()
+    check("rollback: failed v3 write returns False and restores both halves",
+          wrote is False and raw_after == raw_before
+          and ks_after == ks_before,
+          f"wrote={wrote} reg={raw_after == raw_before} "
+          f"ks={ks_after == ks_before}")
+    check("rollback: the old key still loads after the failed write",
+          dg._load_key_v3() == key_before, "old key lost")
 
 # ================= length-padding layer (metadata resistance) ============
 with _v3_env():
@@ -1358,6 +1532,44 @@ else:
           _real_path)
     _restore_key_state(saved2)
 
+# key ACL principal verification: exact two allowed SIDs, no NULL/inherited
+# or extra principals. Unit-drive the audit dict so this runs even under the
+# redirected test key path.
+_KFAKE = "CURRENT_USER\\Software\\HookIPKeyAclUnit"
+_orig_kr_full = dg._key_reg_full_path
+_orig_cur_sid = dg._current_user_sid
+_orig_audit = dg._dacl_security_audit
+
+
+def _key_acl_case(audit):
+    dg._key_reg_full_path = lambda: _KFAKE
+    dg._current_user_sid = lambda: "S-1-5-21-1001"
+    dg._dacl_security_audit = lambda path, obj=1: audit
+    try:
+        return dg.key_acl_is_hardened()
+    finally:
+        dg._key_reg_full_path = _orig_kr_full
+        dg._current_user_sid = _orig_cur_sid
+        dg._dacl_security_audit = _orig_audit
+
+
+_base_audit = {"null": False, "corrupt": False, "inherited": False,
+               "unknown": [], "count": 2,
+               "sids": ["S-1-5-18", "S-1-5-21-1001"]}
+check("key ACL: exact current-user + SYSTEM two-ACE DACL is hardened",
+      _key_acl_case(dict(_base_audit)) is True, "")
+check("key ACL: an EXTRA principal is rejected",
+      _key_acl_case({**_base_audit, "count": 3,
+                     "sids": ["S-1-1-0", "S-1-5-18",
+                              "S-1-5-21-1001"]}) is False, "")
+check("key ACL: inherited/NULL/corrupt/unknown are all rejected",
+      all(_key_acl_case({**_base_audit, **bad}) is False for bad in (
+          {"inherited": True}, {"null": True}, {"corrupt": True},
+          {"unknown": [5]}, {"count": 1, "sids": ["S-1-5-18"]})))
+check("key ACL: a missing SYSTEM ACE is rejected",
+      _key_acl_case({**_base_audit, "count": 1,
+                     "sids": ["S-1-5-21-1001"]}) is False, "")
+
 # ================= anti-debug (anti-x64dbg) memory layer =================
 from hookip import antidebug as _ad
 
@@ -1365,14 +1577,19 @@ check("antidebug: no debugger attached to the test process",
       _ad.remote_debugger_attached() is False, "clean process")
 check("antidebug: no RE tools running in a normal session",
       _ad.debug_tool_processes() == [], str(_ad.debug_tool_processes()))
-check("antidebug: tool matcher hits x64dbg/x32dbg",
-      _ad._match_tool("x64dbg") and _ad._match_tool("x32dbg"), "dbg tools")
+check("antidebug: tool matcher hits x64dbg/x32dbg/aliases",
+      _ad._match_tool("x64dbg") and _ad._match_tool("x32dbg.exe")
+      and _ad._match_tool("scylla_x64") and _ad._match_tool("scylla_x86")
+      and _ad._match_tool("frida") and _ad._match_tool("procdump64")
+      and _ad._match_tool("cheat engine") and _ad._match_tool("msvsmon"),
+      "dbg tools")
 check("antidebug: tool matcher hits IDA/dnSpy/Cheat Engine variants",
       _ad._match_tool("ida64") and _ad._match_tool("dnspy-x64") and
       _ad._match_tool("cheatengine-x86_64-sv"), "RE variants")
 check("antidebug: benign names never match (python/fiddler/explorer)",
       not _ad._match_tool("python") and not _ad._match_tool("fiddler")
-      and not _ad._match_tool("explorer"), "no false positives")
+      and not _ad._match_tool("explorer") and not _ad._match_tool("notepad"),
+      "no false positives")
 check("antidebug: memory-WRITE tools matched (Process Hacker/Informer)",
       _ad._match_tool("processhacker") and
       _ad._match_tool("processhacker-2") and
@@ -1381,35 +1598,52 @@ check("antidebug: cached scan returns the same list twice in a row",
       _ad.debug_tool_processes() == _ad.debug_tool_processes(),
       "stable cache")
 
-# sweep-failure honesty: an EnumProcesses API failure used to CACHE an
-# empty list for 60 s — a green 'no RE tools' that was never established.
+# sweep-failure honesty: a Toolhelp snapshot/API failure must KEEP the last
+# good list, mark sweep_failed() and surface the reason; never a green
+# 'no RE tools' cache for 60 s.
 import time as _t
 import os as _os
 _saved_cache, _saved_fail = _ad._tool_cache, _ad._sweep_failed
+_saved_scan = _ad._scan
+_saved_err = _ad._last_scan_error
 try:
+    _ad._scan = None
     _ad._tool_cache = (_t.monotonic(), ["x64dbg"]) # a 'last good' list
-    import ctypes as _ct
-    with mock.patch.object(_ad._kernel32, "K32EnumProcesses",
-                           lambda *a: _ct.windll.kernel32.FALSE
-                           if False else False):
+    with mock.patch.object(_ad._kernel32, "CreateToolhelp32Snapshot",
+                           lambda *a: 0):
         got = _ad.debug_tool_processes(max_age=0.0) # force re-sweep
     check("antidebug: sweep failure KEEPS the last good list",
           got == ["x64dbg"], str(got))
     check("antidebug: sweep failure is REPORTED (sweep_failed)",
-          _ad.sweep_failed() is True, str(_ad.sweep_failed()))
-    # a healthy sweep clears the flag and returns the real answer
-    got2 = _ad.debug_tool_processes(max_age=0.0)
-    check("antidebug: healthy sweep clears the failed flag",
-          got2 == [] and _ad.sweep_failed() is False, str(got2))
+          _ad.sweep_failed() is True and bool(_ad.last_scan_error()),
+          f"{_ad.sweep_failed()} {_ad.last_scan_error()!r}")
+    check("antidebug: a failed scan is never reported as complete/known",
+          _ad.scan_pending() is False, "")
+    # a healthy scan (finish=True) clears the flag and returns the real answer
+    got2 = _ad.debug_tool_processes(max_age=0.0, finish=True)
+    check("antidebug: healthy scan clears the failed flag",
+          got2 == [] and _ad.sweep_failed() is False
+          and _ad.last_scan_error() == "" and _ad.scan_pending() is False,
+          f"{got2} {_ad.sweep_failed()} {_ad.last_scan_error()!r}")
+    check("antidebug: a completed scan advances the scan generation",
+          isinstance(_ad.scan_generation(), float), str(_ad.scan_generation()))
     # child-pid debugger check: our own pid passed as a 'child' is
     # deduped; dead/inaccessible pids raise nothing
     check("antidebug: child sweep dedupes own pid + tolerates dead pids",
           _ad.remote_debugger_attached((_os.getpid(), 0, 99999999)) is False,
           "no debugger on this test process")
+    # failed child query is recorded, not silently treated as clean
+    _q = _ad.remote_debugger_attached((), include_self=False)
+    check("antidebug: empty child list is clean and records no query error",
+          _q is False and _ad.attach_query_error() == "", "")
 finally:
     _ad._tool_cache, _ad._sweep_failed = _saved_cache, _saved_fail
+    _ad._scan = _saved_scan
+    _ad._last_scan_error = _saved_err
 
-# memory-halves: the whole key never rests in one buffer
+# memory-halves: steady state stores XOR halves; the per-call entropy
+# buffer is built directly and zeroed (init/migration still use transient
+# whole-key bytes - documented honest limits)
 key_mat = dg._key_material()
 assert isinstance(key_mat, bytes)
 _h1, _h2 = dg._KEY_H1, dg._KEY_H2
@@ -1417,6 +1651,21 @@ assert _h1 is not None and _h2 is not None
 check("memory: halves XOR back to the key",
       key_mat == bytes(x ^ y for x, y in zip(_h1, _h2)),
       "XOR recombine")
+# steady crypto path builds the entropy buffer from halves directly; it
+# must NOT call _key_material() (which would materialize a Python bytes
+# holding the whole key).
+_orig_km = dg._key_material
+try:
+    dg._key_material = lambda: (_ for _ in ()).throw(
+        AssertionError("_key_material called by steady crypto path"))
+    _ent_blob, _ent_buf, _ent_n = dg._make_key_entropy()
+    _ent_bytes = bytes(_ent_buf[:_ent_n])
+    dg._drop_key_entropy(_ent_buf, _ent_n)
+    _zero_ok = bytes(_ent_buf[:_ent_n]) == bytes(_ent_n)
+finally:
+    dg._key_material = _orig_km
+check("memory: entropy buffer is built from halves without whole-key bytes",
+      _ent_bytes == key_mat and _zero_ok, "direct XOR + zeroed")
 
 # REAL zeroing check: the old version was VACUOUS — the lambda returned
 # '(x, None)[1] is None' (always True) and never even verified the buffer.
@@ -1656,6 +1905,41 @@ check("logutil: a shared open accepts a second reader",
       open(_sh, encoding="utf-8").read().endswith("shared\n"), "")
 import shutil as _sh_lu
 _sh_lu.rmtree(_ld, ignore_errors=True)
+
+# ------------------------------------------------- key guards without assert
+# `python -O` strips assert statements, so the non-bytes key guard must be an
+# explicit check. _write_key_v3 raises TypeError before writing; _load_key
+# degrades to the legacy entropy instead of XOR-splitting a non-bytes value.
+_w_ok, _w_err = False, ""
+try:
+    dg._write_key_v3("not-bytes")             # type: ignore[arg-type]
+    _w_err = "no exception"
+except TypeError as _exc:
+    _w_ok = "bytes" in str(_exc)
+    _w_err = str(_exc)
+except Exception as _exc:                     # noqa: BLE001
+    _w_err = f"{type(_exc).__name__}: {_exc}"
+check("key guard: _write_key_v3 refuses a non-bytes key with TypeError",
+      _w_ok, _w_err)
+_saved_g = _save_key_state()
+_d_ks3 = tempfile.mkdtemp()
+try:
+    _reset_key_globals()
+    with mock.patch.object(dg, "_KEY_REGISTRY_PATH", _TEST_KEY_PATH), \
+         mock.patch.object(dg, "_KEYSTORE_PATH",
+                           os.path.join(_d_ks3, "keystore3.bin")), \
+         mock.patch.object(dg, "_load_key_v3", return_value=[1, 2, 3]):
+        _per_install = dg.using_per_install_key()
+    _km = dg._key_material()
+    check("key guard: a non-bytes key loader degrades to legacy entropy",
+          _per_install is False and _km == dg._LEGACY_ENTROPY
+          and dg._legacy_fallback is True,
+          f"per_install={_per_install} key={_km!r} "
+          f"legacy={dg._legacy_fallback}")
+finally:
+    _restore_key_state(_saved_g)
+    _wipe_test_key()
+    shutil.rmtree(_d_ks3, ignore_errors=True)
 
 print()
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")

@@ -239,3 +239,217 @@ pub unsafe extern "C" fn hookip_spark_peak(samples: *const f32, count: u32) -> f
     }
     m
 }
+
+// --- THE SPARKLINE RING: the 720-sample mirror kept in the helper ----------
+// See hookip_native.h for the contract. The flat entry point above still
+// costs the UI thread a Python pass over the 720 (up, down) pairs before the
+// call (flatten ~35 us + peak scan ~38 us + activity signature ~12 us). The
+// ring keeps the SAME 720 pairs here - pushed by the 4 Hz stats ticker - so a
+// frame needs no Python flatten and no Python scan at all.
+//
+// THREAD SAFETY: push runs on the proxy stats thread, the frame readings on
+// the Tk thread. One std::sync::Mutex guards the ring; the frame copies the
+// pairs out under the lock and computes outside it, so a push never waits for
+// a decode. A poisoned lock is recovered (into_inner): spark math cannot
+// leave partial state that matters.
+use std::sync::{Mutex, MutexGuard};
+
+/// Capacity of the native ring: the same 720 samples as Stats.samples
+/// (3 minutes at the 4 Hz ticker rate).
+pub const SPARK_RING: usize = 720;
+
+/// 64-bit FNV-1a constants for the activity signature.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+struct SparkRingState {
+    data: [f32; SPARK_RING * 2],
+    len: usize,
+    rev: u32,
+}
+
+static SPARK_STATE: Mutex<SparkRingState> = Mutex::new(SparkRingState {
+    data: [0.0; SPARK_RING * 2],
+    len: 0,
+    rev: 0,
+});
+
+fn ring_lock() -> MutexGuard<'static, SparkRingState> {
+    SPARK_STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Keep only finite, non-negative rates: the ring must never hold a NaN/inf
+/// that would poison the scale or a Tk coordinate.
+fn clean_rate(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// Snapshot of the ring for the non-destructive self-test.
+pub struct SparkSnapshot {
+    data: [f32; SPARK_RING * 2],
+    len: usize,
+    rev: u32,
+}
+
+pub fn snapshot() -> SparkSnapshot {
+    let g = ring_lock();
+    SparkSnapshot {
+        data: g.data,
+        len: g.len,
+        rev: g.rev,
+    }
+}
+
+pub fn restore(s: SparkSnapshot) {
+    let mut g = ring_lock();
+    g.data = s.data;
+    g.len = s.len;
+    g.rev = s.rev;
+}
+
+/// Append one (up, down) sample. Non-finite or negative values are stored as
+/// 0. Returns the new count (1..720). Evicts the oldest pair when full.
+#[no_mangle]
+pub extern "C" fn hookip_spark_push(up: f32, down: f32) -> i32 {
+    let u = clean_rate(up);
+    let d = clean_rate(down);
+    let mut g = ring_lock();
+    if g.len >= SPARK_RING {
+        g.data.copy_within(2..SPARK_RING * 2, 0);
+        g.len = SPARK_RING - 1;
+    }
+    let at = g.len;
+    g.data[at * 2] = u;
+    g.data[at * 2 + 1] = d;
+    g.len = at + 1;
+    g.rev = g.rev.wrapping_add(1);
+    g.len as i32
+}
+
+/// Empty the ring and return the NEW revision (the sync token Python stores).
+#[no_mangle]
+pub extern "C" fn hookip_spark_clear() -> u32 {
+    let mut g = ring_lock();
+    g.len = 0;
+    g.rev = g.rev.wrapping_add(1);
+    g.rev
+}
+
+/// Current ring count and revision. Returns 1, or 0 for a null out pointer.
+///
+/// # Safety
+/// `out_count` and `out_rev` must be writable `u32`s (checked for null).
+#[no_mangle]
+pub unsafe extern "C" fn hookip_spark_ring_info(out_count: *mut u32, out_rev: *mut u32) -> i32 {
+    if out_count.is_null() || out_rev.is_null() {
+        return 0;
+    }
+    let g = ring_lock();
+    unsafe {
+        *out_count = g.len as u32;
+        *out_rev = g.rev;
+    }
+    1
+}
+
+/// max(up, down) over the ring, 0 when empty.
+#[no_mangle]
+pub extern "C" fn hookip_spark_ring_peak() -> f32 {
+    let g = ring_lock();
+    let mut m = 0.0f32;
+    for k in 0..g.len {
+        let u = g.data[k * 2];
+        let d = g.data[k * 2 + 1];
+        if u.is_finite() && u > m {
+            m = u;
+        }
+        if d.is_finite() && d > m {
+            m = d;
+        }
+    }
+    m
+}
+
+/// FNV-1a 64 signature over the float bits of the NON-ZERO pairs among the
+/// last `window` samples (0 = the whole ring), in order. 0 when that window
+/// holds no activity (a flat tail keeps the same key every frame).
+#[no_mangle]
+pub extern "C" fn hookip_spark_ring_sig(window: u32) -> u64 {
+    let g = ring_lock();
+    let n = g.len;
+    if n == 0 {
+        return 0;
+    }
+    let win = if window == 0 || window as usize >= n {
+        n
+    } else {
+        window as usize
+    };
+    let start = n - win;
+    let mut h: u64 = FNV_OFFSET;
+    let mut any = false;
+    for k in start..n {
+        let u = g.data[k * 2];
+        let d = g.data[k * 2 + 1];
+        if u == 0.0 && d == 0.0 {
+            continue;
+        }
+        any = true;
+        h ^= u.to_bits() as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+        h ^= d.to_bits() as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    if !any {
+        0
+    } else if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+/// The frame from the native ring: identical contract and arithmetic as
+/// `hookip_spark_frame` (this calls it on a copy of the ring), reading the
+/// count from the ring instead of from the caller. Returns the point count
+/// (>= 1) or 0 when refused (count < 2, bad geometry, capacity too small).
+///
+/// # Safety
+/// `out_u` and `out_d` must each point to `2 * out_points` writable `f64`s.
+#[no_mangle]
+pub unsafe extern "C" fn hookip_spark_ring_frame(
+    max_points: u32,
+    w: f32,
+    h: f32,
+    peak: f32,
+    out_u: *mut f64,
+    out_d: *mut f64,
+    out_cap: u32,
+) -> i32 {
+    let mut local = [0.0f32; SPARK_RING * 2];
+    let count = {
+        let g = ring_lock();
+        if out_u.is_null() || out_d.is_null() || g.len < 2 {
+            return 0;
+        }
+        local[..g.len * 2].copy_from_slice(&g.data[..g.len * 2]);
+        g.len
+    };
+    unsafe {
+        hookip_spark_frame(
+            local.as_ptr(),
+            count as u32,
+            max_points,
+            w,
+            h,
+            peak,
+            out_u,
+            out_d,
+            out_cap,
+        )
+    }
+}

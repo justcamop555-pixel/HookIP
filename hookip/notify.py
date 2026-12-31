@@ -60,6 +60,50 @@ def register_aumid(exe_path=None):
         return False
 
 
+def _shell_notification_state():
+    """Windows' QUERY_USER_NOTIFICATION_STATE (5 = accepts notifications).
+
+    The registry flags only describe PERSISTENT switches. Focus Assist /
+    quiet hours, presentation mode and a full-screen app suppress toast
+    banners dynamically, which is the other half of "the notification
+    sometimes does not show". Advisory only: failure reads as normal."""
+    if os.name != "nt":
+        return 5
+    try:
+        import ctypes
+        state = ctypes.c_int(5)
+        hr = ctypes.windll.shell32.SHQueryUserNotificationState(
+            ctypes.byref(state))
+        if hr == 0:
+            return int(state.value)
+    except Exception:      # noqa: BLE001 - advisory probe only
+        pass
+    return 5
+
+
+def _state_block_reason_py(state):
+    if state == 6:
+        return ("Focus Assist / quiet hours are on in Windows — notifications "
+                "are hidden until they turn off")
+    if state in (1, 2, 3, 4):
+        return ("Windows is suppressing notifications right now "
+                "(full-screen app, presentation mode or locked screen)")
+    return ""
+
+
+def _state_block_reason(state):
+    """Human reason for a QUERY_USER_NOTIFICATION_STATE value, or ""."""
+    try:
+        from . import rustcore
+        if rustcore.available() and isinstance(state, int):
+            got = rustcore.notify_state_reason(state)
+            if isinstance(got, str):
+                return got
+    except Exception:      # noqa: BLE001 - Rust core is optional
+        pass
+    return _state_block_reason_py(state)
+
+
 def notifications_allowed():
     """(allowed, reason): will Windows actually DISPLAY a toast for us?
 
@@ -116,6 +160,12 @@ def notifications_allowed():
                     continue
     except OSError:
         pass
+    # dynamic suppression (Focus Assist / quiet hours, presentation mode,
+    # full-screen app): advisory, checked last so persistent mutes win
+    _state = _shell_notification_state()
+    _why = _state_block_reason(_state)
+    if _why:
+        return False, _why
     return True, ""
 
 
@@ -173,13 +223,49 @@ def ensure_protocol(exe_path=None):
         return False
 
 
+_PROTOCOL_LOCK = threading.Lock()
+_PROTOCOL_DONE = [False]
+
+
+def _ensure_protocol_once():
+    """Make sure a toast click can reach HookIP from ANY process.
+
+    Run at app startup on a worker, but a toast can be sent BEFORE that
+    worker finishes (update-rollback toast early in run()) or from a
+    watchdog child that never ran the app's startup thread. Registering
+    here, once per process, closes that race without a registry write per
+    toast. Best effort: a missing exe/source run stays unregistered."""
+    with _PROTOCOL_LOCK:
+        if _PROTOCOL_DONE[0]:
+            return
+        _PROTOCOL_DONE[0] = True
+    try:
+        ensure_protocol()
+    except Exception:      # noqa: BLE001 - a convenience registration only
+        pass
+
+
+def _powershell_path():
+    """Full Windows PowerShell path, with a PATH fallback.
+
+    A stripped/odd PATH (or a stray powershell.exe earlier on it) made
+    the toast spawn fail or run the wrong binary; the inbox PowerShell
+    lives at a fixed System32 path on every Windows 10/11 install."""
+    root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    candidate = os.path.join(root, "System32", "WindowsPowerShell", "v1.0",
+                             "powershell.exe")
+    if os.path.isfile(candidate):
+        return candidate
+    return "powershell"
+
+
 def sys_executable():
     import sys
     return sys.executable if getattr(sys, "frozen", False) else os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "HookIP.exe")
 
 
-def _esc(s):
+def _esc_py(s):
     # XML-escape AND strip characters XML 1.0 cannot represent: a stray
     # C0 control OR a lone surrogate (surrogateescape from a filesystem
     # path/exception string) makes XmlDocument.LoadXml throw, and the
@@ -191,6 +277,61 @@ def _esc(s):
     s = "".join(c for c in str(s) if _ok(c))
     return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
              .replace("'", "&apos;"))
+
+
+def _esc(s):
+    try:
+        from . import rustcore
+        if rustcore.available():
+            got = rustcore.notify_esc(s)
+            if isinstance(got, str):
+                return got
+    except Exception:      # noqa: BLE001 - Rust core is optional
+        pass
+    return _esc_py(s)
+
+
+def _toast_script_py(title, message, expiration_min, silent):
+    # verified live: a plain [System.DateTimeOffset] assignment
+    # converts into the WinRT type PowerShell expects
+    if expiration_min:
+        expiration_line = (
+            "$toast.ExpirationTime = [System.DateTimeOffset]::Now."
+            f"AddMinutes({float(expiration_min)})\n")
+    else:
+        expiration_line = ""
+    audio = ('<audio silent="true"/>' if silent else
+             '<audio src="ms-winsoundevent:Notification.Default"/>')
+    return f"""
+$ErrorActionPreference = 'Stop'
+try {{
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+$xml.LoadXml('<toast activationType="protocol" launch="hookip:show" scenario="default"><visual><binding template="ToastGeneric"><text>{_esc_py(title)}</text><text>{_esc_py(message)}</text></binding></visual>{audio}</toast>')
+$toast = New-Object Windows.UI.Notifications.ToastNotification $xml
+{expiration_line}[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{AUMID}').Show($toast)
+exit 0
+}} catch {{
+exit 1
+}}
+"""
+
+
+def _toast_script(title, message, expiration_min, silent):
+    """PowerShell toast script; Rust serves it when the core is loaded."""
+    try:
+        from . import rustcore
+        if rustcore.available():
+            expiration = (str(float(expiration_min))
+                          if expiration_min else "")
+            got = rustcore.notify_script(title, message, expiration,
+                                         AUMID, bool(silent))
+            if isinstance(got, str):
+                return got
+    except Exception:      # noqa: BLE001 - Rust core is optional
+        pass
+    return _toast_script_py(title, message, expiration_min, silent)
 
 
 # dedupe: the same (title, message) toast within the cooldown window is
@@ -218,6 +359,33 @@ _live_pending = 0
 # spawn). They then both spawn the SAME toast. Reserve the key while the
 # child is being spawned; a failure releases it so a retry still works.
 _inflight = set()
+# last spawn failure (diagnostics for notify_checked; "" on success/none)
+_LAST_SPAWN_ERROR = [""]
+# exit-code failure warning from the background reaper (logged once)
+_TOAST_FAIL_WARNED = [False]
+
+
+def _warn_toast_failed(code):
+    """Record a REAL PowerShell toast script failure once per session.
+
+    Popen returning a process only proved a child was created; a policy
+    blocking -EncodedCommand, a broken WinRT registration or a failing
+    Show() exited non-zero and the old code never looked — the toast was
+    silently lost. The reaper now checks the exit code of real Popen
+    children and leaves one actionable log line."""
+    if _TOAST_FAIL_WARNED[0]:
+        return
+    _TOAST_FAIL_WARNED[0] = True
+    try:
+        from .logutil import Log
+        Log().warn(
+            "Windows toast notification script failed (exit "
+            f"{code}) — notifications may be blocked by policy, "
+            "PowerShell restrictions or Windows notification support. "
+            "HookIP keeps running; the Activity log still records every "
+            "event.")
+    except Exception:      # noqa: BLE001 - diagnostics must never raise
+        pass
 
 def _still_running(p):
     """Reap + report: True while the child is alive. A poll failure
@@ -267,9 +435,11 @@ def _reap_soon(proc):
         # must never raise here, and a slot is only freed once the child is
         # really gone.
         deadline = time.monotonic() + 30.0
+        code = None
         while time.monotonic() < deadline:
             try:
-                if proc.poll() is not None:
+                code = proc.poll()
+                if code is not None:
                     break
             except Exception:      # noqa: BLE001 - duck-typed fake
                 break
@@ -277,6 +447,15 @@ def _reap_soon(proc):
         else:
             return                      # still alive after 30 s: the cap's
                                         # own sweep will reap it later
+        # A real Popen child that exited non-zero means PowerShell/WinRT
+        # refused the toast. Test doubles are never Popen instances, so
+        # the deterministic checker stays silent and isolated.
+        try:
+            if (code not in (0, None)
+                    and isinstance(proc, subprocess.Popen)):
+                _warn_toast_failed(code)
+        except Exception:      # noqa: BLE001 - diagnostics only
+            pass
         with _live_ps_lock:
             try:
                 _live_ps.remove(proc)
@@ -323,6 +502,7 @@ def notify(title, message, timeout_s=8, cooldown_s=_COOLDOWN_S, force=False,
     forever, which is exactly the '+19 notifications' clutter."""
     key = None
     reserved = False
+    _LAST_SPAWN_ERROR[0] = ""
     if cooldown_s and not force:
         now = time.monotonic()
         key = (title, message)
@@ -347,24 +527,12 @@ def notify(title, message, timeout_s=8, cooldown_s=_COOLDOWN_S, force=False,
         # accepts Show() and drops the toast without a trace on a profile
         # that never saw HookIP's notifications before.
         _ensure_aumid()
+        # also guarantee the click protocol exists (rollback/watchdog
+        # toasts can precede the app's startup registration thread)
+        _ensure_protocol_once()
         # verified live: a plain [System.DateTimeOffset] assignment
         # converts into the WinRT type PowerShell expects
-        if expiration_min:
-            expiration_line = (
-                "$toast.ExpirationTime = [System.DateTimeOffset]::Now."
-                f"AddMinutes({float(expiration_min)})\n")
-        else:
-            expiration_line = ""
-        audio = ('<audio silent="true"/>' if silent else
-                 '<audio src="ms-winsoundevent:Notification.Default"/>')
-        ps = f"""
-[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
-[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
-$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-$xml.LoadXml('<toast activationType="protocol" launch="hookip:show" scenario="default"><visual><binding template="ToastGeneric"><text>{_esc(title)}</text><text>{_esc(message)}</text></binding></visual>{audio}</toast>')
-$toast = New-Object Windows.UI.Notifications.ToastNotification $xml
-{expiration_line}[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{AUMID}').Show($toast)
-"""
+        ps = _toast_script(title, message, expiration_min, silent)
         # ENCODED COMMAND, no temp file. The old transport wrote a
         # plaintext .ps1 into the SHARED %TEMP% and spawned PowerShell
         # with -ExecutionPolicy Bypass against it — three weaknesses
@@ -397,13 +565,15 @@ $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
             _live_pending += 1
         try:
             proc = subprocess.Popen(
-                ["powershell", "-NoProfile", "-STA", "-WindowStyle",
+                [_powershell_path(), "-NoProfile", "-STA", "-WindowStyle",
                  "Hidden", "-EncodedCommand", encoded],
                 creationflags=CREATE_NO_WINDOW,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
         finally:
             with _live_ps_lock:
                 _live_pending -= 1
+        _LAST_SPAWN_ERROR[0] = ""
         with _live_ps_lock:
             _live_ps.append(proc)
         _reap_soon(proc)        # RECORD THE STAMP BEFORE RELEASING THE IN-FLIGHT RESERVATION: the
@@ -418,7 +588,8 @@ $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
             with _cooldown_lock:
                 _inflight.discard(key)
         return True
-    except Exception:
+    except Exception as exc:
+        _LAST_SPAWN_ERROR[0] = f"{type(exc).__name__}: {exc}"
         if reserved and key is not None:
             with _cooldown_lock:
                 _inflight.discard(key)
@@ -442,6 +613,18 @@ def notify_checked(title, message, **kw):
     """
     allowed, reason = notifications_allowed()
     ok = notify(title, message, **kw)
+    if not ok and _LAST_SPAWN_ERROR[0]:
+        if not _TOAST_FAIL_WARNED[0]:
+            _TOAST_FAIL_WARNED[0] = True
+            try:
+                from .logutil import Log
+                Log().warn(
+                    "Windows notification could not be sent: "
+                    f"{_LAST_SPAWN_ERROR[0]} — PowerShell toast support may "
+                    "be blocked on this PC. HookIP keeps running.")
+            except Exception:      # noqa: BLE001 - a warning must never raise
+                pass
+        return ok, _LAST_SPAWN_ERROR[0]
     if ok and not allowed and not _MUTE_WARNED[0]:
         _MUTE_WARNED[0] = True
         try:

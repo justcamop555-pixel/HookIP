@@ -108,12 +108,73 @@ _BLOCKED_RETRY = 300.0     # 5 minutes
 # Anything else (a host, a path, a name pasted into the queue file) is
 # rejected before it can reach the server.
 import re                                                  # noqa: E402
+
+
+def _stage3_call(name, *args):
+    """Call an optional Rust stage-3 helper; None means use the Python path."""
+    try:
+        from . import rustcore
+        if rustcore.available():
+            fn = getattr(rustcore, name, None)
+            if fn is not None:
+                return fn(*args)
+    except Exception:      # noqa: BLE001 - Rust core is optional
+        pass
+    return None
+
+
+# \Z (not $) so a trailing newline cannot slip through .match().
 _WHEN_RE = re.compile(
     r"^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{2}, \d{4} "
-    r"\d{2}:\d{2}:\d{2} (?:AM|PM)(?: [A-Z]{2,5}| UTC[+-]\d{2}:\d{2})?$")
+    r"\d{2}:\d{2}:\d{2} (?:AM|PM)(?: [A-Z]{2,5}| UTC[+-]\d{2}:\d{2})?\Z")
 # "2026-12-14T06:05:00.123456Z" - the only shape client_ts may take.
 _UTC_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$")
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z\Z")
+# A structured UTC offset in occurred_at is a clock label, not an identifier:
+# scrubbing it would rewrite "UTC+05:30" as "UTC+<host:...>:30" and reject the
+# row before it could ever be queued.
+_UTC_OFFSET_RE = re.compile(r"^UTC[+-]\d{2}:\d{2}\Z")
+_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\Z")
+_ID_RE = re.compile(r"^[A-Za-z0-9._-]{0,127}\Z")
+_EXC_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,63}\Z")
+_SAFE_TOKEN_RE = re.compile(r"<host:[0-9a-f]{12}>|<redacted>")
+
+
+def _clip_context_py(text: str, limit: int = 40) -> str:
+    """Truncate without splitting a safe token (leaving an orphan '<')."""
+    if len(text) <= limit:
+        return text
+    cut = limit
+    for m in _SAFE_TOKEN_RE.finditer(text):
+        if m.start() < cut < m.end():
+            cut = m.start()
+            break
+    return text[:cut]
+
+
+def _clip_context(text: str, limit: int = 40) -> str:
+    if (isinstance(text, str) and isinstance(limit, int)
+            and not isinstance(limit, bool)):
+        got = _stage3_call("diag_clip_context", text, limit)
+        if got is not None:
+            return got
+    return _clip_context_py(text, limit)
+
+
+class _QueueRow(dict):
+    """A queue row dict carrying an in-memory identity used by drop().
+
+    The identity is never serialized (dict keys are the only payload columns);
+    it lets an acknowledgement remove the exact occurrence even when duplicate
+    rows exist. If a repeat merged into the row while a batch was in flight,
+    the acknowledgement removes that row too (it shares the same key): the
+    acknowledged copy already represents the failure and re-uploading would
+    create a duplicate server row, so the in-flight increment is folded in.
+    """
+
+    def __init__(self, data, rid):
+        super().__init__(data)
+        self.rid = rid
 
 
 class _Blocked(OSError):
@@ -127,7 +188,7 @@ def _utc_stamp() -> str:
         "%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def _repeat_key(row) -> tuple:
+def _repeat_key_py(row) -> tuple:
     """What makes two rows THE SAME report, ignoring when and how often.
 
     occurred_at is dropped because it is the one field that always differs,
@@ -151,6 +212,20 @@ def _repeat_key(row) -> tuple:
     def _s(name):
         return str(row.get(name) or "")
     return (msg, _s("exc"), _s("context"))
+
+
+def _repeat_key(row) -> tuple:
+    try:
+        msg = str(row.get("msg") or "")
+        exc = str(row.get("exc") or "")
+        context = str(row.get("context") or "")
+    except Exception:      # noqa: BLE001
+        return _repeat_key_py(row)
+    if msg.isascii() and exc.isascii() and context.isascii():
+        got = _stage3_call("diag_repeat_key", msg, exc, context)
+        if got is not None:
+            return got
+    return _repeat_key_py(row)
 
 
 def _bump_repeat(row) -> dict:
@@ -214,6 +289,7 @@ _SELF_REPORT = (
     "anonymous error reports", "deleted ", "waiting error report",
     "could not save the error-report choice",
     "could not change the send setting",
+    "error reporting could not",
     # the per-attempt line this module writes itself: without these the
     # sender would upload its own "upload failed" lines, and every retry
     # would ship the previous complaint
@@ -221,12 +297,20 @@ _SELF_REPORT = (
 )
 
 
-def is_self_report(message: str) -> bool:
+def is_self_report_py(message: str) -> bool:
     """True when `message` is diagnostics feedback, not a real failure."""
     low = str(message or "").strip().lower()
     if not low:
         return False
     return low.startswith(_SELF_REPORT)
+
+
+def is_self_report(message: str) -> bool:
+    if isinstance(message, str) and message.isascii():
+        got = _stage3_call("diag_is_self_report", message)
+        if got is not None:
+            return got
+    return is_self_report_py(message)
 
 
 def consent_state(cfg) -> str:
@@ -249,11 +333,21 @@ class DiagQueue:
         self.salt = salt
         self.log = log
         self._lock = threading.Lock()
-        self._rows: list[dict] = []
+        self._rows: list[_QueueRow] = []
+        self._rid_seq = 0
         # WHY THE LAST SAVE FAILED ("" = it worked). Read by push() and by
         # the consent/send toasts so "kept on this PC" is never a guess.
         self.last_save_error = ""
         self._load()
+
+    def _next_rid(self) -> str:
+        self._rid_seq += 1
+        return f"r{self._rid_seq}"
+
+    def _wrap(self, row: dict) -> _QueueRow:
+        if isinstance(row, _QueueRow) and getattr(row, "rid", None):
+            return row
+        return _QueueRow(row, self._next_rid())
 
     # -- disk ------------------------------------------------------------
     def _load(self) -> None:
@@ -264,7 +358,8 @@ class DiagQueue:
                 # A row that is not a dict, or that still carries an
                 # identifier, is dropped on the way back in: the file is on
                 # disk and could have been edited.
-                self._rows = [r for r in data if self._acceptable(r)][-MAX_QUEUE:]
+                self._rows = [self._wrap(r) for r in data
+                              if self._acceptable(r)][-MAX_QUEUE:]
         except FileNotFoundError:
             self._rows = []
         except Exception:      # noqa: BLE001 - a corrupt queue is not fatal
@@ -336,6 +431,32 @@ class DiagQueue:
         if rep is not None and (isinstance(rep, bool)
                                 or not isinstance(rep, int) or rep < 1):
             return False
+        # The remaining columns are typed/token-shaped too: a hand-edited
+        # row must not be able to poison a PostgREST batch or carry free text
+        # into metadata the scrubber does not touch.
+        for key, pat in (("app_version", _VERSION_RE),
+                         ("install_id", _ID_RE),
+                         ("exc", _EXC_RE)):
+            val = row.get(key)
+            if val is not None and (not isinstance(val, str)
+                                    or not pat.match(val)):
+                return False
+        red = row.get("redactions")
+        if red is not None and (isinstance(red, bool)
+                                or not isinstance(red, int)
+                                or red < 0 or red > 10_000_000):
+            return False
+        ctx = row.get("context")
+        if ctx is not None:
+            if not isinstance(ctx, str) or len(ctx) > 500:
+                return False
+            clean_ctx, _cn = diagscrub.scrub_message(ctx, self.salt)
+            leftover_ctx = _SAFE_TOKEN_RE.sub("", clean_ctx)
+            if "<" in leftover_ctx or ">" in leftover_ctx:
+                return False
+            clean_ctx = _clip_context(clean_ctx, 40)
+            if clean_ctx != ctx:
+                row["context"] = clean_ctx
         # client_ts is OURS too: strict ISO-8601 UTC or nothing, so a
         # hand-edited file cannot inject a date that re-files old reports.
         ts = row.get("client_ts")
@@ -354,10 +475,11 @@ class DiagQueue:
             # treats "08:16:51" as host:port and "2026" as a dotted IPv4
             # (20.26), so scrubbing a timestamp wholesale mangles it. The
             # date and time parts are shape-checked above and carry no
-            # identity; the label is the only free text.
+            # identity; the label is the only free text. A structured UTC
+            # offset is a clock label, not an identifier, and must survive.
             tag = when.rsplit(" ", 1)
-            if len(tag) == 2 and diagscrub.scrub_message(
-                    tag[1], self.salt)[0] != tag[1]:
+            if len(tag) == 2 and not _UTC_OFFSET_RE.match(tag[1]) \
+                    and diagscrub.scrub_message(tag[1], self.salt)[0] != tag[1]:
                 return False
         if row.get("level") not in ("WARN", "ERROR"):
             return False
@@ -370,9 +492,14 @@ class DiagQueue:
         # hand" through verbatim. Scrubbing is idempotent, so a row that
         # was already clean comes back unchanged.
         clean, _n = diagscrub.scrub_message(msg, self.salt)
-        if not clean or clean != msg:
+        if not clean:
+            return False
+        leftover = _SAFE_TOKEN_RE.sub("", clean)
+        if "<" in leftover or ">" in leftover:
+            return False
+        if clean != msg:
             row["msg"] = clean
-        return bool(clean)
+        return True
 
     # -- api -------------------------------------------------------------
     def push(self, level: str, msg: str, app_version: str,
@@ -395,7 +522,7 @@ class DiagQueue:
         rec = diagscrub.scrub_line(level, msg, self.salt)
         if not rec:
             return False
-        row = {
+        row = self._wrap({
             "app_version": app_version,
             "level": rec["level"],
             "exc": rec["exc"],
@@ -416,12 +543,16 @@ class DiagQueue:
             # can deliver yesterday's failure today). UTC, explicit offset,
             # no timezone guessing on the server.
             "client_ts": _utc_stamp(),
-        }
+        })
         if context:
             # WHICH STRATEGY/MODE WAS ACTIVE is what makes a TimeoutError
             # reproducible. Callers pass bare product nouns ("random/manual,
             # doh on"), never a host or a user, and it is scrubbed anyway.
-            row["context"] = diagscrub.scrub_message(str(context), self.salt)[0][:40]
+            _clean_ctx = diagscrub.scrub_message(str(context), self.salt)[0]
+            _left_ctx = _SAFE_TOKEN_RE.sub("", _clean_ctx)
+            if "<" in _left_ctx or ">" in _left_ctx:
+                return False
+            row["context"] = _clip_context(_clean_ctx, 40)
         if not self._acceptable(row):
             return False
         with self._lock:
@@ -441,7 +572,8 @@ class DiagQueue:
             _k = (_repeat_key(row), row.get("level"))
             for _i, _r in enumerate(self._rows):
                 if _repeat_key(_r) == _k[0] and _r.get("level") == _k[1]:
-                    self._rows[_i] = _bump_repeat(_r)
+                    rid = getattr(_r, "rid", None) or self._next_rid()
+                    self._rows[_i] = _QueueRow(_bump_repeat(_r), rid)
                     over = len(self._rows) - MAX_QUEUE
                     if over > 0:                 # bounded, as before
                         del self._rows[:over]
@@ -460,12 +592,37 @@ class DiagQueue:
 
     def snapshot(self) -> list[dict]:
         with self._lock:
-            return [dict(r) for r in self._rows]
+            out: list[dict] = []
+            for r in self._rows:
+                if not isinstance(r, _QueueRow) or not getattr(r, "rid", None):
+                    r = self._wrap(r)
+                out.append(_QueueRow(dict(r), r.rid))
+            return out
 
     def drop(self, rows) -> None:
         """Remove exactly the rows the server acknowledged."""
         with self._lock:
-            keep = [r for r in self._rows if r not in rows]
+            ids = {getattr(r, "rid", None) for r in rows}
+            ids.discard(None)
+            plain = [dict(r) for r in rows if getattr(r, "rid", None) is None]
+            keep: list[_QueueRow] = []
+            for r in self._rows:
+                rid = getattr(r, "rid", None)
+                if rid is not None and rid in ids:
+                    continue
+                if plain:
+                    # Fallback for callers passing plain dicts: remove ONE
+                    # equal occurrence per acknowledged row, never every
+                    # duplicate in the queue.
+                    matched = False
+                    for i, p in enumerate(plain):
+                        if p == dict(r):
+                            del plain[i]
+                            matched = True
+                            break
+                    if matched:
+                        continue
+                keep.append(r)
             self._rows = keep
             self._save()
 
@@ -493,9 +650,16 @@ class DiagSender:
     """
 
     def __init__(self, queue, log=None, url=_SUPABASE_URL,
-                 key=_SUPABASE_KEY, table=_TABLE, mode="now"):
+                 key=_SUPABASE_KEY, table=_TABLE, mode="now", cfg=None):
         self.q = queue
         self.log = log
+        # THE SETTINGS, SO THE SECURE-DNS FALLBACK CAN READ THEM. Without a
+        # config the last-resort resolver call raised on a missing
+        # cfg.doh_enabled and the retry silently gave up - the exact
+        # "cannot send the report that reports I cannot send reports" case.
+        # Optional: a sender built without one still works, it just cannot
+        # use the DoH answer.
+        self.cfg = cfg
         # AUTO-SEND MODE: "now" uploads a few seconds after an error,
         # "hourly" batches it, "manual" waits for the user to ask. The
         # queue is identical in all three - nothing is lost by waiting.
@@ -521,6 +685,7 @@ class DiagSender:
         self.told_unreachable = False   # a toast was already shown for this outage
         self.last_error = ""
         self._blocked = False
+        self._expedite = False
         self._wake = threading.Event()
 
     def start(self):
@@ -530,6 +695,12 @@ class DiagSender:
         self._thread = threading.Thread(
             target=self._run, name="hookip-diag", daemon=True)
         self._thread.start()
+
+    def running(self) -> bool:
+        """True while the drain thread is alive. The controller uses this
+        to avoid promising delivery from a sender whose thread died."""
+        t = self._thread
+        return bool(t is not None and t.is_alive())
 
     def stop(self, timeout=2.0):
         self._stop.set()
@@ -552,6 +723,7 @@ class DiagSender:
         """
         self._backoff = 0.0
         self._blocked = False
+        self._expedite = True
         self._wake.set()
 
     def blocked(self) -> bool:
@@ -575,10 +747,20 @@ class DiagSender:
                 continue
             if self._blocked:
                 # the last attempt was refused/intercepted: keep the rows in
-                # the queue, say so, and after a cooldown try again
-                self._wake.wait(_BLOCKED_RETRY)
-                self._wake.clear()
-                self._blocked = False
+                # the queue, say so, and after a cooldown try again. Ordinary
+                # wake() calls (a new log line) must NOT cancel the cooldown:
+                # only its deadline or an explicit expedite() does.
+                deadline = time.monotonic() + _BLOCKED_RETRY
+                while not self._stop.is_set() and time.monotonic() < deadline:
+                    if self._expedite:
+                        break
+                    self._wake.wait(min(0.25, max(0.0, deadline - time.monotonic())))
+                    self._wake.clear()
+                self._expedite = False
+                if self._stop.is_set():
+                    break
+                if time.monotonic() >= deadline:
+                    self._blocked = False
                 continue
             # COALESCE A BURST INTO ONE REQUEST: wake() fires on every
             # WARN/ERROR, and a failing connection logs several lines in a
@@ -965,14 +1147,34 @@ class DiagSender:
                 _hdrs = dict(req.header_items())
                 if connect_to != host:
                     _hdrs.setdefault("Host", host)
+                # Python's HTTPConnection host parser expects IPv6 literals
+                # bracketed; keep the raw IP for the dial override below.
+                ctor_host = (f"[{connect_to}]"
+                             if ":" in connect_to
+                             and not connect_to.startswith("[")
+                             else connect_to)
                 if parts.scheme == "https":
                     conn = http.client.HTTPSConnection(
-                        connect_to, parts.port or 443, timeout=20, context=ctx)
+                        ctor_host, parts.port or 443, timeout=20, context=ctx)
                 else:
                     conn = http.client.HTTPConnection(
-                        connect_to, parts.port or 80, timeout=20)
+                        ctor_host, parts.port or 80, timeout=20)
                 if connect_to != host:
                     conn.host = host     # SNI + cert check use the NAME
+                    # http.client dials (conn.host, conn.port) in connect()
+                    # AND derives TLS server_hostname from conn.host. Keep
+                    # conn.host = NAME for SNI/Host, but override the socket
+                    # dial so the TCP connect goes to the DoH-resolved IP
+                    # instead of re-resolving the blocked OS name.
+                    dial = getattr(conn, "_create_connection", None)
+                    if callable(dial):
+                        def _dial_addr(_addr, _timeout=None,
+                                       _source_address=None, _dial=dial,
+                                       _ip=connect_to,
+                                       _port=parts.port or (443 if parts.scheme == "https" else 80)):
+                            return _dial((_ip, _port), _timeout,
+                                         _source_address)
+                        setattr(conn, "_create_connection", _dial_addr)
                 try:
                     conn.request("POST", path, body=req.data, headers=_hdrs)
                     resp = conn.getresponse()
@@ -1128,7 +1330,7 @@ def _split_by_shape(rows):
     return list(groups.values())
 
 
-def _is_blocking(detail: str) -> bool:
+def _is_blocking_py(detail: str) -> bool:
     """'Stop trying this session' versus transient?
 
     A SUBSRING TEST ON "403" IS NOT AN HTTP STATUS. `d = detail.lower()` and
@@ -1158,3 +1360,11 @@ def _is_blocking(detail: str) -> bool:
     if "permission denied" in d or "42p01" in d or "pgrst205" in d:
         return True
     return False
+
+
+def _is_blocking(detail: str) -> bool:
+    if isinstance(detail, str) and detail.isascii():
+        got = _stage3_call("diag_is_blocking", detail)
+        if got is not None:
+            return got
+    return _is_blocking_py(detail)

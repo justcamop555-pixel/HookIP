@@ -11,13 +11,15 @@ exactly that shape.
 
 ``RegNotifyChangeKeyValue`` turns the poll into an EVENT: the OS signals
 a waitable handle the moment the key changes. The watcher thread blocks
-on it, so:
+on it (with a 250 ms wait timeout only to notice stop()), so:
 
-  * detection latency is the OS's, not ours (milliseconds, not a tick);
-  * there is no polling cost at all (one blocked thread, zero CPU);
-  * EVERY change is seen, including a transient flip that is reverted
-    before the next dashboard repaint - that is the blind window this
-    module closes.
+  * notification latency is the OS's (typically milliseconds, not a tick);
+  * every notification wakes the callback - it can read the FINAL state
+    after a 20 ms settle, so a flip that is already reverted before that
+    read looks like HookIP's own values and is not reported as tamper;
+  * a persistent tamper is classified as soon as the watcher reads it;
+  * the thread wakes 250 ms timeslice/exits only on stop; idle CPU is
+    negligible, not literally zero.
 
 Mechanism (all HKCU, so NO admin - rule 7 of the workspace holds):
 ``RegNotifyChangeKeyValue`` on ``HKEY_CURRENT_USER\\Software\\Microsoft\\
@@ -73,6 +75,7 @@ class ProxyKeyWatch:
         self._key_path = key_path
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._retired: list[threading.Thread] = []   # workers still closing
         self._since = None            # time of the last observed change
         self._count = 0
         self._error = ""
@@ -86,6 +89,8 @@ class ProxyKeyWatch:
         if self._thread is not None and self._thread.is_alive():
             return True
         self._stop.clear()
+        self._armed.clear()
+        self._error = ""
         self._thread = threading.Thread(
             target=self._run, name="hookip-regwatch", daemon=True)
         self._thread.start()
@@ -98,6 +103,12 @@ class ProxyKeyWatch:
             # the thread blocks inside WaitForSingleObject with a short
             # timeout, so it notices _stop within _TICK_MS
             t.join(timeout=2.0)
+            if t.is_alive() and t is not threading.current_thread():
+                # Still inside _run: a start() right now would clear _stop
+                # under this thread and put TWO watchers on one key. Park
+                # it until it has really exited; the new run waits for it.
+                self._retired = [x for x in self._retired if x.is_alive()]
+                self._retired.append(t)
         self._thread = None
 
     def wait_armed(self, timeout=1.0):
@@ -126,6 +137,14 @@ class ProxyKeyWatch:
     _SETTLE_S = 0.02        # let a multi-value burst finish before reading
 
     def _run(self):
+        # A previous watcher still parked by stop() (joined but alive) must
+        # be gone before _stop is cleared for this run: two watchers on one
+        # key would each report the other's stop/start as changes.
+        for _old in list(self._retired):
+            if _old is not threading.current_thread():
+                _old.join(3.0)
+        self._retired = [x for x in self._retired
+                         if x.is_alive() and x is not threading.current_thread()]
         advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
@@ -133,6 +152,10 @@ class ProxyKeyWatch:
             ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p,
             wintypes.BOOL]
         advapi32.RegNotifyChangeKeyValue.restype = ctypes.c_long
+        # without restype ctypes truncates the 64-bit HKEY to c_int and
+        # hands a garbage handle to RegNotifyChangeKeyValue
+        advapi32.RegCloseKey.argtypes = [ctypes.c_void_p]
+        advapi32.RegCloseKey.restype = ctypes.c_long
         kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE,
                                                  wintypes.DWORD]
         kernel32.WaitForSingleObject.restype = wintypes.DWORD
@@ -176,9 +199,10 @@ class ProxyKeyWatch:
             # compares against the notify point, not against a snapshot.
             # HookIP itself writes the key just before arming, so this was
             # observed: a change at t=0 was missed while one at t=0.3 s
-            # worked. ``armed`` lets the caller run ONE catch-up check when
-            # the first notification is really in place.
-            self._armed.clear()
+            # worked. start() clears _armed before the thread starts, and
+            # ``armed`` is set only after the first real registration, so
+            # a failed open/re-arm can no longer read a stale True.
+            self._error = ""
             first = True
             while not self._stop.is_set():
                 rc = advapi32.RegNotifyChangeKeyValue(
@@ -187,6 +211,7 @@ class ProxyKeyWatch:
                     # 1017 = the key vanished; anything else is a real
                     # failure. Either way: report ONCE and stop watching
                     # rather than spinning on a dead handle.
+                    self._armed.clear()
                     self._error = f"RegNotifyChangeKeyValue failed ({rc})"
                     return
                 if first:

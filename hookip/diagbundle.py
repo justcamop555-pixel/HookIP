@@ -69,12 +69,20 @@ def redact(text, username=None, hostname=None):
             # report useful disappeared. Only a name long enough to be
             # distinctive is replaced, and only as a whole token.
             if len(user) >= 4:
-                txt = re.sub(r"(?<![\w.-])" + re.escape(user)
-                             + r"(?![\w.-])", "<user>", txt, flags=re.I)
+                # A dot is a delimiter (sentence end, DNS label boundary),
+                # not part of the protected token; letters/digits/hyphens
+                # still block substring matches.
+                txt = re.sub(r"(?<![\w-])" + re.escape(user)
+                             + r"(?![\w-])", "<user>", txt, flags=re.I)
         txt = re.sub(r"(?i)(C:\\Users\\)[^\\\s\"']+",
                      r"\1<user>", txt)
         if host:
-            txt = txt.replace(host, "<host>")
+            # Case-insensitive whole-token replacement: raw str.replace()
+            # missed "alice-pc" when the hostname was "ALICE-PC" and could
+            # shred substrings of unrelated words.
+            txt = re.sub(
+                r"(?<![\w-])" + re.escape(host) + r"(?![\w-])",
+                "<host>", txt, flags=re.I)
     except Exception:
         return txt
     return txt
@@ -102,7 +110,33 @@ def _safe_cfg(cfg):
     return out
 
 
-def _report_text(log, cfg, username, hostname, extra_logs=None):
+_LOG_PREFIX = re.compile(r"^(\[[^\]]*\]\s*\[[^\]]*\]\s*)(.*)$")
+_SAFE_BUNDLE_TOKEN = re.compile(r"<host:[0-9a-f]{12}>|<redacted>")
+_SAFE_BUNDLE_SPLIT = re.compile(r"(<host:[0-9a-f]{12}>|<redacted>)")
+
+
+def _scrub_lines(text, salt):
+    """Replace identifiers on every line with salted tokens.
+
+    Used for the AUTOMATIC crash bundle: that file is written without the
+    user asking, so it must never persist plaintext browsing history
+    (hostnames, URLs, IPs, paths, tokens). Structured log brackets keep
+    their timestamp/level; only the message body is scrubbed."""
+    from . import diagscrub
+    out = []
+    for raw in str(text or "").splitlines():
+        m = _LOG_PREFIX.match(raw)
+        if m:
+            clean, _n = diagscrub.scrub_message(m.group(2), salt)
+            out.append(m.group(1) + clean)
+        else:
+            clean, _n = diagscrub.scrub_message(raw, salt)
+            out.append(clean)
+    return "\n".join(out)
+
+
+def _report_text(log, cfg, username, hostname, extra_logs=None,
+                 scrub_identifiers=False):
     """Full report text: manifest + THIS session's INFO+ log.
 
     extra_logs (optional) is a list of (label, text) SUPPLEMENTARY
@@ -114,13 +148,42 @@ def _report_text(log, cfg, username, hostname, extra_logs=None):
     username/hostname are replaced with the literal strings "<user>" and
     "<host>" - so a second pass replaced the "<user>" text it had just
     written whenever the account name looked like it. Each part now
-    passes through redact() exactly once."""
+    passes through redact() exactly once.
+
+    scrub_identifiers=True (the automatic crash bundle) ALSO replaces
+    hostnames/IPs/URLs/tokens with salted tokens: an unasked-for file on
+    disk must not contain plaintext browsing history."""
 
     def _red(t):
         return redact(t, username=username, hostname=hostname)
 
+    salt = secrets.token_hex(12)
+
+    def _finish(t):
+        text = str(t or "")
+        if not scrub_identifiers:
+            return _red(text)
+        # SCRUB FIRST, THEN IDENTITY REDACT. redact() inserts literal
+        # "<user>"/"<host>" placeholders; when it ran first inside a URL or
+        # path, the scrubber's patterns stopped at the '<' and left the rest
+        # of the URL/path (host suffix, secret path, query) in plaintext.
+        # Scrub first removes URLs/paths/hosts whole, then redact() catches
+        # any stray account/computer name. Safe tokens are split out and
+        # left untouched while redact() runs on the surrounding chunks, so a
+        # short hostname like "H1" cannot match inside a sentinel/token.
+        text = _scrub_lines(text, salt)
+        out = []
+        for piece in _SAFE_BUNDLE_SPLIT.split(text):
+            if not piece:
+                continue
+            if _SAFE_BUNDLE_TOKEN.fullmatch(piece):
+                out.append(piece)
+            else:
+                out.append(_red(piece))
+        return "".join(out)
+
     try:
-        body = _red(log.export_text(min_rank=1))
+        body = _finish(log.export_text(min_rank=1))
     except Exception:
         body = ""
     if len(body) > _MAX_TEXT:
@@ -197,16 +260,18 @@ def _report_text(log, cfg, username, hostname, extra_logs=None):
         meta["always_direct"] = list(_dl.ALWAYS_DIRECT_SUFFIXES)
     except Exception:      # noqa: BLE001
         pass
+    host_note = ("hostnames replaced by salted tokens"
+                 if scrub_identifiers else "hostnames are kept for diagnosis")
     head = ("HookIP diagnostic report\n"
             "(INFO and above only; username/computer/credentials redacted; "
-            "hostnames are kept for diagnosis)\n"
+            + host_note + ")\n"
             + _red(json.dumps(meta, sort_keys=True, indent=2))
             + "\n\n--- log (this session) ---\n")
     parts = [head + body]
     for label, text in (extra_logs or ()):
         if not text:
             continue
-        _t = _red(str(text))
+        _t = _finish(str(text))
         if len(_t) > _MAX_TEXT:
             _t = "...[truncated]...\n" + _t[-_MAX_TEXT:]
         parts.append(f"\n\n--- {label} ---\n" + _t)
@@ -214,12 +279,13 @@ def _report_text(log, cfg, username, hostname, extra_logs=None):
 
 
 def build_bundle(log, cfg, out_dir, username=None, hostname=None,
-                 extra_logs=None):
+                 extra_logs=None, scrub_identifiers=False):
     """Write one redacted report ZIP into out_dir. Returns the path."""
     try:
         user = str(username if username is not None else _user_name())
         host = str(hostname if hostname is not None else _computer_name())
-        text = _report_text(log, cfg, user, host, extra_logs)
+        text = _report_text(log, cfg, user, host, extra_logs,
+                            scrub_identifiers=scrub_identifiers)
         try:
             os.makedirs(out_dir, exist_ok=True)
         except OSError:
@@ -259,14 +325,19 @@ def prune_bundles(out_dir, keep=_MAX_BUNDLES):
         pass
 
 
-def auto_collect(log, cfg, out_dir, extra_logs=None):
+def auto_collect(log, cfg, out_dir, extra_logs=None, username=None,
+                 hostname=None):
     """Automatic LOCAL bundle after a detected crash - never uploads.
 
     extra_logs carries the crash CONTEXT (marker + previous session tail),
     so the bundle explains what preceded the restart instead of starting
-    at the line "HookIP started".
+    at the line "HookIP started". Written WITHOUT the user asking, so
+    every identifier (hostname/IP/URL/token) is replaced by a salted
+    token: no plaintext browsing history is persisted.
     """
-    path = build_bundle(log, cfg, out_dir, extra_logs=extra_logs)
+    path = build_bundle(log, cfg, out_dir, extra_logs=extra_logs,
+                        username=username, hostname=hostname,
+                        scrub_identifiers=True)
     if path:
         prune_bundles(out_dir)
         try:

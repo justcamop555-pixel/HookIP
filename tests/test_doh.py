@@ -396,6 +396,103 @@ def test_filter_dns_detection():
         check("filter DNS: the device resolver is a real address",
               all(ipaddress.ip_address(ip) for ip, _p in _sysdns),
               str(_sysdns))
+        # _dns_server_is_local() had the SAME text-decode bug as
+        # _system_dns_servers(): buf.value stopped at the HostName NUL, so
+        # it never saw a DNS address and returned False on every machine.
+        # Pin the shared FIXED_INFO walker with a real struct in memory.
+        import ctypes as _ct
+        _IPAS, _FI = dohmod._fixed_info_types()
+        _info = _FI()
+        _info.HostName = b"DESKTOP-TESTHOST"
+        _info.DomainName = b"example.local"
+        _info.DnsServerList.IpAddress = b"192.168.1.1"
+        _info.DnsServerList.IpMask = b"255.255.255.0"
+        _info.DnsServerList.Context = 0
+        _info.DnsServerList.Next = None
+        _info.NodeType = 0
+        _info.ScopeId = b""
+        _info.EnableRouting = _info.EnableProxy = _info.EnableDns = 0
+        _fbuf = _ct.create_string_buffer(_ct.sizeof(_info))
+        _ct.memmove(_fbuf, _ct.byref(_info), _ct.sizeof(_info))
+        _parsed_ips = dohmod._fixed_info_dns_ips(_fbuf)
+        check("filter DNS: FIXED_INFO walker skips the HostName and finds "
+              "the DNS address", _parsed_ips == ["192.168.1.1"],
+              str(_parsed_ips))
+        # FIXED_INFO.DnsServerList is char[16] (IPv4 only); GetAdaptersAddresses
+        # supplies IPv6 DNS servers. Pin the sockaddr parser and the merge.
+        import socket as _socket
+        _saved_ips = dohmod._fixed_info_dns_ips
+        _saved_ad = dohmod._adapter_dns_ips
+
+        def _sa_bytes(family, raw, offset):
+            _b = _ct.create_string_buffer(offset + len(raw) + 4)
+            _fam = _ct.c_ushort(family)
+            _ct.memmove(_ct.addressof(_b), _ct.byref(_fam), 2)
+            _ct.memmove(_ct.addressof(_b) + offset, raw, len(raw))
+            return _b
+        _b4 = _sa_bytes(2, _socket.inet_pton(_socket.AF_INET, "8.8.8.8"), 4)
+        _b6 = _sa_bytes(23, _socket.inet_pton(_socket.AF_INET6, "fd00::1"), 8)
+        _bm = _sa_bytes(23, _socket.inet_pton(_socket.AF_INET6,
+                                              "::ffff:127.0.2.2"), 8)
+        _bad = _sa_bytes(99, b"", 4)
+        check("filter DNS: sockaddr DNS parser reads IPv4, IPv6 and mapped v4",
+              dohmod._dns_ip_from_sockaddr(_ct.addressof(_b4), 16) == "8.8.8.8"
+              and dohmod._dns_ip_from_sockaddr(_ct.addressof(_b6), 28)
+              == "fd00::1"
+              and dohmod._dns_ip_from_sockaddr(_ct.addressof(_bm), 28)
+              == "127.0.2.2"
+              and dohmod._dns_ip_from_sockaddr(_ct.addressof(_bad), 28) is None
+              and dohmod._dns_ip_from_sockaddr(_ct.addressof(_b4), 4) is None,
+              "sockaddr parser")
+        try:
+            dohmod._fixed_info_dns_ips = lambda _b: ["192.168.1.1"]
+            dohmod._adapter_dns_ips = lambda: ["2606:4700:4700::1111",
+                                                "192.168.1.1"]
+            _merged = dohmod._system_dns_servers()
+        finally:
+            dohmod._fixed_info_dns_ips = _saved_ips
+            dohmod._adapter_dns_ips = _saved_ad
+        _merged_ips = [ip for ip, _p in _merged]
+        check("filter DNS: system list merges IPv4 FIXED_INFO with IPv6 "
+              "adapter DNS (deduped)",
+              "192.168.1.1" in _merged_ips
+              and "2606:4700:4700::1111" in _merged_ips
+              and _merged_ips.count("192.168.1.1") == 1, str(_merged_ips))
+        _ad_live = dohmod._adapter_dns_ips()
+        _placeholder = ipaddress.ip_network("fec0:0:0:ffff::/64")
+        check("filter DNS: live adapter DNS list is valid and omits the "
+              "Windows placeholder trio",
+              isinstance(_ad_live, list)
+              and all(isinstance(ipaddress.ip_address(x),
+                                 (ipaddress.IPv4Address,
+                                  ipaddress.IPv6Address)) for x in _ad_live)
+              and not any(isinstance(ipaddress.ip_address(x),
+                                     ipaddress.IPv6Address)
+                          and ipaddress.ip_address(x) in _placeholder
+                          for x in _ad_live), str(_ad_live))
+        _res = dohmod.Resolver.__new__(dohmod.Resolver)
+        try:
+            dohmod._adapter_dns_ips = lambda: []
+            dohmod._fixed_info_dns_ips = lambda _b: ["192.168.1.1"]
+            _loc_ok = _res._dns_server_is_local() is True
+            dohmod._fixed_info_dns_ips = lambda _b: ["8.8.8.8"]
+            _pub_ok = _res._dns_server_is_local() is False
+            dohmod._fixed_info_dns_ips = lambda _b: []
+            dohmod._adapter_dns_ips = lambda: ["fd00::1"]
+            _v6_ula = _res._dns_server_is_local() is True
+            dohmod._adapter_dns_ips = lambda: ["fe80::1"]
+            _v6_link = _res._dns_server_is_local() is True
+            dohmod._adapter_dns_ips = lambda: ["2606:4700:4700::1111"]
+            _v6_pub = _res._dns_server_is_local() is False
+            dohmod._adapter_dns_ips = lambda: ["::ffff:127.0.2.2"]
+            _mapped = _res._dns_server_is_local() is True
+        finally:
+            dohmod._fixed_info_dns_ips = _saved_ips
+            dohmod._adapter_dns_ips = _saved_ad
+        check("filter DNS: _dns_server_is_local reads the parsed addresses",
+              _loc_ok and _pub_ok and _v6_ula and _v6_link and _v6_pub
+              and _mapped,
+              f"{_loc_ok} {_pub_ok} {_v6_ula} {_v6_link} {_v6_pub} {_mapped}")
     else:
         print("SKIP filter DNS: device resolver (non-Windows)")
 
@@ -809,6 +906,15 @@ def test_doh_via_upstream_proxy():
           got is ok and b"CONNECT 1.1.1.1:443" in sent
           and b"Proxy-Authorization: Basic " in sent
           and b"user:pw" not in sent, sent[:160].decode(errors="replace"))
+    ok6 = Sock(b"HTTP/1.1 200 Connection established\r\n\r\n")
+    with mock.patch.object(dohmod.socket, "create_connection",
+                           lambda addr, timeout=None: ok6):
+        got6 = dohmod._open_doh_socket("2001:db8::1", 2, "proxy.corp:8080")
+    sent6 = b"".join(ok6.sent)
+    check("DoH CONNECT brackets an IPv6 resolver authority",
+          got6 is ok6 and b"CONNECT [2001:db8::1]:443" in sent6
+          and b"Host: [2001:db8::1]:443" in sent6,
+          sent6[:160].decode(errors="replace"))
 
     bad = Sock(b"HTTP/1.1 403 Forbidden\r\n\r\n")
     direct = Sock(b"")
@@ -1791,6 +1897,49 @@ def test_pending_full_waits_without_cpu_spin():
           len(sleeps) >= 1 and all(s <= 0.05 for s in sleeps), str(sleeps[:3]))
 
 
+def test_trust_gap_retry_does_not_leak_the_pool_slot():
+    """A raise from inside the cert-verification handler is not caught by
+    the sibling `except BaseException`: a ValueError from the unverified
+    retry used to leak _pending[resolver] forever and the wait branch then
+    spun in time.sleep(0.01) with no timeout - every DoH lookup hung."""
+    r = make_resolver(pool_max=1)
+
+    def boom(*a, **k):
+        raise _ssl.SSLCertVerificationError("no local issuer")
+
+    r._new_conn = boom
+    saved_state = dohmod._TRUST_STATE
+    saved_conn = dohmod._DoHConn
+    dohmod._TRUST_STATE = "empty"
+
+    class BoomConn:
+        def __init__(self, *a, **k):
+            raise ValueError("truncated PEM bundle")
+
+    dohmod._DoHConn = BoomConn
+    try:
+        try:
+            r._doh_session("Cloudflare", "dns.example", "1.1.1.1")
+        except ValueError:
+            pass
+        check("trust-gap retry raise: _pending is released again",
+              r._pending.get("Cloudflare", 0) == 0,
+              str(r._pending))
+        # the leak used to make the ONE slot unreachable for good: the next
+        # checkout must be able to reserve and fail loudly instead of spinning
+        try:
+            r._doh_session("Cloudflare", "dns.example", "1.1.1.1")
+        except ValueError:
+            pass
+        check("trust-gap retry raise: the next checkout is not wedged",
+              len(r._pool.get("Cloudflare", [])) == 0
+              and r._pending.get("Cloudflare", 0) == 0,
+              str(r._pending))
+    finally:
+        dohmod._TRUST_STATE = saved_state
+        dohmod._DoHConn = saved_conn
+
+
 def test_doh_attempt_unexpected_exception():
     """_doh_attempt catches EVERYTHING: dnsmsg.parse_response raising
     TypeError becomes an ('err', ...) tuple, not a dead worker."""
@@ -2129,12 +2278,12 @@ def test_public_host_never_gets_permanent_doh_bypass():
     r2._via_doh = lambda host, qtype: ([], 120,
                                        "NXDOMAIN (unconfirmed, single resolver)")
     r2._via_tcp_dns = lambda *a, **k: ([], 0)
-    r2._via_udp_dns = lambda *a, **k: (["203.0.113.9"], 60)
+    r2._via_udp_dns = lambda *a, **k: (["93.184.216.34"], 60)
     r2._via_system = lambda *a, **k: ([], 0)
     got = r2.resolve("public.example.com")
     snap2 = r2.doh_bypass_snapshot()
     check("public host got a FORGEABLE plaintext answer",
-          got == ["203.0.113.9"], repr(got))
+          got == ["93.184.216.34"], repr(got))
     check("public host is NOT given a permanent DoH bypass",
           not any(h == "public.example.com" for h, _r in snap2), str(snap2))
     # BLOCKLIST GATE: a PUBLIC name that secure DNS says does not exist
@@ -2903,6 +3052,97 @@ def test_sudden_nx_gets_short_ttl_and_warn():
           not any("tampering with secure" in w for w in warns2), str(warns2[:1]))
 
 
+def test_cross_type_fill_is_not_a_tamper_verdict():
+    """FALSE POSITIVE FIX: an A-only host's IPv4 answer is cached under the
+    AAAA key by the cross-type fallback; a later AAAA NODATA against that
+    entry is the EXPECTED reply, not evidence of DNS tampering. The wild
+    log showed the tamper WARN + a bogus 30-s stale serve every 5 min for
+    alertus.lexnyc.org and the roblox edges (all right after "no AAAA
+    records (NODATA)")."""
+    now = time.time()
+    r = make_resolver()
+
+    def via_doh_aonly(host, qtype):
+        if qtype == 28:
+            return [], 120, ("no AAAA records (NODATA, verified via "
+                             "DoH AdGuard, Cloudflare, Google)")
+        return ["203.0.113.7"], 60, None
+
+    r._via_doh = via_doh_aonly
+    r._via_tcp_dns = lambda *a, **k: ([], 0)
+    r._via_udp_dns = lambda *a, **k: ([], 0)
+    r._via_system = lambda *a, **k: ([], 0)
+    ips1 = r._lookup_uncached("aonly.example", 28, now)
+    check("cross-type: AAAA lookup of an A-only name answers the A address",
+          ips1 == ["203.0.113.7"], str(ips1))
+    with r._lock:
+        filled = r._cache.get(("aonly.example", 28))
+    check("cross-type: the answer is cached under the requested key",
+          filled is not None and filled[1] == ["203.0.113.7"], str(filled))
+    # second lookup inside the 1-hour tamper window, entry expired
+    ips2 = r._lookup_uncached("aonly.example", 28, now + 600)
+    check("cross-type: repeat AAAA lookup still answers",
+          ips2 == ["203.0.113.7"], str(ips2))
+    warns = [m for (lvl, m) in r.log.lines if lvl == "warn"]
+    check("cross-type: NO tamper WARN for the expected AAAA NODATA",
+          not any("tampering with secure" in w for w in warns), str(warns[:1]))
+    infos = [m for (lvl, m) in r.log.lines if lvl == "info"]
+    check("cross-type: no bogus stale-serve INFO",
+          not any("serving the last secure DNS answer" in m for m in infos),
+          str(infos[:1]))
+    st = r.secure_dns_status()
+    check("cross-type: no tamper event counted",
+          st["tamper_events"] == 0, str(st))
+
+    # reverse direction: an AAAA-only host cached under the A key
+    r2 = make_resolver()
+
+    def via_doh_v6only(host, qtype):
+        if qtype == 1:
+            return [], 120, ("no A records (NODATA, verified via "
+                             "DoH AdGuard, Cloudflare, Google)")
+        return ["2001:db8::7"], 60, None
+
+    r2._via_doh = via_doh_v6only
+    r2._via_tcp_dns = lambda *a, **k: ([], 0)
+    r2._via_udp_dns = lambda *a, **k: ([], 0)
+    r2._via_system = lambda *a, **k: ([], 0)
+    v6a = r2._lookup_uncached("v6only.example", 1, now)
+    check("cross-type reverse: A lookup of an AAAA-only name answers the v6",
+          v6a == ["2001:db8::7"], str(v6a))
+    v6b = r2._lookup_uncached("v6only.example", 1, now + 600)
+    check("cross-type reverse: repeat still answers",
+          v6b == ["2001:db8::7"], str(v6b))
+    warns2 = [m for (lvl, m) in r2.log.lines if lvl == "warn"]
+    check("cross-type reverse: NO tamper WARN for the expected A NODATA",
+          not any("tampering with secure" in w for w in warns2),
+          str(warns2[:1]))
+    st2 = r2.secure_dns_status()
+    check("cross-type reverse: no tamper event counted",
+          st2["tamper_events"] == 0, str(st2))
+
+    # a genuine SAME-FAMILY contradiction still warns, and the stale-serve
+    # INFO names the verdict it actually saw (NODATA is not an NXDOMAIN)
+    r3 = make_resolver()
+    r3._via_doh = lambda host, qtype: (
+        [], 120, "no AAAA records (NODATA, verified via DoH Cloudflare, Google)")
+    r3._via_tcp_dns = lambda *a, **k: ([], 0)
+    r3._via_udp_dns = lambda *a, **k: ([], 0)
+    r3._via_system = lambda *a, **k: ([], 0)
+    with r3._lock:
+        r3._cache[("v6tamper.example", 28)] = (now - 60, ["2001:db8::7"])
+    ips3 = r3._lookup_uncached("v6tamper.example", 28, now)
+    check("same-family sudden NODATA still serves the last secure answer",
+          ips3 == ["2001:db8::7"], str(ips3))
+    warns3 = [m for (lvl, m) in r3.log.lines if lvl == "warn"]
+    check("same-family sudden NODATA still warns about tampering",
+          any("tampering with secure" in w for w in warns3), str(warns3[:1]))
+    infos3 = [m for (lvl, m) in r3.log.lines if lvl == "info"]
+    check("stale-serve INFO names the verdict it saw (empty answer)",
+          any("a suspicious empty answer." in m and "NXDOMAIN" not in m
+              for m in infos3), str(infos3[:1]))
+
+
 
 
 # ---- Secure-DNS health tracking (dashboard badge + recovery log) ------
@@ -3596,6 +3836,7 @@ if __name__ == "__main__":
     test_sni_less_preferred_in_rotation()
     test_pool_reservation_no_leak()
     test_pending_full_waits_without_cpu_spin()
+    test_trust_gap_retry_does_not_leak_the_pool_slot()
     test_doh_attempt_unexpected_exception()
     test_dohconn_handshake_failure_closes_socket()
     test_doh_bypass_recorded_on_plaintext_success()
@@ -3626,6 +3867,7 @@ if __name__ == "__main__":
     test_tcp_confirmed_nx_stale_rescue()
     test_stale_served_before_forged_plaintext()
     test_sudden_nx_gets_short_ttl_and_warn()
+    test_cross_type_fill_is_not_a_tamper_verdict()
     test_secure_dns_health_and_recovery()
 
     test_http_status_checked()
@@ -3815,6 +4057,48 @@ def test_fallback_failover_uses_later_servers():
     check("TCP fallback: a blocked port 53 is NOT called a network outage",
           not any("every plaintext DNS server was unreachable" in m
                   for (_lvl, m) in r4.log.lines), str(r4.log.lines[-2:]))
+
+    # The OS refusing sockets (10013) is a local firewall/policy block, not
+    # proof the network is down; the specific OS-blocked warning must carry
+    # the diagnostic instead of the generic outage line.
+    def _denied(addr, timeout=None):
+        e = OSError(0, "forbidden by its access permissions")
+        e.winerror = 10013
+        raise e
+    r5 = make_resolver()
+    r5._net_down_until = 0.0
+    with mock.patch.object(_socket, "create_connection", _denied):
+        out5 = r5._via_tcp_dns("osblocked.test", 1)
+    check("TCP fallback: all OS-refused is not called a network outage",
+          out5 == ([], 120)
+          and not any("every plaintext DNS server was unreachable" in m
+                      for (_lvl, m) in r5.log.lines)
+          and any("Windows is refusing HookIP's outbound connections" in m
+                  for (_lvl, m) in r5.log.lines),
+          str(r5.log.lines[-3:]))
+
+    # A mixture of OS-refused and network-unreachable servers: the refused
+    # branch used to be dead, so the generic outage line was still emitted.
+    calls5: list = []
+    def _denied_then_unreachable(addr, timeout=None):
+        calls5.append(addr)
+        if len(calls5) == 1:
+            e = OSError(0, "forbidden by its access permissions")
+            e.winerror = 10013
+            raise e
+        raise OSError(10051, "A socket operation was attempted to an "
+                             "unreachable network")
+    r6 = make_resolver()
+    r6._net_down_until = 0.0
+    with mock.patch.object(_socket, "create_connection",
+                           _denied_then_unreachable):
+        r6._via_tcp_dns("mixed.test", 1)
+    check("TCP fallback: a mixed OS-refused/unreachable chain is not an "
+          "outage verdict",
+          len(calls5) >= 2
+          and not any("every plaintext DNS server was unreachable" in m
+                      for (_lvl, m) in r6.log.lines),
+          f"calls={len(calls5)} {r6.log.lines[-3:]}")
 
     # UDP: first correctly-IDed but unparseable reply, second good
     class _SeqUdp:
@@ -4388,6 +4672,29 @@ def test_resolver_stages_are_one_chain():
             raised = str(exc)
         check(f"vet stage: a {why} answer is refused", why in raised
               or "sinkhole" in raised, raised[:90])
+    # A single unconfirmed DoH NXDOMAIN/NODATA vote is NOT a verdict: it
+    # must not disable the plaintext private-range rebinding guard.
+    try:
+        _got = r._vet_answers(
+            "example.com", dohmod.dnsmsg.TYPE_A, ["10.1.2.3"], "udp",
+            "NXDOMAIN (unconfirmed, single resolver)", None, time.time())
+        _raised = "ACCEPTED " + str(_got)
+    except dohmod.ResolveError as exc:
+        _raised = str(exc)
+    check("vet stage: unconfirmed single-resolver DoH vote keeps the "
+          "rebinding guard active",
+          "private-range" in _raised or "poison" in _raised
+          or "rebinding" in _raised, _raised[:120])
+    try:
+        _got2 = r._vet_answers(
+            "example.com", dohmod.dnsmsg.TYPE_A, ["10.1.2.3"], "tcp",
+            "NXDOMAIN (verified via DoH Cloudflare, Google)",
+            None, time.time())
+    except dohmod.ResolveError as exc:
+        _got2 = ["raised: " + str(exc)]
+    check("vet stage: confirmed DoH negative still allows split-horizon "
+          "private answers",
+          _got2 == ["10.1.2.3"], str(_got2))
 
 
 def test_cross_type_verdict_cannot_be_overridden():
@@ -4610,6 +4917,16 @@ def test_learned_blockpage():
           "filter" in raised.lower(), raised[:110])
     check("learned: the refusal names the filter's address",
           "198.51.100.9" in raised, raised[:110])
+    with mock.patch.object(dohmod, "_LEARNED_BLOCK_IPS", {}):
+        for _i in range(1, 81):
+            dohmod.note_blockpage_address(f"198.51.100.{_i}")
+        check("learned: live-entry cap evicts oldest and stays <= 64",
+              len(dohmod._LEARNED_BLOCK_IPS) <= 64
+              and not dohmod.learned_blockpage("198.51.100.1")
+              and dohmod.learned_blockpage("198.51.100.80"),
+              f"size={len(dohmod._LEARNED_BLOCK_IPS)} "
+              f"first={dohmod.learned_blockpage('198.51.100.1')} "
+              f"last={dohmod.learned_blockpage('198.51.100.80')}")
 
     # THE GAP WATCHER NEVER CALLS A STOPPED PROXY A SLEEP (the export:
     # three "Resume detected by the fallback probe" lines ~30 s after each
@@ -4890,6 +5207,52 @@ def test_dns_method_trust_is_proven_not_assumed():
           t10.answer_addresses("nope") == ""
           and t10.answer_addresses("doh", None) == "",
           repr(t10.answer_addresses("doh", None)))
+    check("trust: a status-ok with only None/empty entries is not trusted",
+          t10.judge().get("plain", ("",))[0] != TRUSTED,
+          str(t10._verdicts.get("plain")))
+    # THE REFERENCE COMPARISON ACTUALLY HAPPENS. DoH is the authenticated
+    # reference; a plaintext answer that contradicts it is a "refuted"
+    # strike (not TRUSTED), and two such answers condemn the method.
+    t11 = DnsMethodTrust()
+    t11.doh_ok("A", ["93.184.216.34"], 0.1)
+    t11.plain_ok(["203.0.113.7"])
+    v11 = t11.judge()
+    check("trust: a plaintext answer contradicting DoH is not trusted",
+          v11.get("plain", ("",))[0] != TRUSTED
+          and t11._evidence.get("plain") == "refuted"
+          and t11._strikes.get("plain") == 1,
+          f"{v11.get('plain')} {t11._evidence}")
+    t11.plain_ok(["203.0.113.8"])
+    check("trust: two contradicting plaintext answers prove the wire wrong",
+          t11.judge().get("plain") == (UNTRUSTED, "refuted"),
+          str(t11._verdicts.get("plain")))
+    t11b = DnsMethodTrust()
+    t11b.doh_ok("A", ["93.184.216.34"], 0.1)
+    t11b.plain_ok(["93.184.216.35", "93.184.216.34"])
+    check("trust: a plaintext answer sharing a reference address is trusted",
+          t11b.judge().get("plain", ("",))[0] == TRUSTED,
+          str(t11b._verdicts.get("plain")))
+    t11c = DnsMethodTrust()
+    t11c.doh_ok("A", ["93.184.216.34"], 0.1)
+    t11c.system_ok(["203.0.113.9"])
+    v11c = t11c.judge()
+    check("trust: the OS resolver contradicting DoH is not trusted either",
+          v11c.get("system", ("",))[0] != TRUSTED
+          and t11c._evidence.get("system") == "refuted",
+          f"{v11c.get('system')} {t11c._evidence}")
+    # Honest DoH resolvers can return different (rotated) subsets of a CDN's
+    # addresses; the reference for a plaintext answer is every authenticated
+    # answer seen, not only the last resolver's set.
+    t12 = DnsMethodTrust()
+    t12.doh_ok("A", ["93.184.216.34"], 0.1)
+    t12.doh_ok("B", ["93.184.216.35"], 0.1)
+    t12.plain_ok(["93.184.216.34"])
+    check("trust: a plaintext answer matching an earlier honest DoH "
+          "endpoint is trusted",
+          t12.judge().get("plain", ("",))[0] == TRUSTED
+          and t12._truth_ips == ["93.184.216.35"]
+          and t12._ref_ips == ["93.184.216.34", "93.184.216.35"],
+          f"{t12._verdicts.get('plain')} {t12._ref_ips}")
 
 
 def test_one_idna_rule_for_one_name():
@@ -5042,6 +5405,16 @@ def test_filter_position_is_named_where_it_sits():
     p, why = pos(["192.168.1.1"], [], "DohPolicy")
     check("position: the DoH policy is the Windows policy, not the network",
           p == dohmod.POS_POLICY and "DohPolicy" in why, f"{p}: {why}")
+    # an unreadable / missing DNS server must not HIDE a Windows policy
+    # (the old order returned POS_UNKNOWN with empty parentheses)
+    p, why = pos([], ["*.school.edu -> 10.0.0.9"], "")
+    check("position: a policy with unreadable DNS servers is still policy",
+          p == dohmod.POS_POLICY and "school.edu" in why
+          and "()" not in why and "!empty" not in why, f"{p}: {why}")
+    p, why = pos(["garbage"], [], "DohPolicy")
+    check("position: a DoH policy with a bad server value is still policy",
+          p == dohmod.POS_POLICY and "DohPolicy" in why
+          and "!empty" not in why, f"{p}: {why}")
     p, why = pos(["192.168.1.1"], intercepted=True,
                   block_ips=["146.112.59.12"])
     check("position: a rewritten answer puts the filter behind the resolver",
@@ -5075,6 +5448,24 @@ def test_filter_position_is_named_where_it_sits():
     p, why = pos(["1.0.0.1"], probe=lambda s: 1 / 0)
     check("position: a failing probe is skipped, never a verdict",
           p == dohmod.POS_UNKNOWN, f"{p}: {why}")
+    # ControlD's free/unfiltered ranges are a trusted DoH resolver, not a
+    # filter. Naming the product must not turn a device configured with
+    # 76.76.2.x / 76.76.10.x into POS_DEVICE (a false filter position);
+    # only the actual filtering ranges (76.76.3.x / 76.76.11.x) do.
+    p, why = pos(["76.76.2.2"])
+    check("position: ControlD's free DNS range is not a filter position",
+          p == dohmod.POS_UNKNOWN and "ControlD" not in why
+          and "public resolver" in why, f"{p}: {why}")
+    p, why = pos(["76.76.10.2", "192.168.1.1"])
+    check("position: ControlD free range mixed with a LAN resolver "
+          "stays unknown",
+          p == dohmod.POS_UNKNOWN and "ControlD" not in why, f"{p}: {why}")
+    p, why = pos(["76.76.3.2"])
+    check("position: ControlD's filtering range IS the device filter",
+          p == dohmod.POS_DEVICE and "ControlD" in why, f"{p}: {why}")
+    check("filter product: naming ControlD's free range is preserved",
+          dohmod.filter_product_of("76.76.2.11") == "ControlD"
+          and dohmod.is_filtering_range("76.76.2.11") is False, "")
 
 
 def test_self_name_probe_asks_the_resolver_about_itself():
@@ -5245,6 +5636,29 @@ test_badge_state_carries_the_filter_position()
 # a green suite that never exercised them.
 test_filter_device_is_named_never_trusted()
 test_pinned_name_is_reported_never_trusted()
+
+
+def test_trust_state_measures_on_first_ask():
+    # The Diagnostics "Certificate store" row read the bare _TRUST_STATE
+    # before the DNS section built the shared TLS context, so a fresh report
+    # said "Windows roots not measured yet" even while the same report's DoH
+    # probes proved certificates worked. trust_state() measures on demand.
+    saved_state = dohmod._TRUST_STATE
+    saved_ctx = dohmod._SSL_CTX
+    try:
+        dohmod._TRUST_STATE = "unknown"
+        st = dohmod.trust_state()
+        check("trust state: measured on first ask (not left unknown here)",
+              st in ("ok", "empty") and dohmod._TRUST_STATE == st, st)
+        dohmod._TRUST_STATE = "ok"
+        check("trust state: an already measured state stays cached",
+              dohmod.trust_state() == "ok", dohmod._TRUST_STATE)
+    finally:
+        dohmod._TRUST_STATE = saved_state
+        dohmod._SSL_CTX = saved_ctx
+
+
+test_trust_state_measures_on_first_ask()
 
 print(f"Summary: {sum(1 for _, c in RESULTS if c)}/{len(RESULTS)} passed")
 sys.exit(0 if all(c for _, c in RESULTS) else 1)

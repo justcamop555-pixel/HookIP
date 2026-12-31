@@ -137,7 +137,7 @@ finally:
     diagupload.SETTLE = old_settle
 
 check("a timeout backs off instead of retrying every 3 s",
-      len(calls) <= 2, f"{len(calls)} requests in 2.5 s")
+      1 <= len(calls) <= 2, f"{len(calls)} requests in 2.5 s")
 
 print(f"\nSummary: {TOTAL - len(FAILED)}/{TOTAL} passed")
 if FAILED:

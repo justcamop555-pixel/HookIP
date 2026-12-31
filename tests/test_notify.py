@@ -36,6 +36,8 @@ def _reset():
         nm._live_pending = 0
     with nm._cooldown_lock:
         nm._inflight.clear()
+    nm._LAST_SPAWN_ERROR[0] = ""
+    nm._TOAST_FAIL_WARNED[0] = False
 
 
 class _Proc:
@@ -102,6 +104,7 @@ boom = _Boom()
 nm.subprocess.Popen = boom
 try:
     failed = nm.notify("Fail", "x", cooldown_s=30)
+    _fail_err = nm._LAST_SPAWN_ERROR[0]
 finally:
     nm.subprocess.Popen = real_popen
 fake2 = _FakePopen()
@@ -112,6 +115,8 @@ finally:
     nm.subprocess.Popen = real_popen
     _reset()
 check("notify: a failed spawn returns False", failed is False, str(failed))
+check("notify: a failed spawn records the real error for diagnostics",
+      "no powershell" in _fail_err, _fail_err)
 check("notify: a failed spawn does not consume the cooldown",
       retry is True and len(fake2.calls) == 1, str(retry))
 
@@ -271,6 +276,14 @@ argv, kw = fake4.calls[0]
 ps = base64.b64decode(argv[-1]).decode("utf-16-le")
 check("notify: uses -EncodedCommand (no temp .ps1)",
       "-EncodedCommand" in argv and "-ExecutionPolicy" not in argv, str(argv))
+check("notify: PowerShell is resolved to the inbox executable",
+      argv[0].lower().endswith("powershell.exe")
+      and ("WindowsPowerShell" in argv[0]
+           or os.path.basename(argv[0]).lower() == "powershell.exe"),
+      str(argv[0]))
+check("notify: toast script stops and exits non-zero on failure",
+      "$ErrorActionPreference = 'Stop'" in ps
+      and "catch {" in ps and "exit 1" in ps, ps[:240])
 check("notify: silent toast carries silent audio",
       '<audio silent="true"/>' in ps, ps[:200])
 check("notify: expiration is applied", "AddMinutes(5.0)" in ps, ps[:400])
@@ -434,9 +447,28 @@ finally:
         sys.modules.pop("winreg", None)
 check("aumid: a switched-off global toast setting is REPORTED",
       _glob[0] is False and "Windows Settings" in _glob[1], str(_glob))
+check("aumid: Focus Assist / quiet hours is reported as the reason",
+      "Focus Assist" in nm._state_block_reason(6)
+      and nm._state_block_reason(5) == "", nm._state_block_reason(6))
+check("aumid: full-screen / presentation suppression is reported",
+      "suppressing" in nm._state_block_reason(2)
+      and "suppressing" in nm._state_block_reason(4), "")
 check("aumid: notify_checked returns the reason, not just a bool",
       "notifications_allowed()" in _ins.getsource(nm.notify_checked)
       and "return ok" in _ins.getsource(nm.notify_checked), "")
+_ep_calls = []
+_saved_ep = nm.ensure_protocol
+_saved_done = nm._PROTOCOL_DONE[0]
+nm._PROTOCOL_DONE[0] = False
+nm.ensure_protocol = lambda *a, **k: _ep_calls.append(1) or True
+try:
+    nm._ensure_protocol_once()
+    nm._ensure_protocol_once()
+finally:
+    nm.ensure_protocol = _saved_ep
+    nm._PROTOCOL_DONE[0] = _saved_done
+check("toast click: protocol registration is ensured once per process",
+      _ep_calls == [1], str(_ep_calls))
 
 print()
 print("Summary: %d/%d passed" % (sum(1 for _, c in RESULTS if c),

@@ -47,6 +47,28 @@ for label, text, needle in LEAKS:
     check(f"{label} never survives", needle.lower() not in clean.lower(),
           repr(clean))
 
+_single, _ = D.scrub_message("resolve intranet-node7 and build-agent-02 now",
+                             SALT)
+check("single-label internal hostnames never survive",
+      "intranet-node7" not in _single and "build-agent-02" not in _single
+      and "<host:" in _single, repr(_single))
+_iso, _ = D.scrub_message("date 2026-01-01 stays readable", SALT)
+check("an ISO date is not mistaken for a hostname",
+      "2026-01-01" in _iso, repr(_iso))
+# Sentence punctuation right after an identifier must not shield it.
+for _label, _src, _needle in (
+        ("IPv4 with trailing period", "connect to 1.2.3.4. failed",
+         "1.2.3.4"),
+        ("IPv4 with parentheses", "host (10.0.0.7) refused", "10.0.0.7"),
+        ("single-label with trailing period", "host intranet-node7. failed",
+         "intranet-node7"),
+        ("single-label with comma", "host agent-02, retry", "agent-02"),
+        ("single-label with CJK punctuation",
+         "host build-agent-09\u3002 failed", "build-agent-09")):
+    _pc, _pn = D.scrub_message(_src, SALT)
+    check(f"{_label} still scrubbed", _needle not in _pc and _pn > 0,
+          f"{_pc!r} n={_pn}")
+
 # ---- but the diagnosis must survive, or the upload is pointless -------
 KEEP = [
     ("the exception class", "UI pump error: TimeoutError()", "TimeoutError"),
@@ -96,6 +118,32 @@ for junk in ("", None, 12345, "x" * 5000, "\x00\x01\x02",
 # ---- bounded output: a log line cannot smuggle a wall of text --------
 clean, _ = D.scrub_message("y" * 9000, SALT)
 check("a huge line is bounded", len(clean) <= 500, str(len(clean)))
+_punct, _ = D.scrub_message("!" * 9000, SALT)
+check("a huge punctuation wall is bounded too", len(_punct) <= 500,
+      str(len(_punct)))
+# A stray/unknown angle bracket must cause the line to be DROPPED even when
+# '<host:' is present elsewhere (the old guard checked only balance count
+# when no '<host:' appeared, so injected markup bypassed the filter).
+check("scrub_line drops unbalanced '<' even beside a <host:> token",
+      D.scrub_line("ERROR", "a < b x.com:443", SALT) is None)
+check("scrub_line drops unknown balanced markup",
+      D.scrub_line("ERROR", "a <tag> x.com:443", SALT) is None)
+# IPv4 redactions are counted like every other identifier.
+_v4, _nv4 = D.scrub_message("resolve 192.168.1.10 now", SALT)
+check("an IPv4 redaction is counted and removed",
+      _nv4 == 1 and "192.168.1.10" not in _v4, f"{_v4!r} n={_nv4}")
+# An object whose __str__ raises must not crash the scrubber.
+class _NoStr:
+    def __str__(self):
+        raise RuntimeError("broken")
+_try_ok = True
+try:
+    D.scrub_message(_NoStr(), SALT)
+    D.scrub_line("ERROR", _NoStr(), SALT)
+except Exception as _exc:      # noqa: BLE001 - that is the failure
+    _try_ok = False
+    print(f"    broke on non-stringable object: {_exc}")
+check("survives an object whose __str__ raises", _try_ok)
 
 # ---- PORTS MUST SURVIVE: the IPv6 rule used to eat them -----------------
 # "host:443: error" made ":443:" look like a compressed IPv6 address, so the
@@ -120,6 +168,50 @@ for src in ("::1", "addr fe80:: end", "loopback ::1 timed out",
     got, _ = D.scrub_message(src, SALT)
     left = _re.search(r"[0-9a-f]{1,4}::|::[0-9a-f]", got, _re.I)
     check(f"no IPv6 residue in {src!r}", left is None, got)
+    if " " not in src:
+        check(f"IPv6 address {src!r} becomes ONE generic token",
+              got == "<redacted>", got)
+    else:
+        check(f"IPv6 inside a sentence leaves its words",
+              "addr" in got or "loopback" in got or "bind" in got,
+              got)
+for src in ("2001:db8:85a3:0:0:8a2e:370:7334",
+            "2001:db8::8a2e:370:7334"):
+    got, _ = D.scrub_message(src, SALT)
+    leftovers = [g for g in ("2001", "db8", "85a3", "8a2e", "7334")
+                 if g in got]
+    check(f"no IPv6 group survives in {src!r}", not leftovers,
+          f"{got} {leftovers}")
+for src in ("connect to ::ffff:192.168.1.1 failed",
+            "2001:db8::192.168.1.1 failed",
+            "2001:db8:0:0:0:0:192.168.1.1 failed"):
+    got, _ = D.scrub_message(src, SALT)
+    check(f"IPv4 tail of IPv6 {src[:24]!r} is removed whole",
+          "192.168.1.1" not in got and "168.1.1" not in got
+          and "<redacted>" in got, got)
+
+# A URL/path that already carries redact() placeholders must still be
+# consumed whole, never cut at '<' and leaving the suffix in plaintext.
+for src in ("opened https://<user>.example.com/secret?token=<redacted> now",
+            "path C:\\Users\\<user>\\secret.txt now",
+            "unc \\\\<host>\\share\\secret now",
+            "opened https://foo/<host:0123456789ab>/secret now"):
+    got, _ = D.scrub_message(src, SALT)
+    check(f"placeholder-spanning identifier removed whole: {src[:24]!r}",
+          "example.com" not in got and "secret" not in got
+          and "share" not in got and "<user>" not in got
+          and "<host>" not in got and "<host:012" not in got
+          and "<redacted>" in got, got)
+
+# Forward-slash Windows paths and scheme-less host/path URLs.
+for src, needle in (("C:/Users/bob/AppData/Local/secret", "AppData"),
+                    ("C:\\Users\\bob\\Desktop", "bob"),
+                    ("www.example.com/secret?token=abc", "token"),
+                    ("192.168.1.9/private?q=1", "private")):
+    got, _ = D.scrub_message(src, SALT)
+    check(f"bare URL/path removed whole: {src!r}",
+          needle not in got and "example.com" not in got
+          and "192.168.1.9" not in got and "<redacted>" in got, got)
 
 # ---- a bare clock or a port list is NOT an address ----------------------
 # These used to be eaten as IPv6 groups, which destroyed ordinary text. The

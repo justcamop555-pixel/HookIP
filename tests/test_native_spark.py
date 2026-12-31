@@ -84,6 +84,25 @@ check("wiring: the helper's spark_frame is a live wrapper",
       "spark_frame" in native._LIVE_WRAPPERS, "")
 check("wiring: the helper's spark_peak is NOT claimed live",
       "spark_peak" not in native._LIVE_WRAPPERS, "")
+# THE NATIVE RING FAST PATH: _draw_spark reads the helper's mirrored ring
+# (info + peak + sig + frame) when Stats proves the two rings agree, and
+# falls back to the copied ring when they do not.
+check("wiring: _draw_spark uses the helper's sparkline ring",
+      "self.stats.spark_state()" in _wiring
+      and "_nativeparser.spark_ring_info()" in _wiring
+      and "_nativeparser.spark_ring_peak()" in _wiring
+      and "_nativeparser.spark_ring_sig(240)" in _wiring
+      and "_nativeparser.spark_ring_frame(180, w, h, peak)" in _wiring, "")
+check("wiring: _draw_spark keeps the flat/Python fallback when the mirror is "
+      "out of sync",
+      "_nativeparser.spark_frame(samples, 180, w, h, peak)" in _wiring
+      and "samples = list(self.stats.snapshot_samples())[-720:]" in _wiring, "")
+check("wiring: the ring wrappers are live",
+      {"spark_push", "spark_clear", "spark_ring_info", "spark_ring_peak",
+       "spark_ring_sig", "spark_ring_frame"} <= set(native._LIVE_WRAPPERS),
+      sorted(native._LIVE_WRAPPERS))
+check("wiring: the helper's spark_peak is still not claimed live",
+      "spark_peak" not in native._LIVE_WRAPPERS, "")
 
 # ---- the bridge's refusals (no helper / bad input) -------------------------
 check("bridge: spark_frame on None is None, not a raise",
@@ -100,6 +119,17 @@ check("bridge: spark_peak on an empty ring is None",
       native.spark_peak([]) is None, "")
 check("bridge: spark_peak on None is None",
       native.spark_peak(None) is None, "")
+check("bridge: spark_push on a non-number is None, not a raise",
+      native.spark_push("x", 1.0) is None
+      and native.spark_push(None, None) is None, "")
+check("bridge: spark_ring_sig refuses a negative or huge window",
+      native.spark_ring_sig(-1) is None
+      and native.spark_ring_sig(1 << 40) is None
+      and native.spark_ring_sig("x") is None, "")
+check("bridge: spark_ring_frame refuses a bad target argument",
+      native.spark_ring_frame(0, 692.0, 112.0, 1.0) is None
+      and native.spark_ring_frame(-5, 692.0, 112.0, 1.0) is None
+      and native.spark_ring_frame("x", 692.0, 112.0, 1.0) is None, "")
 
 # ---- the DLL half ----------------------------------------------------------
 DLL = os.path.join(ROOT, "native", "build", "HookIPNative.dll")
@@ -261,8 +291,405 @@ else:
           and len(fr[0]) == len(fr[1]) == 360,
           None if fr is None else (len(fr[0]), len(fr[1])))
     pk = native.spark_peak(_ring)
+    _pk_want = max(max(u, d) for u, d in _ring)
     check("bridge: spark_peak returns the ring's scale",
-          pk is not None and pk >= max(max(u, d) for u, d in _ring) - 1.0, pk)
+          pk is not None and _pk_want - 1.0 <= pk <= _pk_want + 1.0, pk)
+
+    # A REFUSED ASK MUST NOT RETIRE THE HELPER: the helper answers 0 for a
+    # decimation target above HOOKIP_SPARK_MAX_POINTS (a caller mistake),
+    # and the old wrapper counted that 0 as "a bad point count" - three such
+    # calls retired a healthy DLL for the whole session. The bridge now
+    # answers None without a fault and the helper stays available.
+    native.reset_refusal()
+    _f0 = native.faults()
+    _over = [native.spark_frame(_ring, 600, 100.0, 50.0, 12.0)
+             for _ in range(4)]
+    check("bridge: an over-cap target is refused without retiring the helper",
+          _over == [None, None, None, None]
+          and native.faults() == _f0 and native.available() is True
+          and native.refused_reason() == "",
+          f"{_over} faults={native.faults()} "
+          f"reason={native.refused_reason()!r}")
+    _refused_peak = native.spark_peak([(1.0, 2.0, 3.0), (4.0, 5.0, 6.0)])
+    check("bridge: a malformed ring row keeps the Python frame",
+          _refused_peak is None, str(_refused_peak))
+    native.reset_refusal()
+
+    # ---- THE SPARKLINE RING (native side) ----------------------------------
+    # The helper keeps a 720-pair mirror of the stats ring so a frame needs
+    # no Python flatten/peak scan. The ring frame must equal the flat frame
+    # for the SAME pairs; peak/signature/count must follow the pushes.
+    _dll.hookip_spark_push.argtypes = [F32, F32]
+    _dll.hookip_spark_push.restype = ctypes.c_int32
+    _dll.hookip_spark_clear.argtypes = []
+    _dll.hookip_spark_clear.restype = ctypes.c_uint32
+    _dll.hookip_spark_ring_info.argtypes = [ctypes.POINTER(U32),
+                                            ctypes.POINTER(U32)]
+    _dll.hookip_spark_ring_info.restype = ctypes.c_int32
+    _dll.hookip_spark_ring_peak.argtypes = []
+    _dll.hookip_spark_ring_peak.restype = F32
+    _dll.hookip_spark_ring_sig.argtypes = [U32]
+    _dll.hookip_spark_ring_sig.restype = ctypes.c_uint64
+    _dll.hookip_spark_ring_frame.argtypes = [
+        U32, F32, F32, F32, ctypes.POINTER(F64), ctypes.POINTER(F64), U32]
+    _dll.hookip_spark_ring_frame.restype = ctypes.c_int32
+    _rev0 = int(_dll.hookip_spark_clear())
+    _rc = U32(9)
+    _rrv = U32(0)
+    _info_ok = int(_dll.hookip_spark_ring_info(ctypes.byref(_rc),
+                                               ctypes.byref(_rrv)))
+    check("ring: a cleared helper ring is empty",
+          _info_ok == 1 and _rc.value == 0 and _rrv.value == _rev0
+          and _dll.hookip_spark_ring_peak() == 0.0
+          and int(_dll.hookip_spark_ring_sig(240)) == 0,
+          (_info_ok, _rc.value, _rrv.value, _rev0))
+    _empty_u = (F64 * 360)()
+    _empty_d = (F64 * 360)()
+    check("ring: an empty ring refuses the frame",
+          int(_dll.hookip_spark_ring_frame(180, 692.0, 112.0, 1.0, _empty_u,
+                                           _empty_d, 180)) == 0, "")
+    _counts_ok = True
+    _i = 0
+    for _i, (_u, _d) in enumerate(_ring):
+        if int(_dll.hookip_spark_push(_u, _d)) != _i + 1:
+            _counts_ok = False
+            break
+    check("ring: every push returns the growing count (1..720)",
+          _counts_ok, _i)
+    _info_ok = int(_dll.hookip_spark_ring_info(ctypes.byref(_rc),
+                                               ctypes.byref(_rrv)))
+    check("ring: the ring reports 720 samples after 720 pushes",
+          _info_ok == 1 and _rc.value == 720 and _rrv.value != _rev0,
+          (_info_ok, _rc.value, _rrv.value))
+    _rpk = float(_dll.hookip_spark_ring_peak())
+    _flat_ring = (F32 * (2 * len(_ring)))()
+    for _i, (_u, _d) in enumerate(_ring):
+        _flat_ring[2 * _i] = _u
+        _flat_ring[2 * _i + 1] = _d
+    _fpk = float(_dll.hookip_spark_peak(_flat_ring, len(_ring)))
+    check("ring: the ring peak equals the flat peak at 720",
+          _rpk == _fpk, (_rpk, _fpk))
+    _got_f, _nu, _nd = nat_frame(_ring, 180, 692.0, 112.0, 9e6)
+    _ru = (F64 * 360)()
+    _rd = (F64 * 360)()
+    _got_r = int(_dll.hookip_spark_ring_frame(180, 692.0, 112.0, 9e6, _ru,
+                                              _rd, 180))
+    check("ring: the ring frame equals the flat frame bit-for-bit",
+          _got_r == _got_f and _got_r > 0
+          and list(_ru[:2 * _got_r]) == _nu and list(_rd[:2 * _got_r]) == _nd,
+          (_got_r, _got_f))
+    _sig_a = int(_dll.hookip_spark_ring_sig(240))
+    _sig_b = int(_dll.hookip_spark_ring_sig(240))
+    _sig_all = int(_dll.hookip_spark_ring_sig(0))
+    check("ring: the activity signature is stable and non-zero",
+          _sig_a != 0 and _sig_a == _sig_b and _sig_all != 0
+          and int(_dll.hookip_spark_ring_sig(1)) != 0,
+          (_sig_a, _sig_all))
+    # EVICTION: the 721st pair drops the oldest; the frame must match the
+    # flat frame over the shifted ring.
+    _extra = (7.5e5, 1.25e6)
+    _shifted = _ring[1:] + [_extra]
+    check("ring: the 721st push keeps the count at 720",
+          int(_dll.hookip_spark_push(*_extra)) == 720, "")
+    _got_f2, _nu2, _nd2 = nat_frame(_shifted, 180, 692.0, 112.0, 9e6)
+    _got_r2 = int(_dll.hookip_spark_ring_frame(180, 692.0, 112.0, 9e6, _ru,
+                                               _rd, 180))
+    check("ring: eviction draws the same frame as the flat ring",
+          _got_r2 == _got_f2 and _got_r2 > 0
+          and list(_ru[:2 * _got_r2]) == _nu2
+          and list(_rd[:2 * _got_r2]) == _nd2,
+          (_got_r2, _got_f2))
+    _sig_new = int(_dll.hookip_spark_ring_sig(240))
+    check("ring: a new non-zero pair changes the signature",
+          _sig_new != 0 and _sig_new != _sig_a, (_sig_a, _sig_new))
+    # SANITIZE + FLAT WINDOW: NaN/inf/negative rates become 0 and an
+    # all-zero window signs as 0.
+    _dll.hookip_spark_clear()
+    _dll.hookip_spark_push(float("nan"), -5.0)
+    _dll.hookip_spark_push(float("inf"), 0.0)
+    check("ring: broken rates become 0 (finite peak and zero signature)",
+          float(_dll.hookip_spark_ring_peak()) == 0.0
+          and int(_dll.hookip_spark_ring_sig(240)) == 0, "")
+    _dll.hookip_spark_clear()
+    _dll.hookip_spark_push(0.0, 0.0)
+    _dll.hookip_spark_push(0.0, 0.0)
+    check("ring: an all-zero ring still yields a flat frame",
+          int(_dll.hookip_spark_ring_frame(180, 692.0, 112.0, 1.0, _ru, _rd,
+                                           180)) > 0, "")
+
+    # ---- THE RING THROUGH THE BRIDGE ---------------------------------------
+    _b_rev = native.spark_clear()
+    _b_info = native.spark_ring_info()
+    check("bridge: spark_clear and spark_ring_info agree on an empty ring",
+          _b_rev is not None and _b_info == (0, _b_rev),
+          (_b_rev, _b_info))
+    _b_push_ok = True
+    _b_ring = _ring[:600]
+    for _i, (_u, _d) in enumerate(_b_ring):
+        if native.spark_push(_u, _d) != _i + 1:
+            _b_push_ok = False
+            break
+    _b_info = native.spark_ring_info()
+    check("bridge: pushing 600 samples reports 600 in the ring",
+          _b_push_ok and _b_info is not None and _b_info[0] == 600,
+          (_b_push_ok, _b_info))
+    _b_peak = native.spark_ring_peak()
+    _b_py_peak = max(max(u, d) for u, d in _b_ring)
+    check("bridge: spark_ring_peak returns the ring's scale",
+          _b_peak is not None
+          and abs(_b_peak - _b_py_peak) <= max(1.0, _b_py_peak * 1e-6),
+          (_b_peak, _b_py_peak))
+    _b_sig = native.spark_ring_sig(240)
+    check("bridge: spark_ring_sig returns a non-zero integer key",
+          isinstance(_b_sig, int) and _b_sig != 0, _b_sig)
+    _b_ring_frame = native.spark_ring_frame(180, 692.0, 112.0, 9e6)
+    _b_flat_frame = native.spark_frame(_b_ring, 180, 692.0, 112.0, 9e6)
+    check("bridge: spark_ring_frame equals spark_frame for the same ring",
+          _b_ring_frame is not None and _b_ring_frame == _b_flat_frame,
+          "" if _b_ring_frame is None else
+          (len(_b_ring_frame[0]), len(_b_flat_frame[0])
+           if _b_flat_frame is not None else None))
+    _b_f0 = native.faults()
+    _b_over = native.spark_ring_frame(520, 100.0, 50.0, 12.0)
+    check("bridge: an over-cap ring target is refused without retiring the "
+          "helper",
+          _b_over is None and native.faults() == _b_f0
+          and native.available() is True and native.refused_reason() == "",
+          f"{_b_over} faults={native.faults()} "
+          f"reason={native.refused_reason()!r}")
+    check("bridge: a ratio-free ring frame still refines the geometry",
+          native.spark_ring_frame(180, 0.0, 112.0, 1.0) is None
+          and native.spark_ring_frame(180, 692.0, 112.0, float("nan")) is None,
+          "")
+    native.spark_clear()
+
+    # ---- THE STATS MIRROR SYNC PROOF ---------------------------------------
+    # Stats mirrors its samples into the helper ring; spark_state() hands the
+    # graph the (count, expected helper revision) pair that proves the two
+    # rings hold the same samples.
+    import time as _time
+    from hookip.proxy import Stats as _RealStats
+    _s1 = _RealStats()
+    _c, _exp, _lu, _ld = _s1.spark_state()
+    check("ring sync: a fresh Stats starts in sync with an empty helper ring",
+          _c == 0 and _exp is not None and _lu == 0.0 and _ld == 0.0
+          and native.spark_ring_info() == (_c, _exp),
+          (_c, _exp, native.spark_ring_info()))
+    _s1._t = _time.time() - 1.0
+    _s1.up = 500000
+    _s1.down = 250000
+    _s1.tick()
+    _c, _exp, _lu, _ld = _s1.spark_state()
+    _ri = native.spark_ring_info()
+    _s1_pk = native.spark_ring_peak()
+    check("ring sync: a tick pushes the pair and keeps the revision proof",
+          _c == 1 and _exp is not None and _lu > 0.0 and _ld > 0.0
+          and _ri == (_c, _exp)
+          and _s1_pk is not None
+          and abs(_s1_pk - max(_lu, _ld))
+          <= max(1.0, max(_lu, _ld) * 1e-6),
+          (_c, _exp, _ri, _s1_pk))
+    _s1.reset()
+    _c, _exp, _lu, _ld = _s1.spark_state()
+    check("ring sync: reset clears the helper ring and stays in sync",
+          _c == 0 and _exp is not None and _lu == 0.0 and _ld == 0.0
+          and native.spark_ring_info() == (_c, _exp),
+          (_c, _exp, native.spark_ring_info()))
+    _s1.samples.append((123.0, 456.0))     # direct mutation, no mirror push
+    _c, _exp, _lu, _ld = _s1.spark_state()
+    _ri = native.spark_ring_info()
+    check("ring sync: a direct Python-ring change breaks the proof",
+          _c == 1 and (_ri is None or _ri[0] != _c or _ri[1] != _exp),
+          (_c, _exp, _ri))
+    _s2 = _RealStats()
+    _c, _exp, _lu, _ld = _s2.spark_state()
+    check("ring sync: a new Stats clears the shared helper ring",
+          _c == 0 and _exp is not None
+          and native.spark_ring_info() == (_c, _exp),
+          (_c, _exp, native.spark_ring_info()))
+    _saved_ref = native._REFUSED
+    try:
+        native.refuse("ring sync probe")
+        _s3 = _RealStats()
+        _c3, _exp3, _lu3, _ld3 = _s3.spark_state()
+        _s3._t = _time.time() - 1.0
+        _s3.up = 1000
+        _s3.tick()
+        _c4, _exp4, _lu4, _ld4 = _s3.spark_state()
+        check("ring sync: a refused helper gives no proof (Python fallback)",
+              _exp3 is None and _exp4 is None and _c4 == 1,
+              (_c3, _exp3, _c4, _exp4))
+    finally:
+        native._REFUSED = _saved_ref
+
+# ---- C++ REFERENCE: the same spark contract on HookIPNativeCpp.dll --------
+# The shipped helper is Rust; the C++ reference exports the same ABI. Drive
+# its sparkline exports directly and prove the frame/peak/ring answers match
+# the Python reference (py_frame) too. A missing DLL is a visible SKIP,
+# never a silent pass.
+_CPP_DLL = os.path.join(ROOT, "native", "build", "HookIPNativeCpp.dll")
+_cpp = None
+if os.path.isfile(_CPP_DLL):
+    try:
+        _cpp = ctypes.CDLL(_CPP_DLL)
+    except OSError:
+        _cpp = None
+if _cpp is None:
+    print("SKIP native cpp: HookIPNativeCpp.dll is not available - the spark "
+          "contract is only checked on the shipped helper", flush=True)
+else:
+    _CF32 = ctypes.c_float
+    _CF64 = ctypes.c_double
+    _CU32 = ctypes.c_uint32
+    _cpp.hookip_spark_frame.argtypes = [
+        ctypes.POINTER(_CF32), _CU32, _CU32, _CF32, _CF32, _CF32,
+        ctypes.POINTER(_CF64), ctypes.POINTER(_CF64), _CU32]
+    _cpp.hookip_spark_frame.restype = ctypes.c_int
+    _cpp.hookip_spark_peak.argtypes = [ctypes.POINTER(_CF32), _CU32]
+    _cpp.hookip_spark_peak.restype = _CF32
+    _cpp.hookip_spark_push.argtypes = [_CF32, _CF32]
+    _cpp.hookip_spark_push.restype = ctypes.c_int32
+    _cpp.hookip_spark_clear.argtypes = []
+    _cpp.hookip_spark_clear.restype = ctypes.c_uint32
+    _cpp.hookip_spark_ring_info.argtypes = [ctypes.POINTER(_CU32),
+                                            ctypes.POINTER(_CU32)]
+    _cpp.hookip_spark_ring_info.restype = ctypes.c_int32
+    _cpp.hookip_spark_ring_peak.argtypes = []
+    _cpp.hookip_spark_ring_peak.restype = _CF32
+    _cpp.hookip_spark_ring_sig.argtypes = [_CU32]
+    _cpp.hookip_spark_ring_sig.restype = ctypes.c_uint64
+    _cpp.hookip_spark_ring_frame.argtypes = [
+        _CU32, _CF32, _CF32, _CF32, ctypes.POINTER(_CF64), ctypes.POINTER(_CF64), _CU32]
+    _cpp.hookip_spark_ring_frame.restype = ctypes.c_int32
+
+    _cpp_frame_fn = _cpp.hookip_spark_frame
+
+    def cpp_frame(samples, max_points, w, h, peak, cap=None):
+        n = len(samples)
+        flat = (_CF32 * (2 * n))()
+        for i, (u, d) in enumerate(samples):
+            flat[2 * i] = u
+            flat[2 * i + 1] = d
+        cap = max_points if cap is None else cap
+        ou = (_CF64 * (2 * cap))()
+        od = (_CF64 * (2 * cap))()
+        got = _cpp_frame_fn(flat, n, max_points, _CF32(w), _CF32(h),
+                            _CF32(peak), ou, od, cap)
+        if got <= 0:
+            return got, [], []
+        return got, list(ou[:2 * got]), list(od[:2 * got])
+
+    _crng = __import__("random").Random(2024)
+    _cworst = 0.0
+    _cbad = 0
+    _ccases = 0
+    for _count in (2, 10, 180, 720):
+        for _mp in (64, 180):
+            for _pk in (1.0, 9e6):
+                _s = [(_crng.uniform(0, 3e6), _crng.uniform(0, 9e6))
+                      for _ in range(_count)]
+                _pu, _pd = py_frame(_s, _mp, 692.0, 112.0, _pk)
+                _got, _nu, _nd = cpp_frame(_s, _mp, 692.0, 112.0, _pk,
+                                           cap=min(_mp, 512))
+                _ccases += 1
+                if (_got <= 0 or len(_pu) != len(_nu)
+                        or len(_pd) != len(_nd)):
+                    _cbad += 1
+                    continue
+                for _a, _b in zip(_pu + _pd, _nu + _nd):
+                    _cworst = max(_cworst, abs(_a - _b))
+    check("cpp: native and Python frames agree on every case",
+          _cbad == 0 and _cworst < 0.05,
+          f"bad={_cbad} worst={_cworst:.4f}px cases={_ccases}")
+
+    _cs = [(_crng.uniform(0, 3e6), _crng.uniform(0, 9e6))
+           for _ in range(600)]
+    _cflat = (_CF32 * (2 * 600))()
+    for _i, (_u, _d) in enumerate(_cs):
+        _cflat[2 * _i] = _u
+        _cflat[2 * _i + 1] = _d
+    _cok = (_CF64 * 400)()
+    check("cpp: over-cap targets and malformed asks are refused",
+          cpp_frame(_cs, 520, 692.0, 112.0, 9e6, cap=512)[0] == 0
+          and _cpp.hookip_spark_frame(
+              None, 10, 180, 692.0, 112.0, 1.0, _cok, _cok, 180) == 0
+          and _cpp.hookip_spark_frame(
+              _cflat, 1, 180, 692.0, 112.0, 1.0, _cok, _cok, 180) == 0
+          and _cpp.hookip_spark_frame(
+              _cflat, 600, 180, 0.0, 112.0, 1.0, _cok, _cok, 180) == 0
+          and _cpp.hookip_spark_frame(
+              _cflat, 600, 180, 692.0, 112.0, float("nan"),
+              _cok, _cok, 180) == 0, "")
+    _cpk = float(_cpp.hookip_spark_peak(_cflat, 600))
+    _cppk = max(max(u, d) for u, d in _cs)
+    check("cpp: the peak scan matches the Python max",
+          abs(_cpk - _cppk) <= max(1.0, _cppk * 1e-6)
+          and _cpp.hookip_spark_peak(_cflat, 0) == 0.0
+          and _cpp.hookip_spark_peak(None, 10) == 0.0, (_cpk, _cppk))
+
+    # THE RING: mirror a known sequence into the C++ ring and compare its
+    # frame against the Python frame of the same pairs (and the flat call).
+    _cpp.hookip_spark_clear()
+    _crc, _crv = _CU32(), _CU32()
+    _cr0 = int(_cpp.hookip_spark_ring_info(ctypes.byref(_crc),
+                                           ctypes.byref(_crv)))
+    _cring = [(_crng.uniform(0, 3e6), _crng.uniform(0, 9e6))
+              for _ in range(720)]
+    _cpushes_ok = (_cr0 == 1 and _crc.value == 0
+                   and _cpp.hookip_spark_ring_peak() == 0.0
+                   and int(_cpp.hookip_spark_ring_sig(240)) == 0)
+    for _i, (_u, _d) in enumerate(_cring):
+        if int(_cpp.hookip_spark_push(_CF32(_u), _CF32(_d))) != _i + 1:
+            _cpushes_ok = False
+            break
+    _cpp.hookip_spark_ring_info(ctypes.byref(_crc), ctypes.byref(_crv))
+    _cflat_ring = (_CF32 * (2 * 720))()
+    for _i, (_u, _d) in enumerate(_cring):
+        _cflat_ring[2 * _i] = _u
+        _cflat_ring[2 * _i + 1] = _d
+    check("cpp ring: cleared ring is empty and 720 pushes fill it",
+          _cpushes_ok and _crc.value == 720 and _crv.value != 0
+          and _cpp.hookip_spark_ring_peak()
+          == _cpp.hookip_spark_peak(_cflat_ring, 720), "")
+    _cu = (_CF64 * 360)()
+    _cd = (_CF64 * 360)()
+    _cgot = int(_cpp.hookip_spark_ring_frame(
+        180, 692.0, 112.0, 9e6, _cu, _cd, 180))
+    _cpu, _cpd = py_frame(_cring, 180, 692.0, 112.0, 9e6)
+    if _cgot == len(_cpu) // 2 and _cgot > 0:
+        _cwd = max([abs(_a - _b) for _a, _b in
+                    zip(_cpu, list(_cu[:2 * _cgot]))]
+                   + [abs(_a - _b) for _a, _b in
+                      zip(_cpd, list(_cd[:2 * _cgot]))])
+    else:
+        _cwd = 999.0
+    check("cpp ring: the ring frame matches the Python frame of the same pairs",
+          _cgot == 180 and _cwd < 0.05, f"pts={_cgot} worst={_cwd:.4f}")
+    _sig_a = int(_cpp.hookip_spark_ring_sig(240))
+    _extra = (7.5e5, 1.25e6)
+    _shifted = _cring[1:] + [_extra]
+    _got_ev = int(_cpp.hookip_spark_push(*_extra))
+    _cgot2 = int(_cpp.hookip_spark_ring_frame(
+        180, 692.0, 112.0, 9e6, _cu, _cd, 180))
+    _spu, _spd = py_frame(_shifted, 180, 692.0, 112.0, 9e6)
+    if _cgot2 == len(_spu) // 2 and _cgot2 > 0:
+        _cwd2 = max([abs(_a - _b) for _a, _b in
+                     zip(_spu, list(_cu[:2 * _cgot2]))]
+                    + [abs(_a - _b) for _a, _b in
+                       zip(_spd, list(_cd[:2 * _cgot2]))])
+    else:
+        _cwd2 = 999.0
+    check("cpp ring: eviction keeps 720 and the shifted frame still matches",
+          _got_ev == 720 and _cgot2 == 180 and _cwd2 < 0.05
+          and int(_cpp.hookip_spark_ring_sig(240)) != _sig_a,
+          f"count={_got_ev} pts={_cgot2} worst={_cwd2:.4f}")
+    _cpp.hookip_spark_clear()
+    _cpp.hookip_spark_push(float("nan"), -5.0)
+    _cpp.hookip_spark_push(float("inf"), 0.0)
+    check("cpp ring: broken rates become 0 (finite peak, zero signature)",
+          float(_cpp.hookip_spark_ring_peak()) == 0.0
+          and int(_cpp.hookip_spark_ring_sig(240)) == 0, "")
+    _cpp.hookip_spark_clear()
 
 # ---- IN-PLACE REDRAW: one item set, moved per frame -----------------------
 # The running graph used to DELETE the whole canvas and recreate its items on
@@ -359,6 +786,98 @@ def _spark_inplace_probe():
 
 
 _spark_inplace_probe()
+
+
+def _spark_ring_probe():
+    """The running graph draws from the helper's ring WITHOUT copying the
+    Python stats ring, and falls back cleanly when the mirror is out of sync."""
+    if not (native._dll is not None and not native._REFUSED):
+        print("SKIP: helper unavailable for the ring fast-path probe",
+              flush=True)
+        return
+    try:
+        import tkinter as tk
+    except Exception:      # noqa: BLE001
+        print("SKIP: tkinter unavailable for the ring probe", flush=True)
+        return
+    try:
+        root = tk.Tk()
+        root.deiconify()
+        root.geometry("880x760+40+40")
+    except Exception:      # noqa: BLE001
+        print("SKIP: no display for the ring fast-path probe", flush=True)
+        return
+    import time as _time
+    from hookip.proxy import Stats as _RealStats
+    try:
+        app = App.__new__(App)
+        app.root = root
+        app.spark = tk.Canvas(root, width=768, height=86)
+        app.spark.pack()
+        root.update()
+        st = _RealStats()
+        for i in range(600):
+            st.up += 100000 + (i % 37) * 1000
+            st.down += 250000 + (i % 53) * 2000
+            st.tick()
+        app.stats = st                                  # type: ignore[assignment]
+        app.running = True
+        app._fmt_bytes = lambda n: f"{n:.0f} B"         # type: ignore[method-assign]
+        app._spark_peak = 0.0
+        app._spark_prev_t = None                        # type: ignore[attr-defined]
+
+        def frame():
+            app._last_spark_sig = None                  # type: ignore[attr-defined]
+            app._last_spark_geom = None                 # type: ignore[attr-defined]
+            app._last_spark_t = 0.0                     # type: ignore[attr-defined]
+            App._draw_spark(app)
+            return sorted(app.spark.find_all())
+
+        # PROVE THE RING PATH NEEDS NO PYTHON COPY: snapshot_samples raises
+        # while the mirror is proven in sync.
+        real_snap = st.snapshot_samples
+
+        def _boom():
+            raise AssertionError("ring fast path copied the Python ring")
+
+        st.snapshot_samples = _boom                     # type: ignore[method-assign]
+        try:
+            ids = frame()
+            check("ring probe: the graph paints from the helper ring alone",
+                  len(ids) >= 6, len(ids))
+            txts = [str(app.spark.itemcget(i, "text"))
+                    for i in ids if app.spark.type(i) == "text"]
+            check("ring probe: the readout still shows the newest sample",
+                  any("3 min" in t for t in txts)
+                  and any("now " in t for t in txts), txts)
+            # AN OUT-OF-SYNC MIRROR (a push that Stats did not make) must
+            # fall back to the Python ring, not paint the helper's stale copy.
+            native.spark_push(9e9, 9e9)
+            app._last_spark_sig = None                  # type: ignore[attr-defined]
+            app._last_spark_geom = None                 # type: ignore[attr-defined]
+            app._last_spark_t = 0.0                     # type: ignore[attr-defined]
+            fell_back = False
+            try:
+                App._draw_spark(app)
+            except AssertionError:
+                fell_back = True
+            check("ring probe: an out-of-sync mirror falls back to the Python "
+                  "ring", fell_back, "")
+            st.snapshot_samples = real_snap             # type: ignore[method-assign]
+            ids2 = frame()
+            check("ring probe: the fallback frame still paints the graph",
+                  len(ids2) >= 6, len(ids2))
+        finally:
+            st.snapshot_samples = real_snap             # type: ignore[method-assign]
+            native.spark_clear()
+    finally:
+        try:
+            root.destroy()
+        except Exception:      # noqa: BLE001
+            pass
+
+
+_spark_ring_probe()
 
 print(f"\nSummary: {checks - failures}/{checks} passed")
 sys.exit(1 if failures else 0)

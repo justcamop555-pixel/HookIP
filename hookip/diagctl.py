@@ -131,6 +131,23 @@ class DiagController:
         # a restart is a fresh, fair chance to report.
         self.uploaded_this_session = 0
         self.capped = False
+        # WHY THE LAST OPEN/START FAILED ("" = fine) and whether the user
+        # was already told. A failed fallback must not drop failures in
+        # silence: the row can still be queued when the queue exists, and
+        # the log gets ONE readable line either way.
+        self._open_error = ""
+        self._open_warned = False
+
+    @staticmethod
+    def _sender_running(s) -> bool:
+        """Is `s` a live sender? A missing probe counts as live for
+        duck-typed test doubles; a raising probe is treated as dead."""
+        if s is None:
+            return False
+        try:
+            return bool(getattr(s, "running", lambda: True)())
+        except Exception:      # noqa: BLE001
+            return False
 
     # -- state -----------------------------------------------------------
     def state(self) -> str:
@@ -160,8 +177,10 @@ class DiagController:
             "last_error": send.last_error if send else "",
             "mode": self.autosend(),
             # active: is anything able to send right now? The Settings row
-            # must not promise delivery when no sender exists.
-            "active": send is not None,
+            # must not promise delivery when no sender exists OR its thread
+            # failed to start (a non-None sender that is not running used to
+            # read as active and the row promised "sending shortly").
+            "active": self._sender_running(send),
             # capped: this run hit the per-session ceiling. Shown in
             # Settings so "why did nothing arrive" has an answer.
             "capped": self.capped,
@@ -219,15 +238,21 @@ class DiagController:
         if self.queue is None or self.sender is None:
             try:
                 self._open()
-            except Exception:      # noqa: BLE001 - a broken queue must not
-                return False       # take the log hook down with it
-        if self.sender is not None and not getattr(self.sender, "running",
-                                                   lambda: True)():
+            except Exception as exc:   # noqa: BLE001 - a broken queue must
+                self._open_error = f"{type(exc).__name__}: {exc}"
+                return False           # not take the log hook down with it
+        if self.sender is not None and not self._sender_running(self.sender):
             try:
                 self.sender.start()
-            except Exception:      # noqa: BLE001
+            except Exception as exc:   # noqa: BLE001
+                self._open_error = f"{type(exc).__name__}: {exc}"
                 return False
-        return self.sender is not None
+        if not self._sender_running(self.sender):
+            if not self._open_error:
+                self._open_error = "the uploader is not running"
+            return False
+        self._open_error = ""
+        return True
 
     def stop(self) -> None:
         self.close()
@@ -253,9 +278,18 @@ class DiagController:
         """
         if self.state() != "granted":
             return
-        if self.queue is None or self.sender is None:
-            if not self.ensure_open():
-                return
+        if (self.queue is None or self.sender is None
+                or not self._sender_running(self.sender)):
+            opened = self.ensure_open()
+            if not opened:
+                # NEVER RETURN BEFORE QUEUEING WHEN THE QUEUE EXISTS: the old
+                # early return threw away the failure even though keeping it
+                # on disk was still possible. With no queue at all the row
+                # cannot be saved, so count it and say so once.
+                self._warn_open_failed()
+                if self.queue is None:
+                    self.enabled_errors += 1
+                    return
         # RETURN EARLY: a message this controller produced ABOUT ITSELF
         # ("Sending 28 waiting error report(s) now…", "Still trying to send…")
         # must never become a report. It used to be queued like any other
@@ -343,6 +377,33 @@ class DiagController:
         except Exception:      # noqa: BLE001 - logging must never break
             self.enabled_errors += 1
 
+    def _warn_open_failed(self) -> None:
+        """Say ONCE why error reports cannot start sending right now.
+
+        Starts with the self-report prefix so the warning cannot itself be
+        queued as a bug report.
+        """
+        if self._open_warned:
+            return
+        self._open_warned = True
+        _log = self.log
+        if _log is None:
+            return
+        try:
+            if self.queue is None:
+                _log.warn(
+                    "Error reporting could not open its report queue ("
+                    + (self._open_error or "unknown error")
+                    + "); failures stay in the activity log only.")
+            else:
+                _log.warn(
+                    "Error reporting could not start the uploader ("
+                    + (self._open_error or "unknown error")
+                    + "); failures are still kept on this PC, and restarting "
+                    "HookIP retries sending them.")
+        except Exception:      # noqa: BLE001 - logging must never raise
+            pass
+
     # -- internals -------------------------------------------------------
     def request_send(self) -> int:
         """Ask the uploader to try NOW. Returns how many rows wait.
@@ -354,7 +415,11 @@ class DiagController:
         explicit attempt itself is counted by note_attempt().
         """
         s = self.sender
-        if s is None:
+        if s is None or not self._sender_running(s):
+            if self.state() == "granted":
+                self.ensure_open()
+            s = self.sender
+        if s is None or not self._sender_running(s):
             return self.queued()
         try:
             s.expedite()
@@ -521,7 +586,17 @@ class DiagController:
             c = self.cfg
             bits = [str(getattr(c, "strategy", "") or "?")]
             bits.append(str(getattr(c, "proxy_mode", "") or "?"))
-            bits.append("doh on" if getattr(c, "doh", False) else "doh off")
+            # THE SETTING IS `doh_enabled` (Config.DEFAULTS + doh.py). The
+            # old attribute `doh` does not exist on Config, so getattr's
+            # False default labelled EVERY uploaded report "doh off" —
+            # including rows whose own message said "DoH failed" /
+            # "Secure DNS (DoH) unreachable". A duck-typed test config may
+            # still use `doh`, so fall back to it only when doh_enabled is
+            # absent.
+            _doh = getattr(c, "doh_enabled", None)
+            if _doh is None:
+                _doh = getattr(c, "doh", False)
+            bits.append("doh on" if _doh else "doh off")
             return ",".join(b for b in bits if b)[:40]
         except Exception:      # noqa: BLE001
             return ""
@@ -532,9 +607,18 @@ class DiagController:
                 os.path.join(self.log_dir, "diagnostics_queue.json"),
                 salt=self._salt, log=self.log)
         if self.sender is None:
-            self.sender = diagupload.DiagSender(
-                self.queue, log=self.log, mode=self.autosend())
-            self.sender.start()
+            sender = diagupload.DiagSender(
+                self.queue, log=self.log, mode=self.autosend(),
+                cfg=getattr(self, "cfg", None))
+            self.sender = sender
+            try:
+                sender.start()
+            except Exception:
+                # a half-started sender is NOT a live sender: keep it from
+                # reading as active and make the next attempt build a fresh
+                # one instead of being skipped because sender is not None.
+                self.sender = None
+                raise
 
     def install_id(self) -> str:
         """The random per-install id a real row would carry.
@@ -579,8 +663,12 @@ class DiagController:
         own thread, so a slow or offline network cannot freeze the UI.
         """
         s = self.sender
-        if s is None:
-            return 0
+        if s is None or not self._sender_running(s):
+            if self.state() == "granted":
+                self.ensure_open()
+            s = self.sender
+        if s is None or not self._sender_running(s):
+            return self.queued()
         s.mode = "now"
         s.wake()
         return self.queued()

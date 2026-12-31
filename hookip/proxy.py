@@ -17,7 +17,186 @@ from . import dnsmsg
 from .doh import Resolver, ResolveError
 
 _MAX_CONNECTIONS = profile().max_connections
+# adaptive cap for the learned host table (set by perf.apply_limits when
+# the tuner tightens the profile; None = follow profile().domain_cap)
+_DOMAIN_CAP_OVERRIDE = None
+
+
+def _set_domain_cap(n):
+    """Module-level override for the host-table cap (best effort)."""
+    global _DOMAIN_CAP_OVERRIDE
+    try:
+        v = int(n or 0)
+        _DOMAIN_CAP_OVERRIDE = v if v > 0 else None
+    except (TypeError, ValueError):
+        pass
+
+
+def _stage3_call(name, *args):
+    """Call an optional Rust stage-3 helper; None means use the Python path."""
+    try:
+        from . import rustcore
+        if rustcore.available():
+            fn = getattr(rustcore, name, None)
+            if fn is not None:
+                return fn(*args)
+    except Exception:      # noqa: BLE001 - Rust core is optional
+        pass
+    return None
+
+
 _hide_tls = threading.local()   # per-worker "debugger-hidden" latch
+
+
+class _Worker:
+    """An idle connection-worker thread parked in the pool.
+
+    A worker is created with the socket it should serve; it runs
+    `_handle(csock)` (which closes the socket and releases the connection
+    slot in its own `finally`) and then parks waiting for the next socket
+    handed over by `_spawn_worker`. It exits after _IDLE_WORKER_TTL so a
+    quiet session does not keep a crowd of threads alive. The accept loop
+    is the ONLY producer; the worker is the only consumer."""
+    _IDLE_WORKER_TTL = 15.0
+
+    def __init__(self, server, csock):
+        self._server = server
+        self._sock = csock
+        self._run_next = True       # first job: the ctor's socket
+        self._ev = threading.Event()
+        self._lock = threading.Lock()
+        self._done = False
+        self._alive = True
+        self._parked = False        # True only while waiting in the pool
+        self.thread = threading.Thread(target=self._run, daemon=True,
+                                       name="hookip-worker")
+
+    def acquire(self, csock):
+        """Hand a socket to this parked worker; True if accepted.
+
+        LOCK ORDER: pool lock first, then the worker lock. Every other
+        path that touches both uses the same order (parking, prune, the
+        idle-timeout retirement), so the order cannot deadlock.
+
+        The state is rechecked under the worker lock as well: retire()
+        takes only the worker lock, so checking it solely under the pool
+        lock let an acquire race a retire and return True for a worker
+        that was exiting - dropping the accepted socket and leaking its
+        connection slot. On refusal the caller keeps the socket and tries
+        another candidate or spawns a fresh worker."""
+        with self._server._idle_workers_lock:
+            if self._done or not self._parked or self._sock is not None:
+                return False
+            try:
+                self._server._idle_workers.remove(self)
+            except ValueError:
+                return False
+            with self._lock:
+                if self._done or not self._parked or self._sock is not None:
+                    return False
+                self._sock = csock
+                self._parked = False
+                self._ev.set()
+        return True
+
+    def retire(self):
+        """Wake a parked worker so it exits without taking a new socket.
+
+        A socket already handed off by acquire() is NOT dropped: the
+        worker keeps it and handles it before exiting, so its connection
+        slot is always released. Only an idle parked worker clears its
+        socket here."""
+        with self._lock:
+            self._done = True
+            if self._parked:
+                self._parked = False
+                self._sock = None
+            self._ev.set()
+
+    def wake(self):
+        self._ev.set()
+
+    def _run(self):
+        # helper method keeps the loop body readable and the accounting
+        # in ONE place: every exit path must drop this worker's live count
+        # and take the worker out of the pool list (a retired worker must
+        # never be handed to a later connection)
+        try:
+            self._loop()
+        finally:
+            with self._server._idle_workers_lock:
+                try:
+                    self._server._idle_workers.remove(self)
+                except ValueError:
+                    pass
+            self._server._drop_worker()
+            self._alive = False
+
+    def _loop(self):
+        first = True
+        while True:
+            csock = None
+            if first:
+                first = False
+                with self._lock:
+                    csock = self._sock
+                    self._sock = None
+            else:
+                # Park under the pool lock and clear/append atomically with
+                # respect to acquire(): an acquire can only see us after the
+                # append, and our own timeout retirement uses the same
+                # pool->worker lock order as acquire().
+                with self._server._idle_workers_lock:
+                    with self._lock:
+                        if self._done:
+                            return
+                        self._ev.clear()
+                        self._parked = True
+                        self._server._idle_workers.append(self)
+                woke = self._ev.wait(self._IDLE_WORKER_TTL)
+                if not woke:
+                    # The wait can time out just after acquire() stored the
+                    # socket and set the event. Taking the pool lock first
+                    # serializes with acquire(): either acquire won and the
+                    # socket is here (handle it!), or we won and retire.
+                    with self._server._idle_workers_lock:
+                        with self._lock:
+                            if self._sock is not None:
+                                csock = self._sock
+                                self._sock = None
+                                self._parked = False
+                            else:
+                                self._done = True
+                                self._parked = False
+                            try:
+                                self._server._idle_workers.remove(self)
+                            except ValueError:
+                                pass
+                            if csock is None:
+                                return
+                else:
+                    with self._lock:
+                        self._parked = False
+                        csock = self._sock
+                        self._sock = None
+                        if csock is None:
+                            return
+            if csock is None:
+                continue
+            try:
+                self._server._handle(csock)
+            except Exception:        # noqa: BLE001 - never kill a worker
+                try:
+                    csock.close()
+                except OSError:
+                    pass
+                try:
+                    self._server._conn_limit.release()
+                except ValueError:
+                    pass
+            with self._lock:
+                if self._done:
+                    return
 
 
 class ClientAbortError(OSError):
@@ -26,62 +205,8 @@ class ClientAbortError(OSError):
     proxy failure and must not be counted or alarmed as one."""
 
 
-class AckTimeout(ClientAbortError):
-    """The CONNECT was never acknowledged: no upstream answered in time.
-
-    THE "PROXY ON, INTERNET OFF" STATE. The tunnel used to send the 200
-    at the very START of its attempt (a call to `_connect_with_alternates`
-    is still seconds away), so a request whose upstream then hung or
-    failed had ALREADY been told "Connection established". Measured with a
-    hanging upstream: the 200 went out at 0.001 s and the client sat for
-    the full 10 s hello timeout, every request, across every strategy. The
-    browser saw a proxy that answers and then does nothing.
-
-    A subclass of ClientAbortError keeps every existing handler's meaning
-    (a client-side outcome, never counted as a proxy failure) while
-    letting the watchdog name the cause.
-    """
-
-
-def _upstream_unavailable(self):
-    """True when a settled network condition says no upstream can be used:
-
-    * the network's own proxy (upstream) is configured and its circuit
-      breaker is currently OPEN (it refused every recent attempt), or
-    * the listen port that apps are being TOLD to use is not the one
-      actually bound.
-
-    Both would fail every CONNECT, so there is no honest 200 to send.
-    Deliberately conservative: no probe here, only facts already recorded.
-    """
-    try:
-        upstream = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
-        if upstream and self._up_circuit_open():
-            return True
-        live = getattr(self, "_lsock", None)
-        if live is not None:
-            try:
-                return int(live.getsockname()[1]) != int(self.cfg.port)
-            except (OSError, TypeError, ValueError, IndexError):
-                return False
-    except Exception:      # noqa: BLE001 - a watch must never break a tunnel
-        return False
-    return False
-
-
 # patchable for tests: adaptive backoff between DPI-killed attempts
 _SLEEP = time.sleep
-
-# HOW LONG THE CLIENT MAY WAIT FOR THE 200. No upstream is opened before the
-# tunnel acknowledges the CONNECT; a client that hears NOTHING for this long
-# is told the truth instead of waiting out its own (much longer) timeout. A
-# too-short window would break throughput on a slow mobile link/roaming, so
-# it is generous - it only exists so a hung relay cannot look like a dead
-# proxy indefinitely.
-_ACK_DEADLINE_S = 8.0
-# A failed upstream leaves nothing useful to say in the tunnel, and a browser
-# retries a CLOSED socket immediately: close after ONE silence window.
-_ACK_FAIL_S = 1.5
 
 
 class DpiReset(OSError):
@@ -163,6 +288,17 @@ class Stats:
         self._last_up = 0
         self._last_down = 0
         self._t = time.time()
+        # THE HELPER'S MIRROR OF THIS RING: hookip_spark_push / spark_clear
+        # keep a copy of the same 720 pairs inside the native helper so the
+        # dashboard frame needs no Python flatten, peak scan or activity
+        # scan. `_ring_rev` counts every mirror event attempted since this
+        # object existed; `_ring_base` is the helper revision right after
+        # the clear that emptied the ring for this Stats (None when the
+        # helper is absent or its mirror lost a push). The two rings are in
+        # sync only while the helper reports revision == base + _ring_rev
+        # AND the same count - see spark_state().
+        self._ring_rev = 0
+        self._ring_base = _native.spark_clear()
 
     def conn_open(self, host):
         with self.lock:
@@ -223,10 +359,22 @@ class Stats:
         now = time.time()
         with self.lock:
             dt = max(0.001, now - self._t)
-            self.samples.append(((self.up - self._last_up) / dt,
-                                 (self.down - self._last_down) / dt))
+            up = (self.up - self._last_up) / dt
+            down = (self.down - self._last_down) / dt
+            self.samples.append((up, down))
             self._rate_seq += 1
             self._last_up, self._last_down, self._t = self.up, self.down, now
+            # Mirror the pair into the helper's 720-slot ring: the dashboard
+            # frame then reads the graph straight from the helper with no
+            # Python flatten/peak scan. Pushed INSIDE the lock so a
+            # concurrent reset() cannot slip its clear between the append
+            # and the push. A failed push (helper absent or retired) drops
+            # `_ring_base` for good, so spark_state() never claims the two
+            # rings agree once the mirror has missed a pair.
+            if self._ring_base is not None:
+                if _native.spark_push(up, down) is None:
+                    self._ring_base = None
+            self._ring_rev += 1
 
     def top_domains(self, k=15):
         with self.lock:
@@ -235,6 +383,8 @@ class Stats:
                 # re-sorting thousands of entries 2x/s bought nothing
                 return [tuple(row) for row in self._top_cache]
             cap = profile().domain_cap
+            if _DOMAIN_CAP_OVERRIDE is not None:
+                cap = min(cap, _DOMAIN_CAP_OVERRIDE)
             if len(self.domains) > cap:
                 # long sessions meet thousands of unique hosts; keeping every
                 # one grows memory and makes this sort (2x/s) grind. Drop the
@@ -303,13 +453,40 @@ class Stats:
             self._top_rev = -1
             self._top_cache = []
             self.samples.clear()
+            # Empty the helper's mirror too, inside the lock (see tick()):
+            # leaving the old curve in the helper would draw stale traffic
+            # after Reset until the count happened to match again. The
+            # clear bumps the helper revision like a push does, so
+            # _ring_rev counts it too and the base stays the init value.
+            if self._ring_base is not None:
+                if _native.spark_clear() is None:
+                    self._ring_base = None
+            self._ring_rev += 1
             self._rate_seq += 1
             self._last_up = self._last_down = 0
             self._t = time.time()
 
+    def spark_state(self):
+        """Cheap sync probe for the helper's sparkline mirror (no copy).
 
-@functools.lru_cache(maxsize=2048)
-def _norm_domain(s):
+        Returns `(count, expected_helper_rev, last_up, last_down)`:
+        `samples` holds `count` pairs and its newest pair is `(last_up,
+        last_down)`. `expected_helper_rev` is the revision
+        hookip_spark_ring_info() must report for the helper's ring to hold
+        EXACTLY these samples (it also requires the same count); None when
+        the helper is absent or its mirror missed a push, which tells the
+        Graph to keep its Python/flat path.
+        """
+        with self.lock:
+            last = self.samples[-1] if self.samples else (0.0, 0.0)
+            exp = None
+            if self._ring_base is not None:
+                exp = (int(self._ring_base) + self._ring_rev) & 0xFFFFFFFF
+            return (len(self.samples), exp,
+                    float(last[0]), float(last[1]))
+
+
+def _norm_domain_py(s):
     """Comparable domain form: trimmed, lowercased, no trailing dot,
     no trailing :port (a pasted 'https://host:8080/x' pattern used to
     keep the port and never match), IDN labels in punycode (the wire
@@ -353,6 +530,37 @@ def _norm_domain(s):
     return s
 
 
+@functools.lru_cache(maxsize=2048)
+def _norm_domain(s):
+    """Rust-served cached wrapper around :func:`_norm_domain_py`."""
+    if isinstance(s, str) and s.isascii():
+        got = _stage3_call("proxy_norm_domain", s)
+        if got is not None:
+            return got
+    return _norm_domain_py(s)
+
+
+def _is_loopback_host_py(host):
+    """True for loopback/unspecified hostnames and addresses (IPv6 safe)."""
+    h = str(host or "").strip().lower().strip("[]").rstrip(".")
+    if not h or h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return bool(ip.is_loopback or ip.is_unspecified)
+    except ValueError:
+        return False
+
+
+def _is_loopback_host(host):
+    """True for loopback/unspecified hostnames and addresses (IPv6 safe)."""
+    if isinstance(host, str) and host.isascii():
+        got = _stage3_call("proxy_is_loopback", host)
+        if got is not None:
+            return got
+    return _is_loopback_host_py(host)
+
+
 def _is_self_target(host, port, own_port):
     """True when a client asked HookIP to tunnel to HOOKIP ITSELF.
 
@@ -375,7 +583,7 @@ def _is_self_target(host, port, own_port):
     return h.rstrip(".") in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 
 
-def catchall_pattern(pat):
+def _catchall_pattern_py(pat):
     """True when an exclusion pattern matches essentially EVERY host.
 
     '*', '*.' and '*.*' all normalize to a glob of only wildcards and
@@ -387,6 +595,15 @@ def catchall_pattern(pat):
     """
     q = _norm_domain(pat)
     return bool(q) and q.strip("*").strip(".") == ""
+
+
+def catchall_pattern(pat):
+    """True when an exclusion pattern matches essentially EVERY host."""
+    if isinstance(pat, str) and pat.isascii():
+        got = _stage3_call("proxy_catchall", pat)
+        if got is not None:
+            return got
+    return _catchall_pattern_py(pat)
 
 
 def _shexp_rx(pat):
@@ -411,8 +628,16 @@ def _shexp_rx(pat):
     return re.compile("^" + "".join(parts) + "$", re.DOTALL)
 
 
-def _shexp_match(pat, host):
+def _shexp_match_py(pat, host):
     return _shexp_rx(pat).match(host) is not None
+
+
+def _shexp_match(pat, host):
+    if isinstance(pat, str) and isinstance(host, str):
+        got = _stage3_call("proxy_shexp_match", pat, host)
+        if got is not None:
+            return got
+    return _shexp_match_py(pat, host)
 
 
 def is_excluded(host, patterns):
@@ -540,14 +765,30 @@ _CHALLENGE_SUFFIXES = (
 )
 
 
-def _is_challenge_host(host):
+def _is_challenge_host_py(host):
     h = (host or "").strip("[]").strip().lower().rstrip(".")
     return any(h == s or h.endswith("." + s) for s in _CHALLENGE_SUFFIXES)
 
 
-def _is_verify_host(host):
+def _is_challenge_host(host):
+    if isinstance(host, str) and host.isascii():
+        flags = _stage3_call("proxy_host_flags", host)
+        if flags is not None:
+            return bool(flags & 1)
+    return _is_challenge_host_py(host)
+
+
+def _is_verify_host_py(host):
     h = (host or "").strip("[]").strip().lower().rstrip(".")
     return any(h == s or h.endswith("." + s) for s in _VERIFY_SUFFIXES)
+
+
+def _is_verify_host(host):
+    if isinstance(host, str) and host.isascii():
+        flags = _stage3_call("proxy_host_flags", host)
+        if flags is not None:
+            return bool(flags & 2)
+    return _is_verify_host_py(host)
 
 
 # SCHOOL / WORK COMMUNICATION (Microsoft Teams + the Microsoft 365 sign-in
@@ -582,9 +823,17 @@ _TEAMS_SUFFIXES = (
 )
 
 
-def _is_teams_host(host):
+def _is_teams_host_py(host):
     h = (host or "").strip("[]").strip().lower().rstrip(".")
     return any(h == s or h.endswith("." + s) for s in _TEAMS_SUFFIXES)
+
+
+def _is_teams_host(host):
+    if isinstance(host, str) and host.isascii():
+        flags = _stage3_call("proxy_host_flags", host)
+        if flags is not None:
+            return bool(flags & 4)
+    return _is_teams_host_py(host)
 
 
 # TLS alert descriptions that mean "the SNI / ClientHello did not get
@@ -717,7 +966,7 @@ def _set_keepalive(sock, idle=30, interval=5):
         pass
 
 
-def _upstream_target(up):
+def _upstream_target_py(up):
     """host, port of the configured upstream proxy. The Settings field
     stores the user's string VERBATIM, so this must tolerate every shape
     _clean_upstream normalizes away: a scheme prefix ('http://proxy:8080'
@@ -751,7 +1000,15 @@ def _upstream_target(up):
     return host.strip("[]"), pnum
 
 
-def upstream_field_error(field):
+def _upstream_target(up):
+    if isinstance(up, str) and up.isascii():
+        got = _stage3_call("proxy_upstream_target", up)
+        if got is not None:
+            return got
+    return _upstream_target_py(up)
+
+
+def upstream_field_error_py(field):
     """Human-readable error for an unusable Upstream-proxy setting,
     or None. The proxy only speaks plain HTTP CONNECT: reject schemes
     (SOCKS/HTTPS), paths, non-numeric/out-of-range ports and malformed
@@ -807,6 +1064,15 @@ def upstream_field_error(field):
         return "Upstream proxy host contains invalid characters."
     return None
 
+
+def upstream_field_error(field):
+    if isinstance(field, str) and field.isascii():
+        got = _stage3_call("proxy_upstream_field_error", field)
+        if got is not None:
+            return got or None
+    return upstream_field_error_py(field)
+
+
 def _upstream_creds(up):
     """(user, password) of the configured upstream proxy, or None.
     The Settings field stores the string VERBATIM (['user:pass@']host[:port]
@@ -827,7 +1093,7 @@ def _upstream_creds(up):
     return user, pwd
 
 
-def _masked_up(up):
+def _masked_up_py(up):
     """The upstream string with embedded credentials masked, for ANY log
     line. The verbatim value used to go into debug AND error messages
     ('user:pw@host' — a password straight into the activity log)."""
@@ -839,6 +1105,14 @@ def _masked_up(up):
     user, _, _pwd = creds.partition(":")
     return (head[: head.rindex(creds)] if creds else head) \
         + (user + ":***" if creds else "") + sep + tail
+
+
+def _masked_up(up):
+    if isinstance(up, str) and up.isascii():
+        got = _stage3_call("proxy_masked_up", up)
+        if got is not None:
+            return got
+    return _masked_up_py(up)
 
 
 def _upstream_auth_header(up):
@@ -908,13 +1182,22 @@ def _silent_handshake_dead(exc):
     return "accepted the connection" in s and "sent nothing back" in s
 
 
-def _host_header(host, port):
+def _host_header_py(host, port):
     """Host header value for an absolute-URI request (IPv6 bracketed)."""
     h = f"[{host}]" if ":" in host else host
     return h if port == 80 else f"{h}:{port}"
 
 
-def _link_local(host):
+def _host_header(host, port):
+    if (isinstance(host, str) and isinstance(port, int)
+            and not isinstance(port, bool)):
+        got = _stage3_call("proxy_host_header", host, port)
+        if got is not None:
+            return got
+    return _host_header_py(host, port)
+
+
+def _link_local_py(host):
     """169.254.0.0/16 (APIPA / cloud metadata 169.254.169.254) and the
     AWS IMDS IPv6 address: a machine probing link-local metadata is not a
     proxy failure and must not produce a WARN on every poll."""
@@ -922,7 +1205,15 @@ def _link_local(host):
     return h.startswith("169.254.") or h == "fd00:ec2::254"
 
 
-def _ipv6_only(ips):
+def _link_local(host):
+    if isinstance(host, str) and host.isascii():
+        got = _stage3_call("proxy_link_local", host)
+        if got is not None:
+            return got
+    return _link_local_py(host)
+
+
+def _ipv6_only_py(ips):
     """True when EVERY candidate is an IPv6 literal. A VM/network with
     no IPv6 route answers EVERY IPv6 SYN with an instant 10051, so the
     routing-blip re-round only doubles the wasted delay (the wild log:
@@ -935,6 +1226,16 @@ def _ipv6_only(ips):
             for ip in ips)
     except (ValueError, TypeError):
         return False
+
+
+def _ipv6_only(ips):
+    if (isinstance(ips, (list, tuple))
+            and all(isinstance(ip, str) and ip.isascii()
+                    and "\n" not in ip and "\r" not in ip for ip in ips)):
+        got = _stage3_call("proxy_ipv6_only", "\n".join(ips))
+        if got is not None:
+            return got
+    return _ipv6_only_py(ips)
 
 
 def _timed_out(exc):
@@ -984,22 +1285,148 @@ def _refusal_advice(upstream, port):
     return ""
 
 
-def _parse_hostport(s, default_port):
+def _parse_hostport_py(s, default_port):
     """host, port from a CONNECT target or an absolute-URI authority.
     The old rpartition(':') heuristic mis-parsed an unbracketed IPv6
     target: '2001:db8::1' became host '2001:db8:' port 1, a connection
-    to nowhere. Bracketed IPv6, host:port, no-port and non-numeric-port
-    forms keep their old behavior (the caller still range-checks the
-    port and rejects it as a malformed request)."""
+    to nowhere. Bracketed IPv6 and host:port / no-port forms keep their
+    old behavior. A non-numeric or empty port is MALFORMED: port 0 is
+    returned so the caller's 1..65535 range check rejects it instead of
+    silently dialing the default port for a target the client did not
+    write (the old branch returned default_port for 'host:abc' and
+    'host:', turning malformed authorities into live connections)."""
     s = str(s or "").strip()
     if s.startswith("[") and "]" in s:
         h, _, rest = s.partition("]")
         ps = rest[1:] if rest.startswith(":") else ""
+        # only an empty suffix or ":port" is a bracketed host; junk such
+        # as "[::1]junk" or "[::1]:443x" is malformed - report port 0 so
+        # the caller's range check rejects it instead of silently using
+        # the default port for a target the client did not write
+        if rest and not rest.startswith(":"):
+            return h[1:], 0
+        if rest.startswith(":") and not (ps.isdigit() and int(ps) > 0):
+            return h[1:], 0      # empty or non-numeric port: malformed
         return h[1:], (int(ps) if ps.isdigit() else default_port)
     if s.count(":") == 1:
         host, _, ps = s.rpartition(":")
-        return host, (int(ps) if ps.isdigit() else default_port)
+        if not ps.isdigit() or not ps:
+            return host, 0       # non-numeric or empty port: malformed
+        return host, int(ps)
     return s, default_port
+
+
+def _parse_hostport(s, default_port):
+    if (isinstance(default_port, int) and not isinstance(default_port, bool)
+            and (s is None or (isinstance(s, str) and s.isascii()))):
+        got = _stage3_call("proxy_parse_hostport",
+                           "" if s is None else s, default_port)
+        if got is not None:
+            return got
+    return _parse_hostport_py(s, default_port)
+
+
+def _split_absolute_target_py(target):
+    """Split an absolute-form HTTP target into (scheme, authority, tail).
+
+    `tail` starts at the first '/', '?' or '#' (empty when the URI has no
+    path/query), so the authority parser never sees a query, fragment or
+    path. '#' is not valid in a proxy request-target but a lenient
+    client may send it; the caller strips the fragment from the path.
+    Returns (scheme, authority, tail) or None when the target is not an
+    absolute URI with an authority. Userinfo in the authority is removed
+    so 'http://user:pass@host/path' dials `host`, never `user`.
+    """
+    raw = str(target or "").strip()
+    scheme, sep, rest = raw.partition("://")
+    if not sep or not scheme:
+        return None
+    end = len(rest)
+    for ch in "/?#":
+        i = rest.find(ch)
+        if 0 <= i < end:
+            end = i
+    authority = rest[:end]
+    tail = rest[end:]
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    if not authority:
+        return None
+    return scheme.lower(), authority, tail
+
+
+def _split_absolute_target(target):
+    if isinstance(target, str) and target.isascii():
+        got = _stage3_call("proxy_split_abs_target", target)
+        if got is not None:
+            if got == []:
+                return None
+            if len(got) == 3:
+                return (got[0], got[1], got[2])
+    return _split_absolute_target_py(target)
+
+
+def _valid_authority_host_py(host):
+    """True when a parsed CONNECT host contains no authority delimiters.
+
+    A valid host is a DNS name, an IPv4 address or a bare IPv6 address
+    (brackets already stripped). Characters that belong to a URI path,
+    query, fragment or userinfo are a malformed request: they used to
+    reach the resolver as part of the hostname and fail with a confusing
+    DNS error instead of being rejected.
+    """
+    h = str(host or "")
+    if not h:
+        return False
+    for c in h:
+        o = ord(c)
+        if o < 0x21 or o == 0x7f or c in "/?#@\\[]":
+            return False
+    return True
+
+
+def _valid_authority_host(host):
+    if isinstance(host, str):
+        got = _stage3_call("proxy_valid_authority_host", host)
+        if got is not None:
+            return got
+    return _valid_authority_host_py(host)
+
+
+# ONE parse per first flight per worker thread: _tunnel derives the site
+# and _tunnel_once derives it again for every retry attempt with the SAME
+# bytes object. Keeping the last (host, bytes) result saves a Python parse
+# on every attempt. Bytes objects are immutable and compared by identity;
+# entries over 8 KB are not cached so the per-thread memory stays tiny.
+_SITE_PARSE_CACHE = threading.local()
+_SITE_CACHE_MAX_BYTES = 8192
+
+
+def _site_info(host, first):
+    """(site, info): the display name and the parse it came from.
+
+    One parse serves both the site label and the no-split decision; the
+    old flow parsed the record for the label and then planned it again
+    with fragment() just to learn whether there was a hostname to hide.
+    Never raises."""
+    host = host or ""
+    if not first:
+        return host, None
+    cache = getattr(_SITE_PARSE_CACHE, "entry", None)
+    if cache is not None and cache[0] == host and cache[1] is first:
+        return cache[2], cache[3]
+    try:
+        info = tlsfrag.parse_client_hello(first, allow_partial=True)
+        sni = (info.get("host") or "") if info else ""
+    except Exception:      # noqa: BLE001 - never break a tunnel
+        return host, None
+    if sni and sni != host and (_is_ip_literal(host) or not host):
+        site = sni
+    else:
+        site = host
+    if isinstance(first, bytes) and len(first) <= _SITE_CACHE_MAX_BYTES:
+        _SITE_PARSE_CACHE.entry = (host, first, site, info)
+    return site, info
 
 
 def _site_of(host, first):
@@ -1020,20 +1447,10 @@ def _site_of(host, first):
     CONNECT - `host` is what the client asked to reach. Cheap (one parse of
     bytes already in hand, ~2.5 us) and never raises.
     """
-    host = host or ""
-    if not first:
-        return host
-    try:
-        info = tlsfrag.parse_client_hello(first, allow_partial=True)
-        sni = (info.get("host") or "") if info else ""
-    except Exception:      # noqa: BLE001 - never break a tunnel
-        return host
-    if sni and sni != host and (_is_ip_literal(host) or not host):
-        return sni
-    return host
+    return _site_info(host, first)[0]
 
 
-def _is_ip_literal(host):
+def _is_ip_literal_py(host):
     """True when the CONNECT host is an address, not a name.
 
     A client that resolved the name itself sends an address here - that
@@ -1052,6 +1469,14 @@ def _is_ip_literal(host):
     # bracketed-and-stripped IPv6 ('2001:db8::1') still carries ':'s; a
     # hostname never does (the port was already split off)
     return ":" in h
+
+
+def _is_ip_literal(host):
+    if isinstance(host, str) and host.isascii():
+        got = _stage3_call("proxy_is_ip_literal", host)
+        if got is not None:
+            return got
+    return _is_ip_literal_py(host)
 
 
 _CRED_WARNED = False      # module-level: note ONCE per session
@@ -1117,30 +1542,23 @@ class ProxyServer:
     HELLO_TIMEOUT_443 = 10.0      # first-flight wait on CONNECT 443
     HELLO_TIMEOUT_PLAIN = 2.0     # first-flight wait on plain-HTTP requests
 
-    def __init__(self, cfg, log, stats, pac_token):
+    def __init__(self, cfg, log, stats, pac_token, alive_token=None):
         self.cfg = cfg
         self.log = log
         self.stats = stats
         self.pac_token = pac_token
+        # Identity-probe secret. The app passes a separate, per-session,
+        # memory-only value; non-app callers/tests fall back to pac_token so
+        # the 4-argument signature stays compatible.
+        self.alive_token = str(alive_token or pac_token or "")
         self.resolver = Resolver(cfg, log, chunk=cfg.fragment_size)
-        # PER-CONNECTION ack state for the CONNECT tunnel: True once
-        # "200 Connection established" reached the client. Thread-local
-        # because one handler thread serves exactly one connection, and
-        # the refusal path must never write a status line into a tunnel
-        # the client already treats as TLS.
+        # PER-CONNECTION CONNECT status-line state: sent=True once a
+        # status line (200, or an early 502 refusal) has been written to
+        # the client. One handler thread serves exactly one connection, so
+        # thread-local storage is per-connection; the refusal path must
+        # never write a 502 status line into a tunnel the client already
+        # treats as TLS.
         self._ack_state = threading.local()
-        # ...AND AN ORDINARY SHARED OBJECT FOR THE WATCHDOG. The watchdog
-        # runs on its OWN thread (see _handle/_ack_watch), so everything it
-        # wrote into the thread-local above landed in storage the handler
-        # thread can never read. Measured consequence: `ran` read back as ""
-        # on the handler, so the "send a 502 when the upstream never came up"
-        # branch was DEAD CODE and every hung upstream closed the client with
-        # ZERO bytes after 8 s (the user's log: 33 "upstream still not
-        # connected", no status line, browsers showing a bare
-        # "connection closed"). A plain dict is visible to both threads; the
-        # per-connection lifecycle is already serialised (a thread-local is
-        # reset at the start of every _handle).
-        self._ack_cross = {}
         self._native_retired_logged = False   # the C++ helper fell back
         self._strat_pref = {}                 # host -> strategy that last worked
         self._strat_ts = {}                   # host -> epoch of the last put
@@ -1202,6 +1620,14 @@ class ProxyServer:
         self._accept_thread = None
         self._ticker = None
         self._conns = set()
+        # idle connection-worker pool (threads that finished a previous
+        # connection and wait for the next one instead of exiting and
+        # costing a fresh thread/stack per accepted socket)
+        self._idle_workers = []
+        self._idle_workers_lock = threading.Lock()
+        # worker threads currently alive (parked + busy): bounded with the
+        # connection cap so thread stacks can never exceed the budget
+        self._live_workers = 0
         self._fails = {}                      # host -> expiry (recent full-failure)
         self._fails_lock = threading.Lock()
         # host -> consecutive "first flight sent, NOTHING came back" counts
@@ -1264,6 +1690,9 @@ class ProxyServer:
         self._state_lock = threading.Lock()
         self._conns_lock = threading.Lock()
         self._conn_limit = threading.BoundedSemaphore(_MAX_CONNECTIONS)
+        # adaptive budget view: the public cap may be lowered by the
+        # hardware/load tuner (set_limit) without resizing the semaphore.
+        self.conn_limit = _MAX_CONNECTIONS
         # resolved IPs of the network's own proxy, (host -> (expiry, ips)):
         # _via_upstream used to run a full getaddrinfo for the LAN proxy
         # on EVERY chained connection — the same DNS cost it was saving
@@ -1490,6 +1919,19 @@ class ProxyServer:
                 pass
         with self._conns_lock:
             self._conns.clear()
+        # wake the parked connection workers so they retire at once
+        # instead of keeping a thread alive for the TTL after a stop
+        try:
+            with self._idle_workers_lock:
+                parked = list(self._idle_workers)
+                self._idle_workers.clear()
+            for w in parked:
+                try:
+                    w.retire()
+                except Exception:      # noqa: BLE001 - stop must not fail
+                    pass
+        except Exception:          # noqa: BLE001 - stop must not fail
+            pass
         self.log.info("Proxy stopped.")
 
     # ------------------------------------------------------------------
@@ -1524,11 +1966,31 @@ class ProxyServer:
                 accept_errors = 0
                 acquired = False
                 try:
-                    with self._conns_lock:
-                        self._conns.add(csock)
                     if not self._conn_limit.acquire(blocking=False):
-                        with self._conns_lock:
-                            self._conns.discard(csock)
+                        try:
+                            csock.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
+                                          b"Connection: close\r\n\r\n")
+                        except OSError:
+                            pass
+                        try:
+                            csock.close()
+                        except OSError:
+                            pass
+                        continue
+                    # the tuner may have lowered the public cap below the
+                    # semaphore size (connection slots cost thread stacks):
+                    # count connections under the lock and refuse above the
+                    # cap as well. The semaphore acquire above already
+                    # succeeded, so release it on this private path.
+                    with self._conns_lock:
+                        over = len(self._conns) + 1 > self.conn_limit
+                        if not over:
+                            self._conns.add(csock)
+                    if over:
+                        try:
+                            self._conn_limit.release()
+                        except ValueError:
+                            pass
                         try:
                             csock.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
                                           b"Connection: close\r\n\r\n")
@@ -1540,8 +2002,7 @@ class ProxyServer:
                             pass
                         continue
                     acquired = True
-                    threading.Thread(target=self._handle, args=(csock,),
-                                     daemon=True).start()
+                    self._spawn_worker(csock)
                 except Exception as exc:      # noqa: BLE001 — never kill the loop
                     self.log.error(f"connection accept failed: {exc}")
                     with self._conns_lock:
@@ -1563,6 +2024,112 @@ class ProxyServer:
                     self.on_accept_death()
                 except Exception:
                     pass
+
+    # ---- adaptive connection budget ------------------------------------
+    def _worker_cap(self):
+        """How many worker threads may be alive at once.
+
+        Linked to the connection cap: a connection needs one worker, and
+        a pool adds a little headroom for parked workers. The absolute
+        ceiling keeps a 512-slot high tier from pinning 50 MB of thread
+        stacks on a 16 GB portable machine."""
+        try:
+            conn = int(self.conn_limit)
+        except (TypeError, ValueError):
+            conn = 160
+        return max(16, min(conn + 16, profile().max_connections + 24,
+                           self._WORKER_HARD_CAP))
+
+    _WORKER_HARD_CAP = 256
+
+    def _drop_worker(self):
+        with self._idle_workers_lock:
+            self._live_workers = max(0, self._live_workers - 1)
+
+    def set_limit(self, n):
+        """Lower/raise the PUBLIC connection cap (never the semaphore).
+
+        The semaphore is sized once (its max is the base budget); the
+        public cap can be lower when the tuner sees CPU/RAM pressure, so
+        a busy machine stops opening new worker threads (each one costs
+        a stack) while existing connections drain normally. Returns the
+        effective cap (clamped to [8, semaphore max])."""
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            return self.conn_limit
+        self.conn_limit = max(8, min(n, _MAX_CONNECTIONS))
+        # surplus parked workers are thread-stack memory: prune the pool
+        # down to a small reserve so a tightened budget really frees it
+        self._prune_workers(max_idle=min(12, max(2, self.conn_limit // 8)))
+        return self.conn_limit
+
+    def _prune_workers(self, max_idle=24):
+        """Retire surplus parked workers (called from the accept loop
+        when the tuner tightens the budget: an idle pool of threads is
+        pure thread-stack memory on a portable machine).
+
+        Pops surplus workers under the pool lock and calls retire() on
+        them; each wake lets the worker exit, and its _run() finally
+        drops the live count. Idle-only: a busy worker is never touched.
+        Returns the number retired (<= 0 on error)."""
+        try:
+            n = 0
+            with self._idle_workers_lock:
+                while len(self._idle_workers) > max_idle:
+                    self._idle_workers.pop().retire()
+                    n += 1
+            return n
+        except Exception:          # noqa: BLE001 - best effort
+            return 0
+
+    def _spawn_worker(self, csock):
+        """Start a connection worker for csock (thread OR reused worker).
+
+        Reuses an IDLE parked worker when one is available (a burst of
+        accepted sockets used to create a fresh thread per connection and
+        throw it away; at ~512 KB of stack each that is tens of MB of
+        churn on a portable machine). A parked worker that sits idle past
+        the reaper window exits on its own. Starting a new worker's
+        thread can fail (rare) - that is caught by the accept loop, which
+        releases the connection slot and closes the socket.
+
+        USE COUNT: a popped worker stays counted as alive until its
+        _run() has finished (the try/finally in _run bumps it down), so
+        the pool's idle COUNT plus the live workers never exceeds the
+        connection cap."""
+        w = None
+        for _ in range(64):
+            with self._idle_workers_lock:
+                if not self._idle_workers:
+                    break
+                cand = self._idle_workers[-1]
+                # a parked worker that is retiring (or not parked yet)
+                # cannot take work: drop it here so the list shrinks and
+                # the loop does not spin on the same entry
+                if cand._done or not cand._parked:
+                    self._idle_workers.pop()
+                    continue
+            # acquire() takes the pool lock itself and removes the
+            # worker atomically; a stale entry loses the race and the
+            # loop retries with the next candidate
+            if cand.acquire(csock):
+                w = cand
+                break
+        if w is not None:
+            return True
+        with self._idle_workers_lock:
+            if self._live_workers >= self._worker_cap():
+                # pool at its thread ceiling: run this connection on a
+                # plain short-lived thread (no parked extra) so the cap
+                # bounds memory, not service
+                threading.Thread(target=self._handle, args=(csock,),
+                                 daemon=True).start()
+                return True
+            self._live_workers += 1
+        w = _Worker(self, csock)
+        w.thread.start()
+        return True
 
     def _tick_loop(self):
         while self.running:
@@ -2194,78 +2761,6 @@ class ProxyServer:
             self._conns.discard(csock)
 
     # ------------------------------------------------------------------
-    def _ack_watch(self, csock, host, port, stop=None):
-        """Hold the CONNECT's 200 until an upstream connection really exists.
-
-        WHY IT EXISTS (the "proxy on, internet off" state): the tunnel sent
-        `200 Connection established` as its FIRST act, then spent its
-        attempts on `_connect_with_alternates` - so an upstream that hung
-        left the client already told "established", waiting out its own
-        multi-second timeout on every request. MEASURED with a hanging
-        upstream: the 200 went out at 0.001 s and the socket was silent
-        for the full 10 s hello timeout.
-
-        A browser handed a CLOSED socket retries at once (and on another
-        connection), so a failed upstream is closed after one short
-        silence window; a relay that is merely SLOW also gets closed after
-        the longer deadline, with the real reason in the log. `.ran` in the
-        SHARED `_ack_cross` tells `_tunnel` which answer to give.
-
-        THIS RUNS ON ITS OWN THREAD, so it must read and write the shared
-        `_ack_cross` object only: the thread-local `_ack_state` it used
-        before gave it a private copy of `ready`/`skip`/`failed`, so its
-        verdict never reached the handler and the 502 branch that depends on
-        it could never fire.
-        """
-        ack = self._ack_cross
-        t0 = time.monotonic()
-        while not ack.get("skip", False) and not ack.get("ready", False):
-            # THE TUNNEL IS DONE (it raised, or it owns the status line).
-            # Without this the watchdog spun on its 20 ms tick forever after
-            # the tunnel returned - a daemon thread per connection burning
-            # CPU for the life of the session.
-            if stop is not None and stop.is_set():
-                return
-            # A settled condition that fails EVERY connection: stop waiting
-            if _upstream_unavailable(self):
-                ack["ran"] = "unavailable"
-                ack["sent"] = False
-                raise AckTimeout(
-                    f"{host}:{port} no upstream is usable right now (the "
-                    "network proxy is unreachable or the listen port "
-                    "changed) - not acknowledging the CONNECT")
-            waited = time.monotonic() - t0
-            if ack.get("failed", False):
-                if waited >= _ACK_FAIL_S:
-                    ack["ran"] = "failed"
-                    ack["sent"] = False
-                    raise AckTimeout(
-                        f"{host}:{port} no upstream connection could be "
-                        f"opened ({ack.get('reason') or 'unknown'}) - closed "
-                        f"instead of a tunnel that would silently hang")
-                _SLEEP(0.02)
-                continue
-            if waited >= _ACK_DEADLINE_S:
-                ack["ran"] = "deadline"
-                ack["sent"] = False
-                raise AckTimeout(
-                    f"{host}:{port} upstream still not connected after "
-                    f"{_ACK_DEADLINE_S:.0f} s - closed instead of leaving "
-                    "the client with a silent tunnel")
-            _SLEEP(0.02)
-        if ack.get("skip", False):
-            ack["ran"] = "skip"     # the tunnel path owns the status line
-            return
-        # The relay is genuinely connected (or about to be): acknowledge
-        try:
-            csock.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
-        except OSError as exc:
-            ack["sent"] = False
-            raise ClientAbortError(
-                f"{host}:{port} client aborted (gone before connect)") from exc
-        ack["sent"] = True
-        ack["ran"] = "sent"
-
     def _handle(self, csock):
         if not self._native_retired_logged and _native.refused_reason():
             # The runtime breaker retired the native helper (a DLL that
@@ -2305,6 +2800,17 @@ class ProxyServer:
             csock.settimeout(self.HELLO_TAIL_TIMEOUT)
             head, complete = self._read_head(csock)
             if head:
+                # RFC 7230 allows a client to send a leading empty line before
+                # the request line. Left in place, the first line was empty
+                # and _parse_head returned (None, "", {}) - the connection was
+                # then closed with NO response (empty reply). Skip the stray
+                # CRLFs so parsing, body split and the CONNECT coalesced tail
+                # all start at the request line.
+                while head.startswith(b"\r\n") or head.startswith(b"\n"):
+                    head = head[2:] if head.startswith(b"\r\n") else head[1:]
+                # Every byte here was a prefix: an empty prefix leaves the
+                # head's terminator intact, so completeness is unchanged.
+                #
                 # canonicalize bare-LF line endings ONCE, up front, so that
                 # parsing, body splitting and the plain-HTTP rebuild all see
                 # the SAME bytes. Without this, a head mixing LF and CRLF
@@ -2344,20 +2850,39 @@ class ProxyServer:
                 return
 
             # LIVENESS PROBE (anti-tamper): the user's own EXE asks "are
-            # you still MY proxy?" every so often. Only this session's
-            # token answers, so the reply proves the listener on our port
-            # is really HookIP and not another program that killed it and
-            # took the port over. Not a request for the internet: it is
-            # answered and closed here, never forwarded, never counted as
-            # traffic. The token is already in HKCU (any local process can
-            # read it) - answering reveals nothing a tamper tool does not
-            # already know, and it is gated on the EXACT path.
-            if method == "GET" and \
-                    target.split("?")[0].endswith("/" + self.pac_token
-                                                  + ".alive"):
-                csock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n"
-                              b"Connection: close\r\n\r\nhookip\n")
-                return
+            # you still MY proxy?" every so often. The client sends a random
+            # nonce; only this session's memory-only alive_token can compute
+            # the HMAC reply, and the token itself is never sent on the wire.
+            # A local impostor that returned the old constant "hookip" cannot
+            # imitate it. Not a request for the internet: answered and closed
+            # here, never forwarded, never counted as traffic.
+            if method == "GET":
+                _alive_path, _sep, _alive_q = target.partition("?")
+                if _alive_path == "/.hookip-alive":
+                    _n = ""
+                    for _part in _alive_q.split("&"):
+                        _k, _eq, _v = _part.partition("=")
+                        if _eq and _k == "n":
+                            _n = _v
+                            break
+                    if (len(_n) >= 16 and len(_n) <= 128
+                            and all(c in "0123456789abcdefABCDEF"
+                                    for c in _n)):
+                        import hashlib as _hashlib
+                        import hmac as _hmac
+                        _mac = _hmac.new(
+                            self.alive_token.encode("utf-8", "replace"),
+                            _n.encode("ascii"), _hashlib.sha256).hexdigest()
+                        _body = ("hookip " + _mac + "\n").encode("ascii")
+                        csock.sendall(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: "
+                            + str(len(_body)).encode("ascii")
+                            + b"\r\nConnection: close\r\n\r\n" + _body)
+                    else:
+                        csock.sendall(
+                            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0"
+                            b"\r\nConnection: close\r\n\r\n")
+                    return
 
             if method == "CONNECT":
                 is_connect = True
@@ -2367,8 +2892,27 @@ class ProxyServer:
                 # OverflowError deep in a worker thread — validate here,
                 # before anything is opened (stats stay balanced)
                 if not 1 <= port <= 65535:
+                    # Answer the malformed CONNECT with a real 400 instead
+                    # of closing silently (an empty reply looks like a dead
+                    # proxy to clients and triggers a PAC DIRECT retry).
+                    try:
+                        csock.sendall(
+                            b"HTTP/1.1 400 Bad Request\r\n"
+                            b"Connection: close\r\n"
+                            b"Content-Length: 0\r\n\r\n")
+                    except OSError:
+                        pass
                     raise ValueError("invalid port")
                 host = host.strip("[]").lower()
+                if not _valid_authority_host(host):
+                    try:
+                        csock.sendall(
+                            b"HTTP/1.1 400 Bad Request\r\n"
+                            b"Connection: close\r\n"
+                            b"Content-Length: 0\r\n\r\n")
+                    except OSError:
+                        pass
+                    raise ValueError(f"malformed CONNECT host: {host[:80]!r}")
                 # COALESCED FIRST FLIGHT: some clients (game/launcher and
                 # media apps that pipeline their handshake rather than
                 # wait for a 200) write the CONNECT head and the
@@ -2381,87 +2925,15 @@ class ProxyServer:
                 _sep = head.find(b"\r\n\r\n")
                 _tail = head[_sep + 4:] if _sep >= 0 else b""
                 opened = True
-                # did the tunnel already answer "200 Connection
-                # established"? A 502 after that point is NOT a status
-                # line any more: the client is in TLS mode and reads
-                # "HTTP/1.1 502 ..." as a bogus TLS record
-                # (ERR_SSL_PROTOCOL_ERROR / schannel SEC_E_INVALID_TOKEN,
-                # measured with curl). The refusal below must only be
-                # written when the client has NOT been acknowledged.
+                # did the tunnel already write a status line (200 or an
+                # early 502)? A 502 after 200 is NOT a status line any more:
+                # the client is in TLS mode and reads "HTTP/1.1 502 ..." as
+                # a bogus TLS record (ERR_SSL_PROTOCOL_ERROR / schannel
+                # SEC_E_INVALID_TOKEN, measured with curl). The refusal in
+                # the except block must only be written when no status line
+                # has been sent on THIS connection.
                 self._ack_state.sent = False   # per-connection (thread-local)
-                self._ack_state.ready = False
-                self._ack_state.skip = False
-                self._ack_state.ran = ""
-                self._ack_state.watch = True   # _tunnel may hold the 200
-                # THE WATCHDOG'S COPY: it runs on its own thread, so it can
-                # only see this shared dict (see _ack_watch). `watch` is
-                # mirrored here because the tunnel checks it too.
-                self._ack_cross.clear()
-                self._ack_cross.update(sent=False, ready=False, skip=False,
-                                       ran="", watch=True, failed=False)
-                # WATCHED, NOT EAGERLY ACKNOWLEDGED: the 200 must not go out
-                # before an upstream exists (see _ack_watch).
-                _ack_stop = threading.Event()
-
-                def _ack_watchdog(sock=csock, _h=host, _p=port, _stop=_ack_stop):
-                    try:
-                        self._ack_watch(sock, _h, _p, _stop)
-                    except AckTimeout as _exc:
-                        self.log.info(f"{_exc}")
-                        try:
-                            sock.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-                    except (OSError, AttributeError, RuntimeError):
-                        pass          # the tunnel path handles its own socket
-
-                _ack_th = threading.Thread(target=_ack_watchdog, daemon=True)
-                _ack_th.start()
-                try:
-                    ssock = self._tunnel(csock, host, port, _tail)
-                finally:
-                    # the tunnel is done: no watchdog may touch the socket
-                    self._ack_state.skip = True
-                    # `skip` IS NOT MIRRORED INTO _ack_cross HERE. The shared
-                    # dict is the WATCHDOG's view, and "skip" is its exit
-                    # signal: publishing it from this finally made a watchdog
-                    # that was still waiting see "skip" and return WITHOUT a
-                    # verdict, so the 200 went out before any upstream existed
-                    # - the exact "200 then silence" state _ack_watch exists
-                    # to prevent. The stop event above is this thread's own
-                    # way to end the watchdog; only the tunnel itself marks
-                    # `skip` in _ack_cross, when it really owns the answer.
-                    _ack_stop.set()
-                # A SLOW TUNNEL THAT IS STILL TRYING GETS ITS VERDICT: the
-                # watchdog stops at the deadline, and _tunnel may still be
-                # running its retry ladder. Wait a bounded moment for its own
-                # verdict before deciding, so a genuinely-hung upstream is
-                # told the truth instead of a premature status line.
-                try:
-                    _ack_th.join(timeout=0.25)
-                except (RuntimeError, AttributeError):
-                    pass
-                # THE WATCHDOG'S VERDICT LIVES IN `_ack_cross`, NOT in the
-                # thread-local. Read from there or this branch never fires:
-                # `ran` was written on the watchdog thread and read here as
-                # "" forever, so a hung upstream closed the client with ZERO
-                # bytes after 8 s instead of this 502.
-                _ack_ran = str(self._ack_cross.get("ran", "")
-                               or getattr(self._ack_state, "ran", ""))
-                _ack_sent = bool(self._ack_cross.get("sent", False)
-                                 or getattr(self._ack_state, "sent", False))
-                if _ack_ran in ("failed", "deadline", "unavailable") \
-                        and not _ack_sent:
-                    # The upstream never came up: the client was NOT told
-                    # "established", so the honest answer is still possible
-                    # while it is in HTTP mode. A 502 is what every browser,
-                    # curl and .NET dialog calls "the proxy is broken" - it
-                    # fails fast instead of waiting out its own timeout.
-                    try:
-                        csock.sendall(b"HTTP/1.1 502 Bad Gateway\r\n"
-                                      b"Connection: close\r\n\r\n")
-                    except OSError:
-                        pass
+                ssock = self._tunnel(csock, host, port, _tail)
                 # a SUCCESSFUL connection clears the repeat-failure cap
                 # (this runs after the connection ends, not instantly): a
                 # host that flapped once used to stay capped for its full
@@ -2478,10 +2950,9 @@ class ProxyServer:
                 # no host at all). Parse EXACTLY like _plain_http does:
                 # _parse_hostport on the full URI mis-parses (two colons →
                 # the whole URI as 'host') and the prefix would be garbage.
-                _hp = target.split("://", 1)
-                if len(_hp) == 2:
-                    host, port = _parse_hostport(
-                        _hp[1].split("/", 1)[0], 80)
+                _split = _split_absolute_target(target)
+                if _split is not None:
+                    host, port = _parse_hostport(_split[1], 80)
                     host = host.strip("[]").lower()
                 opened = True
                 ssock = self._plain_http(csock, head, method, target, headers)
@@ -2765,16 +3236,30 @@ class ProxyServer:
             "host == '::1'",
             "host == '[::1]'",
         ]
+        # On restricted networks (network proxy required) DIRECT is blocked,
+        # so user exclusions AND the built-in direct hosts are deliberately
+        # NOT served as DIRECT — everything must go through the chain or it
+        # breaks. (DeepAI stays direct only when a direct connection is
+        # actually available; on a restricted network the tunnel also puts
+        # it through the upstream because `excl` is false there.)
+        net_up = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
         # built-in direct services (DeepAI Code) — exact + subdomains,
         # same match the tunnel side applies
-        rules.extend(directlist.pac_rules())
+        if not net_up:
+            rules.extend(directlist.pac_rules())
 
-        # On restricted networks (network proxy required) DIRECT is blocked,
-        # so user exclusions are deliberately NOT served as DIRECT —
-        # everything must go through the chain or it breaks.
-        net_up = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
         for pat in (() if net_up else (self.cfg.excluded or [])):
             raw = str(pat).strip().lower()
+            # Normalize FIRST, then apply the junk filter to the pattern
+            # that will actually be emitted. The old raw check rejected a
+            # pasted URL whose PATH contained ';' or a quote (e.g.
+            # 'https://example.com/a;b') while the tunnel and ProxyOverride
+            # normalized it to 'example.com' and excluded it — one pattern,
+            # two verdicts. If the junk survives normalization it is still
+            # skipped here, exactly like the other two sides.
+            pat = _norm_domain(raw)
+            if not pat:
+                continue
             # a control character, a double quote, a single quote, a
             # backslash or a ';' in a hand-edited pattern breaks or
             # corrupts the PAC script — the browser then goes DIRECT
@@ -2783,14 +3268,9 @@ class ProxyServer:
             # can escape it). ';' matches the WinINET override side,
             # where it IS the entry separator: one pattern, one verdict
             # on every side.
-            if any(ord(c) < 0x20 or ord(c) == 0x7f for c in raw) \
-                    or '"' in raw or "'" in raw or "\\" in raw \
-                    or ";" in raw:
-                continue
-            # punycode IDN patterns like the tunnel side (is_excluded uses
-            # _norm_domain too — both sides must compare the same form)
-            pat = _norm_domain(raw)
-            if not pat:
+            if any(ord(c) < 0x20 or ord(c) == 0x7f for c in pat) \
+                    or '"' in pat or "'" in pat or "\\" in pat \
+                    or ";" in pat:
                 continue
             if pat.startswith("*."):
                 host = pat[2:]
@@ -2828,13 +3308,15 @@ class ProxyServer:
         # EXACT host:port form _upstream_target chains to (a no-port
         # entry offered at :80 while HookIP chains :8080 would disagree).
         fallback = "DIRECT"
-        net_up = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
         if net_up and "@" not in net_up:
             fhost, fport = _upstream_target(net_up)
-            fl = f"{fhost}:{fport}".lower()
-            if fhost and ("127.0.0.1" not in fl and "localhost" not in fl
-                          and "[::1]" not in fl):
-                fallback = f"PROXY {fhost}:{fport}; DIRECT"
+            if fhost and not _is_loopback_host(fhost):
+                # IPv6 PAC entries must be bracketed (an unbracketed
+                # '::1:8080' / '2001:db8::1:8080' is not a valid
+                # host:port), and loopback must be detected as an
+                # ADDRESS, not a substring of 'host:port'.
+                fh = f"[{fhost}]" if ":" in fhost else fhost
+                fallback = f"PROXY {fh}:{fport}; DIRECT"
         pac = (
             "function FindProxyForURL(url, host) {\n"
             "  host = host.toLowerCase();\n"
@@ -3210,23 +3692,6 @@ class ProxyServer:
                 return "coarse"
             return strategy
 
-        def _ack_failed(reason):
-            """Tell the watchdog no upstream exists: it closes the CONNECT
-            after one short silence window instead of letting the client
-            wait out its own timeout on a tunnel nothing serves."""
-            try:
-                self._ack_state.failed = True
-                self._ack_state.reason = str(reason)[:120]
-            except (AttributeError, RuntimeError):
-                pass
-            # THE WATCHDOG IS ANOTHER THREAD: publish the reason where it
-            # can actually see it (see _ack_watch / _ack_cross).
-            try:
-                self._ack_cross["failed"] = True
-                self._ack_cross["reason"] = str(reason)[:120]
-            except (AttributeError, TypeError, RuntimeError):
-                pass
-
         last_err = None
         attempt_errors = []
         saw_dpi = False
@@ -3236,28 +3701,18 @@ class ProxyServer:
         t_start = time.time()      # flap-retry budget: total elapsed across
                                    # attempts must stay under ~6 s
         try:
-            # NOTHING IS ACKNOWLEDGED YET FOR A BROWSER TUNNEL (443): the
-            # `_ack_watch` armed by _handle sends the 200 only once an
-            # upstream connection really exists, and skips it for the
-            # banner protocol below (a server-first protocol never asks for
-            # one). EVERY OTHER PORT KEEPS ITS IMMEDIATE 200: a server-first
-            # protocol (SSH, IMAPS) and any client that waits for the
-            # status line before sending its hello must not be held, and
-            # holding them for a slow upstream is a regression this branch
-            # does not take.
-            if port == 443 and getattr(self._ack_state, "watch", False):
-                # a real _handle() is watching this CONNECT (see _ack_watch)
-                self._ack_state.ready = True
-                # ...and so the watchdog, on its own thread
-                self._ack_cross["ready"] = True
-            else:
-                self._ack_state.skip = True
-                self._ack_cross["skip"] = True
-                csock.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                # the client is now in tunnel mode: every later byte is
-                # PROTOCOL data, never an HTTP status line.
-                self._ack_state.sent = True
-                self._ack_cross["sent"] = True
+            # THE 200 GOES OUT ON THIS THREAD, BEFORE THE UPSTREAM DIAL.
+            # A browser waits for the 200 before sending its ClientHello,
+            # and HookIP needs that ClientHello to choose a split, so the
+            # handshake cannot be read before the acknowledgement. The old
+            # separate watchdog thread only raced this send and left the
+            # handler's `sent` flag false for port 443, which let a later
+            # failure write "HTTP/1.1 502 ..." INTO the TLS stream (the
+            # client reads it as a bogus TLS record). `sent` is set BEFORE
+            # sendall: a partial write still leaves the client in tunnel
+            # mode, so a refusal must never follow it.
+            self._ack_state.sent = True
+            csock.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
         except OSError as exc:
             # client hung up before we could even acknowledge — WinError
             # 10053/10054 here used to be miscounted as a proxy failure
@@ -3330,7 +3785,7 @@ class ProxyServer:
         # client never asked for), while `site` names what the user sees and
         # what the exclusion list is matched against. A hello without an SNI
         # (ECH, IP-literal, a server-first protocol) keeps the original host.
-        site = _site_of(host, first)
+        site, first_info = _site_info(host, first)
         if site != host:
             # the connection was already counted against the address
             # (conn_open at the top): move that booking onto the site so
@@ -3338,6 +3793,24 @@ class ProxyServer:
             self.stats.rename(host, site)
             self.log.debug(f"{site} (from the ClientHello SNI) is what the "
                            f"CONNECT address {host} serves")
+            # EXCLUSIONS ARE MATCHED AGAINST THE SNI SITE TOO. An IP
+            # CONNECT (browsers resolve the name themselves and send
+            # CONNECT <ip>:443) had excl computed from the address, so a
+            # hostname the user excluded was still fragmented when the
+            # SNI arrived. Recompute here; an exclusion that already
+            # matched the CONNECT target stays in force. The strategy
+            # list was built before the hello was read, so collapse it
+            # to its single plain attempt as the excluded path expects.
+            if not excl and not _upstream \
+                    and is_excluded(site, self.cfg.excluded):
+                excl = True
+                frag_now = None
+                hot_kills = 0
+                coarse_start = False
+                strategies = strategies[:1]
+                self.log.debug(
+                    f"{site}: excluded by your exclusions (SNI) — plain "
+                    "single attempt")
         # NOTHING TO HIDE = NOTHING TO RETRY: a ClientHello without an SNI
         # (IP-literal host, ECH-only, server-first protocol) is sent WHOLE
         # by every strategy, so "retry with another split" replays
@@ -3347,10 +3820,11 @@ class ProxyServer:
         no_split = False
         if first:
             try:
-                _probe = tlsfrag.fragment(
-                    first, "smart",
-                    int(getattr(self.cfg, "fragment_size", 2) or 2))
-                no_split = len(_probe) <= 1
+                # READ THE PARSE ALREADY MADE FOR THE SITE LABEL. Planning
+                # the record here just to count its pieces doubled the
+                # first-flight parse/plan cost on every connection; the
+                # real plan still runs once in _tunnel_once.
+                no_split = tlsfrag.no_hidden_hostname(first, first_info)
             except Exception:      # noqa: BLE001 - fall back to the ladder
                 no_split = False
         if not first:
@@ -3362,11 +3836,9 @@ class ProxyServer:
                     f"{host}:{port} client sent no data (browser preconnect)")
             # server-first protocol (SSH/SMTP/FTP via CONNECT): the client
             # waits for the SERVER's banner. Try one unfragmented attempt
-            # and let the relay carry the banner back. NO 200: a tunnel one
-            # was established for is acknowledged by the caller BEFORE this
-            # point (see _handle), and a server-first client must never be
-            # handed a ClientHello-less success line it would read as data.
-            self._ack_state.skip = True
+            # and let the relay carry the banner back. The CONNECT was
+            # already acknowledged above (every successful CONNECT gets
+            # its 200 before any payload is read).
             return self._tunnel_once(csock, host, port, "raw", b"", excl,
                                      force_no_frag=True)
         # a host whose memory says "raw" only accepts unfragmented handshakes
@@ -3656,12 +4128,6 @@ class ProxyServer:
                 last_err = exc
                 attempt_errors.append(f"{strategy}: {exc}")
                 self.log.debug(f"{host}: attempt {attempt+1} ({strategy}) failed: {exc}")
-                if not _silent_handshake_dead(exc):
-                    # THE TCP CONNECT ITSELF DIED: no upstream exists on this
-                    # path, so the watchdog must stop waiting and close the
-                    # CONNECT (a DPI kill is different - the socket is up and
-                    # the retries are the whole point).
-                    _ack_failed(f"{strategy}: {exc}")
                 if getattr(exc, "refused", False):
                     # POLICY REFUSAL: the network's proxy answered CONNECT
                     # with 403/407 for THIS hostname. The DNS answer and the
@@ -3740,11 +4206,18 @@ class ProxyServer:
                                    and self._attempt_lived(_attempt_t0, exc)))
                         if not _is_cert and strategy == "raw":
                             self._note_raw_blocked(host)
-                    if frag_now != stealth and not _coarse_host(host):
+                    if (frag_now != stealth and not _coarse_host(host)
+                            and attempt + 1 < len(strategies)):
                         # ADAPTIVE ESCALATION: after the first kill in
                         # this connection, every remaining fragmented
                         # attempt uses the stealthiest split (a COARSE host
-                        # keeps its shape - see _adaptive_stealth)
+                        # keeps its shape - see _adaptive_stealth).
+                        # Only when an attempt is left: the SNI-less
+                        # no_split ladder is ["raw"] alone, and the log
+                        # promised "escalating ... for the remaining
+                        # attempts" with zero remaining (wild log:
+                        # 69.171.211.205:443 "attempt 1 (raw) failed" then
+                        # the budget WARN in the same millisecond).
                         frag_now = stealth
                         self.log.debug(
                             f"{host}: DPI reset — escalating to "
@@ -5130,15 +5603,23 @@ class ProxyServer:
 
     # ------------------------------------------------------------------
     def _plain_http(self, csock, head, method, target, headers):
-        # absolute-URI form: http://host/path
-        rest = target.split("://", 1)
-        if len(rest) != 2:
+        # absolute-URI form: http://host/path[?query]
+        _split = _split_absolute_target(target)
+        if _split is None:
             # count it so conn_close() stays balanced (otherwise 'Active now'
             # would drift negative on malformed requests)
             self.stats.conn_open("(malformed request)")
             csock.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
             raise ValueError(f"non-absolute URI target: {target[:80]}")
-        hostport = rest[1].split("/", 1)[0]
+        _scheme, hostport, _tail = _split
+        if _scheme != "http":
+            # A proxy request-target may be absolute-form, but this handler
+            # speaks plain HTTP to the origin. An 'https://' or 'ftp://'
+            # target used to be dialled as origin HTTP on port 80 (the
+            # scheme was parsed and then ignored). Reject it instead.
+            self.stats.conn_open("(malformed request)")
+            csock.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            raise ValueError(f"unsupported URI scheme: {_scheme[:20]}")
         host, port = _parse_hostport(hostport, 80)
         if not 1 <= port <= 65535:
             # count it like the malformed-URI path above: _handle has
@@ -5146,8 +5627,14 @@ class ProxyServer:
             # decrement a connection that was never counted (the comment
             # claimed balance; the counter actually went negative)
             self.stats.conn_open("(invalid port)")
+            csock.sendall(b"HTTP/1.1 400 Bad Request\r\n"
+                          b"Connection: close\r\n\r\n")
             raise ValueError("invalid port")
         host = host.strip("[]").lower()
+        if not _valid_authority_host(host):
+            self.stats.conn_open("(malformed request)")
+            csock.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            raise ValueError(f"malformed URI host: {host[:80]!r}")
         if _is_self_target(host, port, getattr(self.cfg, "port", 0)):
             self.stats.conn_open(host)
             try:
@@ -5160,18 +5647,19 @@ class ProxyServer:
                 f"{host}:{port} is HookIP's own proxy port "
                 "(self-connection refused)")
         self.stats.conn_open(host)
-        # path AND query: 'http://host?x=1' (no slash before the query)
-        # used to be rebuilt as '/' — the query vanished and the origin
-        # served a different (or 400) response than the one requested.
-        _tail = rest[1]
-        _slash = _tail.find("/")
-        _q = _tail.find("?")
-        if _slash >= 0:
-            path = _tail[_slash:]
-        elif _q >= 0:
-            path = "/" + _tail[_q:]
+        # The authority was split off at the first '/', '?' or '#', so
+        # 'http://host?x=1' keeps its query in the origin-form path
+        # ('/?x=1') instead of looking up a hostname literally containing
+        # '?x=1'. A fragment is never sent to the origin: strip it.
+        if _tail.startswith("/"):
+            path = _tail
+        elif _tail.startswith("?"):
+            path = "/" + _tail
         else:
             path = "/"
+        _hash = path.find("#")
+        if _hash >= 0:
+            path = path[:_hash] or "/"
         upstream = str(getattr(self.cfg, "upstream_proxy", "") or "").strip()
         # ADAPTATION: same dead-upstream circuit as the CONNECT path —
         # when the network's proxy is down, plain HTTP falls back to a
@@ -5271,32 +5759,52 @@ class ProxyServer:
                 raise OSError(f"{host}:{port} {exc}") from exc
             server.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             server.settimeout(30)
-            # rebuild request without proxy headers
-            out = [f"{method} {path} HTTP/1.1"]
-            # HTTP/1.1 requires Host even on an absolute-URI proxy request:
-            # game/launcher downloaders sometimes omit it and expect the
-            # proxy to supply it (RFC 7230 5.4) — the origin then answered
-            # 400 and the download looked refused.
-            if "host" not in headers:
-                out.append("Host: " + _host_header(host, port))
+            # PASS THE HEAD THROUGH AS SENT. The old rebuild parsed the
+            # headers into a dict and re-serialized them lowercased and
+            # merged — duplicate Cookie lines, header-name casing and
+            # order were rewritten on every plain-HTTP request. Keep the
+            # original line bytes (and original method/version spelling),
+            # changing ONLY what a forward proxy must change:
+            #   * the request target becomes origin-form (the absolute
+            #     URI was only for the proxy),
+            #   * Proxy-Connection / Proxy-Authorization are removed,
+            #   * Host is supplied if the client omitted it (RFC 7230),
+            #   * Connection is replaced with close (or Upgrade) because
+            #     this relay handles one request per client connection.
+            # Body bytes are forwarded untouched below.
+            _raw_head = head.partition(b"\r\n\r\n")[0]
+            _raw_lines = _raw_head.split(b"\r\n")
+            _req_parts = (_raw_lines[0].split(b" ") if _raw_lines
+                          else [b"", b"", b""])
+            _raw_method = (_req_parts[0] if _req_parts and _req_parts[0]
+                           else method.encode("latin1"))
+            _raw_ver = (_req_parts[2] if len(_req_parts) >= 3
+                        and _req_parts[2] else b"HTTP/1.1")
+            out = [_raw_method + b" " + path.encode("latin1", "replace")
+                   + b" " + _raw_ver]
+            have_host = False
+            upgrade = False
+            for _line in _raw_lines[1:]:
+                if b":" not in _line:
+                    continue
+                _name, _, _val = _line.partition(b":")
+                _lname = _name.strip().lower()
+                if _lname in (b"proxy-connection", b"proxy-authorization"):
+                    continue
+                if _lname == b"connection":
+                    continue
+                if _lname == b"host":
+                    have_host = True
+                if _lname == b"upgrade" and _val.strip():
+                    upgrade = True
+                out.append(_line)
+            if not have_host:
+                out.append(b"Host: " + _host_header(host, port).encode("latin1"))
             # WEBSOCKET / PROTOCOL UPGRADE: a client that asked for an
             # upgrade (Steam CM's plain ws, many app websockets) MUST
-            # reach the server with its Connection header intact. The old
-            # rebuild dropped it and appended 'Connection: close', so the
-            # server saw 'Upgrade: websocket' WITHOUT 'Connection:
-            # Upgrade' and answered 4xx / closed — Steam logged
-            # 'connected - Bad Gateway' and online play failed.
-            upgrade = bool(str(headers.get("upgrade") or "").strip())
-            for k, v in headers.items():
-                if k in ("proxy-connection", "proxy-authorization"):
-                    continue
-                if k == "connection":
-                    continue
-                out.append(f"{k}: {v}")
-            if upgrade:
-                out.append("Connection: Upgrade")
-            else:
-                out.append("Connection: close")
+            # reach the server with a Connection header that says Upgrade.
+            out.append(b"Connection: Upgrade" if upgrade
+                       else b"Connection: close")
             # forward whatever body bytes are already buffered; the
             # relay loop below streams the rest (a client that sent
             # 'Expect: 100-continue' withholds its body until it sees an
@@ -5304,7 +5812,7 @@ class ProxyServer:
             sep = head.find(b"\r\n\r\n")
             sep = len(head) if sep < 0 else sep
             body = head[sep + 4:]
-            server.sendall(("\r\n".join(out) + "\r\n\r\n").encode("latin1") + body)
+            server.sendall(b"\r\n".join(out) + b"\r\n\r\n" + body)
         if server is None:
             # unreachable today (both branches bind or raise); a future
             # edit that skips both must fail HERE, not on a send

@@ -108,6 +108,45 @@ def main():
     check("engage: _start_reg_watch ARMS mid-Start (running False)",
           armed == ["watch"],
           f"armed={armed} - an `if not running: return` skips it")
+    check("engage: armed catch-up runs while running is still False",
+          catch_ups == ["read"], f"catch_ups={catch_ups}")
+    # A WATCH THAT FAILS TO ARM IS SURFACED, NOT SILENT: no catch-up is
+    # claimed as live, and the log says why the periodic guard is the
+    # only remaining cover.
+    _warns = []
+    _catch_fail = []
+    stand_fail = types.SimpleNamespace(
+        running=False, _proxy_engaged=True,
+        _reg_watch=None, _reg_burst=None,
+        log=types.SimpleNamespace(warn=lambda m: _warns.append(m)),
+        cfg=types.SimpleNamespace(port=9), proxy=None, _live_port=9,
+        _on_proxy_key_changed=lambda *a, **k: _catch_fail.append("read"))
+    stand_fail._start_reg_watch = types.MethodType(App._start_reg_watch,
+                                                   stand_fail)
+
+    class _WatchFail:
+        def start(self):
+            return True
+
+        def wait_armed(self, timeout=0.0):
+            return False
+
+        def error(self):
+            return "cannot open the proxy key (error 5)"
+
+        def stop(self):
+            pass
+
+    try:
+        setattr(_rw, "ProxyKeyWatch", lambda cb, log: _WatchFail())
+        call(stand_fail)
+    finally:
+        if _saved is not None:
+            setattr(_rw, "ProxyKeyWatch", _saved)
+    check("engage: failed watch arm warns with its reason, no false catch-up",
+          len(_warns) == 1 and "did not arm" in _warns[0]
+          and "error 5" in _warns[0] and _catch_fail == [],
+          f"{_warns} catch={_catch_fail}")
     # and it must NOT arm when the entry is not ours
     armed.clear()
     stand._proxy_engaged = False

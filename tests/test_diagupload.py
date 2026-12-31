@@ -75,8 +75,12 @@ check("install_id is stable across calls",
       diagupload.install_id(cfg2) == first)
 check("a second install gets a different id",
       diagupload.install_id(Cfg()) != first)
+_machine_bits = [os.environ.get("USERNAME", ""),
+                 os.environ.get("COMPUTERNAME", "")]
 check("install_id is not derived from the machine",
-      Cfg() and diagupload.install_id(cfg2) == first)
+      len(first) == 32
+      and all(b.lower() not in first.lower()
+              for b in _machine_bits if b), first)
 
 # ---- 3. push() scrubs before the row exists ---------------------------
 q = fresh(tmp)
@@ -111,7 +115,7 @@ q3 = diagupload.DiagQueue(bad_path, salt="t-salt")
 kept = q3.snapshot()
 check("an edited file is re-validated on load",
       len(kept) == 2, json.dumps(kept)[:160])
-check("...and the smuggled hostname still went out",
+check("...and the smuggled hostname was scrubbed",
       any("youtube" in json.dumps(k) for k in kept) is False,
       json.dumps(kept)[:120])
 check("...a valid level and shape survives", len(kept) == 2, str(len(kept)))
@@ -123,12 +127,14 @@ for i in range(diagupload.MAX_QUEUE + 40):
 check("the queue never exceeds its cap",
       len(q4) == diagupload.MAX_QUEUE, f"{len(q4)}")
 _blob = json.dumps(q4.snapshot())
+# The stored text is scrubbed, so the raw name never appears even for a kept
+# row; compare the actual scrubbed token of the oldest frame instead.
+_first_tok = diagscrub.scrub_message(
+    "host0.example:443 refused", "t-salt")[0]
 check("the OLDEST rows are dropped, not the newest",
-      "host0" not in _blob, _blob[:60])
+      _first_tok not in _blob, f"{_first_tok[:40]} / {_blob[:60]}")
 check("...and the newest row survived",
       len(q4.snapshot()) == diagupload.MAX_QUEUE, str(len(q4)))
-# the stored text is scrubbed, so "hostN.example" can never appear:
-# assert on what the scrubber actually emits for the last row
 _last_tok = diagscrub.scrub_message(
     f"host{diagupload.MAX_QUEUE + 39}.example:443 refused", "t-salt")[0]
 check("...and the newest row is really the newest",
@@ -246,10 +252,20 @@ finally:
     sender._open_direct = _saved_direct
 check("an offline send reports failure, not success", not ok2, detail2)
 
-# a failed send must NOT delete the rows
+# a failed send must NOT delete the rows - actually exercise the failure
 before = len(q6)
-diagupload.DiagSender(q6)
-check("a failed send keeps every row", len(q6) == before, str(len(q6)))
+_fail_sender = diagupload.DiagSender(q6)
+_saved_fail_open = getattr(_fail_sender, "_open_direct", None)
+_ok_fail = True
+try:
+    diagupload.urlopen = _boom
+    _fail_sender._open_direct = _boom_direct
+    _ok_fail, _ = _fail_sender._send(q6.snapshot())
+finally:
+    diagupload.urlopen = _real_open
+    _fail_sender._open_direct = _saved_fail_open
+check("a failed send keeps every row",
+      not _ok_fail and len(q6) == before, str(len(q6)))
 
 # ---- 10. blocking errors are classified, transient ones are not ------
 check("a 401 blocks the session",
@@ -393,7 +409,8 @@ finally:
 # alone, and the live project filled with "a firewalled resolver is
 # unreachable" - a string that exists only in that test file.
 check("urlopen is the real one again, not a stub",
-      _ur.urlopen is _real_open, f"{_ur.urlopen!r}")
+      diagupload.urlopen is _ur.urlopen is _real_open,
+      f"{diagupload.urlopen!r}")
 
 # a missing table is reported as a bare 404: it must STOP the session
 check("a bare HTTP 404 (table dropped) stops the session",
@@ -466,6 +483,125 @@ check("a hand-edited client_ts is rejected",
       not _qr._acceptable(_ts_row))
 _ts_row["client_ts"] = "2026-12-14T06:05:00.123456Z"
 check("a real ISO-8601 UTC stamp is accepted", _qr._acceptable(_ts_row))
+
+# Numeric-offset zone labels are clocks, not identifiers: scrubbing them
+# used to reject every row from a UTC/unknown-zone machine.
+_valid_row = {"app_version": "1.3.3", "level": "WARN", "exc": None,
+              "msg": "clean sentence", "redactions": 0,
+              "install_id": "a" * 32}
+_zone_ok = True
+for _stamp in ("Sun Dec 13, 2026 08:16:51 PM UTC+05:30",
+               "Sun Dec 13, 2026 08:16:51 PM UTC+00:00",
+               "Sun Dec 13, 2026 08:16:51 PM UTC-04:00",
+               "Sun Dec 13, 2026 08:16:51 PM EST",
+               "Sun Dec 13, 2026 08:16:51 PM UTC"):
+    if not _qr._acceptable({**_valid_row, "occurred_at": _stamp}):
+        _zone_ok = False
+check("numeric UTC offset zone labels are accepted", _zone_ok, "")
+
+# Every string/metadata field is validated/re-scrubbed on load.
+_ctx_row = {**_valid_row, "context": "https://secret.example/internal"}
+_ctx_ok = _qr._acceptable(_ctx_row)
+check("hand-edited context is scrubbed on load",
+      _ctx_ok and "secret" not in _ctx_row["context"]
+      and "example" not in _ctx_row["context"], str(_ctx_row.get("context")))
+_bad_fields = []
+for _field, _val in (("context", 123), ("app_version", 123),
+                     ("install_id", ["x"]), ("redactions", "3"),
+                     ("exc", "https://evil.example/x"),
+                     ("msg", "a <tag> x")):
+    if _qr._acceptable({**_valid_row, _field: _val}):
+        _bad_fields.append((_field, _val))
+check("malformed metadata fields are rejected on load", not _bad_fields,
+      str(_bad_fields[:2]))
+_bad_nl = []
+for _field, _val in (
+        ("app_version", "1.3.3\n"),
+        ("install_id", "abc\n"),
+        ("client_ts", "2026-12-14T06:05:00Z\n"),
+        ("occurred_at", "Sun Dec 13, 2026 08:16:51 PM UTC+05:30\n")):
+    if _qr._acceptable({**_valid_row, _field: _val}):
+        _bad_nl.append((_field, _val))
+check("trailing newline cannot bypass metadata validation", not _bad_nl,
+      str(_bad_nl))
+
+# A long context may place a scrubbed token across the 40-char cut: it
+# must truncate BEFORE the token, not leave an orphan '<' and reject.
+_qtok = fresh(tmp)
+_ok_tok = _qtok.push("WARN", "clean sentence", "1.3.3", "a" * 32,
+                     context="z" * 21 + " www.example.com")
+_tok_rows = _qtok.snapshot()
+_tok_ctx = _tok_rows[0].get("context", "") if _tok_rows else ""
+check("context cut before a safe token is accepted, not orphaned",
+      _ok_tok and len(_tok_rows) == 1 and len(_tok_ctx) <= 40
+      and "<" not in _tok_ctx and ">" not in _tok_ctx
+      and _tok_ctx == "z" * 21 + " ",
+      f"{_ok_tok} {_tok_ctx!r}")
+
+# drop() removes the exact acknowledged occurrence, never another
+# duplicate. A row that merged while its batch was in flight shares the
+# key and is removed with that ack (the acknowledged row already carries
+# the failure; keeping it would upload a duplicate server record, so the
+# in-flight increment is folded into the ack).
+_dup_path = os.path.join(tmp, "dup.json")
+with open(_dup_path, "w", encoding="utf-8") as _f:
+    json.dump([dict(_valid_row, msg="duplicate sentence"),
+               dict(_valid_row, msg="duplicate sentence")], _f)
+_qd = diagupload.DiagQueue(_dup_path, salt="s")
+_ds = _qd.snapshot()
+_qd.drop([_ds[0]])
+check("drop removes only the acknowledged duplicate",
+      len(_qd.snapshot()) == 1, str(len(_qd.snapshot())))
+_ds2 = _qd.snapshot()
+_qd.drop([_ds2[0]])
+check("drop removes the remaining duplicate on its own ack",
+      len(_qd.snapshot()) == 0, str(len(_qd.snapshot())))
+_qm = fresh(tmp)
+_qm.push("WARN", "merge.example:443 failed", "1.3.3", "i1")
+_snap_m = _qm.snapshot()
+_qm.push("WARN", "merge.example:443 failed", "1.3.3", "i1")
+_qm.drop(_snap_m)
+check("drop removes a row that merged while the batch was in flight "
+      "(no duplicate re-upload)",
+      len(_qm.snapshot()) == 0, str(len(_qm.snapshot())))
+
+# A blocked sender's cooldown is not cancelled by ordinary log wakes.
+_qb = fresh(os.path.join(tmp, "blocked"))
+_qb.push("WARN", "blocked.example:443 failed", "1.3.3", "i1")
+_sb = diagupload.DiagSender(_qb, url="https://x.invalid", key="k", table="t")
+_b_calls = []
+
+
+def _b_send(_rows):
+    _b_calls.append(1)
+    return (False, "HTTP 403 forbidden") if len(_b_calls) == 1 else (True, "")
+
+
+setattr(_sb, "_send", _b_send)
+_old_retry, _old_settle = diagupload._BLOCKED_RETRY, diagupload.SETTLE
+try:
+    diagupload._BLOCKED_RETRY = 5.0
+    diagupload.SETTLE = 0.05
+    _sb.start()
+    _deadline = _time.time() + 2.0
+    while _time.time() < _deadline and not _sb.blocked():
+        _time.sleep(0.01)
+    for _ in range(8):
+        _sb.wake()
+        _time.sleep(0.01)
+    _time.sleep(0.15)
+    check("blocked cooldown ignores ordinary wake()",
+          len(_b_calls) == 1 and _sb.blocked(),
+          f"calls={len(_b_calls)} blocked={_sb.blocked()}")
+    _sb.expedite()
+    _deadline = _time.time() + 2.0
+    while _time.time() < _deadline and len(_b_calls) < 2:
+        _time.sleep(0.01)
+    check("expedite() ends the blocked cooldown", len(_b_calls) >= 2,
+          f"calls={len(_b_calls)}")
+finally:
+    diagupload._BLOCKED_RETRY, diagupload.SETTLE = _old_retry, _old_settle
+    _sb.stop()
 
 print(f"Summary: {_pass}/{_pass + _fail} passed")
 sys.exit(1 if _fail else 0)

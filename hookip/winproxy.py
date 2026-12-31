@@ -315,11 +315,22 @@ def launch_problems(value):
 ENV_KEY = r"Environment"
 ENV_PATH = os.path.join(_app_dir(), "env.json")
 ENV_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
-# every loopback form, written once at the FRONT of NO_PROXY: a parser
-# that needs an exact entry for a host with an explicit port finds it
-# there instead of suffix-matching the whole list
-_DOT_FORMS = ("localhost", "127.0.0.1", "::1", "*.localhost",
-              "*.127.0.0.1", "*.::1")
+# Base DIRECT forms at the FRONT of NO_PROXY: loopback AND private/link-
+# local ranges, matching what HookIP's own PAC and Windows
+# LOCAL_PROXY_OVERRIDE already bypass (isPlainHostName / 10.* / 127.* /
+# 192.168.* / 172.16-31.* / 169.254.*). Without the private CIDRs a CLI
+# tool on a restricted network sent a LAN/private request through the
+# upstream while the browser went direct. These are the forms real
+# parsers agree on: bare names/IPs (curl, CPython, Go, .NET, Node's
+# fetch), CIDR (curl, Go, requests, Node fetch), and a leading-dot
+# subdomain form (.localhost) for parsers where a bare name is exact-only
+# (.NET HttpClient and Node's built-in http client). Asterisk forms
+# ('*.localhost') were a portability bug: curl's lib/noproxy.c and .NET
+# do not expand '*' in a NO_PROXY entry, so they treated '*.localhost' as
+# a literal that matched nothing.
+_DOT_FORMS = ("localhost", ".localhost", "127.0.0.1", "127.0.0.0/8",
+              "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+              "169.254.0.0/16")
 # public suffixes that are also legitimate host SUFFIXES in a NO_PROXY
 # list (a bare list, or a VPN app's template). An entry that IS one of
 # these switches CLI routing off for every site under it.
@@ -343,33 +354,41 @@ def system_bypass_suffixes(override):
     name may not exist in public DNS), and needless traffic through
     HookIP. The system proxy was effectively ignored for CLI routing.
 
-    Only DNS-suffix forms are transferable ("*.corp.com" -> "corp.com").
-    Range wildcards ("192.168.*") and any other shExpMatch form NO_PROXY
-    cannot express are dropped rather than mistranslated into a WRONG bare
-    name. "<local>" IS carried, as a leading "." (a dot-only suffix: it
-    matches every single-label host and nothing that ends in a real
-    domain) - dropping it left intranet names like 'intranet' tunneled.
+    Only forms NO_PROXY parsers actually agree on are transferable:
+    DNS suffixes ("*.corp.com" -> "corp.com") and IPv4 range wildcards
+    whose trailing octets are all stars ("192.168.*" -> "192.168.0.0/16").
+    Any other shExpMatch form is dropped rather than mistranslated into a
+    WRONG bare name.
 
-    PLAIN NAMES ARE WRITTEN AS SUFFIXES TOO: dead, never-tunneled
-    destinations get no benefit from the fragmenter, so whether 'corp'
-    is a suffix or not cannot change a verdict - but Windows' own
-    ProxyOverride matches 'corp.local' for an entry 'corp', and it did
-    not match 'corp.local' either - that was a one-verdict-per-pattern
-    disagreement, not a privacy gap."""
+    "<local>" HAS NO PORTABLE NO_PROXY FORM and is deliberately dropped:
+    a dot-only entry "." is treated as a literal by curl, .NET, Go,
+    Node and CPython (local curl 8.23 and CPython 3.15 both confirmed it
+    matches nothing), so emitting it only created a false impression of a
+    single-label bypass. ProxyOverride still carries <local> for WinINET
+    apps; CLI tools route those names through HookIP instead.
+
+    PLAIN NAMES ARE WRITTEN AS SUFFIXES TOO: Windows ProxyOverride matches
+    'corp.local' for an entry 'corp', and NO_PROXY parsers treat a bare
+    name as a suffix, so 'corp' / 'corp.example' follow the same verdict on
+    both sides. (A CLI tool using a parser that treats NO_PROXY literally
+    may still differ; see the FAQ.)"""
     out = []
     for part in str(override or "").split(";"):
         s = part.strip().lower()
         if not s:
             continue
         if s == "<local>":
-            if "." not in out:
-                out.append(".")
             continue
         if s.startswith("*."):
             s = s[2:]
         s = s.strip(".")
         if s.startswith("[") and "]" in s:
             s = s[1:].split("]")[0]
+        _cidr = _ipv4_wildcard_cidr(s)
+        if _cidr is not None:
+            if _cidr not in out:
+                out.append(_cidr)
+            continue
         if (not s or "*" in s or "?" in s or "," in s or "/" in s
                 or any(ord(c) < 0x21 or c == 0x7f for c in s)
                 or any(c in s for c in "\"'\\;")):
@@ -414,14 +433,93 @@ def env_system_bypass():
         return []
 
 
-def _env_no_proxy_entries(excluded, extra=()):
+def _ipv4_wildcard_cidr(s):
+    """Translate a trailing-star IPv4 wildcard into a CIDR NO_PROXY entry.
+
+    WinINET ProxyOverride writes private ranges as '192.168.*' / '10.*' /
+    '172.16.*'; NO_PROXY has no '*' wildcard (except a full-string '*') in
+    curl, .NET, Go, Node or CPython. CIDR is understood by curl's
+    lib/noproxy.c, Go, Node's fetch and requests for IP-literal URLs;
+    CPython's urllib proxy_bypass_environment treats CIDR tokens literally
+    (verified on CPython 3.15.2), so Python CLI tools may still tunnel an
+    IP-literal request unless its exact address is listed. Emitting the
+    CIDR is still the portable best effort instead of silently dropping the
+    range. Only forms whose literal
+    octets come first and whose remaining octets are ALL '*' convert
+    (e.g. '192.168.*' -> 192.168.0.0/16); a mixed form like '10.*.1.*'
+    returns None and is dropped rather than widened. Returns None when
+    the string is not such a wildcard."""
+    if "*" not in s:
+        return None
+    parts = s.split(".")
+    if len(parts) < 2 or len(parts) > 4 or parts[-1] != "*":
+        return None
+    lit = []
+    for p in parts:
+        if p == "*":
+            break
+        if not p.isdigit() or (len(p) > 1 and p.startswith("0")):
+            return None
+        n = int(p)
+        if n < 0 or n > 255:
+            return None
+        lit.append(str(n))
+    if not lit or len(lit) >= 4:
+        return None
+    # every remaining part after the first '*' must be '*'
+    if any(p != "*" for p in parts[len(lit):]):
+        return None
+    base = ".".join(lit + ["0"] * (4 - len(lit)))
+    return f"{base}/{8 * len(lit)}"
+
+
+def _ipv4_cidr_entry(s):
+    """Validate and normalize a scheme-less IPv4 CIDR NO_PROXY entry.
+
+    system_bypass_suffixes() converts ProxyOverride ranges like '172.20.*'
+    into '172.20.0.0/16'; _env_no_proxy_entries() treats '/' as a pasted
+    URL path separator, which used to cut that CIDR back to the bare
+    '172.20.0.0' (a wrong, narrow-only entry that matched no address).
+    Returns the canonical 'a.b.c.d/bits' form or None.
+    """
+    if not isinstance(s, str) or "/" not in s:
+        return None
+    base, _, bits = s.partition("/")
+    if not bits.isdigit() or len(bits) > 2:
+        return None
+    parts = base.split(".")
+    if len(parts) != 4:
+        return None
+    octets = []
+    for p in parts:
+        if not p.isdigit() or len(p) > 3:
+            return None
+        n = int(p)
+        if n > 255:
+            return None
+        octets.append(str(n))
+    prefix = int(bits)
+    if prefix > 32:
+        return None
+    return ".".join(octets) + "/" + str(prefix)
+
+
+def _env_no_proxy_entries(excluded, extra=(), restricted=False):
     """Exclusion patterns fit for a NO_PROXY suffix list (comma-separated):
     normalized the same way the exclusions feature normalizes them
     (scheme/userinfo/port/padding cut, '*.x' collapsed to 'x'), with
     NO_PROXY-incompatible forms dropped — NO_PROXY cannot express shExpMatch
     wildcards ('staging?.x.com' would be a LITERAL dot), and a comma,
     quote or control char inside the list would corrupt every entry after
-    it for tools that parse it strictly. Returns the clean suffix list."""
+    it for tools that parse it strictly. Returns the clean suffix list.
+
+    restricted=True: the network requires its own upstream proxy, so
+    DIRECT internet is blocked — user exclusions, the network's own bypass
+    list and the built-in direct INTERNET hosts (DeepAI) are not written
+    into NO_PROXY here (the tunnel/system bypass/PAC suppress them for the
+    same reason). The loopback/private/link-local base forms in the
+    composed _DOT_FORMS head stay direct because the PAC and
+    LOCAL_PROXY_OVERRIDE keep them direct too."""
     out = []
     # Built-in DeepAI Code hosts must be DIRECT for CLI/Node clients too:
     # the desktop app carries an EnvHttpProxyAgent and honors
@@ -434,18 +532,41 @@ def _env_no_proxy_entries(excluded, extra=()):
     # tools must treat them the same way. Without this they were
     # tunneled - the system proxy was ignored for CLI routing.
     #
-    # THE BUILT-IN HOSTS GO LAST ON PURPOSE: curl (and git/npm/pip, which
-    # copy its parser) scans NO_PROXY BACKWARDS and the last entry that
-    # contains a dot matches every remaining suffix. While deepai.org and
-    # the desktop downloader - both very long - sat FIRST, they won that
-    # scan for every host and the user's exclusions after them were never
-    # read: an excluded site stayed tunnelled for git/curl.
-    for pat in (list(excluded or []) + list(extra or ())
-                + list(directlist.patterns())):
-        s = str(pat or "").strip().lower().rstrip(".")
+    # Orders no longer depend on a false parser claim: modern curl's
+    # lib/noproxy.c scans forward and does not treat a trailing dot as a
+    # catch-all. Each named domain is emitted in BOTH portable forms
+    # (bare + leading-dot) so tools that differ on apex/subdomain matching
+    # still agree with HookIP's own exclusion semantics.
+    # restricted=True: DIRECT internet is blocked, so user exclusions, the
+    # network's own bypass list and the built-in direct INTERNET hosts are
+    # suppressed (the Windows ProxyOverride and served PAC apply the same
+    # rule). Loopback/private/link-local base forms in _DOT_FORMS stay
+    # direct because the PAC and LOCAL_PROXY_OVERRIDE keep them direct too.
+    if restricted:
+        _patterns: list[Any] = []
+    else:
+        _patterns = (list(excluded or []) + list(extra or ())
+                     + list(directlist.patterns()))
+    for pat in _patterns:
+        raw = str(pat or "").strip().lower()
+        if raw == ".":
+            # A dot-only NO_PROXY entry matches nothing in curl, .NET, Go,
+            # Node or CPython - emitting it was a dead promise. WinINET
+            # <local> stays on ProxyOverride only.
+            continue
+        s = raw.rstrip(".")
         had_scheme = bool(re.match(r"^[a-z0-9+.-]+://", s))
         if had_scheme:
             s = re.sub(r"^[a-z0-9+.-]+://", "", s)
+        else:
+            # A scheme-less IPv4 CIDR (from system_bypass_suffixes) must
+            # survive the path split below; '/' is a path separator only
+            # for pasted URLs / host/path junk.
+            _cidr_entry = _ipv4_cidr_entry(s)
+            if _cidr_entry is not None:
+                if _cidr_entry not in out and _cidr_entry not in _DOT_FORMS:
+                    out.append(_cidr_entry)
+                continue
         # cut path/userinfo — but only cut the QUERY part on a real URL:
         # in a scheme-less pattern '?' is a shExpMatch wildcard the
         # exclusions feature deliberately keeps (same rule as the
@@ -456,34 +577,39 @@ def _env_no_proxy_entries(excluded, extra=()):
         # to match)
         s = (s.split("/")[0].split("?")[0] if had_scheme
              else s.split("/")[0]).split("@")[-1]
+        # (scheme-less IPv4 CIDRs were handled above; other scheme-less
+        # values still drop any pasted path suffix here)
         if s.startswith("[") and "]" in s:
             s = s[1:].split("]")[0]
         elif s.count(":") == 1 and s.split(":", 1)[1].isdigit():
             s = s.split(":", 1)[0]
-        _leading_dot = s.startswith(".")    # the <local> dot-only suffix
         s = s.strip(".")
         if s.startswith("*."):
             s = s[2:]          # a suffix list already covers subdomains
-        if _leading_dot and s:
-            # KEEP THE DOT: a dot-only suffix means "every single-label
-            # host" (the network's <local> entry). Writing 'corp' instead
-            # would also withdraw a real TLD from fragmentation.
-            s = "." + s
-        # LOOPBACK ARRIVES AS 'localhost', '127.*' OR '[::1]': all three
-        # were dropped here because the base list "already covers" them -
-        # but the base list is 'localhost,127.0.0.1' with no port, and a
-        # tool using https://localhost:8443 then tunnelled its OWN local
-        # service. They are written in every form a NO_PROXY parser reads.
-        if s in ("localhost", "127.*", "127.0.0.1", "::1", "[::1]"):
+        # HookIP's tunnel/PAC normalize '.x' and '*.x' to 'x' (apex AND
+        # subdomains), so writing 'x' here is parity, not widening. The
+        # leading-dot variant is added later during composition for tools
+        # whose bare entry is exact-only.
+        # LOOPBACK ARRIVES AS 'localhost', '127.*' OR '[::1]': keep the
+        # exact host forms in the entry list (the composed value's
+        # _DOT_FORMS head also carries .localhost and 127.0.0.0/8).
+        if s in ("localhost", "127.0.0.1", "::1", "[::1]"):
             for form in ("localhost", "127.0.0.1", "::1"):
                 if form not in out:
                     out.append(form)
+            continue
+        _cidr = _ipv4_wildcard_cidr(s)
+        if _cidr is not None:
+            if _cidr not in out:
+                out.append(_cidr)
             continue
         # PRIVATE RANGES ARE NUMERIC, NOT HOSTNAME SUFFIXES: NO_PROXY
         # 'limited' mode matches domains, so a numeric range entry can
         # never match anything - writing one would be a lie, and '10.*'
         # rewritten to '10' would match the hostname '10.example.com'.
-        if s[:1].isdigit() and ("*" in s or s.count(".") == 0):
+        # IPv6 literals also start with a digit but contain ':' — they are
+        # real host entries, not numeric domain labels.
+        if s[:1].isdigit() and ":" not in s and ("*" in s or s.count(".") == 0):
             continue
         if (not s or "*" in s or "?" in s or "," in s
                 or any(ord(c) < 0x20 or ord(c) == 0x7f for c in s)
@@ -496,7 +622,7 @@ def _env_no_proxy_entries(excluded, extra=()):
             # (the excluded IDN site stayed fragmented through HookIP
             # for CLI tools only). Same label-wise helper as the tunnel.
             s = dnsmsg.idna_name(s)
-        if s in out or s in ("localhost", "127.0.0.1"):
+        if s in out or s in _DOT_FORMS:
             continue           # dedupe; base entries are already covered
         out.append(s)
     return out
@@ -509,11 +635,7 @@ _env_no_proxy_dropped = 0  # entries the 1600-char cap cut from the
                            # stay tunneled for CLI tools, breaking the
                            # one-verdict-per-pattern promise)
 
-def _env_no_proxy(excluded, extra=(), base=None):
-    """... `base` carries a PRE-EXISTING NO_PROXY a user (or the Docker/WSL
-    installer) already had: those entries keep going direct, they are just
-    part of HookIP's composed list now, so switching CLI routing on never
-    silently tunnels a host it used to keep direct."""
+def _env_no_proxy(excluded, extra=(), base=None, restricted=False):
     """The NO_PROXY value HookIP writes: loopback first, then the user's
     exclusions — CLI tools honoring NO_PROXY must send the SAME sites
     DIRECT the system proxy already sends them, or 'excluded site' means
@@ -522,34 +644,43 @@ def _env_no_proxy(excluded, extra=(), base=None):
     var some tools truncate silently; when the cap cuts in, the log's
     truncation warn for the manual bypass list covers the same cause.
 
-    ORDER IS A CORRECTNESS BUG, NOT STYLE: curl (and everything that
-    copies curl's no_proxy parser - git, npm, pip, conda) reads the list
-    BACKWARDS while looking for a dot, so the LAST entry is effectively
-    "match any remaining suffix". While the built-in direct hosts
-    (deepai.org, the desktop downloader) sat at the END, every first-party
-    host was matched by that last entry and the USER's exclusions - which
-    came AFTER them - were never read: an excluded site stayed tunnelled
-    for git/curl. Short, specific entries go first and the long built-in
-    suffix goes last; any parser then still reads it correctly."""
+    Each named domain is written in the two portable forms real parsers
+    understand: bare (curl/CPython/Go match apex + subdomains) and
+    leading-dot (curl/.NET/Go/Node match subdomains). That covers the
+    difference between .NET's exact-only bare entries and the bare suffix
+    match used by curl/CPython without relying on '*' wildcards, which
+    curl/.NET/Go/CPython do not expand. IP literals, single-label names
+    and CIDR ranges are written once. `base` carries a PRE-EXISTING
+    NO_PROXY a user (or the Docker/WSL installer) already had: those
+    entries keep going direct, they are just part of HookIP's composed
+    list now, so switching CLI routing on never silently tunnels a host
+    it used to keep direct."""
     _pre = []
     for _p in str(base or "").replace(" ", ",").split(","):
-        _p = _p.strip().lower().rstrip(".")
-        if _p and _p not in _pre and _p != "*":
+        _raw = _p.strip().lower()
+        if _raw == ".":
+            _p = "."
+        else:
+            _p = _raw.rstrip(".")
+        if _p and _p not in _pre:
+            # Preserve a literal "." (foreign <local> form) and "*" too:
+            # dropping either silently changes what the user's CLI tools
+            # direct while still warning about it.
             _pre.append(_p)
     head = ",".join(list(_DOT_FORMS) + [p for p in _pre if p not in _DOT_FORMS])
     total = len(head)
-    entries = _env_no_proxy_entries(excluded, extra)
-    # ...with the one-lookup-per-pattern cost of that order: the very
-    # common single-dot exclusion (or a manually written 'localhost') is
-    # ALSO written as a suffix, so a backward scan finds it directly.
-    # Only NAMED entries: the dot-only <local> suffix cannot be expanded
-    # ('.*' matches nothing) and a numeric one is not a hostname at all.
-    _named = [s for s in entries if "." in s.strip(".") or
-              not any(c.isalpha() for c in s)]
-    _named = [s for s in _named if s not in _DOT_FORMS
-              and not s.startswith(".")]
-    entries = [ln for s in _named for ln in (s, f"*.{s}")] + [
-        s for s in entries if s not in _named and s not in _DOT_FORMS]
+    entries = _env_no_proxy_entries(excluded, extra, restricted=restricted)
+    _variants = []
+    for s in entries:
+        if s in _DOT_FORMS:
+            continue
+        if ("." in s and "/" not in s and ":" not in s
+                and not s.startswith(".")
+                and not s.replace(".", "").isdigit()):
+            _variants.extend([s, "." + s])
+        else:
+            _variants.append(s)
+    entries = _variants
     parts = []
     for s in entries:
         add = len(s) + 1
@@ -611,8 +742,14 @@ def foreign_proxy_live(vals, port, token=""):
         return False
     ac = str(v.get("AutoConfigURL") or "")
     if ac:
-        ours_pac = bool(token) and token in ac and ac.endswith(".pac")
-        if not ours_pac and not looks_like_ours(v):
+        # EXACT URL (the same rule _is_ours / pac_url_is_ours use): the old
+        # `token in ac and ac.endswith(".pac")` substring test called a
+        # FORGED remote PAC `http://evil.example/<token>.pac` "ours" (the
+        # token is readable in HKCU), so Stop treated a foreign PAC as
+        # HookIP's own and wrote its pre-session snapshot over it. The
+        # loopback shape test still recognises a stale HookIP PAC.
+        ours_pac = bool(pac_url_is_ours(ac, port, token)) or looks_like_ours(v)
+        if not ours_pac:
             return True
     ps = str(v.get("ProxyServer") or "")
     if ps and v.get("ProxyEnable"):
@@ -728,7 +865,7 @@ def _read_env_values():
 
 
 def _is_our_env_value(name, v, port=None, recorded=None, excluded=None,
-                      extra=None):
+                      extra=None, restricted=False):
     """Provably written by HookIP? A value is ours only when it matches
     what env.json recorded, the exact http://127.0.0.1:<port> form for
     the given port, or the exact NO_PROXY form we write. Anything else
@@ -745,10 +882,20 @@ def _is_our_env_value(name, v, port=None, recorded=None, excluded=None,
         # the exclusions-bearing form is only provable when the caller
         # supplies the same exclusion list we wrote it from — without a
         # record and without that list the match is refused (a user could
-        # have written any suffix list themselves)
-        if excluded is not None:
+        # have written any suffix list themselves). On a restricted
+        # network the expected list has no exclusions at all, so it is
+        # computable even when the caller passes excluded=None
+        # (_cli_env_excluded() returns None while an upstream is set).
+        if excluded is not None or restricted:
+            _base_np = None
+            _hk = (recorded or {}).get("_hookip")
+            if isinstance(_hk, dict) and _hk.get("preserved_no_proxy"):
+                _orig_np = _hk.get("original_no_proxy")
+                if isinstance(_orig_np, str):
+                    _base_np = _orig_np
             return v.lower().replace(" ", "") == \
-                _env_no_proxy(excluded, extra).lower().replace(" ", "")
+                _env_no_proxy(excluded, extra, base=_base_np,
+                              restricted=restricted).lower().replace(" ", "")
         return False
     if port is not None:
         return v.lower() == f"http://127.0.0.1:{int(port)}"
@@ -770,10 +917,12 @@ def _broadcast_env_change():
     threading.Thread(target=_send, daemon=True).start()
 
 
-def set_user_env_proxy(port, excluded=None, system_bypass=None):
+def set_user_env_proxy(port, excluded=None, system_bypass=None,
+                       restricted=False):
     """Point HTTP_PROXY/HTTPS_PROXY at HookIP for NEW command-line
-    processes while HookIP runs. All-or-nothing: a pre-existing foreign
-    value skips the whole feature (never hijack a user's own setup).
+    processes while HookIP runs. Adaptive per variable: a foreign proxy
+    variable is preserved while the free one is still routed; a foreign
+    NO_PROXY is preserved inside the composed list and restored on Stop.
     NO_PROXY carries the user's exclusions too (capped) — an excluded
     site must go direct for git/curl/pip the same way it does for the
     system proxy.
@@ -781,11 +930,35 @@ def set_user_env_proxy(port, excluded=None, system_bypass=None):
     global _env_no_proxy_dropped
     port = int(port)
     _extra = list(system_bypass or ())
-    env = {"HTTP_PROXY": f"http://127.0.0.1:{port}",
-           "HTTPS_PROXY": f"http://127.0.0.1:{port}",
-           "NO_PROXY": _env_no_proxy(excluded, _extra)}
     recorded = _env_record()
     cur = _read_env_values()
+    # Remember the user's ORIGINAL foreign NO_PROXY in env.json, not just
+    # the composed value we wrote. The next re-assert must compose from the
+    # original again (not treat our own composed list as the foreign base),
+    # and Stop must restore the original verbatim instead of deleting it.
+    rec_hookip: dict = {}
+    _hk_saved = recorded.get("_hookip")
+    if isinstance(_hk_saved, dict):
+        rec_hookip = _hk_saved
+    rec_orig: str | None = None
+    if rec_hookip.get("preserved_no_proxy"):
+        _orig_saved = rec_hookip.get("original_no_proxy")
+        if isinstance(_orig_saved, str):
+            rec_orig = _orig_saved
+    cur_np = str(cur.get("NO_PROXY") or "").strip()
+    rec_np = str(recorded.get("NO_PROXY") or "").strip()
+    if not (rec_np and cur_np == rec_np):
+        rec_orig = None          # the live value changed; old original stale
+    base_np = rec_orig
+    foreign_no_proxy = base_np is not None
+
+    def _np_value():
+        return _env_no_proxy(excluded, _extra, base=base_np,
+                             restricted=restricted)
+
+    env = {"HTTP_PROXY": f"http://127.0.0.1:{port}",
+           "HTTPS_PROXY": f"http://127.0.0.1:{port}",
+           "NO_PROXY": _np_value()}
 
     def _foreign(n, v):
         """Not provably HookIP's? (NO_PROXY is special: its exact form is
@@ -799,7 +972,8 @@ def set_user_env_proxy(port, excluded=None, system_bypass=None):
             if excluded is not None:
                 return not _is_our_env_value(n, v, port=port,
                                              recorded=recorded,
-                                             excluded=excluded, extra=_extra)
+                                             excluded=excluded, extra=_extra,
+                                             restricted=restricted)
             pair = ("HTTP_PROXY" in cur or "HTTPS_PROXY" in cur) and all(
                 _is_our_env_value(p, cur.get(p, ""), port=port,
                                   recorded=recorded)
@@ -808,7 +982,6 @@ def set_user_env_proxy(port, excluded=None, system_bypass=None):
         return not _is_our_env_value(n, v, port=port, recorded=recorded)
 
     foreign = {n: v for n, v in cur.items() if _foreign(n, v)}
-    foreign_no_proxy = False
     kept = {}                     # foreign variables we deliberately leave
     if foreign:
         # ADAPTIVE, PER VARIABLE: a foreign value is preserved, but the
@@ -832,19 +1005,22 @@ def set_user_env_proxy(port, excluded=None, system_bypass=None):
             # SUFFIXES in a composed list (they keep going direct, exactly
             # as before) and the result names its source.
             foreign_no_proxy = True
+            base_np = str(foreign["NO_PROXY"])
             kept["NO_PROXY"] = foreign["NO_PROXY"]
-            env["NO_PROXY"] = _env_no_proxy(
-                excluded, _extra, base=str(foreign["NO_PROXY"]))
+            env["NO_PROXY"] = _np_value()
             # Don't report a cap warning for a value we are NOT writing.
             _env_no_proxy_dropped = 0
-        if not env:
-            return False, ("skipped — every CLI proxy variable is already "
-                           "set by another tool: "
+        if not any(n in env for n in ("HTTP_PROXY", "HTTPS_PROXY")):
+            # No proxy variable is free to route: do not overwrite the
+            # user's foreign NO_PROXY with a composed value either.
+            return False, ("skipped — no proxy variable was free to set "
+                           "(another tool already set "
                            + ", ".join(f"{n}={v}"
-                                       for n, v in sorted(kept.items())))
+                                       for n, v in sorted(kept.items()))
+                           + ")")
     elif "NO_PROXY" in cur and not _is_our_env_value(
             "NO_PROXY", cur["NO_PROXY"], port=port, recorded=recorded,
-            extra=_extra):
+            extra=_extra, restricted=restricted):
         # CONFLICT FIX: the PRESERVATION must survive the re-assert tick.
         # The first call pops NO_PROXY from env and records only
         # HTTP/HTTPS — but on the NEXT call the guard re-reads the env
@@ -873,9 +1049,18 @@ def set_user_env_proxy(port, excluded=None, system_bypass=None):
             # bare form is still "ours" for cleanup, but NOT sufficient to
             # skip this re-assert — otherwise DeepAI stays tunneled for
             # CLI/Node clients forever (the setting never migrates).
-            return str(v or "").strip() == _env_no_proxy(excluded, _extra)
+            return str(v or "").strip() == _np_value()
         return _is_our_env_value(n, v, port=port, recorded=recorded,
-                                 excluded=excluded, extra=_extra)
+                                 excluded=excluded, extra=_extra,
+                                 restricted=restricted)
+
+    def _record_payload() -> dict[str, object]:
+        out: dict[str, object] = dict(env)
+        if foreign_no_proxy and base_np is not None:
+            out["_hookip"] = {"preserved_no_proxy": True,
+                              "original_no_proxy": base_np}
+        return out
+
     # a stale NO_PROXY list is NEVER a no-op: the built-in
     # DeepAI hosts must be migrated in even when the old bare list was ours
     _np_stale = ("NO_PROXY" in env and "NO_PROXY" in cur and
@@ -883,11 +1068,12 @@ def set_user_env_proxy(port, excluded=None, system_bypass=None):
                  != env["NO_PROXY"])
     if not _np_stale and all(_matches(n, v)
            for n, v in env.items() if n in cur) and all(n in cur for n in env):
-        if dict(recorded) != env:
+        _rec_now = _record_payload()
+        if dict(recorded) != _rec_now:
             # the record is the cleanup anchor: refresh it silently
             try:
                 with open(ENV_PATH, "w", encoding="utf-8") as f:
-                    json.dump(env, f)
+                    json.dump(_rec_now, f)
             except OSError:
                 pass
         return True, "already set — nothing to do"
@@ -928,9 +1114,7 @@ def set_user_env_proxy(port, excluded=None, system_bypass=None):
     # file can no longer say which values this session owns. Store
     # only the values we set, plus the list we deliberately left
     # alone, under the reserved _hookip key.
-    _rec: dict = dict(env)      # str values plus the reserved marker
-    if foreign_no_proxy:
-        _rec["_hookip"] = {"preserved_no_proxy": True}
+    _rec = _record_payload()    # str values plus the reserved marker
     try:
         with open(ENV_PATH, "w", encoding="utf-8") as f:
             json.dump(_rec, f)
@@ -940,12 +1124,14 @@ def set_user_env_proxy(port, excluded=None, system_bypass=None):
     _set = [n for n in ("HTTP_PROXY", "HTTPS_PROXY") if n in env]
     detail = (", ".join(_set) + f" → {env[_set[0]]}" if _set
               else "no proxy variable was free to set")
-    if kept:
+    _kept_proxy = sorted(n for n in kept if n != "NO_PROXY")
+    if _kept_proxy:
         # NAME WHAT WAS LEFT ALONE: the user has to know that half their
         # CLI traffic may still use the other tool's proxy.
         detail += (" — kept another tool's "
-                   + ", ".join(sorted(kept))
+                   + ", ".join(_kept_proxy)
                    + " (never overwritten)")
+    if kept and _extra and not restricted:
         # say it out loud: the network's own bypass list is honoured, so
         # an intranet host does not silently go through the tunnel
         detail += (" — the network proxy's own bypass list is kept "
@@ -953,8 +1139,8 @@ def set_user_env_proxy(port, excluded=None, system_bypass=None):
     if foreign_no_proxy:
         _np_tokens = [x.strip() for x in
                       str(cur.get("NO_PROXY") or "").lower().split(",")]
-        detail += (" — existing NO_PROXY left untouched (excluded sites "
-                   "may still use the HookIP proxy in CLI tools)")
+        detail += (" — existing NO_PROXY kept and extended "
+                   "(original entries restored on Stop)")
         if "*" in _np_tokens:
             detail += (" — WARNING: NO_PROXY=* makes CLI tools bypass "
                        "HookIP completely; remove the * or disable CLI "
@@ -973,14 +1159,15 @@ def set_user_env_proxy(port, excluded=None, system_bypass=None):
                        "that entry if those downloads fail")
     if _env_no_proxy_dropped:
         detail += (f" — NO_PROXY capped: {_env_no_proxy_dropped} of "
-                   f"{len(_env_no_proxy_entries(excluded) or [])} "
+                   f"{len(_env_no_proxy_entries(excluded, restricted=restricted) or [])} "
                    "exclusions dropped (var would exceed 1600 "
                    "chars; those sites stay tunneled for CLI tools)")
     return True, detail
 
 
 
-def clear_user_env_proxy(port=None, excluded=None, system_bypass=None):
+def clear_user_env_proxy(port=None, excluded=None, system_bypass=None,
+                         restricted=False):
     """Remove the env entries HookIP wrote. A value is removed only when
     it matches env.json, the exact 127.0.0.1:<port> form, or our exact
     NO_PROXY form (including the exclusions-bearing form when the caller
@@ -991,7 +1178,24 @@ def clear_user_env_proxy(port=None, excluded=None, system_bypass=None):
     ours = [n for n, v in cur.items()
             if _is_our_env_value(n, v, port=port, recorded=recorded,
                                  excluded=excluded,
-                                 extra=list(system_bypass or ()))]
+                                 extra=list(system_bypass or ()),
+                                 restricted=restricted)]
+    # Restore the user's original foreign NO_PROXY (if this session composed
+    # around one) instead of deleting it. Do this BEFORE the NO_PROXY-only
+    # ambiguity guard: when both HTTP(S)_PROXY were foreign the record still
+    # proves the composed NO_PROXY is ours to restore. An old record without
+    # the stored original leaves the composed value untouched rather than
+    # losing it.
+    restore_no_proxy: str | None = None
+    hk: dict = {}
+    _hk_saved = recorded.get("_hookip")
+    if isinstance(_hk_saved, dict):
+        hk = _hk_saved
+    if "NO_PROXY" in ours and hk.get("preserved_no_proxy"):
+        orig_np = hk.get("original_no_proxy")
+        if isinstance(orig_np, str):
+            restore_no_proxy = orig_np
+        ours.remove("NO_PROXY")
     # NO_PROXY extra guard: with no record and no port to anchor it, the
     # exact form alone is ambiguous — the user may have set the very same
     # string themselves. NO_PROXY is only removable when HookIP's
@@ -1012,7 +1216,7 @@ def clear_user_env_proxy(port=None, excluded=None, system_bypass=None):
     if ("NO_PROXY" in ours and recorded
             and "NO_PROXY" not in recorded):
         ours.remove("NO_PROXY")
-    if not ours:
+    if not ours and restore_no_proxy is None:
         if recorded:
             try:
                 os.remove(ENV_PATH)   # record describes nothing anymore
@@ -1024,6 +1228,9 @@ def clear_user_env_proxy(port=None, excluded=None, system_bypass=None):
                             0, winreg.KEY_SET_VALUE) as k:
             for name in ours:
                 winreg.DeleteValue(k, name)
+            if restore_no_proxy is not None:
+                winreg.SetValueEx(k, "NO_PROXY", 0, winreg.REG_SZ,
+                                  restore_no_proxy)
     except OSError as exc:
         return False, f"registry write failed: {exc}"
     try:
@@ -1031,7 +1238,10 @@ def clear_user_env_proxy(port=None, excluded=None, system_bypass=None):
     except OSError:
         pass    # gone later; a stale record is value-matched anyway
     _broadcast_env_change()
-    return True, ", ".join(ours)
+    cleared_names = list(ours)
+    if restore_no_proxy is not None:
+        cleared_names.append("NO_PROXY")
+    return True, ", ".join(cleared_names)
 
 
 
@@ -1108,32 +1318,96 @@ def running_cli_processes(before=None, after=None):
 
 
 # ----------------------------------------------------------------------
-def network_identity():
-    """Best-effort identity of the interface Windows would use for the
-    internet. GetBestInterface returns the default-route ifindex (and
-    fails when there is NO route) — this catches Wi-Fi<->Ethernet moves
-    whose DNS servers are identical, and a total disconnect that leaves
-    stale DNS values in the registry. Never raises."""
-    if os.name != "nt":
-        return "if:?"
+_SOCKADDR_IN6_TYPE = None
+
+
+def _sockaddr_in6_type():
+    """ctypes SOCKADDR_IN6 (28 bytes), defined once per process."""
+    global _SOCKADDR_IN6_TYPE
+    if _SOCKADDR_IN6_TYPE is None:
+        class _SockaddrIn6(ctypes.Structure):
+            _fields_ = [("sin6_family", wt.USHORT),
+                        ("sin6_port", wt.USHORT),
+                        ("sin6_flowinfo", wt.ULONG),
+                        ("sin6_addr", ctypes.c_ubyte * 16),
+                        ("sin6_scope_id", wt.ULONG)]
+        _SOCKADDR_IN6_TYPE = _SockaddrIn6
+    return _SOCKADDR_IN6_TYPE
+
+
+def _best_interface_v4():
+    """(rc, ifindex) from GetBestInterface for a public IPv4 address.
+
+    None when the API itself is unavailable."""
     try:
         import socket as _socket
         iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
-        iphlpapi.GetBestInterface.argtypes = [wt.DWORD,
-                                              ctypes.POINTER(wt.DWORD)]
-        iphlpapi.GetBestInterface.restype = wt.DWORD
+        fn = iphlpapi.GetBestInterface
+        fn.argtypes = [wt.DWORD, ctypes.POINTER(wt.DWORD)]
+        fn.restype = wt.DWORD
         # IN_ADDR is a network-order 32-bit value; little-endian storage
         # of these bytes is what ctypes passes on x64 Windows.
         dest = int.from_bytes(_socket.inet_aton("8.8.4.4"), "little")
         ifindex = wt.DWORD(0)
-        rc = int(iphlpapi.GetBestInterface(dest, ctypes.byref(ifindex)))
-        if rc == 0 and ifindex.value:
-            return f"if:{ifindex.value}"
+        rc = int(fn(dest, ctypes.byref(ifindex)))
+        return (rc, int(ifindex.value))
+    except Exception:  # noqa: BLE001 — detection is best-effort
+        return None
+
+
+def _best_interface_v6():
+    """(rc, ifindex) from GetBestInterfaceEx for a public IPv6 address.
+
+    An IPv6-only network has NO IPv4 default route; the IPv4-only query
+    used to return "if:-" (offline) and reset caches / log a false
+    network-loss event while the browser worked over IPv6. None when the
+    API itself is unavailable."""
+    try:
+        import socket as _socket
+        iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+        fn = getattr(iphlpapi, "GetBestInterfaceEx", None)
+        if fn is None:
+            return None
+        fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.ULONG)]
+        fn.restype = wt.DWORD
+        sa = _sockaddr_in6_type()()
+        sa.sin6_family = 23                 # AF_INET6
+        sa.sin6_port = 0
+        sa.sin6_flowinfo = 0
+        sa.sin6_scope_id = 0
+        addr = _socket.inet_pton(_socket.AF_INET6,
+                                 "2001:4860:4860::8888")
+        ctypes.memmove(sa.sin6_addr, addr, 16)
+        ifindex = wt.ULONG(0)
+        rc = int(fn(ctypes.byref(sa), ctypes.byref(ifindex)))
+        return (rc, int(ifindex.value))
+    except Exception:  # noqa: BLE001 — detection is best-effort
+        return None
+
+
+def network_identity():
+    """Best-effort identity of the interface Windows would use for the
+    internet. GetBestInterface (IPv4) and GetBestInterfaceEx (IPv6
+    fallback) return the default-route ifindex and fail when there is NO
+    route — this catches Wi-Fi<->Ethernet moves whose DNS servers are
+    identical, a total disconnect that leaves stale DNS values in the
+    registry, and an IPv6-only network (the old IPv4-only check called it
+    offline). Never raises."""
+    if os.name != "nt":
+        return "if:?"
+    try:
+        v4 = _best_interface_v4()
+        if v4 is not None and v4[0] == 0 and v4[1]:
+            return f"if:{v4[1]}"
+        v6 = _best_interface_v6()
+        if v6 is not None and v6[0] == 0 and v6[1]:
+            return f"if:{v6[1]}"
         # Distinguish "no route" (a real disconnect) from a transient
         # API failure. Calling every transient failure a disconnect made
         # the watcher reset caches and log a false network-loss event.
-        err = int(ctypes.get_last_error())
-        if err in (1168, 1231, 1232):   # NOT_FOUND / NET/ HOST_UNREACH
+        # 1168 NOT_FOUND / 1231 NET_UNREACH / 1232 HOST_UNREACH.
+        errs = [r[0] for r in (v4, v6) if r is not None and r[0] != 0]
+        if errs and all(int(e) in (1168, 1231, 1232) for e in errs):
             return "if:-"
         return "if:?"
     except Exception:  # noqa: BLE001 — location detection is best-effort
@@ -1389,14 +1663,137 @@ def clear_wpad_bit():
     return True
 
 
+def _winhttp_default_proxy_read():
+    """Language-neutral WinHTTP default proxy read WITH the failure state:
+    ("configured", proxy) | ("direct", None) | ("unknown", None).
+
+    LANGUAGE-NEUTRAL ON PURPOSE: `netsh winhttp show proxy` prints the
+    label "Proxy Server" only on an English Windows. The old code parsed
+    that text, so on a localized Windows a CONFIGURED service-level proxy
+    was read as 'none' - the Start warning, the toast and the Diagnostics
+    row all stayed silent while every WinHTTP app bypassed HookIP.
+    WinHttpGetDefaultProxyConfiguration reads the same WinHttp\\Parameters
+    registry values with no text at all (returns WINHTTP_PROXY_INFO; the
+    two strings are GlobalAlloc'd and freed here).
+
+    KEEPING "unknown" SEPARATE FROM "direct" IS THE POINT: the old helper
+    collapsed every API failure into None, so Diagnostics printed OK
+    "none configured (or the settings could not be read)" even when it
+    had not measured anything. The caller can now report the reading
+    failure instead of claiming a clean direct configuration.
+    """
+    try:
+        class _WPI(ctypes.Structure):
+            _fields_ = [("dwAccessType", wt.DWORD),
+                        ("lpszProxy", ctypes.c_void_p),
+                        ("lpszProxyBypass", ctypes.c_void_p)]
+        wh = ctypes.WinDLL("winhttp", use_last_error=True)
+        fn = wh.WinHttpGetDefaultProxyConfiguration
+        fn.argtypes = [ctypes.POINTER(_WPI)]
+        fn.restype = wt.BOOL
+        info = _WPI()
+        ok = fn(ctypes.byref(info))
+        try:
+            if not ok:
+                return ("unknown", None)
+            # 1 = NO_PROXY, 3 = NAMED_PROXY; anything else (0 default,
+            # 4 automatic) means WinHTTP is not pinned to a named proxy.
+            if info.dwAccessType != 3:
+                return ("direct", None)
+            if not info.lpszProxy:
+                return ("direct", None)
+            proxy = (ctypes.wstring_at(info.lpszProxy) or "").strip()
+            if not proxy or proxy in ("-1", "0"):
+                return ("direct", None)
+            # Only the proxy server list is returned: the bypass list
+            # narrows what goes through that proxy and does not change
+            # which WinHTTP apps are routed around HookIP.
+            return ("configured", proxy)
+        finally:
+            try:
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.GlobalFree.argtypes = [ctypes.c_void_p]
+                k32.GlobalFree.restype = ctypes.c_void_p
+                for ptr in (info.lpszProxy, info.lpszProxyBypass):
+                    if ptr:
+                        k32.GlobalFree(ctypes.c_void_p(ptr))
+            except Exception:      # noqa: BLE001 — leak-free is best-effort
+                pass
+    except Exception:  # noqa: BLE001 — diagnostics are best-effort
+        return ("unknown", None)
+
+
+def _winhttp_default_proxy():
+    """The registry-backed WinHTTP service proxy string, or None when it
+    is direct / unavailable. Never raises. Wrapper over
+    _winhttp_default_proxy_read() for callers that only need the value."""
+    state, proxy = _winhttp_default_proxy_read()
+    return proxy if state == "configured" else None
+
+
+def _winhttp_netsh_read():
+    """("configured", proxy) | ("direct", None) | ("unknown", None) from
+    `netsh winhttp show proxy`. WINHTTP -1/0 MEANS DIRECT: Windows stores
+    the ASCII value "-1" there after `netsh winhttp reset proxy`, which
+    its own reader treats as 'no proxy' - warning about it was a false
+    alarm on every clean school image. A non-zero exit, a missing netsh
+    or unparseable text is "unknown", never "direct"."""
+    try:
+        r = subprocess.run(
+            ["netsh", "winhttp", "show", "proxy"],
+            capture_output=True, text=True, timeout=10,
+            creationflags=0x08000000)   # CREATE_NO_WINDOW
+        if r.returncode != 0:
+            return ("unknown", None)
+        out = str(r.stdout or "")
+        for line in out.splitlines():
+            if "Proxy Server" in line and ":" in line:
+                val = line.split(":", 1)[1].strip()
+                if val in ("-1", "0"):
+                    return ("direct", None)
+                return ("configured", val or "configured")
+        low = out.lower()
+        if "direct access" in low or "no proxy server" in low:
+            return ("direct", None)
+        return ("unknown", None)
+    except Exception:  # noqa: BLE001 — diagnostics are best-effort
+        return ("unknown", None)
+
+
+def winhttp_proxy_read():
+    """(state, value) for the service-level WinHTTP proxy:
+    ("configured", proxy) | ("direct", None) | ("unknown", None).
+
+    The Diagnostics row uses this so a reading failure is reported as
+    unknown/info instead of a false OK 'none configured'. The Start
+    weak-spot probe keeps using winhttp_proxy_string() and stays silent
+    on direct OR unknown (only a POSITIVE configuration warns)."""
+    try:
+        state, val = _winhttp_default_proxy_read()
+    except Exception:  # noqa: BLE001 — diagnostics are best-effort
+        state, val = "unknown", None
+    if state == "configured" and val:
+        return ("configured", str(val))
+    if state == "direct":
+        return ("direct", None)
+    return _winhttp_netsh_read()
+
+
 def winhttp_proxy_string():
     """The WinHTTP (SERVICE-level) proxy as a short string, or None when
     direct or undeterminable. HookIP sets the per-USER WinINET proxy —
     apps that use the WinHTTP service proxy instead (some games,
     launchers, background services) bypass HookIP entirely and go
     straight into the network's filter. Best-effort: never raises.
-    Only POSITIVE matches warn (a localized 'direct access' output stays
-    silent rather than warn falsely).
+    Only POSITIVE matches warn: a direct (or unreadable) WinHTTP
+    configuration stays silent rather than warn falsely.
+
+    API FIRST, netsh AS FALLBACK: WinHttpGetDefaultProxyConfiguration is
+    locale-free, so a translated Windows cannot hide a configured proxy.
+    The netsh text parse stays as the fallback for a host where the API
+    returns NOTHING USABLE (the three-state reader distinguishes "direct"
+    from "unknown": an API direct answer must not spawn netsh just to
+    re-ask a localized text parser).
 
     WINHTTP -1 MEANS DIRECT: Windows writes the service proxy into
     HKLM\\...\\Services\\CurrentControlSet\\Services\\WinHttp?\\...
@@ -1407,21 +1804,56 @@ def winhttp_proxy_string():
     alarm that sends the user to an admin command that changes nothing.
     """
     try:
-        r = subprocess.run(
-            ["netsh", "winhttp", "show", "proxy"],
-            capture_output=True, text=True, timeout=10,
-            creationflags=0x08000000)   # CREATE_NO_WINDOW
-        if r.returncode != 0:
-            return None
-        for line in r.stdout.splitlines():
-            if "Proxy Server" in line and ":" in line:
-                val = line.split(":", 1)[1].strip()
-                if val in ("-1", "0"):
-                    return None         # WinHTTP's own 'direct'
-                return val or "configured"
-        return None
+        state, val = _winhttp_default_proxy_read()
     except Exception:  # noqa: BLE001 — diagnostics are best-effort
+        state, val = "unknown", None
+    if state == "configured" and val:
+        return str(val)
+    if state == "direct":
         return None
+    state, val = _winhttp_netsh_read()
+    return val if state == "configured" else None
+
+
+def _winhttp_targets(value):
+    """The local (loopback) proxy ports named by a WinHTTP proxy string.
+    Understands the forms Windows stores and netsh prints: "host:port",
+    "http=host:port;https=host:port" (per scheme), "host:port;host2:port2"
+    and space-separated lists, with or without a scheme prefix. Remote
+    entries are skipped (not probed). Never raises; [] when nothing local
+    is named."""
+    out = []
+    raw = str(value or "").strip()
+    if not raw or raw.lower() in ("direct", "-1", "0"):
+        return out
+    for chunk in raw.replace(",", ";").replace(" ", ";").split(";"):
+        c = chunk.strip()
+        if not c:
+            continue
+        if "=" in c:
+            c = c.split("=", 1)[1].strip()
+        low = c.lower()
+        for pre in ("https://", "http://", "socks5://", "socks4://",
+                    "socks://"):
+            if low.startswith(pre):
+                c = c[len(pre):]
+                break
+        c = c.split("/", 1)[0].strip()
+        if not c:
+            continue
+        host, sep, port = c.rpartition(":")
+        if not sep or not port.isdigit():
+            host, port = c, "8080"
+        host = host.strip("[]").lower()
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            continue
+        try:
+            p = int(port)
+        except ValueError:
+            continue
+        if 1 <= p <= 65535:
+            out.append(p)
+    return out
 
 
 def winhttp_target_dead(value):
@@ -1434,26 +1866,33 @@ def winhttp_target_dead(value):
     app that 'just refuses to connect'. Local targets are probed over
     TCP; a REMOTE proxy host is not probed (touching the network from a
     diagnostics thread is not free) — only a syntax form it can judge.
-    Best-effort: never raises, False when unsure."""
+    Best-effort: never raises, False when unsure.
+
+    EVERY FORM WINDOWS STORES IS PARSED: the old split on ';' then
+    rpartition(':') kept the "http=" scheme prefix (the form the WinHTTP
+    API returns and `netsh winhttp set proxy` writes: "http=host:port;
+    https=host:port"), so the host compared as "http=127.0.0.1" and a DEAD
+    local upstream was reported as remote-and-unknown. True only when at
+    least one local target was found and NONE of them accepts a
+    connection."""
     try:
-        first = str(value or "").split(";", 1)[0].strip()
-        if not first or first.lower() in ("direct", ""):
+        ports = _winhttp_targets(value)
+        if not ports:
             return False
-        host, _, port = first.rpartition(":")
-        if not port.isdigit():
-            host, port = first, "8080"
-        host = host.strip("[]").lower()
-        if host not in ("127.0.0.1", "localhost", "::1"):
-            return False
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.settimeout(0.3)
-        try:
-            return s.connect_ex(("127.0.0.1", int(port))) != 0
-        finally:
+        # one probe per distinct port: the per-scheme form repeats the
+        # same local address under http= and https=
+        for port in dict.fromkeys(ports):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(0.3)
             try:
-                s.close()
-            except OSError:
-                pass
+                if s.connect_ex(("127.0.0.1", port)) == 0:
+                    return False
+            finally:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        return True
     except Exception: # noqa: BLE001 — diagnostics are best-effort
         return False
 
@@ -1466,6 +1905,56 @@ _PORT_CACHE_LOCK = __import__("threading").Lock()
 _PORT_CACHE: dict = {}
 _PORT_CACHE_TTL = 1.5          # seconds, for a LIVE verdict
 _PORT_CACHE_TTL_DEAD = 0.25    # seconds, for a DEAD verdict
+_TCP4_ROW_TYPE = None          # MIB_TCPROW_OWNER_PID, built once
+_TCP6_ROW_TYPE = None          # MIB_TCP6ROW_OWNER_PID, built once
+
+
+def _tcp_listen_row_types():
+    """The IPv4 and IPv6 listener row structures, defined ONCE per process."""
+    global _TCP4_ROW_TYPE, _TCP6_ROW_TYPE
+    if _TCP4_ROW_TYPE is None:
+        class _Row4(ctypes.Structure):
+            _fields_ = [("dwState", wt.DWORD), ("dwLocalAddr", wt.DWORD),
+                        ("dwLocalPort", wt.DWORD), ("dwRemoteAddr", wt.DWORD),
+                        ("dwRemotePort", wt.DWORD), ("dwOwningPid", wt.DWORD)]
+
+        class _Row6(ctypes.Structure):
+            _fields_ = [("ucLocalAddr", ctypes.c_ubyte * 16),
+                        ("dwLocalScopeId", wt.DWORD),
+                        ("dwLocalPort", wt.DWORD),
+                        ("ucRemoteAddr", ctypes.c_ubyte * 16),
+                        ("dwRemoteScopeId", wt.DWORD),
+                        ("dwRemotePort", wt.DWORD),
+                        ("dwState", wt.DWORD),
+                        ("dwOwningPid", wt.DWORD)]
+
+        _TCP4_ROW_TYPE = _Row4
+        _TCP6_ROW_TYPE = _Row6
+    return _TCP4_ROW_TYPE, _TCP6_ROW_TYPE
+
+
+def _tcp_listener_rows(iphlp, family, row_type):
+    """(rows, count, keepalive) from GetExtendedTcpTable OWNER_PID_LISTENER,
+    or None when the table cannot be read."""
+    size = wt.DWORD(0)
+    fn = iphlp.GetExtendedTcpTable
+    fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.DWORD), wt.BOOL,
+                   wt.ULONG, ctypes.c_int, wt.ULONG]
+    fn.restype = wt.DWORD
+    rc = int(fn(None, ctypes.byref(size), False, family, 3, 0))
+    if rc not in (0, 122):                 # 122 = ERROR_INSUFFICIENT_BUFFER
+        return None
+    buf = ctypes.create_string_buffer(max(int(size.value), 8))
+    rc = int(fn(ctypes.cast(buf, ctypes.c_void_p), ctypes.byref(size),
+                False, family, 3, 0))
+    if rc != 0:
+        return None
+    count = int(ctypes.cast(buf, ctypes.POINTER(wt.DWORD)).contents.value)
+    if count > int(size.value) // ctypes.sizeof(row_type):
+        return None                        # implausible: do not trust it
+    rows = ctypes.cast(ctypes.byref(buf, ctypes.sizeof(wt.DWORD)),
+                       ctypes.POINTER(row_type))
+    return rows, count, buf
 
 
 def forget_port_probe(port=None):
@@ -1489,55 +1978,50 @@ def _loopback_port_bound(port):
     """True/False when Windows can tell us whether 127.0.0.1:<port> is in
     LISTEN, None when the TCP table cannot be read.
 
-    Reads the IPv4 TCP table with GetExtendedTcpTable — no connection is
-    opened, so this can never queue anything in a proxy's accept backlog
-    (see proxy_port_listening for why that mattered). Loopback only: this
-    answers "is the port I am about to judge bound", never "is the host up"."""
+    Reads BOTH TCP listener tables (IPv4 + IPv6) with GetExtendedTcpTable —
+    no connection is opened, so this can never queue anything in a proxy's
+    accept backlog (see proxy_port_listening for why that mattered). The old
+    IPv4-only table missed an IPv6 loopback/wildcard listener on the same
+    port; dual-stack sockets show a 0.0.0.0 row in the IPv4 table too. Loopback
+    only: this answers "is the port I am about to judge bound", never "is the
+    host up"."""
     try:
-        import ctypes
-        import ctypes.wintypes as wt
-        AF_INET = 2
-        TCP_TABLE_OWNER_PID_LISTENER = 3
-        MIB_TCP_STATE_LISTEN = 2
-        NO_ERROR = 0
-
-        class _ROW(ctypes.Structure):
-            _fields_ = [("dwState", wt.DWORD), ("dwLocalAddr", wt.DWORD),
-                        ("dwLocalPort", wt.DWORD), ("dwRemoteAddr", wt.DWORD),
-                        ("dwRemotePort", wt.DWORD), ("dwOwningPid", wt.DWORD)]
-
-        size = wt.DWORD(0)
-        iphlp = ctypes.WinDLL("iphlpapi.dll")
-        fn = iphlp.GetExtendedTcpTable
-        rc = fn(None, ctypes.byref(size), False, AF_INET,
-                TCP_TABLE_OWNER_PID_LISTENER, 0)
-        if rc not in (NO_ERROR, 122):      # 122 = ERROR_INSUFFICIENT_BUFFER
-            return None
-        buf = ctypes.create_string_buffer(max(int(size.value), 8))
-        rc = fn(buf, ctypes.byref(size), False, AF_INET,
-                TCP_TABLE_OWNER_PID_LISTENER, 0)
-        if rc != NO_ERROR:
-            return None
-        count = ctypes.cast(buf, ctypes.POINTER(wt.DWORD)).contents.value
-        if count > int(size.value) // ctypes.sizeof(_ROW):
-            return None                    # implausible: do not trust it
-        rows = ctypes.cast(ctypes.byref(buf, ctypes.sizeof(wt.DWORD)),
-                           ctypes.POINTER(_ROW))
         want = int(port)
-        for i in range(count):
-            row = rows[i]
-            if row.dwState != MIB_TCP_STATE_LISTEN:
-                continue
-            # the port is stored in NETWORK byte order in the low 16 bits
-            bound_port = ((row.dwLocalPort & 0xFF) << 8) | (
-                (row.dwLocalPort >> 8) & 0xFF)
-            if bound_port != want:
-                continue
-            addr = row.dwLocalAddr
-            # loopback (127.0.0.0/8) or ANY (0.0.0.0): both are reachable
-            # at 127.0.0.1:<port>, which is the only thing callers ask
-            if addr == 0 or (addr & 0xFF) == 127:
-                return True
+        iphlp = ctypes.WinDLL("iphlpapi.dll")
+        row4_t, row6_t = _tcp_listen_row_types()
+        got4 = _tcp_listener_rows(iphlp, 2, row4_t)       # AF_INET
+        if got4 is not None:
+            rows, count, _keep4 = got4
+            for i in range(count):
+                row = rows[i]
+                if row.dwState != 2:      # MIB_TCP_STATE_LISTEN
+                    continue
+                bound_port = ((row.dwLocalPort & 0xFF) << 8) | (
+                    (row.dwLocalPort >> 8) & 0xFF)
+                if bound_port != want:
+                    continue
+                addr = row.dwLocalAddr
+                # loopback (127.0.0.0/8) or ANY (0.0.0.0): both reachable
+                # at 127.0.0.1:<port>, which is what callers ask
+                if addr == 0 or (addr & 0xFF) == 127:
+                    return True
+        got6 = _tcp_listener_rows(iphlp, 23, row6_t)      # AF_INET6
+        if got6 is not None:
+            rows6, count6, _keep6 = got6
+            for i in range(count6):
+                row = rows6[i]
+                if row.dwState != 2:
+                    continue
+                bound_port = ((row.dwLocalPort & 0xFF) << 8) | (
+                    (row.dwLocalPort >> 8) & 0xFF)
+                if bound_port != want:
+                    continue
+                addr = bytes(row.ucLocalAddr)
+                # :: (wildcard) or ::1 (loopback) on the same port
+                if addr == b"\x00" * 16 or addr == b"\x00" * 15 + b"\x01":
+                    return True
+        if got4 is None or got6 is None:
+            return None                    # a family unreadable: probe
         return False
     except Exception:      # noqa: BLE001 - fall back to the connect probe
         return None
@@ -1618,17 +2102,19 @@ def proxy_port_listening(port):
 
 
 def proxy_identity(port, token, timeout=0.4):
-    """'ours' | 'none' | 'foreign' - who is really listening on our port?
+    """'ours' | 'none' | 'foreign' - who is listening on our port?
 
-    ``proxy_port_listening`` only says SOMETHING accepts on the port. A
-    tamper that kills HookIP's listener and starts its own on the same
-    port leaves the registry looking perfect, so every value-level check
-    still reports 'running and protected' while all traffic goes through
-    the impostor. Asking the listener for this session's token proves
-    identity: only HookIP answers ``/<token>.alive``.
+    A random challenge is sent on ``/.hookip-alive?n=<nonce>`` and HookIP
+    answers with ``hookip <HMAC-SHA256(token, nonce)>``. The token is
+    NEVER sent on the wire: a local impostor that ignores the request and
+    returns the old constant ``hookip\\n`` now fails. Honest limit: the
+    token still lives in this process (and, in PAC/both mode, in the HKCU
+    PAC URL); a same-user tool that can read it or inspect HookIP's memory
+    can mimic the reply, so this detects a replaced listener, not a
+    debugger.
 
-    Returns 'none' when nothing listens, 'ours' on the exact reply, else
-    'foreign'. Never raises - a probe must not break a guard tick.
+    Returns 'none' when nothing listens, 'ours' on the exact HMAC reply,
+    else 'foreign'. Never raises - a probe must not break a guard tick.
     """
     tok = str(token or "")
     if not tok:
@@ -1637,6 +2123,14 @@ def proxy_identity(port, token, timeout=0.4):
         port_i = int(port)
     except (TypeError, ValueError):
         return "none"
+    import hashlib as _hashlib
+    import hmac as _hmac
+    import secrets as _secrets
+    nonce = _secrets.token_hex(16)
+    expected = ("hookip " + _hmac.new(tok.encode("utf-8", "replace"),
+                                      nonce.encode("ascii"),
+                                      _hashlib.sha256).hexdigest() + "\n")
+    expect_b = expected.encode("ascii")
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     # TWO BUDGETS. The CONNECT and the FIRST BYTE get the short one; only a
     # listener that has STARTED answering earns the longer reply budget.
@@ -1653,8 +2147,8 @@ def proxy_identity(port, token, timeout=0.4):
             return "none"
         s.setblocking(True)          # a blocking socket, never a poll loop
         s.settimeout(_short)          # (and re-arm it after connect_ex)
-        s.sendall(b"GET /" + tok.encode("ascii", "ignore")
-                  + b".alive HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        s.sendall(b"GET /.hookip-alive?n=" + nonce.encode("ascii")
+                  + b" HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                   b"Connection: close\r\n\r\n")
         # 1) the FIRST byte has the short budget (see above)
         try:
@@ -1664,24 +2158,29 @@ def proxy_identity(port, token, timeout=0.4):
         if not part:
             return "foreign"          # closed without answering
         data = part
-        # 2) the REST of a genuine reply keeps the caller's timeout. A
-        # server that sends its headers and THEN goes quiet is as foreign
-        # as a silent one: it never sends the token. Measured 404 ms
-        # before this cap (the loop ran to the caller's timeout).
+        # 2) a genuine reply keeps the caller's timeout, capped at 0.2 s.
+        # It is tiny (~140 bytes); a server that sends headers and then
+        # goes quiet is as foreign as a silent one.
         s.settimeout(min(float(timeout), 0.2))
         _reply_deadline = time.time() + min(float(timeout), 0.2)
-        while b"hookip" not in data and time.time() < _reply_deadline:
+        while b"\r\n\r\n" not in data or len(
+                data.split(b"\r\n\r\n", 1)[-1]) < len(expect_b):
+            if time.time() >= _reply_deadline or len(data) > 4096:
+                break
             try:
                 part = s.recv(256)
             except OSError:
-                break                 # went quiet: no token, not ours
+                break                 # went quiet: not ours
             if not part:
                 break
             data += part
-            if len(data) > 4096:
-                break
-        return "ours" if b"hookip\n" in data.split(b"\r\n\r\n", 1)[-1] \
-            else "foreign"
+        head, sep, body = data.partition(b"\r\n\r\n")
+        if not sep:
+            return "foreign"
+        status = head.split(b"\r\n", 1)[0]
+        if len(status.split(b" ")) < 2 or status.split(b" ")[1] != b"200":
+            return "foreign"
+        return "ours" if body == expect_b else "foreign"
     except OSError:
         return "foreign"
     finally:
@@ -1739,9 +2238,10 @@ def active_proxy_mechanism(vals=None):
     auto = bool(flags is not None and
                 flags & (PROXY_TYPE_AUTO_PROXY_URL | PROXY_TYPE_AUTO_DETECT))
     try:
-        auto_detect = bool(winreg.QueryValueEx(
-            winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY_PATH),
-            "AutoDetect")[0])
+        # close the key handle: OpenKey inline in QueryValueEx leaked one
+        # registry handle on every drift-check tick for the whole session
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY_PATH) as _k:
+            auto_detect = bool(winreg.QueryValueEx(_k, "AutoDetect")[0])
     except OSError:
         auto_detect = False
     manual = bool(v.get("ProxyEnable") and v.get("ProxyServer"))
@@ -1775,6 +2275,137 @@ def wpad_would_bypass(vals=None):
     except OSError:
         reg = False
     return bool((auto_flag or reg) and not acu)
+
+
+# ----------------------------------------------------------------------
+# MACHINE-LEVEL PROXY POLICY: the second way Windows stops reading
+# HookIP's per-user proxy
+# ----------------------------------------------------------------------
+_POLICY_INET_KEY = (
+    r"Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings")
+
+
+def _hive_values(hive, subkey):
+    """Every value under hive\\subkey as {name: value}; {} when unreadable."""
+    out: dict[str, Any] = {}
+    try:
+        with winreg.OpenKey(hive, subkey) as k:
+            i = 0
+            while True:
+                try:
+                    name, value, _typ = winreg.EnumValue(k, i)
+                except OSError:
+                    break
+                i += 1
+                out[str(name)] = value
+    except OSError:
+        return {}
+    return out
+
+
+def machine_proxy_policy():
+    """Machine-level Windows proxy settings that OUTRANK HookIP's proxy.
+
+    HookIP writes the PER-USER WinINET proxy (HKCU\\...\\Internet
+    Settings). Windows ignores those values for every app that follows
+    the system proxy in two machine-level cases a standard user cannot
+    change (zero-admin: HookIP never writes HKLM):
+
+      1. Policy "Make proxy settings per-machine (rather than per-user)"
+         (ProxySettingsPerUser = 0): WinINET reads the proxy from
+         HKLM\\...\\Internet Settings instead, so HookIP's manual / PAC
+         values are never used - the registry HookIP wrote still looks
+         perfect while browsers go direct or to another proxy.
+      2. A POLICY proxy (AutoConfigURL or ProxyEnable + ProxyServer under
+         the Internet Settings policy key): a policy outranks the user
+         setting, so a policy PAC or manual proxy wins over HookIP.
+
+    Read-only, never raises; an unreadable key counts as "no policy".
+    Returns a dict:
+      per_machine    bool  ProxySettingsPerUser = 0 is in force
+      policy_pac     str   policy AutoConfigURL ("" when none)
+      policy_proxy   str   policy ProxyServer while ProxyEnable is on
+      machine_pac    str   HKLM Internet Settings AutoConfigURL (only
+                           effective when per_machine)
+      machine_proxy  str   HKLM manual proxy, ProxyEnable on (only
+                           effective when per_machine)
+      blocks_hookip  bool  Windows will NOT read HookIP's HKCU values
+    """
+    out: dict[str, Any] = {
+        "per_machine": False, "policy_pac": "", "policy_proxy": "",
+        "machine_pac": "", "machine_proxy": "", "blocks_hookip": False}
+    try:
+        pol = _hive_values(winreg.HKEY_LOCAL_MACHINE, _POLICY_INET_KEY)
+        pol_u = _hive_values(winreg.HKEY_CURRENT_USER, _POLICY_INET_KEY)
+    except Exception:      # noqa: BLE001 - a diagnostic must never raise
+        return out
+    ppu = pol.get("ProxySettingsPerUser",
+                  pol_u.get("ProxySettingsPerUser"))
+    try:
+        per_machine = ppu is not None and int(ppu) == 0
+    except (TypeError, ValueError):
+        per_machine = False
+    out["per_machine"] = per_machine
+    for d in (pol, pol_u):
+        acu = str(d.get("AutoConfigURL") or "").strip()
+        if acu and not out["policy_pac"]:
+            out["policy_pac"] = acu
+        try:
+            on = int(d.get("ProxyEnable", 0) or 0)
+        except (TypeError, ValueError):
+            on = 0
+        srv = str(d.get("ProxyServer") or "").strip()
+        if on and srv and not out["policy_proxy"]:
+            out["policy_proxy"] = srv
+    if per_machine:
+        try:
+            mach = _hive_values(winreg.HKEY_LOCAL_MACHINE, KEY_PATH)
+            out["machine_pac"] = str(mach.get("AutoConfigURL") or "").strip()
+            try:
+                on = int(mach.get("ProxyEnable", 0) or 0)
+            except (TypeError, ValueError):
+                on = 0
+            if on:
+                out["machine_proxy"] = str(
+                    mach.get("ProxyServer") or "").strip()
+        except Exception:      # noqa: BLE001 - "never raises" is the contract
+            pass
+    out["blocks_hookip"] = bool(
+        out["policy_pac"] or out["policy_proxy"] or per_machine)
+    return out
+
+
+def machine_proxy_policy_note(info, port=None):
+    """One plain-language line for machine_proxy_policy()'s dict, or ''
+    when nothing overrides HookIP. Shared by the Start warning, the
+    per-tick guard and Diagnostics so all three say the same thing."""
+    if not isinstance(info, dict) or not info.get("blocks_hookip"):
+        return ""
+    parts = []
+    if info.get("policy_pac"):
+        parts.append("a policy PAC script (" + mask_proxy(
+            str(info["policy_pac"])) + ") outranks the per-user proxy")
+    if info.get("policy_proxy"):
+        parts.append("a policy proxy (" + mask_proxy(
+            str(info["policy_proxy"])) + ") outranks the per-user proxy")
+    if info.get("per_machine"):
+        eff = info.get("machine_pac") or info.get("machine_proxy") or ""
+        parts.append(
+            "Windows is set to use PER-MACHINE proxy settings "
+            "(ProxySettingsPerUser=0) and reads HKLM\\...\\Internet "
+            "Settings, not the per-user setting HookIP writes"
+            + (" — the machine proxy is " + mask_proxy(str(eff)) if eff
+               else " — the machine setting is empty, so apps go DIRECT"))
+    try:
+        where = ("127.0.0.1:" + str(int(port))) if port else (
+            "127.0.0.1:<HookIP's port>")
+    except (TypeError, ValueError):
+        where = "127.0.0.1:<HookIP's port>"
+    return ("Windows ignores HookIP's per-user proxy: " + "; ".join(parts)
+            + ". A standard account cannot change a machine policy — ask "
+            "whoever manages this PC, or point an app at " + where
+            + " in its own proxy setting.")
+
 
 def read_current():
     vals = {}
@@ -1991,6 +2622,7 @@ class SessionEndWatcher:
         self._thread = None
         self._wndproc_ref = None   # keep the WNDPROC callback object alive
         self._hwnd = 0
+        self._class_name = ""
         self._tid = 0
         self._fired = False
         self._suspend_fired = False
@@ -2105,6 +2737,7 @@ class SessionEndWatcher:
         # first one in the same process, i.e. every restart, which is
         # exactly when a missed session-end leaves a dead proxy behind.
         class_name = "HookIPEndWatch-%d-%d" % (os.getpid(), id(self))
+        self._class_name = class_name
         class WNDCLASSW(ctypes.Structure):
             _fields_ = [("style", wt.UINT),
                         ("lpfnWndProc", WNDPROC),
@@ -2376,16 +3009,38 @@ class SessionEndWatcher:
         return bool(self._hwnd) and bool(t and t.is_alive())
 
     def stop(self):
-        """End the watcher (the message loop breaks on WM_QUIT)."""
+        """End the watcher (the message loop breaks on WM_QUIT).
+
+        THE WINDOW AND ITS CLASS ARE HANDLES TOO. The loop used to exit on
+        WM_QUIT before the cleanup lines ran, so DestroyWindow and
+        UnregisterClassW were skipped on every stop: the hidden window and
+        its class stayed alive until the process ended (a restart - every
+        second start in the same process - then failed RegisterClassW with
+        ERROR_CLASS_ALREADY_EXISTS and reported "Session-end watcher
+        unavailable"). stop() now waits for the thread, then destroys the
+        window and frees the class itself if the thread is really gone."""
         t, tid = self._thread, self._tid
         self._thread = None
-        if not (t and t.is_alive() and tid):
+        if t and t.is_alive() and tid:
+            try:
+                import ctypes
+                ctypes.windll.user32.PostThreadMessageW(tid, WM_QUIT_MSG, 0, 0)
+                t.join(timeout=2.0)
+            except Exception:
+                pass
+        alive = bool(t and t.is_alive())
+        if alive:
             return
         try:
             import ctypes
-            ctypes.windll.user32.PostThreadMessageW(tid, WM_QUIT_MSG, 0, 0)
-            t.join(timeout=2.0)
-        except Exception:
+            user32 = ctypes.windll.user32
+            hwnd, self._hwnd = self._hwnd, 0
+            if hwnd:
+                user32.DestroyWindow(hwnd)
+            cls, self._class_name = self._class_name, ""
+            if cls:
+                user32.UnregisterClassW(cls, _k32.GetModuleHandleW(None))
+        except Exception:      # noqa: BLE001 - exit path
             pass
 
 
@@ -2500,6 +3155,21 @@ def backup(port=None, token="", fresh=True):
     # leftover by the cleanup paths (see note_own_port)
     note_own_port(port)
     cur = read_current()
+    if not cur:
+        # read_current() returns {} when the key could not be opened (and
+        # always returns all four names when it could). Snapshotting an
+        # unreadable registry as "all values absent" made restore DELETE the
+        # user's original values; only a genuinely missing key means absent.
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY_PATH, 0,
+                                winreg.KEY_READ):
+                pass
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise BackupError(
+                "could not read the current proxy settings before backing "
+                f"them up: {exc}") from exc
     # Never overwrite the saved original with HookIP's own proxy state —
     # that would happen if a second instance (or a restart) backed up while
     # the first instance's proxy was already active. EXACT match on this
@@ -2632,6 +3302,42 @@ def backup_meta():
     return (None, "")
 
 
+def is_hookip_leftover(vals, port=None, token=""):
+    """True when a DISARMED registry state still carries a HookIP pointer.
+
+    ProxyEnable=0 with HookIP's own ProxyServer (or its own PAC URL):
+    Windows uses a direct connection, so is_dead_hookip_entry() answers
+    False (a disabled entry is not in use) and _is_ours() answers False
+    for a manual entry (a live bypass must be repaired). Both saying "not
+    ours" made 'Restore internet' hit the FALSE-POSITIVE GUARD, DISCARD
+    the backup and leave HookIP's address in the key - the user's original
+    proxy/PAC was lost and the stale server kept breaking .NET clients
+    that read ProxyServer regardless of the switch.
+
+    Only a provably-HookIP value matches: the exact loopback address for
+    `port` (`port=None` = the default/fallback/remembered ports), or a
+    loopback PAC in HookIP's own URL shape. A stored foreign server, a
+    foreign PAC or a disabled local Clash/Fiddler proxy stays False.
+    Never raises."""
+    try:
+        v = vals or {}
+        if not isinstance(v, dict) or v.get("ProxyEnable"):
+            return False
+        ps = str(v.get("ProxyServer") or "").strip()
+        ac = str(v.get("AutoConfigURL") or "").strip()
+        if ac:
+            if pac_url_is_ours(ac, port, token):
+                return True
+            return bool(_hookip_pac_port(ac)[1])
+        if not ps:
+            return False
+        if port and ps == f"127.0.0.1:{port}":
+            return True
+        return looks_like_hookip_pointer(ps, port)
+    except Exception:      # noqa: BLE001 - uncertainty must not claim ours
+        return False
+
+
 def is_stale_hookip(vals, port, token):
     """Does this registry state belong to HOOKIP — the current session OR
     the session that wrote the backup?
@@ -2640,7 +3346,10 @@ def is_stale_hookip(vals, port, token):
     port/PAC token differ from the crashed one, so an exact
     _is_ours(cur, port, token) missed the stale entry — and the caller
     then discarded the only backup. Matching EITHER session fixes that;
-    an unrelated third-party proxy still returns False."""
+    an unrelated third-party proxy still returns False.
+
+    A DISARMED HookIP leftover (ProxyEnable=0, HookIP's ProxyServer still
+    in the key) counts too: see is_hookip_leftover."""
     mp, mt = backup_meta()
     note_own_port(mp)        # the session that wrote the backup owned it
     # backup_meta() returns (None, "") when the backup is missing or
@@ -2648,20 +3357,68 @@ def is_stale_hookip(vals, port, token):
     # 127.0.0.1 HEURISTIC and mistake a local Clash/Fiddler/V2Ray proxy
     # for HookIP's own stale entry, letting 'Restore internet' wipe it.
     # Only run the backup-session check with a real port.
-    return _is_ours(vals, port, token) or (mp is not None and _is_ours(vals, mp, mt))
+    return (_is_ours(vals, port, token)
+            or (mp is not None and _is_ours(vals, mp, mt))
+            or is_hookip_leftover(vals, port, token)
+            or (mp is not None and is_hookip_leftover(vals, mp, mt))
+            or is_hookip_leftover(vals))
+
+
+# The PAC URL HookIP actually writes: http://127.0.0.1:<port>/<token>.pac
+# where <token> is secrets.token_hex(8) — 16 lowercase hex characters.
+# Notes and tests also used the self-identifying 'hookip-<name>.pac' form;
+# both are accepted, and only on a loopback host.
+_HOOKIP_PAC_RE = re.compile(
+    r"^https?://(\[[0-9a-fA-F:]+\]|[^/?#:]+)(?::(\d+))?/([^/?#]+)\.pac$",
+    re.IGNORECASE)
+_HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+def _hookip_pac_port(ac):
+    """(port_text, ok) when `ac` has the SHAPE of HookIP's own PAC URL:
+    a loopback http URL ending '/<name>.pac' whose name is either the
+    16-hex PAC token apply_pac()/apply_both() really write, or the legacy
+    'hookip-<name>' form.
+
+    WHY A SHAPE TEST INSTEAD OF '/hookip-': apply_pac() writes
+    'http://127.0.0.1:<port>/<token>.pac' — no 'hookip-' text in it —
+    while the last-resort ownership checks only accepted '/hookip-'. A
+    crashed session's stale PAC URL (backup gone, or a different
+    port/token) therefore matched NEITHER the exact session match NOR
+    this shape: Stop, Uninstall and startup recovery left Windows
+    pointing at a dead local PAC URL (every browser: no internet). Other
+    tools' local PAC URLs ('/proxy.pac', '/wpad.dat') do not match and
+    stay foreign. Never raises."""
+    try:
+        m = _HOOKIP_PAC_RE.match(str(ac or "").strip())
+        if not m:
+            return ("", False)
+        host = m.group(1).strip("[]").lower()
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            return ("", False)
+        name = m.group(3)
+        if not (name.lower().startswith("hookip-")
+                or _HEX16_RE.match(name)):
+            return ("", False)
+        return (m.group(2) or "80", True)
+    except Exception:      # noqa: BLE001 — never raise into a restore
+        return ("", False)
 
 
 def looks_like_ours(vals):
     """Last-resort HookIP identification WITHOUT session context.
 
-    Our PAC URLs are self-identifying:
-    http://127.0.0.1:<port>/hookip-<token>.pac — the '/hookip-' marker is
-    part of the URL no other tool is expected to produce. Used ONLY after
-    the exact session match fails: a crashed session's stale PAC entry
-    (different port/token, backup already gone) used to fall through to
-    'nothing to restore' while the internet was still broken."""
+    The PAC URL HookIP writes is
+    http://127.0.0.1:<port>/<token>.pac with a 16-hex token
+    (secrets.token_hex(8)); the legacy self-identifying
+    '/hookip-<name>.pac' form is accepted too, and only on a loopback
+    host. Used ONLY after the exact session match fails: a crashed
+    session's stale PAC entry (different port/token, backup already gone)
+    used to fall through to 'nothing to restore' while the internet was
+    still broken — the old '/hookip-' test matched a marker the app never
+    wrote."""
     ac = str((vals or {}).get("AutoConfigURL") or "")
-    return "/hookip-" in ac and ac.endswith(".pac")
+    return _hookip_pac_port(ac)[1]
 
 
 def has_backup():
@@ -2720,7 +3477,10 @@ def restore_from_cmd(path=None):
     except OSError:
         return False
     # None = UNKNOWN (the script held no line for it): _write leaves such
-    # a key alone. Only an explicit "reg delete" line clears a value.
+    # a key alone. Only an explicit "reg delete" line clears a value - and
+    # it must map to _ABSENT: None means "leave alone" in _write, so the
+    # old mapping left HookIP's own ProxyServer/AutoConfigURL in place
+    # after a recovery-script restore of a direct original.
     vals = {"ProxyEnable": 0, "ProxyServer": None,
             "ProxyOverride": None, "AutoConfigURL": None}
     # v2 scripts percent-escape values for cmd.exe. They are identical
@@ -2746,14 +3506,17 @@ def restore_from_cmd(path=None):
         else:
             if _v2 and raw:
                 raw = raw.replace("%%", "%")
-            vals[name] = raw or None
+            # "" is a VALUE (the script writes `/d ""` for an empty
+            # original): `raw or None` turned it into "leave alone" and
+            # kept whatever HookIP had written there.
+            vals[name] = raw
         parsed = True
     for m in _DEL_RE.finditer(text):
         if m.group("key").lower() != KEY_PATH.lower():
             continue
         name = m.group("name")
         if name in vals:
-            vals[name] = None
+            vals[name] = _ABSENT
             parsed = True
     if not parsed:
         return False
@@ -2825,7 +3588,7 @@ def _norm_override_pattern(p):
     return p
 
 
-def bypass_patterns(excluded):
+def bypass_patterns(excluded, restricted=False):
     """Translate HookIP excluded patterns into WinINET ProxyOverride
     entries: bare dotted domains match both the domain and its subdomains;
     '*.example.com' ALSO emits the bare domain (the PAC and the tunnel
@@ -2835,15 +3598,27 @@ def bypass_patterns(excluded):
     Patterns the served PAC refuses (control chars, quotes, backslash —
     they break the PAC script) are skipped here TOO: all three exclusion
     sides must agree on what is junk, and ';' has WinINET-specific
-danger — it IS the ProxyOverride separator, so a pattern containing it
-    would silently inject extra bypass entries."""
+    danger — it IS the ProxyOverride separator, so a pattern containing it
+    would silently inject extra bypass entries.
+
+    restricted=True: DIRECT is blocked on this network, so NO extra bypass
+    entries are produced at all — neither the built-in direct hosts nor the
+    user's exclusions (the served PAC and the CLI NO_PROXY apply the same
+    rule; passing the list here by mistake must not undo it)."""
+    if restricted:
+        return []
     parts = []
     seen = set()
     # Built-in DeepAI Code hosts go DIRECT on EVERY side (this is the
     # Windows ProxyOverride side; the PAC and tunnel use directlist too).
     # DeepAI's long-lived API/auth/download flows were interrupted when
-    # fragmented through the local proxy.
-    for p in directlist.patterns() + list(excluded or []):
+    # fragmented through the local proxy. On a restricted network
+    # (restricted=True) DIRECT is blocked: the early return above drops
+    # BOTH these and the user's exclusions so nothing tries a blocked
+    # direct connection while the tunnel chains through the required
+    # upstream.
+    _listed = directlist.patterns()
+    for p in _listed + list(excluded or []):
         p = _norm_override_pattern(p)
         if not p or p.startswith("#") or "/" in p:
             continue
@@ -2871,6 +3646,13 @@ danger — it IS the ProxyOverride separator, so a pattern containing it
             # DIRECT in manual mode, far wider than the user asked)
             if rest and "*" not in rest and "?" not in rest:
                 parts.append(rest)
+        elif "*" in p:
+            # a GLOB pattern that is not a clean '*.domain' is ONE glob on
+            # the PAC and tunnel sides (shExpMatch / _shexp_match). Adding
+            # a synthetic '*.' form ('a*.com' -> '*.a*.com', 'example.*' ->
+            # '*.example.*') bypassed hosts the user never excluded — the
+            # same widening the '*. ' branch above stops for '*.*.com'.
+            parts.append(p)
         elif "." in p and not p.replace(".", "").isdigit():
             parts.append(p)
             parts.append(f"*.{p}")
@@ -2891,17 +3673,28 @@ def _dedupe_override(override, extra):
     return ";".join(seen)
 
 
-def apply_manual(port, bypass=None, fresh=True):
+def apply_manual(port, bypass=None, fresh=True, restricted=False):
     backup(port, fresh=fresh)
     override = LOCAL_PROXY_OVERRIDE
-    extra = bypass_patterns(bypass)
+    extra = bypass_patterns(bypass, restricted=restricted)
     if extra:
         override = _dedupe_override(override, extra)
     vals = {
         "ProxyEnable": 1,
         "ProxyServer": f"127.0.0.1:{port}",
         "ProxyOverride": override,
-        "AutoConfigURL": None,
+        # A PAC script OUTRANKS the manual proxy in WinINET. A
+        # pre-existing AutoConfigURL (a corporate PAC, or a stale HookIP
+        # PAC from a crashed pac/both session) used to be left in place
+        # because None means "leave alone" in _write: ProxyEnable and
+        # ProxyServer looked perfect while Windows kept using that old
+        # PAC — measured with WinHttpGetIEProxyConfigForCurrentUser (it
+        # returned AutoConfigURL + our Proxy together, conn flags 0x7)
+        # and the drift guard could never repair it (every re-apply left
+        # it again). The backup snapshotted the original value (or the
+        # absent marker), so delete the value here; every restore path
+        # puts the user's own PAC back.
+        "AutoConfigURL": _ABSENT,
     }
     _write(vals)
     # RETURN what was written: the drift check compares the
@@ -2925,14 +3718,14 @@ def apply_pac(port, token, fresh=True):
     return dict(vals)
 
 
-def apply_both(port, token, bypass=None, fresh=True):
+def apply_both(port, token, bypass=None, fresh=True, restricted=False):
     """Manual proxy AND PAC at once: every app that honours either
     mechanism now goes through HookIP. Both point at the same local
     listener, so there is no conflict — this simply widens coverage to
     apps that ignore one of the two settings."""
     backup(port, token, fresh=fresh)
     override = LOCAL_PROXY_OVERRIDE
-    extra = bypass_patterns(bypass)
+    extra = bypass_patterns(bypass, restricted=restricted)
     if extra:
         override = _dedupe_override(override, extra)
     vals = {
@@ -2960,7 +3753,231 @@ def _lan_address(addr):
     return bool(a) and "127.0.0.1" not in a and "localhost" not in a and "[::1]" not in a
 
 
-def detect_network_proxy(vals, pac=True):
+def original_network_vals():
+    """The user's pre-HookIP proxy snapshot (from the encrypted backup),
+    shaped like read_current(): only the four proxy values, with the
+    _ABSENT marker normalized to None. Never raises; returns {} when no
+    readable backup exists.
+
+    Why this exists: while HookIP runs, the per-user registry holds
+    HookIP's OWN loopback proxy/PAC. Re-running network detection against
+    read_current() therefore always saw HookIP's values, found no LAN
+    proxy, and cleared the upstream — the network-change re-detection was
+    effectively dead. The backup still holds the network's original
+    configuration, so detection reads that instead."""
+    try:
+        with open(backup_path(), "r", encoding="utf-8") as fh:
+            raw = fh.read()
+        vals = _parse_backup_text(raw)
+        if not isinstance(vals, dict):
+            return {}
+        out = {}
+        for name in ("ProxyEnable", "ProxyServer", "ProxyOverride",
+                     "AutoConfigURL"):
+            v = vals.get(name)
+            if v == _ABSENT:
+                v = None
+            out[name] = v
+        return out
+    except Exception:      # noqa: BLE001 - detection must never raise
+        return {}
+
+
+def network_proxy_vals(port=None, token=""):
+    """Values to run network-proxy detection against on a network change.
+
+    - If the registry currently holds a FOREIGN setting (a VPN client or
+      network tool wrote a new proxy while HookIP was running), that is
+      the freshest evidence of the new network: use it.
+    - Otherwise the registry holds HookIP's own loopback entry, so fall
+      back to the original pre-HookIP snapshot in the backup.
+    - An unreadable/empty registry read ({}) returns {} rather than
+      guessing from an unrelated backup.
+
+    Never raises."""
+    try:
+        cur = read_current()
+    except Exception:      # noqa: BLE001
+        cur = {}
+    if not cur:
+        return {}
+    try:
+        if _is_ours(cur, port, token) or is_stale_hookip(cur, port, token):
+            return original_network_vals()
+        return cur
+    except Exception:      # noqa: BLE001
+        return original_network_vals()
+
+
+def _fetch_pac_text(acu, timeout=4):
+    """Fetch a PAC script DIRECTLY (ProxyHandler({})), never through any
+    environment/registry proxy. On a restricted network the PAC URL itself
+    lives on the LAN and must be reachable without a proxy; routing the
+    fetch through a stale env/system proxy could recurse or fail. Kept
+    separate so tests can mock exactly this seam."""
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(acu, headers={"User-Agent": "HookIP"})
+    with opener.open(req, timeout=timeout) as r:
+        return r.read(65536).decode("latin1", "replace")
+
+
+def _winhttp_autodetect_proxy():
+    """Resolve a WPAD proxy through WinHTTP's auto-proxy API.
+
+    Windows 10/11 stores 'Automatically detect settings' in the WinINET
+    flags; WPAD is discovered over DHCP/DNS and is NOT visible in
+    ProxyServer/AutoConfigURL. On a restricted network that uses WPAD as
+    its only way out, HookIP used to clear the WPAD bit, find no upstream
+    and fail every direct connect. WinHttpGetProxyForUrl with
+    WINHTTP_AUTOPROXY_AUTO_DETECT performs the same WPAD lookup for a
+    neutral HTTP URL and returns the winning proxy string. Best effort,
+    never raises; callers run it off the UI thread (on worker detection).
+    """
+    try:
+        class _AutoProxyOptions(ctypes.Structure):
+            _fields_ = [("dwFlags", wt.DWORD),
+                        ("dwAutoDetectFlags", wt.DWORD),
+                        ("lpszAutoConfigUrl", wt.LPCWSTR),
+                        ("lpvReserved", ctypes.c_void_p),
+                        ("dwReserved", wt.DWORD),
+                        ("fAutoLogonIfChallenged", wt.BOOL)]
+        class _ProxyInfo(ctypes.Structure):
+            _fields_ = [("dwAccessType", wt.DWORD),
+                        ("lpszProxy", ctypes.c_void_p),
+                        ("lpszProxyBypass", ctypes.c_void_p)]
+        wh = ctypes.WinDLL("winhttp", use_last_error=True)
+        wh.WinHttpOpen.argtypes = [wt.LPCWSTR, wt.DWORD, wt.LPCWSTR,
+                                   wt.LPCWSTR, wt.DWORD]
+        wh.WinHttpOpen.restype = ctypes.c_void_p
+        wh.WinHttpGetProxyForUrl.argtypes = [
+            ctypes.c_void_p, wt.LPCWSTR,
+            ctypes.POINTER(_AutoProxyOptions), ctypes.POINTER(_ProxyInfo)]
+        wh.WinHttpGetProxyForUrl.restype = wt.BOOL
+        wh.WinHttpCloseHandle.argtypes = [ctypes.c_void_p]
+        wh.WinHttpCloseHandle.restype = wt.BOOL
+        try:
+            wh.WinHttpSetTimeouts.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                              ctypes.c_int, ctypes.c_int,
+                                              ctypes.c_int]
+            wh.WinHttpSetTimeouts.restype = wt.BOOL
+        except Exception:      # noqa: BLE001 - optional hardening
+            pass
+        h = wh.WinHttpOpen("HookIP", 1, None, None, 0)  # NO_PROXY session
+        if not h:
+            return ""
+        try:
+            try:
+                wh.WinHttpSetTimeouts(h, 5000, 5000, 5000, 5000)
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+            opts = _AutoProxyOptions()
+            opts.dwFlags = 0x1          # WINHTTP_AUTOPROXY_AUTO_DETECT
+            opts.dwAutoDetectFlags = 0x3  # DHCP | DNS
+            info = _ProxyInfo()
+            # Neutral URL: we only want the network's WPAD proxy, not a
+            # per-site PAC verdict (a PAC needs a JS engine HookIP lacks).
+            if not wh.WinHttpGetProxyForUrl(
+                    h, "http://www.msftconnecttest.com/connecttest.txt",
+                    ctypes.byref(opts), ctypes.byref(info)):
+                return ""
+            try:
+                if int(info.dwAccessType) != 3 or not info.lpszProxy:
+                    return ""
+                raw = (ctypes.wstring_at(info.lpszProxy) or "").strip()
+                return _pick_wpad_proxy(raw)
+            finally:
+                try:
+                    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                    k32.GlobalFree.argtypes = [ctypes.c_void_p]
+                    k32.GlobalFree.restype = ctypes.c_void_p
+                    for ptr in (info.lpszProxy, info.lpszProxyBypass):
+                        if ptr:
+                            k32.GlobalFree(ctypes.c_void_p(ptr))
+                except Exception:  # noqa: BLE001 — best effort
+                    pass
+        finally:
+            try:
+                wh.WinHttpCloseHandle(h)
+            except Exception:  # noqa: BLE001 — best effort
+                pass
+    except Exception:  # noqa: BLE001 — detection is best-effort
+        return ""
+
+
+def _pick_wpad_proxy(value):
+    """Pick the usable HTTP(S) proxy from a WinHTTP auto-proxy string.
+
+    Accepts a bare 'host:port', a comma/semicolon/space-separated list,
+    the Windows per-scheme 'http=host:port;https=host:port' form, and a
+    PAC-style directive ('PROXY host:port', 'HTTPS host:port'). HTTPS is
+    preferred when both schemes exist (HookIP's primary traffic is TLS;
+    plain HTTP still goes to the same chosen upstream). DIRECT/PROXY/
+    HTTPS/SOCKS* keywords are directives, never hostnames; Loopback, SOCKS
+    and malformed values are rejected, matching the manual detector.
+    """
+    import re
+    text = str(value or "").strip()
+    if not text:
+        return ""
+
+    def _host_tokens(raw):
+        out = []
+        skip_next = False
+        for tok in re.split(r"[;,\s]+", str(raw or "")):
+            tok = tok.strip()
+            if not tok:
+                continue
+            low = tok.lower()
+            if low in ("direct", "proxy", "http", "https"):
+                continue
+            if low in ("socks", "socks4", "socks5", "socks4a", "socks5h"):
+                skip_next = True
+                continue
+            if low.startswith(("socks=", "socks4=", "socks5=",
+                               "socks4a=", "socks5h=")):
+                continue
+            if skip_next:
+                skip_next = False
+                continue
+            out.append(tok)
+        return out
+
+    segs: list[str] = []
+    if "=" in text:
+        mapping: dict[str, str] = {}
+        for part in text.split(";"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                k = k.strip().lower()
+                if k in ("http", "https") and v.strip():
+                    mapping[k] = v.strip()
+        for k in ("https", "http"):
+            if k in mapping:
+                segs.extend(_host_tokens(mapping[k]))
+        if not segs:
+            for part in text.split(";"):
+                if "=" not in part:
+                    continue
+                k, v = part.split("=", 1)
+                if k.strip().lower().startswith("socks"):
+                    continue
+                segs.extend(_host_tokens(v))
+    else:
+        segs = _host_tokens(text)
+    for seg in segs:
+        cand = _clean_upstream(seg)
+        if not cand:
+            continue
+        cand = cand.rstrip(",;")
+        if ":" not in cand:
+            cand += ":80"       # WinHTTP/PAC no-port default
+        if _lan_address(cand):
+            return cand
+    return ""
+
+
+def detect_network_proxy(vals, pac=True, wpad=None):
     """Restricted-network support: many Wi-Fi networks (offices, hotels,
     campuses) block DIRECT internet and require all traffic to go through
     the network's own proxy (WPAD/PAC or a manually configured one). When
@@ -2970,59 +3987,100 @@ def detect_network_proxy(vals, pac=True):
     Returns 'host:port' or ''. Never raises (a malformed AutoConfigURL
     raising ValueError used to abort Start outright).
 
-    pac=False skips the PAC FETCH (up to 4 s) and only reads the
-    registry-form proxy — that part is what the UI thread may call
-    synchronously; the fetch belongs on a worker.
+    Precedence mirrors Windows: an http(s) AutoConfigURL PAC outranks the
+    stored manual ProxyServer; a failed PAC fetch still allows WPAD
+    discovery instead of aborting the whole detection.
+
+    pac=False skips the network fetches (PAC up to 4 s and WPAD discovery)
+    and reads only a manual ProxyServer when no AutoConfigURL is active —
+    that part is what the UI thread may call synchronously; the fetches
+    belong on a worker. `wpad`: explicit original auto-detect state
+    (True/False); None asks Windows now. Passing the Start-time snapshot
+    matters because HookIP clears the WPAD flag before the late worker
+    detection runs.
     """
     try:
-        # 1. manual proxy: '1.2.3.4:8080' or 'http=…;https=…' form.
+        acu = str(vals.get("AutoConfigURL") or "")
+        _acu_http = bool(acu.lower().startswith(("http://", "https://"))
+                         and _lan_address(acu))
+        # 1. PAC first (Windows precedence: AutoConfigURL outranks manual
+        # ProxyServer). Only http/https schemes — a file:// (or ftp://)
+        # AutoConfigURL passed _lan_address and used to be fetched
+        # directly. NOTE the first match is best-effort: a PAC script can
+        # return different proxies per condition; we cannot evaluate JS.
+        # (Skipped entirely when pac=False — see docstring.)
+        if pac and _acu_http:
+            import re
+            pac_text = ""
+            try:
+                pac_text = _fetch_pac_text(acu, timeout=4)
+            except Exception:  # noqa: BLE001 — unreachable PAC must not
+                pac_text = ""  # skip WPAD or the manual fallback below
+            if pac_text:
+                # PAC entries separate with ',' ("PROXY a:1, PROXY b:2");
+                # [^;\s]+ does not include ',' but rstrip guards stray
+                # punctuation around a hand-written PAC entry.
+                for cand in re.findall(r"PROXY\s+([^;\s]+:\d+)", pac_text,
+                                       re.IGNORECASE):
+                    cand = _clean_upstream(cand.rstrip(",;"))
+                    if cand and _lan_address(cand):
+                        return cand
+                # a PAC may also say 'PROXY proxy.corp.local' with NO port —
+                # per the PAC spec that means port 80; the old regex needed a
+                # :port and simply missed such networks (HookIP then detected
+                # NO proxy and every direct connect failed). Only taken when
+                # nothing with an explicit port matched (explicit wins).
+                for cand in re.findall(r"PROXY\s+([^;\s]+)", pac_text,
+                                       re.IGNORECASE):
+                    cand = _clean_upstream(cand.rstrip(",;"))
+                    if cand and ":" not in cand and _lan_address(cand):
+                        return cand + ":80"
+        # 2. WPAD auto-detect: invisible in ProxyServer/AutoConfigURL.
+        # Only on the worker (pac=True): WinHTTP discovery may block on
+        # DHCP/DNS for seconds.
+        if pac:
+            _wpad_on = read_wpad_detect() if wpad is None else bool(wpad)
+            if _wpad_on:
+                cand = _winhttp_autodetect_proxy()
+                if cand:
+                    cand = _clean_upstream(cand)
+                    if cand and _lan_address(cand):
+                        return cand
+        # 3. manual proxy: '1.2.3.4:8080' or 'http=…;https=…' form.
+        # IGNORED when an http(s) AutoConfigURL is active: the PAC
+        # outranks ProxyServer in Windows, so the old first-match manual
+        # branch returned a stale host and never even fetched the PAC (and
+        # the UI-thread pac=False pass adopted that stale host before the
+        # worker could find the PAC's real proxy).
         # socks= segments are SKIPPED: _via_upstream speaks HTTP CONNECT,
         # pointed at a SOCKS port it would send plain HTTP into a SOCKS
-        # listener and every connection would fail oddly.
+        # listener and every connection would fail oddly. When Windows
+        # names different HTTP and HTTPS proxies, prefer the HTTPS entry
+        # (HookIP's primary traffic is TLS); the HTTPS server generally
+        # accepts the proxy's plain-HTTP requests too.
         ps = str(vals.get("ProxyServer") or "")
-        if vals.get("ProxyEnable") and ps:
+        if not _acu_http and vals.get("ProxyEnable") and ps:
             if "=" in ps:
-                segs = [s.split("=", 1)[1].strip() for s in ps.split(";")
-                        if "=" in s and not s.lower().startswith("socks")]
+                mapping = {}
+                for part in ps.split(";"):
+                    if "=" in part:
+                        k, v = part.split("=", 1)
+                        k = k.strip().lower()
+                        if k in ("http", "https") and v.strip():
+                            mapping[k] = v.strip()
+                segs = [mapping[k] for k in ("https", "http")
+                        if k in mapping]
+                if not segs:
+                    segs = [s.split("=", 1)[1].strip()
+                            for s in ps.split(";")
+                            if "=" in s
+                            and not s.strip().lower().startswith("socks")]
             else:
                 segs = [ps]
             for seg in segs:
                 seg = _clean_upstream(seg)
                 if seg and _lan_address(seg):
                     return seg
-        # 2. PAC: fetch it (best effort) and take the first non-local
-        # PROXY entry. ONLY http/https schemes — a file:// (or ftp://)
-        # AutoConfigURL passed _lan_address and used to be fetched
-        # directly. NOTE the first match is best-effort: a PAC script can
-        # return different proxies per condition; we cannot evaluate JS.
-        # (Skipped entirely when pac=False — see docstring.)
-        acu = str(vals.get("AutoConfigURL") or "")
-        if pac and acu.lower().startswith(("http://", "https://")) \
-                and _lan_address(acu):
-            import re
-            import urllib.request
-            req = urllib.request.Request(acu, headers={"User-Agent": "HookIP"})
-            with urllib.request.urlopen(req, timeout=4) as r:
-                pac_text = r.read(65536).decode("latin1", "replace")
-            # PAC entries separate with ',' ("PROXY a:1, PROXY b:2") —
-            # the [^;\s]+ match swallows the trailing comma, which made
-            # getaddrinfo fail on 'proxy:8080,' (host with a comma) and
-            # silently broke every chain on such PACs. Strip it first.
-            for cand in re.findall(r"PROXY\s+([^;\s]+:\d+)", pac_text,
-                                   re.IGNORECASE):
-                cand = _clean_upstream(cand.rstrip(",;"))
-                if cand and _lan_address(cand):
-                    return cand
-            # a PAC may also say 'PROXY proxy.corp.local' with NO port —
-            # per the PAC spec that means port 80; the old regex needed a
-            # :port and simply missed such networks (HookIP then detected
-            # NO proxy and every direct connect failed). Only taken when
-            # nothing with an explicit port matched (explicit wins).
-            for cand in re.findall(r"PROXY\s+([^;\s]+)", pac_text,
-                                   re.IGNORECASE):
-                cand = _clean_upstream(cand.rstrip(",;"))
-                if cand and ":" not in cand and _lan_address(cand):
-                    return cand + ":80"
     except Exception:  # noqa: BLE001 — detection is best-effort, never fatal
         pass
     return ""
@@ -3041,19 +4099,38 @@ def _clean_upstream(addr):
 
 
 def remove_proxy():
-    """Last-resort cleanup: switch Windows back to a direct connection.
+    """Last-resort cleanup: switch Windows back to a direct connection and
+    drop HookIP's OWN dead pointer values.
 
-    THE SERVER FIELD IS LEFT AS FOUND. "Direct" is the DISABLED switch;
-    the address in the same key is inert for WinINET then, and it is what
-    the next Start overwrites anyway. Measured after the old body: the
-    rescue cleared a dead HookIP entry and the registry came back with
-    ProxyEnable=0 and ProxyServer STILL naming that dead port - which is
-    exactly what HttpWebRequest/HttpClient read regardless of the switch,
-    so a stale loopback address kept breaking .NET apps. Clearing it also
-    threw away whatever address the user had, which a rescue has no
-    business doing when disabling is enough.
+    "Direct" is the DISABLED switch: the address in the same key is inert
+    for WinINET then, BUT .NET clients (HttpWebRequest/HttpClient) read
+    ProxyServer regardless of the switch, so a stale HookIP loopback
+    address left behind kept breaking them after a "successful" restore
+    (measured: ProxyEnable=0 with ProxyServer still naming the dead port).
+    Only a pointer that is PROVABLY HookIP's is deleted: a loopback
+    ProxyServer with no listener, or a loopback PAC URL in HookIP's own
+    URL shape. A foreign stored server/PAC, or a loopback proxy that
+    really answers (Clash/Fiddler/V2Ray), is left exactly as found.
     """
-    _write({"ProxyEnable": 0})
+    w: dict[str, object] = {"ProxyEnable": 0}
+    try:
+        cur = read_current() or {}
+        ps = str(cur.get("ProxyServer") or "").strip()
+        ac = str(cur.get("AutoConfigURL") or "").strip()
+        lp = loopback_listener_port(ps)
+        ps_own = False
+        if ps:
+            if lp is not None and not proxy_port_listening(lp):
+                ps_own = True
+            elif not ac and is_dead_hookip_entry(cur):
+                ps_own = True
+        if ps_own:
+            w["ProxyServer"] = _ABSENT
+        if ac and _hookip_pac_port(ac)[1]:
+            w["AutoConfigURL"] = _ABSENT
+    except Exception:      # noqa: BLE001 - cleanup must still disable
+        pass
+    _write(w)
 
 
 # ----------------------------------------------------------------------
@@ -3130,6 +4207,17 @@ def file_readable_now(path):
         return False
 
 
+def _close_quietly(handle):
+    """CloseHandle that never raises and treats an already-closed handle
+    (NULL / invalid) as success."""
+    if not handle:
+        return True
+    try:
+        return bool(_k32.CloseHandle(handle))
+    except Exception:      # noqa: BLE001 - exit path
+        return False
+
+
 def signal_forced_stop(pid):
     """Watchdog side: ask the app to stop. Returns True when signalled.
 
@@ -3154,6 +4242,29 @@ def signal_forced_stop(pid):
             except OSError:
                 pass
 
+def create_instance_mutex(name):
+    """CreateMutexW(name) plus the "already exists" verdict, taken from a
+    CAPTURED last error.
+
+    The old acquire code read ctypes.get_last_error() one or more calls
+    after CreateMutexW. With use_last_error=True ctypes restores the
+    saved error after EVERY foreign call, so a late CloseHandle or a
+    successful OpenEventW in the grace loop overwrote it with 0: a mutex
+    that was NOT ours could be mistaken for the primary and returned as
+    a handle, and the distinct-instance check lost its only signal.
+    Returns (handle_or_None, already_exists)."""
+    handle = _k32.CreateMutexW(None, False, name)
+    already = ctypes.get_last_error() == ERROR_ALREADY_EXISTS
+    if already and handle:
+        # not ours and of no use: close it now, never hand it back
+        try:
+            _k32.CloseHandle(handle)
+        except Exception:      # noqa: BLE001 - exit path
+            pass
+        handle = None
+    return handle, already
+
+
 def acquire_single_instance():
     """Hold a named mutex for the app's lifetime.
 
@@ -3161,10 +4272,8 @@ def acquire_single_instance():
     False when the mutex could not be created for another reason — the
     old code returned None for a NULL handle too, and run() then
     reported 'already running' for a plain CreateMutexW failure."""
-    handle = _k32.CreateMutexW(None, False, INSTANCE_MUTEX)
-    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
-        if handle:
-            _k32.CloseHandle(handle)
+    handle, already = create_instance_mutex(INSTANCE_MUTEX)
+    if already:
         return None
     if not handle:
         return False
@@ -3211,13 +4320,14 @@ def acquire_single_instance_resilient():
         _k32.CloseHandle(ev)
         CHOSEN_ACTIVATE_EVENT = ACTIVATE_EVENT
         return None, ACTIVATE_EVENT
-    # dead/faked holder — take the alternate pair if free
-    h2 = _k32.CreateMutexW(None, False, INSTANCE_MUTEX_ALT)
-    if h2 and ctypes.get_last_error() != ERROR_ALREADY_EXISTS:
+    # dead/faked holder — take the alternate pair if free. The verdict
+    # comes from create_instance_mutex (captured last error), NOT from a
+    # later get_last_error(): OpenEventW above leaves the error at 0.
+    h2, alt_exists = create_instance_mutex(INSTANCE_MUTEX_ALT)
+    if h2:
         CHOSEN_ACTIVATE_EVENT = ACTIVATE_EVENT_ALT
         return h2, ACTIVATE_EVENT_ALT
-    if h2:
-        _k32.CloseHandle(h2)
+    if alt_exists:
         # the alternate is ALSO held — live HookIP behind it (it would
         # keep the alternate event open), or a double squat. A double
         # squat must NOT read as 'already running' (that is the exact
@@ -3303,13 +4413,18 @@ def request_activation(event_name=None, timeout_s=3.0):
 
 
 _INSTANCE_HANDLES = []
+_INSTANCE_HANDLES_LOCK = threading.Lock()
 
 
 def remember_instance_handles(*handles):
-    """Keep the single-instance mutex / activation handles for release."""
-    for h in handles:
-        if h:
-            _INSTANCE_HANDLES.append(h)
+    """Keep the single-instance mutex / activation handles for release.
+    A handle is listed ONCE: a duplicate entry made release close the
+    same kernel handle twice - the second CloseHandle is an error, and
+    with handle recycling it could land on an unrelated handle."""
+    with _INSTANCE_HANDLES_LOCK:
+        for h in handles:
+            if h and h not in _INSTANCE_HANDLES:
+                _INSTANCE_HANDLES.append(h)
 
 
 def release_instance_handles():
@@ -3319,12 +4434,16 @@ def release_instance_handles():
     leave the well-known objects behind for the few ms it takes the
     process to tear down - a launch in that window would find a mutex
     plus an open activation event, call the app 'running', and exit
-    silently. Returns how many handles were closed."""
-    n = len(_INSTANCE_HANDLES)
-    while _INSTANCE_HANDLES:
-        h = _INSTANCE_HANDLES.pop()
+    silently. Returns how many handles were closed. The list is drained
+    under a lock first so two callers can never close one handle twice."""
+    with _INSTANCE_HANDLES_LOCK:
+        held = list(_INSTANCE_HANDLES)
+        _INSTANCE_HANDLES.clear()
+    n = 0
+    for h in held:
         try:
-            _k32.CloseHandle(h)
+            if _k32.CloseHandle(h):
+                n += 1
         except Exception:      # noqa: BLE001 - exit path
             pass
     return n
@@ -3384,7 +4503,20 @@ def _is_ours(vals, port=None, pac_token=""):
             # AutoConfigURL is a SILENT bypass in manual/both mode (and
             # '_is_ours' used to say true). Conversely, a foreign manual
             # proxy means the state has drifted even if the PAC is ours.
-            if ps and not ps_ours:
+            #
+            # EXCEPT A STORED-BUT-DISABLED SERVER: apply_pac() writes
+            # ProxyEnable=0 and leaves the user's old ProxyServer value in
+            # place (None = "leave alone" in _write), and WinINET ignores
+            # ProxyServer while the switch is off. Rejecting the exact
+            # HookIP PAC URL because of that inert leftover made the app
+            # call its OWN live PAC "not ours": the drift guard raised a
+            # phantom bypass/tamper and queued needless re-applies every
+            # tick, and restore paths refused the stale entry. Only an
+            # explicit ProxyEnable=0 makes the manual value inert; a
+            # missing ProxyEnable (unknown) stays conservative.
+            _pe = vals.get("ProxyEnable")
+            _manual_in_use = (_pe is None) or bool(_pe)
+            if ps and not ps_ours and (_manual_in_use or not ac_ours):
                 return False
             if ac and not ac_ours:
                 return False
@@ -3438,17 +4570,13 @@ def is_dead_hookip_entry(vals):
             return False
         ac = str(vals.get("AutoConfigURL") or "")
         if ac:
-            if "/hookip-" not in ac or not ac.endswith(".pac"):
+            # ONLY A LOOPBACK PAC IN HOOKIP'S OWN URL SHAPE IS OURS: a
+            # remote PAC could imitate any marker, and another local
+            # tool's PAC ('/proxy.pac') is never ours to "fix". The shape
+            # check accepts the token form HookIP really writes.
+            port, _ok = _hookip_pac_port(ac)
+            if not _ok:
                 return False
-            host = ac.split("://", 1)[-1].split("/", 1)[0]
-            # ONLY A LOOPBACK PAC IS OURS: the /hookip- marker is in the URL
-            # a remote server sees, so a hostile PAC could imitate it. A
-            # remote PAC with no listener must never be "fixed" by us.
-            _h = host.rsplit(":", 1)[0] if ":" in host else host
-            if _h.strip("[]").lower() not in ("127.0.0.1", "localhost",
-                                              "::1"):
-                return False
-            port = host.rsplit(":", 1)[-1] if ":" in host else "80"
         else:
             _lp = loopback_listener_port(vals.get("ProxyServer"))
             if _lp is None:
@@ -3675,9 +4803,11 @@ class Watchdog:
     - if one child is killed first (Task Manager 'End task' on one of
       the identical-looking HookIP.exe rows, an AV heuristic kill, OOM),
       the twin keeps protecting;
-    - if the app process stays alive but stops beating (wedged accept
-      loop, deadlock — a crash that doesn't terminate the process), the
-      children restore after ~40 s of silence.
+    - the beat thread consults the app's liveness probe (UI heartbeat +
+      proxy listener), so a frozen UI or dead listener stops the beat;
+    - the children also probe the app window with WM_NULL and restore a
+      frozen window in under a second; a wedged process with no
+      answering window falls back to ~40 s of heartbeat silence.
     Twins dedupe the restore/notify through a named event (watchdog.py)."""
 
     def __init__(self):
@@ -3685,10 +4815,119 @@ class Watchdog:
         self._beat = []      # one auto-reset beat event per child
         self._beat_stop: Any = None   # Event (or a duck-typed fake in tests)
         self._beat_thread = None
+        # Optional app-supplied liveness predicate. The beat thread used to
+        # signal every 2 s unconditionally from its own daemon thread, so a
+        # frozen UI (or a wedged proxy listener) still looked alive to the
+        # children forever. With a probe set, a false answer suppresses the
+        # beat and the children's watchdog timeout can fire.
+        self._liveness_probe = None
+        self._lock = threading.RLock()
         self._procs = []
         self._proc = None
         self.event_name = None
         self.beat_name: Any = None    # str once children spawn; None before
+        # completion hooks: fired from the closing worker (the stop-event
+        # reaper and the beat-handle retirer) so a caller - on_close - can
+        # wait (bounded) for the handles to really be closed before the
+        # process exits, instead of leaving the named objects behind
+        self._on_handles_closed = threading.Event()
+        self._close_waiters = []
+
+    @staticmethod
+    def _handles_idle(ev, beat, procs) -> bool:
+        """True when this Watchdog owns no handle at all right now. ONE
+        rule for when_handles_closed() and wait_handles_closed(): the two
+        used to disagree (a live child process is a handle too), so a wait
+        could return True while the reaper still had to terminate and
+        close a child."""
+        if ev is not None or beat:
+            return False
+        for p in (procs or ()):
+            try:
+                if p.poll() is None:
+                    return False
+            except Exception:      # noqa: BLE001 - a fake child: no poll
+                return False
+        return True
+
+    def when_handles_closed(self, callback):
+        """Run ``callback`` once every watchdog handle is closed. Fires
+        at once when none is open. Returns a token for drop_close_waiter."""
+        if not callable(callback):
+            return
+        idle = False
+        with self._lock:
+            if self._handles_idle(self._event, self._beat, self._procs):
+                idle = True
+                if self._event is None and not self._beat:
+                    # nothing is open AND the stop-event reaper is not
+                    # running: this cycle is complete NOW - set the flag
+                    # under the same lock wait_handles_closed() reads it
+                    # with (setting it outside left a window where a wait
+                    # saw the old unset instance and timed out)
+                    self._on_handles_closed.set()
+            else:
+                self._close_waiters.append(callback)
+        if idle:
+            # NOTHING IS OPEN: the cycle is complete at once, so the
+            # completion flag is set BEFORE the callback (a callback that
+            # asks wait_handles_closed() must see True, not hang)
+            self._on_handles_closed.set()
+            try:
+                callback()
+            except Exception:      # noqa: BLE001 - exit path
+                pass
+
+    def drop_close_waiter(self, callback):
+        with self._lock:
+            try:
+                self._close_waiters.remove(callback)
+            except ValueError:
+                pass
+
+    def _notify_handles_closed(self, cycle_flag=None):
+        # the flag belongs to the CYCLE, not to the object: a straggler
+        # worker of an earlier cycle sets only its own flag and runs the
+        # waiters, while the cycle now running keeps wait_handles_closed()
+        # blocked until ITS handles are closed. cycle_flag=None (external
+        # caller) still sets the current flag.
+        with self._lock:
+            flag = cycle_flag if cycle_flag is not None \
+                else self._on_handles_closed
+            waiters = list(self._close_waiters)
+            self._close_waiters = []
+        flag.set()
+        for cb in waiters:
+            try:
+                cb()
+            except Exception:      # noqa: BLE001 - exit path
+                pass
+
+    def wait_handles_closed(self, timeout=2.5):
+        """Block (bounded) until the CURRENT cycle's reaper/retirer closed
+        every handle. True when nothing is left open."""
+        end = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            with self._lock:
+                # an object that never ran a stop() cycle is idle NOW:
+                # its fresh latch was never set, and waiting on it just
+                # timed out (a no-handle Watchdog reported "not closed")
+                if self._handles_idle(self._event, self._beat, self._procs):
+                    self._on_handles_closed.set()
+                flag = self._on_handles_closed
+            if flag.wait(max(0.0, end - time.monotonic())):
+                with self._lock:
+                    # a later stop() swapped in a fresh (unset) flag: keep
+                    # waiting for THAT cycle instead of reporting closed
+                    if self._on_handles_closed is not flag:
+                        continue
+                    # the flag says the cycle finished; the handle table
+                    # is the truth (a live child still holds a handle)
+                    if self._handles_idle(self._event, self._beat,
+                                          self._procs):
+                        return True
+                continue
+            return False
 
     # BELOW-NORMAL STARTUP PRIORITY FOR THE WATCHDOG CHILDREN (Windows).
     # Two full Python interpreters start on every Start; spawning them at
@@ -3718,6 +4957,10 @@ class Watchdog:
             pass
         return proc
 
+    def set_liveness_probe(self, probe):
+        """Install (or clear) a callable proving the app is responsive."""
+        self._liveness_probe = probe if callable(probe) else None
+
     def _beat_loop(self):
         set_thread_description("hookip-beat")
         # SetEvent every 2 s while the watchdog owns beat events: the
@@ -3735,6 +4978,14 @@ class Watchdog:
             beats = list(self._beat)
             if not beats:
                 return              # stop() cleared them: this chain is done
+            probe = getattr(self, "_liveness_probe", None)
+            if probe is not None:
+                try:
+                    alive = bool(probe())
+                except Exception:      # noqa: BLE001 - broken probe = unhealthy
+                    alive = False
+                if not alive:
+                    continue        # frozen UI / dead listener: let children see
             for h in beats:
                 try:
                     _k32.SetEvent(h)
@@ -3776,136 +5027,226 @@ class Watchdog:
         0 means 'run a full start() instead' (both dead, pair absent, or
         the beat loop already stopped). Identity-guarded against a
         concurrent stop()/start() like the birth verifier."""
-        snapshot = list(getattr(self, "_procs", None) or [])
-        beat = getattr(self, "_beat", None) or []
-        beat_stop = getattr(self, "_beat_stop", None)
-        if (len(snapshot) != 2 or len(beat) != 2 or beat_stop is None
-                or beat_stop.is_set() or not self.event_name):
-            return 0
-        alive = [p is not None and p.poll() is None for p in snapshot]
-        if all(alive) or not any(alive):
-            return 0
-        base_args, flags, env = self._child_base_args()
-        fresh = []
-        respawned = 0
-        for i, (p, is_alive) in enumerate(zip(snapshot, alive)):
-            if is_alive:
-                fresh.append(p)
-            else:
-                new_p = self._spawn(
-                    base_args + [f"{self.beat_name}_{i}"], flags, env)
-                fresh.append(new_p)
-                if new_p is not None:
-                    # a FAILED spawn is not a respawn: counting it made the
-                    # app log 'crash protection kept' with both twins dead
-                    respawned += 1
-        if self._procs is snapshot:
-            self._procs = fresh
-            self._proc = next((p for p in fresh if p is not None), None)
-        return respawned
-
-    def start(self, port):
-        self.stop()
-        pid = os.getpid()
-        # BUGFIX: the stop-event is manual-reset and a clean stop() SIGNALS
-        # it. CreateEventW on the same name returned that still-signaled
-        # event, so every watchdog spawned AFTER a stop→start cycle saw the
-        # stop flag at birth and exited instantly — crash protection was
-        # silently gone for the whole session. Unique name per start + an
-        # explicit reset both prevent it.
-        self._start_count = getattr(self, "_start_count", 0) + 1
-        self.event_name = f"HookIP_Stop_{pid}_{port}_{self._start_count}"
-        self.beat_name = f"HookIP_Beat_{pid}_{port}_{self._start_count}"
-        self._event = _k32.CreateEventW(None, True, False, self.event_name)
-        if self._event:
-            _k32.ResetEvent(self._event)
-        # ONE auto-reset beat event per child: a SetEvent wakes exactly one
-        # waiter, so with a shared event one twin could starve. Child i
-        # waits on "<beat_name>_<i>"; _beat_loop signals both every tick.
-        # self.beat_name stays the prefix (diagnostics name it in logs).
-        self._beat = []
-        beat_names = []
-        for i in range(2):
-            name = f"{self.beat_name}_{i}"
-            h = _k32.CreateEventW(None, False, False, name)   # auto-reset
-            if h:
-                self._beat.append(h)
-                beat_names.append(name)
-        base_args, flags, env = self._child_base_args()
-        # flags = CREATE_NO_WINDOW
-        # TWO children: killing one (Task Manager end-task on the wrong
-        # HookIP.exe row, AV heuristic) must not leave the proxy unwatched
-        procs = []
-        for i in range(2):
-            extra = [beat_names[i]] if i < len(beat_names) else []
-            procs.append(self._spawn(base_args + extra, flags, env))
-        self._procs = procs
-        self._beat_stop = threading.Event()
-        self._beat_thread = threading.Thread(target=self._beat_loop, daemon=True,
-                                             name="hookip-beat")
-        self._beat_thread.start()
-        # a watchdog that died at birth (broken cwd / python) used to leave
-        # crash protection silently OFF for the whole session — verify it
-        # actually survived startup, and respawn once before giving up.
-        # OFF THE CALLER'S THREAD: this slept 0.4 s inline, and
-        # _refresh_dashboard calls start() on the UI thread — a dead
-        # watchdog froze the window ~2 s per re-arm.
-        # per-child full command lines (child i waits on its own beat
-        # event, so a respawned child must get THAT child's name back)
-        child_args = [base_args + ([beat_names[i]] if i < len(beat_names) else [])
-                      for i in range(2)]
-
-        def _verify(all_args, spawn_flags, spawn_env, snapshot):
-            time.sleep(0.4)
-            if self._procs is not snapshot:
-                return          # stop() ran meanwhile — do not respawn
-            fresh = [p if (p is not None and p.poll() is None)
-                     else self._spawn(all_args[i], spawn_flags, spawn_env)
-                     for i, p in enumerate(snapshot)]
+        with self._lock:
+            snapshot = list(getattr(self, "_procs", None) or [])
+            beat = getattr(self, "_beat", None) or []
+            beat_stop = getattr(self, "_beat_stop", None)
+            if (len(snapshot) != 2 or len(beat) != 2 or beat_stop is None
+                    or beat_stop.is_set() or not self.event_name):
+                return 0
+            alive = [p is not None and p.poll() is None for p in snapshot]
+            if all(alive) or not any(alive):
+                return 0
+            base_args, flags, env = self._child_base_args()
+            fresh = []
+            respawned = 0
+            for i, (p, is_alive) in enumerate(zip(snapshot, alive)):
+                if is_alive:
+                    fresh.append(p)
+                else:
+                    new_p = self._spawn(
+                        base_args + [f"{self.beat_name}_{i}"], flags, env)
+                    fresh.append(new_p)
+                    if new_p is not None:
+                        # a FAILED spawn is not a respawn: counting it made the
+                        # app log 'crash protection kept' with both twins dead
+                        respawned += 1
             if self._procs is snapshot:
                 self._procs = fresh
                 self._proc = next((p for p in fresh if p is not None), None)
-        threading.Thread(target=_verify, args=(child_args, flags, env, procs),
-                         daemon=True).start()
+            return respawned
+
+    def start(self, port):
+        with self._lock:
+            self.stop()
+            pid = os.getpid()
+            # BUGFIX: the stop-event is manual-reset and a clean stop() SIGNALS
+            # it. CreateEventW on the same name returned that still-signaled
+            # event, so every watchdog spawned AFTER a stop→start cycle saw the
+            # stop flag at birth and exited instantly — crash protection was
+            # silently gone for the whole session. Unique name per start + an
+            # explicit reset both prevent it.
+            self._start_count = getattr(self, "_start_count", 0) + 1
+            self.event_name = f"HookIP_Stop_{pid}_{port}_{self._start_count}"
+            self.beat_name = f"HookIP_Beat_{pid}_{port}_{self._start_count}"
+            self._on_handles_closed.clear()
+            self._event = _k32.CreateEventW(None, True, False, self.event_name)
+            if self._event:
+                _k32.ResetEvent(self._event)
+            # ONE auto-reset beat event per child: a SetEvent wakes exactly one
+            # waiter, so with a shared event one twin could starve. Child i
+            # waits on "<beat_name>_<i>"; _beat_loop signals both every tick.
+            # self.beat_name stays the prefix (diagnostics name it in logs).
+            self._beat = []
+            beat_names = []
+            for i in range(2):
+                name = f"{self.beat_name}_{i}"
+                h = _k32.CreateEventW(None, False, False, name)   # auto-reset
+                if h:
+                    self._beat.append(h)
+                    beat_names.append(name)
+            base_args, flags, env = self._child_base_args()
+            # flags = CREATE_NO_WINDOW
+            # TWO children: killing one (Task Manager end-task on the wrong
+            # HookIP.exe row, AV heuristic) must not leave the proxy unwatched
+            procs = []
+            for i in range(2):
+                extra = [beat_names[i]] if i < len(beat_names) else []
+                procs.append(self._spawn(base_args + extra, flags, env))
+            self._procs = procs
+            self._beat_stop = threading.Event()
+            self._beat_thread = threading.Thread(target=self._beat_loop, daemon=True,
+                                                 name="hookip-beat")
+            self._beat_thread.start()
+            # a watchdog that died at birth (broken cwd / python) used to leave
+            # crash protection silently OFF for the whole session — verify it
+            # actually survived startup, and respawn once before giving up.
+            # OFF THE CALLER'S THREAD: this slept 0.4 s inline, and
+            # _refresh_dashboard calls start() on the UI thread — a dead
+            # watchdog froze the window ~2 s per re-arm.
+            # per-child full command lines (child i waits on its own beat
+            # event, so a respawned child must get THAT child's name back)
+            child_args = [base_args + ([beat_names[i]] if i < len(beat_names) else [])
+                          for i in range(2)]
+
+            def _verify(all_args, spawn_flags, spawn_env, snapshot):
+                time.sleep(0.4)
+                if self._procs is not snapshot:
+                    return          # stop() ran meanwhile — do not respawn
+                fresh = [p if (p is not None and p.poll() is None)
+                         else self._spawn(all_args[i], spawn_flags, spawn_env)
+                         for i, p in enumerate(snapshot)]
+                if self._procs is snapshot:
+                    self._procs = fresh
+                    self._proc = next((p for p in fresh if p is not None), None)
+            threading.Thread(target=_verify, args=(child_args, flags, env, procs),
+                             daemon=True).start()
 
     def stop(self):
-        beat_stop = getattr(self, "_beat_stop", None)
-        if beat_stop:
-            beat_stop.set()
-        t = getattr(self, "_beat_thread", None)
-        if t is not None and t.is_alive():
-            t.join(1.0)          # stop beating before closing the beat handle
-        procs = list(getattr(self, "_procs", None) or [])
-        if not procs and getattr(self, "_proc", None):
-            procs = [self._proc]
-        if self._event:
-            event = self._event
-            _k32.SetEvent(self._event)
-            self._event = None
-            # the onefile children react to the event instantly (~0.01 s) —
-            # the wait-for-exit + terminate fallback runs on a WORKER: the
-            # old inline 1.5 s poll blocked the UI thread on every Stop
-            # (the children exit on the event by themselves; terminate()
-            # only catches a child that ignored it)
-            def _reap():
-                deadline = time.time() + 1.5
-                while time.time() < deadline:
-                    if all(p is None or p.poll() is not None for p in procs):
-                        break
-                    time.sleep(0.05)
-                _k32.CloseHandle(event)   # one handle per start cycle
-                for p in procs:
-                    if p and p.poll() is None:
-                        try:
-                            p.terminate()
-                        except OSError:
-                            pass
-            threading.Thread(target=_reap, daemon=True).start()
-        self._procs = []
-        self._proc = None
-        for h in getattr(self, "_beat", None) or []:
-            _k32.CloseHandle(h)
-        self._beat = []
+        reaps_left = 0
+        wd = self
+
+        def on_closed(cycle_flag=None):
+            wd._notify_handles_closed(cycle_flag)
+        reap_lock = threading.Lock()
+
+        def _done(flag):
+            # the stop-event and the beat handles are closed by DIFFERENT
+            # workers; "all handles gone" is reported by whichever
+            # finishes second (never from inside the lock). The flag is
+            # THIS cycle's object (a later start/stop swapped in its own).
+            nonlocal reaps_left
+            with reap_lock:
+                reaps_left -= 1
+                last = reaps_left <= 0
+            if last:
+                on_closed(flag)
+        with self._lock:
+            # a new stop/start cycle opens new named handles: the "all
+            # closed" latch starts over until THIS cycle's reapers finish.
+            # The flag object itself is SWAPPED for a fresh one (never a
+            # clear on a shared object): a straggler worker from an
+            # EARLIER cycle setting the old flag would otherwise flip this
+            # cycle's latch between clear() and the closes below. The
+            # reapers capture the Event they belong to and set only it, so
+            # wait_handles_closed() blocks until the CURRENT cycle's
+            # handles are really closed.
+            cycle_flag = threading.Event()
+            self._on_handles_closed = cycle_flag
+            beat_stop = getattr(self, "_beat_stop", None)
+            if beat_stop:
+                beat_stop.set()
+            t = getattr(self, "_beat_thread", None)
+            if t is not None and t.is_alive():
+                t.join(1.0)          # stop beating before closing the beat handle
+            procs = list(getattr(self, "_procs", None) or [])
+            if not procs and getattr(self, "_proc", None):
+                procs = [self._proc]
+            reaped_event = None
+            needs_worker = bool(self._event) or any(
+                p is not None and getattr(p, "poll", lambda: None)() is None
+                for p in procs)
+            if self._event:
+                event = self._event
+                _k32.SetEvent(self._event)
+                self._event = None
+                reaped_event = event
+            if needs_worker:
+                reaps_left += 1
+                # the onefile children react to the event instantly (~0.01 s) —
+                # the wait-for-exit + terminate fallback runs on a WORKER: the
+                # old inline 1.5 s poll blocked the UI thread on every Stop
+                # (the children exit on the event by themselves; terminate()
+                # only catches a child that ignored it)
+                def _reap(ev=reaped_event, procs=tuple(procs),
+                          flag=cycle_flag):
+                    try:
+                        deadline = time.time() + 1.5
+                        while time.time() < deadline:
+                            if all(p is None or p.poll() is not None
+                                   for p in procs):
+                                break
+                            time.sleep(0.05)
+                        if ev is not None:
+                            _close_quietly(ev)
+                        for p in procs:
+                            if p and p.poll() is None:
+                                try:
+                                    p.terminate()
+                                except OSError:
+                                    pass
+                        for p in procs:
+                            if p is None:
+                                continue
+                            try:
+                                if hasattr(p, "wait") and callable(p.wait):
+                                    p.wait(timeout=0.5)
+                            except (OSError, subprocess.SubprocessError):
+                                pass
+                            try:
+                                if hasattr(p, "close") and callable(p.close):
+                                    p.close()
+                            except (OSError, ValueError):
+                                pass
+                    finally:
+                        _done(flag)
+                threading.Thread(target=_reap, daemon=True).start()
+            self._procs = []
+            self._proc = None
+            # The beat handles are handed to a RETIRER instead of closed
+            # inline: the beat thread can be past its join timeout (or a
+            # join from the beat thread itself fails) and still be about to
+            # SetEvent() the list it copied — closing the handle under it
+            # was a use-after-close (recycled-handle signal). The retirer
+            # joins the thread in the background (bounded) and closes the
+            # handles only after it is really gone; the parked list is
+            # never cleared, so two stop() calls cannot close one handle
+            # twice.
+            retired_beat = list(getattr(self, "_beat", None) or [])
+            self._beat = []
+            if retired_beat:
+                reaps_left += 1
+
+                def _retire(beat=tuple(retired_beat), thread=t,
+                            flag=cycle_flag):
+                    try:
+                        if (thread is not None and hasattr(thread, "join")
+                                and thread.is_alive()
+                                and thread is not threading.current_thread()):
+                            try:
+                                thread.join(2.0)
+                            except RuntimeError:
+                                pass
+                        for _h in beat:
+                            _close_quietly(_h)
+                    finally:
+                        _done(flag)
+                threading.Thread(target=_retire, daemon=True,
+                                 name="hookip-beat-reap").start()
+        if reaped_event is None and reaps_left <= 0:
+            # no stop-event was open: the handles are closed right now, so
+            # a caller that must not leave the names behind can go on
+            on_closed(cycle_flag)
 
     def alive(self):
         return any(p is not None and p.poll() is None

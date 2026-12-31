@@ -12,6 +12,13 @@ __pycache__/
 # and cargo re-creates it on every build. Without this entry a `git add -A`
 # during a publish would commit it.
 native/hookip_native/target/
+# The pure-logic Rust core crate (native/hookip_core) has the same target/
+# tree; without this entry `git add -A` would commit its object files,
+# incremental cache and debug DLLs.
+native/hookip_core/target/
+# A cargo run from inside the crate directory once nested a second copy of
+# the crate tree (native/hookip_core/native/...) with its own target/.
+native/hookip_core/native/
 # Stray MSVC objects: an ad-hoc `cl` run in the repo root leaves
 # hookip_native.obj beside the sources (build_native.bat writes to
 # native/build/, so a root-level .obj is always a leftover).
@@ -24,6 +31,10 @@ native/hookip_native/target/
 /HookIPNative.dll
 /HookIPNative.lib
 /HookIPNative.exp
+# the Rust core DLL has the same stray-copy hazard at the repo root
+/HookIPCore.dll
+/HookIPCore.lib
+/HookIPCore.exp
 
 # ---- local tooling caches (kept OUT of the repo) ---------------------------
 .mypy_cache/

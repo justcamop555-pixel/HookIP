@@ -363,12 +363,17 @@ try:
         d1 = cfgmod._detect_app_dir()
     _san = cfgmod.Config._sanitize({
         "excluded": ["ok.com", 'bad";x', "bad \\ y", "semi;colon",
-                     "a b", "", "ok.com"],
+                     "a b", "", "ok.com", "quote'.com", "ctl\x01.com"],
         "pac_token": "bad token/../x",
         "upstream_proxy": "proxy.example:8080\r\nX: y",
     })
     check("config: hostile exclusion entries are rejected",
           _san["excluded"] == ["ok.com"], str(_san["excluded"]))
+    _sm_san = Config({"strat_memory": {
+        "": "smart", "x" * 1000: "smart", "bad key": "smart",
+        "bad\x01.host": "smart", "good.host": "smart"}}).strat_memory
+    check("config: empty/oversized/control strat_memory keys are dropped",
+          list(_sm_san) == ["good.host"], str(_sm_san))
     check("config: an invalid PAC token is cleared for regeneration",
           _san["pac_token"] == "", _san["pac_token"])
     check("config: CR/LF in upstream proxy is cleared",

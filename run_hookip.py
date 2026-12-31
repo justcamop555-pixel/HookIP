@@ -9,6 +9,45 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# Kept open for the whole process life: an exclusive lock inside this
+# process's PyInstaller onefile extraction directory. The stale-extraction
+# sweeper in another launch uses it to tell a live _MEI dir (main app or a
+# watchdog child) from a killed one, without deleting files under a
+# running app. The OS releases the lock on exit/crash; only the tiny file
+# stays and is then safe to remove.
+_MEI_LOCK = None
+
+
+def _hold_mei_lock(meipass=None):
+    """Lock this frozen process's extraction dir; return the open file or
+    None (source runs and failures are a no-op, never fatal)."""
+    global _MEI_LOCK
+    if _MEI_LOCK is not None:
+        return _MEI_LOCK
+    if os.name != "nt":
+        return None
+    root = meipass if meipass is not None else getattr(sys, "_MEIPASS", None)
+    if not root or not os.path.isdir(root):
+        return None
+    fh = None
+    try:
+        path = os.path.join(root, ".hookip_mei_lock")
+        fh = open(path, "wb")
+        fh.write(b"x")
+        fh.flush()
+        fh.seek(0)
+        import msvcrt
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    except Exception:      # noqa: BLE001 - a cleanup aid must never block start
+        try:
+            if fh is not None:
+                fh.close()
+        except Exception:
+            pass
+        return None
+    _MEI_LOCK = fh
+    return fh
+
 
 def _say(text):
     """Best-effort console line for --native-check's verdict.
@@ -34,17 +73,28 @@ def _say(text):
 
 
 def main():
+    _hold_mei_lock()
     if "--native-check" in sys.argv:
         # Also exercised by the packaged build: proves the x64 release
-        # actually extracted and loaded HookIPNative.dll, not just bundled it.
-        # A bare exit code cannot be told apart from "did nothing" (a
-        # build that silently ignores the switch also exits 0), so the
-        # verdict is printed: the release check reads this line.
+        # actually extracted and loaded HookIPNative.dll AND the Rust core
+        # HookIPCore.dll, not just bundled them. A bare exit code cannot be
+        # told apart from "did nothing" (a build that silently ignores the
+        # switch also exits 0), so the verdict is printed: the release check
+        # reads this line. The exit code still follows the parser helper;
+        # the core is reported beside it because a missing core DLL silently
+        # falls back to Python.
         try:
-            from hookip import native
+            from hookip import native, rustcore
             ok = native.available()
+            if rustcore.available():
+                core_txt = "core rust"
+            else:
+                _cerr = str(rustcore.load_error() or "unknown")
+                core_txt = "core unavailable: " + _cerr.replace(
+                    "\r", " ").replace("\n", " ")[:80]
             _say("native-check: " + ("ok" if ok else "unavailable")
-                 + f" ({native.selfcheck().get('state', '?')}"
+                 + f" ({native.selfcheck().get('state', '?')}; "
+                 + core_txt
                  + (f"; {native.refused_reason()}" if not ok else "") + ")")
             return 0 if ok else 1
         except Exception as exc:      # noqa: BLE001 - the exit code reports it

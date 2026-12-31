@@ -233,7 +233,16 @@ def _private_dir(store, prefix):
 
 
 def _key_dir():
-    """The private Temp dir for the data-guard key, made on first use."""
+    """The private Temp dir for the data-guard key, made on first use.
+
+    A battery run passes HOOKIP_TEST_KEY_DIR so every suite and every
+    child process it spawns shares ONE keystore beside the same registry
+    key. With a per-process dir the parent's registry half survived while
+    the child had no keystore: a mismatched split pair (and, after the
+    safe no-rotation loader fix, a degraded legacy session)."""
+    shared = os_u.environ.get("HOOKIP_TEST_KEY_DIR", "")
+    if shared and os_u.path.isdir(shared):
+        return shared
     return _private_dir(_hookip_key_dir, "hookip_suite_keys_")
 
 
@@ -325,6 +334,8 @@ SUITES = [
     "test_tlsfrag.py",
     "test_fuzz.py",        # deterministic fuzz over untrusted parsers (pure)
     "test_native.py",      # C++ parser bridge + C++ test exe parity
+    "test_native_parity.py",  # Rust unit tests + DIRECT C++ vs Rust parity
+                              # over every export (the combined check)
     "test_native_fallback.py",  # the helper/Python COMBINATION: every
                                 # decline path stays lossless and reported
     "test_native_shader.py",  # C++-only frame shader: the PRE-REDRAW shade
@@ -336,6 +347,21 @@ SUITES = [
     "test_native_spark.py",  # the throughput graph's native PRE-REDRAW +
                              # REDRAW: frame parity with the Python fallback,
                              # refusals, and the _draw_spark wiring
+    "test_native_resize.py",  # the smooth-resize preview: Win32 subclass +
+                             # Direct2D pre-redraw + DirectWrite size badge,
+                             # the ABI, the refusal contract and the app wiring
+    "test_rust_core.py",   # Rust core ports (directlist/asciiart/hotpath/
+                           # netif): Rust/Python parity, active wrapper use,
+                           # clean fallback, exports and build contract
+    "test_rust_stage3.py",  # stage-3 Rust helpers (proxy/firewall/diag
+                            # policy): parity, served proof, fallback and
+                            # the optional 27-export group contract
+    "test_release_guards.py",  # live update checker (no fabricated assets,
+                               # tag/version guard) + fail-closed PE download
+                               # guards for FileVersion and architecture
+    "test_update_native.py",  # Rust update engine: version/rule/release
+                              # parity, native worker dispatch, WinInet error
+                              # mapping, generation guard, Python fallbacks
     "test_dataguard.py",
     "test_dacls.py",       # the ACE reader vs the real ACL struct, and
                            # that a repair really makes files openable
@@ -371,6 +397,8 @@ SUITES = [
     #                            may stop it (games disconnected on return)
     "test_winproxy.py",
     "test_app_logic.py",
+    "test_aero_theme.py",  # Aero palette contrast, generated logos/button
+                           # faces and real Tk skinning
     "test_faq.py",         # FAQ.txt reader + the FAQ tab (search, missing file)
     "test_notify.py",      # deterministic toast checker (no real PowerShell)
     "test_tooltip_geometry.py",  # a tip stays inside the DESKTOP,
@@ -389,12 +417,21 @@ SUITES = [
     "test_vpn.py",
     "test_doh.py",
     "test_proxy.py",       # real sockets (~25 s)
+    "test_running_truth.py",  # running-proxy truth audit: synchronous
+                              # CONNECT ack, target parsing, restricted PAC/
+                              # bypass/NO_PROXY parity, machine-policy pill,
+                              # network-change detection source, zero-length
+                              # SNI, DoH CONNECT status parsing
     "test_portfree.py",    # the ONE port probe: agreements, reserved
                            # ranges, deterministic "Find free", the
                            # identity probe's latency bound (real sockets)
     "test_watchdog.py",    # real child processes (~14 s)
     "test_end_task_restore.py",  # 'End task' always gives the internet
                                  # back (startup + watchdog + tray paths)
+    "test_restore_internet.py",  # Restore internet false positives: a
+                                 # disarmed HookIP leftover restores the
+                                 # backup, undecodable backup goes DIRECT,
+                                 # the direct probe never cries captive portal
     "test_log_live.py",     # the Activity log really fills while RUNNING
     "test_reachability.py",  # read-but-never-written bugs: the overlay's
                              # stage line, the pinned-name queue, api_report
@@ -428,6 +465,10 @@ SUITES = [
                               # Tk 9's renumbered wheel buttons, the canvas
                               # step that stuck, the deaf dashboard hint and
                               # one notch stepping a page twice
+    "test_touchpad_scroll.py",  # "scrollbar up/down and left/right is not
+                                # work for laptop than PC": Tk 9's
+                                # <TouchpadScroll> event, the class-binding
+                                # takeover, Treeview rows, bar single-step
     "test_always_online.py",  # "it all needs always online": the offline false
                               # positive, a transient 4xx muting the session,
                               # the proxy-free retry, the status-bar link and
@@ -534,8 +575,13 @@ def _summary_integrity(output, summary, counted=None):
     lines = str(output or "").splitlines()
     drop = _ps_native_stderr_lines(lines)
     counted_lines = [ln for i, ln in enumerate(lines) if i not in drop]
-    n_pass = sum(1 for ln in counted_lines if ln.startswith("PASS "))
-    n_fail = sum(1 for ln in counted_lines if ln.startswith("FAIL "))
+    # LEADING SPACE IS STILL A RESULT LINE: test_english.py and
+    # test_sleep_truth.py print "  PASS ..." (indented), so the old
+    # startswith("PASS ") saw ZERO lines for them - their summary was never
+    # compared against anything and an indented FAIL line would have been
+    # invisible to this guard.
+    n_pass = sum(1 for ln in counted_lines if ln.lstrip().startswith("PASS "))
+    n_fail = sum(1 for ln in counted_lines if ln.lstrip().startswith("FAIL "))
     passed, wanted = _nums(summary)
     stated = None
     for ln in lines:
@@ -559,10 +605,19 @@ def _summary_integrity(output, summary, counted=None):
         if n_fail:
             return False, (f"the suite printed {n_fail} FAIL line(s) but "
                            f"summarized {passed}/{wanted} - suite bug")
-        if passed and n_pass and n_pass != passed:
+        if passed and not n_pass:
+            # A stated count is not a licence to print NO result lines: a
+            # suite that summarizes "N/N passed" with zero PASS lines
+            # proved nothing on this run.
+            return False, (f"the suite summarized {passed}/{wanted} but "
+                           f"printed no PASS line - suite bug")
+        if passed and n_pass != passed:
             return False, (f"the suite printed {n_pass} PASS line(s) but "
                            f"summarized {passed}/{wanted} - suite bug")
         return True, ""
+    if passed and not n_pass and not n_fail:
+        return False, (f"the suite summarized {passed}/{wanted} but printed "
+                       f"no PASS line - suite bug")
     if not (n_pass or n_fail):
         return True, ""
     if n_pass == passed and n_fail == (counted - passed):
@@ -759,6 +814,31 @@ def main(argv=None):
         print("NOTE: a live HookIP session is running — registry "
               "changes during the battery are treated as the "
               "session's own activity, not suite leaks.")
+    # ONE shared keystore dir for this battery run (inherited by every suite
+    # and child process), plus a fresh HKCU test key so a previous run's
+    # registry half can never be paired with a new run's missing keystore.
+    key_dir = ""
+    try:
+        _base = os.environ.get("TEMP") or os.environ.get("TMP") or ""
+        if _base and os.path.isdir(_base):
+            key_dir = os.path.join(
+                _base, "hookip_run_keys_%d_%s" % (os.getpid(),
+                                                  os.urandom(4).hex()))
+            os.makedirs(key_dir, exist_ok=False)
+    except OSError:
+        key_dir = ""
+    try:
+        if os.name == "nt":
+            import winreg as _wr_run
+            for _ in range(3):
+                try:
+                    _wr_run.DeleteKey(
+                        _wr_run.HKEY_CURRENT_USER,
+                        r"Software\HookIPTest\SuiteBackstop")
+                except OSError:
+                    break
+    except Exception:      # noqa: BLE001 - isolation is best effort
+        pass
     failed = False
     for suite in picked:
         path = os.path.join(HERE, suite)
@@ -779,6 +859,8 @@ def main(argv=None):
             # Internet Settings; only the canary noticed. The app turns
             # apply/restore into a dry run while this is set.
             _env["HOOKIP_TEST_SUITE"] = "1"
+            if key_dir:
+                _env["HOOKIP_TEST_KEY_DIR"] = key_dir
             # NO BYTECODE, ALWAYS. A suite imports hookip/ while something
             # else may still be writing it; Python's .pyc key is
             # (mtime, size), so a re-write inside the same second at the
@@ -886,9 +968,16 @@ def main(argv=None):
                          if ln.startswith("SKIP"))
         results.append((suite, summary, dt, ok, skip_lines))
         if not ok:
-            fail_detail[suite] = [
-                ln for ln in ((proc.stdout or "") if proc else "").splitlines()
-                if ln.startswith("FAIL ")][:20]
+            _fl = [ln for ln in ((proc.stdout or "") if proc else "").splitlines()
+                   if ln.startswith("FAIL ")][:20]
+            if not _fl and proc is not None:
+                # A native-linked suite (test_native.py) prints its FAILs
+                # from C++ on stderr: record them too, or the run record's
+                # `failures` entry is an empty list and the reader learns
+                # only WHICH suite broke, never which check.
+                _fl = [ln for ln in (proc.stderr or "").splitlines()
+                       if "FAIL" in ln][:20]
+            fail_detail[suite] = _fl
         # READ THE STATE BEFORE RESTORING IT, or the canary below could
         # never see a leak: it compares its own re-read against the
         # snapshot, and an unconditional restore runs BEFORE that read.
@@ -975,8 +1064,16 @@ def main(argv=None):
                     for ln in fails[:15]:
                         print("    " + ln)
                     if proc.stderr and len(fails) == 0:
-                        print("    stderr: "
-                              + (proc.stderr.strip().splitlines()[-1]))
+                        # a native-linked suite prints its failures on
+                        # stderr (test_native.py's C++ exe): show them, not
+                        # just the last line, so a -q run names the check.
+                        _sf = [ln for ln in proc.stderr.splitlines()
+                               if "FAIL" in ln][:15]
+                        for ln in _sf:
+                            print("    " + ln.strip())
+                        if not _sf:
+                            print("    stderr: "
+                                  + (proc.stderr.strip().splitlines()[-1]))
         failed = failed or not ok
 
     totals = [_nums(s) for _, s, _, _, _ in results]
@@ -1040,6 +1137,21 @@ def main(argv=None):
                           "write in the suites above.")
                 except OSError:
                     pass
+    # Drop the run's shared key store and its throwaway HKCU test key so the
+    # next battery run starts from a proven clean pair.
+    if key_dir:
+        try:
+            import shutil as _shutil_keys
+            _shutil_keys.rmtree(key_dir, ignore_errors=True)
+        except Exception:      # noqa: BLE001
+            pass
+    try:
+        if os.name == "nt":
+            import winreg as _wr_end
+            _wr_end.DeleteKey(_wr_end.HKEY_CURRENT_USER,
+                              r"Software\HookIPTest\SuiteBackstop")
+    except Exception:      # noqa: BLE001
+        pass
     total_skipped = sum(r[4] for r in results)
     # THE RUN RECORD: one JSON file per run under the app data folder, so
     # the per-suite verdicts, counts and times survive the scrollback.

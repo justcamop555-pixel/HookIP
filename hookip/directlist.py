@@ -20,7 +20,7 @@ ALWAYS_DIRECT_SUFFIXES = (
 )
 
 
-def _host(host):
+def _host_py(host):
     """Comparable host: lowercase, no scheme/path, no trailing dot, no
     :port, no IPv6 brackets. CONNECT targets and PAC hosts arrive in the
     host shapes; an absolute URL is tolerated so a future caller cannot
@@ -40,13 +40,38 @@ def _host(host):
     return s.strip(".")
 
 
-def matches(host):
-    """True when `host` is a built-in always-DIRECT host or subdomain."""
-    h = _host(host)
+def _host(host):
+    """Normalized host, served by Rust when available, else Python."""
+    try:
+        from . import rustcore
+        if rustcore.available():
+            got = rustcore.direct_host(str(host or ""))
+            if got is not None:
+                return got
+    except Exception:      # noqa: BLE001 - Rust core is optional
+        pass
+    return _host_py(host)
+
+
+def _matches_py(host):
+    h = _host_py(host)
     if not h:
         return False
     return any(h == suffix or h.endswith("." + suffix)
                for suffix in ALWAYS_DIRECT_SUFFIXES)
+
+
+def matches(host):
+    """True when `host` is a built-in always-DIRECT host or subdomain."""
+    try:
+        from . import rustcore
+        if rustcore.available():
+            got = rustcore.direct_matches(str(host or ""))
+            if got is not None:
+                return got
+    except Exception:      # noqa: BLE001 - Rust core is optional
+        pass
+    return _matches_py(host)
 
 
 def patterns():
@@ -54,10 +79,23 @@ def patterns():
     return list(ALWAYS_DIRECT_SUFFIXES)
 
 
-def pac_rules():
-    """FindProxyForURL rules for the built-in direct hosts. Exact host
-    AND subdomains, matching matches() on the tunnel side."""
+def _pac_rules_py():
     out = []
     for suffix in ALWAYS_DIRECT_SUFFIXES:
         out.append(f"(host == '{suffix}' || shExpMatch(host, '*.{suffix}'))")
     return out
+
+
+def pac_rules():
+    """FindProxyForURL rules for the built-in direct hosts. Exact host
+    AND subdomains, matching matches() on the tunnel side."""
+    try:
+        from . import rustcore
+        if rustcore.available():
+            got = rustcore.direct_pac_rules()
+            if (isinstance(got, list)
+                    and len(got) == len(ALWAYS_DIRECT_SUFFIXES)):
+                return got
+    except Exception:      # noqa: BLE001 - Rust core is optional
+        pass
+    return _pac_rules_py()

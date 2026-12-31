@@ -9,11 +9,14 @@ TYPE_PTR = 12
 
 
 def encode_query(name, qtype=TYPE_A, randomize_case=False):
-    # a trailing dot is a legal FQDN form (CONNECT 'Host: example.com.')
+    # ONE trailing dot is a legal FQDN form (CONNECT 'Host: example.com.')
     # and must be stripped BEFORE encoding — the ASCII path would else
     # emit an empty label before the terminator and every resolver
-    # would answer FormErr/ignore
-    name = name.rstrip(".")
+    # would answer FormErr/ignore. More than one trailing dot is a name
+    # with an empty label and must be rejected below, not silently
+    # normalised.
+    if name.endswith("."):
+        name = name[:-1]
     # strict validation BEFORE encoding: a malformed name (empty, empty
     # label, oversized label/name) used to encode into a garbage wire
     # query that every resolver rejects; the proxy already reports
@@ -57,14 +60,27 @@ def encode_query(name, qtype=TYPE_A, randomize_case=False):
     return header + labels + struct.pack(">HH", qtype, 1)
 
 
+def _is_truncated_py(data):
+    return len(data) >= 3 and bool(data[2] & 0x02)
+
+
 def is_truncated(data):
     """True when the TC bit is set: the answer was CUT at the transport.
 
     A truncated answer section still parses (whatever records fit), so
     accepting it means silently using a PARTIAL address list - and over
     plaintext UDP a spoofed TC is a cheap way to shove the resolver onto a
-    weaker channel. Callers retry over TCP or the next server instead."""
-    return len(data) >= 3 and bool(data[2] & 0x02)
+    weaker channel. Callers retry over TCP or the next server instead.
+    Rust serves it when available; the Python rule stays as the fallback."""
+    try:
+        from . import rustcore
+        if rustcore.available():
+            got = rustcore.dnsmsg_is_truncated(data)
+            if got is not None:
+                return got
+    except Exception:      # noqa: BLE001 - Rust core is optional
+        pass
+    return _is_truncated_py(data)
 
 
 def _question(data, off=12):
@@ -76,14 +92,7 @@ def _question(data, off=12):
     return name, qtype, qclass, off + 4
 
 
-def response_matches_query(body, query, case_sensitive=False):
-    """True when a DNS response echoes the query ID/flags/question.
-
-    DoH is already TLS-authenticated, but this rejects a resolver or
-    middlebox that swaps in another name answer (cache poisoning), a stale
-    response, or a question-less message. Names are compared
-    case-insensitively and trailing dots are ignored.
-    """
+def _response_matches_query_py(body, query, case_sensitive=False):
     if len(query) < 12 or len(body) < 12:
         return False
     if body[:2] != query[:2]:
@@ -112,12 +121,36 @@ def response_matches_query(body, query, case_sensitive=False):
     return names_match and qt == rt and qc == rc
 
 
-def _read_name(data, off):
+def response_matches_query(body, query, case_sensitive=False):
+    """True when a DNS response echoes the query ID/flags/question.
+
+    DoH is already TLS-authenticated, but this rejects a resolver or
+    middlebox that swaps in another name answer (cache poisoning), a stale
+    response, or a question-less message. Names are compared
+    case-insensitively and trailing dots are ignored.
+    Rust serves it when available; the Python rule stays as the fallback."""
+    try:
+        from . import rustcore
+        if rustcore.available():
+            got = rustcore.dnsmsg_response_matches(body, query,
+                                                   case_sensitive)
+            if got is not None:
+                return got
+    except Exception:      # noqa: BLE001 - Rust core is optional
+        pass
+    return _response_matches_query_py(body, query, case_sensitive)
+
+
+def _read_name(data, off, limit=None):
     parts = []
     seen = set()
     end = None            # position just after the name in the original stream
+    # `limit` bounds bytes consumed BEFORE a compression pointer jumps. A
+    # CNAME/PTR RDATA slice must terminate inside its own rdlength; without
+    # this the reader ran into the next record's header as if it were a name.
+    bound = len(data) if limit is None else min(len(data), limit)
     while True:
-        if off >= len(data):
+        if off < 0 or off >= bound:
             raise ValueError("truncated name")
         length = data[off]
         if length == 0:
@@ -125,7 +158,7 @@ def _read_name(data, off):
                 end = off + 1
             break
         if length & 0xC0 == 0xC0:
-            if off + 1 >= len(data):
+            if off + 1 >= bound:
                 raise ValueError("truncated pointer")
             ptr = ((length & 0x3F) << 8) | data[off + 1]
             if end is None:
@@ -134,10 +167,27 @@ def _read_name(data, off):
                 raise ValueError("pointer loop")
             seen.add(ptr)
             off = ptr
+            bound = len(data)     # after the jump the whole message is readable
         else:
-            parts.append(data[off + 1: off + 1 + length].decode("ascii", "replace"))
-            off += 1 + length
+            stop = off + 1 + length
+            if stop > bound:
+                raise ValueError("truncated name")
+            # bytes(...) keeps memoryview inputs working in the Python
+            # fallback exactly like the Rust path (memoryview slices have
+            # no .decode method).
+            parts.append(bytes(data[off + 1: stop])
+                         .decode("ascii", "replace"))
+            off = stop
     return ".".join(p for p in parts if p), end
+
+
+def _parse_response_py(data, qname=None):
+    try:
+        return _parse_response_inner(data, qname)
+    except ValueError:
+        raise
+    except (IndexError, struct.error):
+        raise ValueError("malformed DNS message")
 
 
 def parse_response(data, qname=None):
@@ -152,13 +202,22 @@ def parse_response(data, qname=None):
     otherwise accepted.
     Malformed/truncated input raises ValueError — never IndexError/
     struct.error (a hostile or corrupt answer must not crash a resolver
-    thread)."""
-    try:
-        return _parse_response_inner(data, qname)
-    except ValueError:
-        raise
-    except (IndexError, struct.error):
-        raise ValueError("malformed DNS message")
+    thread). Rust serves the ASCII-name path when available; the Python
+    implementation stays as the permanent fallback (including IDNA qnames)."""
+    if qname is None or isinstance(qname, str):
+        try:
+            from . import rustcore
+            if rustcore.available():
+                got = rustcore.dnsmsg_parse_response(data, qname)
+                if got is not None:
+                    if got[0] == "error":
+                        raise ValueError(str(got[1]))
+                    return got[1], got[2]
+        except ValueError:
+            raise
+        except Exception:      # noqa: BLE001 - Rust core is optional
+            pass
+    return _parse_response_py(data, qname)
 
 
 def idna_label(label):
@@ -230,7 +289,10 @@ def _parse_response_inner(data, qname=None):
             groups = [rdata[i:i + 2].hex() for i in range(0, 16, 2)]
             raw.append((name, rtype, ttl, _compact_v6(groups)))
         elif rtype == 5:  # CNAME — parse so callers can follow if needed
-            cname, _ = _read_name(data, off - rdlen)
+            rstart = off - rdlen
+            cname, name_end = _read_name(data, rstart, limit=off)
+            if name_end != off:
+                raise ValueError("malformed record data")
             raw.append((name, rtype, ttl, cname))
         elif rtype == TYPE_PTR and rdlen:
             # PTR — used by the DNS self-name probe (doh.self_name_probe:
@@ -238,7 +300,10 @@ def _parse_response_inner(data, qname=None):
             # block page?). Without this the answer parsed to nothing and
             # an OpenDNS endpoint answered "no answer", which the probe
             # correctly refuses to call a filter.
-            ptr, _ = _read_name(data, off - rdlen)
+            rstart = off - rdlen
+            ptr, name_end = _read_name(data, rstart, limit=off)
+            if name_end != off:
+                raise ValueError("malformed record data")
             raw.append((name, rtype, ttl, ptr))
 
     if expect is None:
